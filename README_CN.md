@@ -16,6 +16,17 @@
 
 ---
 
+> [!WARNING]
+**本项目处于极早期开发阶段（pre-1.0）**
+>
+> IridesWave 目前仍在很早期的开发阶段。本项目纯 vibe-coding ，作者本人无法保证质量、稳定性与数据安全。手机竖屏适配仍在继续完善中。你可能会遇到各种问题——崩溃、工程文件损坏、音频异常、插件桥接失败等。
+>
+> **使用前请务必备份工程，请勿用于重要工作。**
+>
+> 遇到问题或有建议，欢迎提 Issue / PR，这是帮助这个项目成长最好的方式qwq。
+
+---
+
 **IridesWave（光波）**（`com.irideswave.daw`）是一款从零面向 **Android 大屏平板（横屏优先）与手机** 打造的开源桌面级模块化 DAW。项目采用编曲与横向机架工作流、**零 JUCE 的纯 C++17 实时音频内核**、原生 **CLAP v1.2 + AAP v0.12.2** 插件宿主、**OpenUtau + DiffSinger** 双后端歌声合成、Windows 桌面伴侣 **IridesStudioLink**（VST3 / CLAP 插件桥接 + GPU 云端歌声加速）以及 BYOK 人本理念的 **Irides AI 编曲助手**。
 
 由 **Afufuafa** 维护，遵循 **GNU General Public License v3.0（`GPL-3.0-only`）** 正式开源。永久开源承诺、品牌/图标保留条款与 AI 创作伦理原则请参阅 [TRUST.md](TRUST.md)。
