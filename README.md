@@ -16,6 +16,17 @@
 
 ---
 
+> [!WARNING]
+> **Extremely early-stage project (pre-1.0)**
+>
+> IridesWave is still in a very early development stage. It is built purely on vibe-coding, and the author cannot guarantee quality, stability, or data safety. Portrait-mode phone layout is still a work in progress. You may run into all kinds of issues — crashes, broken project files, audio glitches, plugin bridge failures.
+>
+> **Back up your projects before use. Do not rely on it for important work.**
+>
+> Found a bug or have a suggestion? Issues and PRs are very welcome — that's the best way to help this project grow.
+
+---
+
 **IridesWave** (`com.irideswave.daw`) is an open-source, desktop-class digital audio workstation built from the ground up for **Android tablets (landscape-first) and phones**, using a modular workflow, a **zero-JUCE C++17 real-time audio kernel**, native **CLAP v1.2 + AAP v0.12.2** plugin hosting, **OpenUtau + DiffSinger** singing synthesis, a Windows **VST3/CLAP + GPU vocal companion (`IridesStudioLink`)**, and a BYOK human-first AI co-pilot (**Irides Assistant**).
 
 Maintained by **Afufuafa** and permanently licensed under **GNU GPL v3.0 (`GPL-3.0-only`)**. See [TRUST.md](TRUST.md) for our irrevocable open-source, branding, and ethical-AI commitments.
