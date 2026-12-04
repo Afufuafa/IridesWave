@@ -369,12 +369,15 @@ class DiffSingerOnnxEngine {
         val frameMs = dsCfg.frameMs
         val firstBeat = absNotes.first().startBeat
 
+        val firstPitch = absNotes.first().pitch
         val segments = mutableListOf<PhonemeSegment>()
-        segments.add(PhonemeSegment("SP", HEAD_FRAMES * frameMs, -1, 60))
+        segments.add(PhonemeSegment("SP", HEAD_FRAMES * frameMs, -1, firstPitch))
 
-        // Build per-note phoneme breakdown
+        // Build per-note phoneme breakdown with explicit phoneme-to-note grouping for exact frame alignment
         val noteTimelineEntries = mutableListOf<NoteEntry>()
-        noteTimelineEntries.add(NoteEntry(HEAD_FRAMES * frameMs, 60f, isRest = true))
+        val notePhonemeCounts = mutableListOf<Int>()
+        noteTimelineEntries.add(NoteEntry(HEAD_FRAMES * frameMs, firstPitch.toFloat(), isRest = true))
+        notePhonemeCounts.add(1)
 
         var cursorBeat = firstBeat
         for ((noteIdx, n) in absNotes.withIndex()) {
@@ -383,6 +386,7 @@ class DiffSingerOnnxEngine {
                 val gapMs = gapBeats * msPerBeat
                 segments.add(PhonemeSegment("SP", gapMs, -1, n.pitch))
                 noteTimelineEntries.add(NoteEntry(gapMs, n.pitch.toFloat(), isRest = true))
+                notePhonemeCounts.add(1)
             }
             val noteMs = (n.durationBeats * msPerBeat).coerceAtLeast(frameMs * 2.0)
             noteTimelineEntries.add(NoteEntry(noteMs, n.pitch.toFloat(), isRest = false))
@@ -396,6 +400,7 @@ class DiffSingerOnnxEngine {
 
             if (phones.size == 1) {
                 segments.add(PhonemeSegment(phones[0], noteMs, noteIdx, n.pitch))
+                notePhonemeCounts.add(1)
             } else {
                 // Split initial consonant(s) (~60-95ms each, capped to 38% of note) vs sustained vowel nucleus
                 val vowelIdx = phones.indexOfFirst { DiffSingerG2p.isVowel(it, dict.vowels) }
@@ -406,11 +411,13 @@ class DiffSingerOnnxEngine {
                 phones.forEachIndexed { pi, ph ->
                     segments.add(PhonemeSegment(ph, if (pi == vowelIdx) vowelMs else consMs, noteIdx, n.pitch))
                 }
+                notePhonemeCounts.add(phones.size)
             }
             cursorBeat = max(cursorBeat, n.startBeat + n.durationBeats)
         }
         segments.add(PhonemeSegment("SP", TAIL_FRAMES * frameMs, -1, absNotes.last().pitch))
         noteTimelineEntries.add(NoteEntry(TAIL_FRAMES * frameMs, absNotes.last().pitch.toFloat(), isRest = true))
+        notePhonemeCounts.add(1)
 
         val spId = (phonemeTokens["SP"] ?: 0).toLong()
         val tokenIds = LongArray(segments.size) { i ->
@@ -461,6 +468,23 @@ class DiffSingerOnnxEngine {
 
         return try {
             if (isCancelled()) return DiffSingerRenderOutcome.Cancelled
+            // Derive exact frame-locked note_dur from phDurations so note boundaries never drift from phoneme frames!
+            val alignedNoteDurLong = LongArray(notePhonemeCounts.size)
+            run {
+                var phCursor = 0
+                for (ni in notePhonemeCounts.indices) {
+                    val cnt = notePhonemeCounts[ni]
+                    var sumFrames = 0L
+                    for (k in 0 until cnt) {
+                        if (phCursor < phDurLong.size) {
+                            sumFrames += phDurLong[phCursor]
+                            phCursor++
+                        }
+                    }
+                    alignedNoteDurLong[ni] = sumFrames.coerceAtLeast(1L)
+                }
+            }
+
             // 6. Optional Pitch Predictor (`dspitch/dsconfig.yaml` or `dsCfg.pitch`)
             val predictedMidiCurve = runPitchPredictorIfAvailable(
                 env = env,
@@ -470,13 +494,28 @@ class DiffSingerOnnxEngine {
                 segments = segments,
                 phDurLong = phDurLong,
                 noteTimelineEntries = noteTimelineEntries,
+                alignedNoteDurLong = alignedNoteDurLong,
+                initPitchMidi = smoothedMidi,
                 totalFrames = totalFrames,
-                steps = steps.coerceAtMost(10),
+                steps = steps.coerceAtMost(12),
                 onStageProgress = { label -> reportStage(label, 0.14f) }
             )
             if (isCancelled()) return DiffSingerRenderOutcome.Cancelled
 
-            // Combine base/predicted pitch + user Piano Roll Pitch Bend + Vibrato into final MIDI & F0 Hz!
+            // Conservative Pitch Guardrail:
+            // Detect note-pitch transition frames (within +/- 4 frames of a pitch step) so legitimate portamento
+            // is preserved while wild diffusion pitch dips/collapses in sustained vowels are safely clamped.
+            val isTransitionFrame = BooleanArray(totalFrames)
+            for (t in 1 until totalFrames) {
+                if (kotlin.math.abs(baseMidiCurve[t] - baseMidiCurve[t - 1]) > 0.25f) {
+                    val lo = (t - 4).coerceAtLeast(0)
+                    val hi = (t + 4).coerceAtMost(totalFrames - 1)
+                    for (j in lo..hi) isTransitionFrame[j] = true
+                }
+            }
+            val pitchAutoBlend = 0.45f
+
+            // Combine conservatively guarded base/predicted pitch + user Piano Roll Pitch Bend + Vibrato into final MIDI & F0 Hz!
             val finalMidiCurve = FloatArray(totalFrames)
             val f0Hz = FloatArray(totalFrames)
             var vibPhase = 0.0
@@ -488,7 +527,21 @@ class DiffSingerOnnxEngine {
                 val vibRate = sampleCurve(envVibRate, songBeat)?.let { 3.5f + it * 4.0f } ?: params.vibratoRateHz
                 vibPhase += 2.0 * PI * vibRate * dtSec
                 val vibSemis = (sin(vibPhase) * vibDepth * 0.42).toFloat()
-                val baseP = predictedMidiCurve?.getOrNull(t) ?: smoothedMidi[t]
+                val refP = smoothedMidi[t]
+                val rawPred = predictedMidiCurve?.getOrNull(t)
+                val baseP = if (rawPred != null && rawPred.isFinite()) {
+                    val rawDelta = rawPred - baseMidiCurve[t]
+                    if (kotlin.math.abs(rawDelta) > 5.5f) {
+                        // Reject severe octave/collapse outlier completely
+                        refP
+                    } else {
+                        val maxDev = if (isTransitionFrame[t]) 3.2f else 1.8f
+                        val clampedPred = baseMidiCurve[t] + rawDelta.coerceIn(-maxDev, maxDev)
+                        refP + (clampedPred - refP) * pitchAutoBlend
+                    }
+                } else {
+                    refP
+                }
                 val midi = (baseP + bendSemis + vibSemis).coerceIn(24f, 108f)
                 finalMidiCurve[t] = midi
                 f0Hz[t] = (440.0 * 2.0.pow((midi - 69.0) / 12.0)).toFloat()
@@ -730,6 +783,8 @@ class DiffSingerOnnxEngine {
         segments: List<PhonemeSegment>,
         phDurLong: LongArray,
         noteTimelineEntries: List<NoteEntry>,
+        alignedNoteDurLong: LongArray,
+        initPitchMidi: FloatArray,
         totalFrames: Int,
         steps: Int,
         onStageProgress: (String) -> Unit
@@ -757,12 +812,7 @@ class DiffSingerOnnxEngine {
                     if ("ph_dur" in pInNames) {
                         inputs["ph_dur"] = OnnxTensor.createTensor(env, LongBuffer.wrap(phDurLong), longArrayOf(1, phDurLong.size.toLong()))
                     }
-                    val noteDurFrames = DiffSingerG2p.durationsMsToFrames(noteTimelineEntries.map { it.durationMs }, pCfg.frameMs)
-                    val diff = totalFrames - noteDurFrames.sum()
-                    if (noteDurFrames.isNotEmpty() && noteDurFrames[noteDurFrames.lastIndex] + diff >= 1) {
-                        noteDurFrames[noteDurFrames.lastIndex] += diff
-                    }
-                    val noteDurLong = LongArray(noteDurFrames.size) { noteDurFrames[it].toLong() }
+                    val noteDurLong = alignedNoteDurLong
                     val noteMidi = FloatArray(noteTimelineEntries.size) { noteTimelineEntries[it].midiPitch }
                     val noteRest = BooleanArray(noteTimelineEntries.size) { noteTimelineEntries[it].isRest }
 
@@ -776,11 +826,11 @@ class DiffSingerOnnxEngine {
                         inputs["note_rest"] = OnnxTensor.createTensor(env, arrayOf(noteRest))
                     }
                     if ("pitch" in pInNames) {
-                        val initP = FloatArray(totalFrames) { 60f }
+                        val initP = FloatArray(totalFrames) { t -> initPitchMidi.getOrElse(t) { 60f } }
                         inputs["pitch"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(initP), longArrayOf(1, totalFrames.toLong()))
                     }
                     if ("expr" in pInNames) {
-                        val expr = FloatArray(totalFrames) { 1.0f }
+                        val expr = FloatArray(totalFrames) { 0.72f }
                         inputs["expr"] = OnnxTensor.createTensor(env, FloatBuffer.wrap(expr), longArrayOf(1, totalFrames.toLong()))
                     }
                     if ("retake" in pInNames) {

@@ -44,6 +44,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.nativeCanvas
@@ -113,11 +114,12 @@ private enum class LoopDragMode {
 @Composable
 fun ArrangementView(
     project: DawProjectModel,
-    playheadBeat: Double,
+    playheadBeat: Double = 0.0,
     playheadBeatProvider: () -> Double = { playheadBeat },
     isPlaying: Boolean = false,
     playheadFollowMode: PlayheadFollowMode = PlayheadFollowMode.PAGE_TURN,
-    trackMeters: List<TrackPeakStereo>,
+    trackMeters: List<TrackPeakStereo> = emptyList(),
+    trackMetersProvider: () -> List<TrackPeakStereo> = { trackMeters },
     recordingPreviews: List<ActiveRecordingPreview> = emptyList(),
     vocalClipRenderProgress: Map<Pair<Int, String>, Float> = emptyMap(),
     trackHeightMode: TrackHeightMode,
@@ -168,6 +170,7 @@ fun ArrangementView(
     onRequestRenameClip: (trackIndex: Int, clipId: String) -> Unit,
     onChangeClipLength: (trackIndex: Int, clipId: String, newLengthBeats: Double) -> Unit,
     onResizeClipBounds: (trackIndex: Int, clipId: String, newStartBeat: Double, newLengthBeats: Double, commit: Boolean) -> Unit,
+    onChangeClipFades: (trackIndex: Int, clipId: String, fadeInBeats: Double, fadeOutBeats: Double, commit: Boolean) -> Unit = { _, _, _, _, _ -> },
     onMoveClipsBatch: (keys: Set<Pair<Int, String>>, deltaBeats: Double, deltaTracks: Int) -> Unit,
     onReorderTrack: (fromIndex: Int, toIndex: Int) -> Unit,
     onReorderTracksBatch: (movingIndices: Set<Int>, targetIndex: Int) -> Unit = { _, _ -> },
@@ -215,9 +218,9 @@ fun ArrangementView(
     val beatsPerBar = project.beatsPerBar
     val beatStep = (4.0 / project.timeSigDenominator.coerceIn(2, 16)).coerceAtLeast(0.25)
 
-    val contentMaxBeat = remember(project.tracks, project.loopEndBeat, playheadBeat) {
+    val contentMaxBeat = remember(project.tracks, project.loopEndBeat) {
         val clipEnd = project.tracks.flatMap { it.clips }.maxOfOrNull { it.endBeat } ?: 0.0
-        maxOf(clipEnd, project.loopEndBeat, playheadBeat)
+        maxOf(clipEnd, project.loopEndBeat)
     }
     var extraBars by remember { mutableIntStateOf(16) }
     val minBarsFromContent = ceil(contentMaxBeat / beatsPerBar).toInt() + 12
@@ -834,7 +837,7 @@ fun ArrangementView(
                                     parentGroupColor = parentGroup?.colorHex?.let { Color(it) },
                                     groupMemberCount = if (track.isGroupTrack) (memberCountByGroupUid[track.trackUid] ?: 0) else 0,
                                     availableGroups = groupTracks,
-                                    meter = trackMeters.getOrElse(track.index) { TrackPeakStereo() },
+                                    meterProvider = { trackMetersProvider().getOrElse(track.index) { TrackPeakStereo() } },
                                     isSelected = track.index == selectedTrackIndex,
                                     isChecked = track.index in checkedTrackIndices,
                                     multiSelectCount = if (isMultiTrackMenuMode) checkedTrackIndices.size else 1,
@@ -920,7 +923,7 @@ fun ArrangementView(
                                         if (track.isAudioTrack) {
                                             onImportAudioToTrack(track.index)
                                         } else {
-                                            val snappedBar = floor(playheadBeat / 4.0) * 4.0
+                                            val snappedBar = floor(playheadBeatProvider() / 4.0) * 4.0
                                             onCreateClipAt(track.index, snappedBar.coerceAtLeast(0.0))
                                         }
                                     },
@@ -1187,6 +1190,9 @@ fun ArrangementView(
                                             extraBars = ceil((newStart + newLen) / 4.0).toInt() + 12
                                         }
                                         onResizeClipBounds(track.index, clipId, newStart, newLen, commit)
+                                    },
+                                    onChangeClipFades = { clipId, fadeIn, fadeOut, commit ->
+                                        onChangeClipFades(track.index, clipId, fadeIn, fadeOut, commit)
                                     },
                                     onDeleteClips = onDeleteClips,
                                     snapBeat = ::snapClipBeat,
@@ -1486,7 +1492,7 @@ private fun TrackHeaderRow(
     parentGroupColor: Color?,
     groupMemberCount: Int,
     availableGroups: List<TrackModel>,
-    meter: TrackPeakStereo,
+    meterProvider: () -> TrackPeakStereo,
     isSelected: Boolean,
     isChecked: Boolean,
     multiSelectCount: Int = 1,
@@ -1862,8 +1868,9 @@ private fun TrackHeaderRow(
 
                     if (showMeters) {
                         MiniHorizontalStereoMeter(
-                            peakL = if (track.muted) 0f else meter.left,
-                            peakR = if (track.muted) 0f else meter.right,
+                            peaksProvider = {
+                                if (track.muted) 0f to 0f else meterProvider().let { it.left to it.right }
+                            },
                             modifier = Modifier.width(20.dp).height(6.dp)
                         )
                     }
@@ -1949,8 +1956,9 @@ private fun TrackHeaderRow(
                 if (showMeters) {
                     Box(modifier = Modifier.fillMaxHeight().padding(top = 4.dp, bottom = 4.dp, end = 5.dp)) {
                         VerticalStereoMeter(
-                            peakL = if (track.muted) 0f else meter.left,
-                            peakR = if (track.muted) 0f else meter.right
+                            peaksProvider = {
+                                if (track.muted) 0f to 0f else meterProvider().let { it.left to it.right }
+                            }
                         )
                     }
                 }
@@ -2047,8 +2055,9 @@ private fun TrackHeaderRow(
                 if (showMeters) {
                     Box(modifier = Modifier.fillMaxHeight().padding(top = innerVertPad, bottom = innerVertPad, end = 6.dp)) {
                         VerticalStereoMeter(
-                            peakL = if (track.muted) 0f else meter.left,
-                            peakR = if (track.muted) 0f else meter.right
+                            peaksProvider = {
+                                if (track.muted) 0f to 0f else meterProvider().let { it.left to it.right }
+                            }
                         )
                     }
                 }
@@ -2243,13 +2252,13 @@ private fun MicroTogglePill(
 
 @Composable
 private fun MiniHorizontalStereoMeter(
-    peakL: Float,
-    peakR: Float,
+    peaksProvider: () -> Pair<Float, Float>,
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
     Canvas(modifier = modifier) {
         if (size.width <= 2f || size.height <= 2f) return@Canvas
+        val (peakL, peakR) = peaksProvider()
         val gap = 1.2.dp.toPx()
         val chH = ((size.height - gap) / 2f).coerceAtLeast(1.5f)
         val radius = CornerRadius(chH * 0.5f)
@@ -2661,6 +2670,7 @@ private fun TrackTimelineLane(
     onResizeClip: (String, Double) -> Unit,
     onResizeActiveChanged: (Boolean) -> Unit,
     onResizeClipBounds: (String, Double, Double, Boolean) -> Unit,
+    onChangeClipFades: (String, Double, Double, Boolean) -> Unit = { _, _, _, _ -> },
     onDeleteClips: (Set<Pair<Int, String>>) -> Unit,
     snapBeat: (Double) -> Double,
     onClipLongPressDragStart: (MidiClipModel) -> Unit,
@@ -2837,6 +2847,9 @@ private fun TrackTimelineLane(
                 onResizeActiveChanged = onResizeActiveChanged,
                 onResizeBounds = { newStart, newLen, commit ->
                     onResizeClipBounds(clip.id, newStart, newLen, commit)
+                },
+                onChangeFades = { fadeIn, fadeOut, commit ->
+                    onChangeClipFades(clip.id, fadeIn, fadeOut, commit)
                 },
                 onDelete = { onDeleteClips(menuTargetKeys) },
                 snapBeat = snapBeat,
@@ -3033,6 +3046,7 @@ private fun ArrangementClipBox(
     onResizeLength: (Double) -> Unit,
     onResizeActiveChanged: (Boolean) -> Unit,
     onResizeBounds: (newStartBeat: Double, newLengthBeats: Double, commit: Boolean) -> Unit,
+    onChangeFades: (fadeInBeats: Double, fadeOutBeats: Double, commit: Boolean) -> Unit = { _, _, _ -> },
     onDelete: () -> Unit,
     snapBeat: (Double) -> Double,
     onLongPressDragStart: () -> Unit,
@@ -3079,6 +3093,7 @@ private fun ArrangementClipBox(
     val latestClip by rememberUpdatedState(clip)
     val latestResizeBounds by rememberUpdatedState(onResizeBounds)
     val latestResizeActive by rememberUpdatedState(onResizeActiveChanged)
+    val latestChangeFades by rememberUpdatedState(onChangeFades)
     val latestTap by rememberUpdatedState(onTap)
     val latestDblTap by rememberUpdatedState(onDoubleTap)
     val latestOpenMenu by rememberUpdatedState(onOpenMenu)
@@ -3498,6 +3513,119 @@ private fun ArrangementClipBox(
                         .background(Color.White.copy(alpha = if (isSelected) 0.88f else 0.35f))
                 )
             }
+
+            // TOP-LEFT & TOP-RIGHT FADE HANDLES (Audio & Vocal clips, non-micro rows)
+            val supportsFadeHandles = !isMicroRow && (clip.isAudioClip || isVocalTrack) && !clip.muted
+            if (supportsFadeHandles) {
+                val fadeInOffsetDp = (clip.fadeInBeats.coerceIn(0.0, clip.lengthBeats) * beatWidthDp).dp
+                val fadeOutOffsetDp = (clip.fadeOutBeats.coerceIn(0.0, clip.lengthBeats) * beatWidthDp).dp
+                val fadeHandleAlpha = if (isSelected || clip.fadeInBeats > 0.01) 0.92f else 0.42f
+                val fadeOutHandleAlpha = if (isSelected || clip.fadeOutBeats > 0.01) 0.92f else 0.42f
+
+                // Fade-In Handle
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .offset(x = fadeInOffsetDp, y = 17.dp)
+                        .size(18.dp)
+                        .pointerInput(clip.id, beatPx) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                latestTap()
+                                latestResizeActive(true)
+                                var accumPx = 0f
+                                val origFadeIn = latestClip.fadeInBeats
+                                val origFadeOut = latestClip.fadeOutBeats
+                                var started = false
+                                try {
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) break
+                                        val dx = ch.positionChange().x
+                                        if (abs(dx) > 0.1f) {
+                                            ch.consume()
+                                            if (!started) {
+                                                started = true
+                                                latestChangeFades(origFadeIn, origFadeOut, true)
+                                            }
+                                            accumPx += dx
+                                            val maxIn = (latestClip.lengthBeats - origFadeOut).coerceAtLeast(0.0)
+                                            val rawIn = (origFadeIn + (accumPx / beatPx).toDouble()).coerceIn(0.0, maxIn)
+                                            val cleanIn = if (rawIn < 0.04) 0.0 else rawIn
+                                            latestChangeFades(cleanIn, origFadeOut, false)
+                                        }
+                                    }
+                                } finally {
+                                    latestResizeActive(false)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.TopStart
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(start = 2.dp, top = 2.dp)
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = fadeHandleAlpha))
+                            .border(0.75.dp, Color(0xFF14161D).copy(alpha = 0.75f), RoundedCornerShape(2.dp))
+                    )
+                }
+
+                // Fade-Out Handle
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .offset(x = -fadeOutOffsetDp, y = 17.dp)
+                        .size(18.dp)
+                        .pointerInput(clip.id, beatPx) {
+                            awaitEachGesture {
+                                val down = awaitFirstDown(requireUnconsumed = false)
+                                down.consume()
+                                latestTap()
+                                latestResizeActive(true)
+                                var accumPx = 0f
+                                val origFadeIn = latestClip.fadeInBeats
+                                val origFadeOut = latestClip.fadeOutBeats
+                                var started = false
+                                try {
+                                    while (true) {
+                                        val ev = awaitPointerEvent()
+                                        val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                        if (!ch.pressed) break
+                                        val dx = ch.positionChange().x
+                                        if (abs(dx) > 0.1f) {
+                                            ch.consume()
+                                            if (!started) {
+                                                started = true
+                                                latestChangeFades(origFadeIn, origFadeOut, true)
+                                            }
+                                            accumPx += dx
+                                            val maxOut = (latestClip.lengthBeats - origFadeIn).coerceAtLeast(0.0)
+                                            val rawOut = (origFadeOut - (accumPx / beatPx).toDouble()).coerceIn(0.0, maxOut)
+                                            val cleanOut = if (rawOut < 0.04) 0.0 else rawOut
+                                            latestChangeFades(origFadeIn, cleanOut, false)
+                                        }
+                                    }
+                                } finally {
+                                    latestResizeActive(false)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.TopEnd
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(end = 2.dp, top = 2.dp)
+                            .size(8.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = fadeOutHandleAlpha))
+                            .border(0.75.dp, Color(0xFF14161D).copy(alpha = 0.75f), RoundedCornerShape(2.dp))
+                    )
+                }
+            }
         }
 
         StudioDropdownMenu(
@@ -3608,6 +3736,18 @@ private fun ArrangementClipBox(
                 leadingIcon = { Icon(Icons.Default.LibraryAdd, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
                 onClick = { onDismissMenu(); onDuplicate() }
             )
+
+            if ((clip.isAudioClip || isVocalTrack) && (clip.fadeInBeats > 1e-4 || clip.fadeOutBeats > 1e-4)) {
+                DropdownMenuItem(
+                    text = { Text(s.menuResetFades, color = p.textPrimary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.Gradient, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = {
+                        onDismissMenu()
+                        onChangeFades(0.0, 0.0, true)
+                        onChangeFades(0.0, 0.0, false)
+                    }
+                )
+            }
 
             if (canConvertAudioToMidi) {
                 DropdownMenuItem(
@@ -3752,6 +3892,38 @@ private fun ClipContentPreviewCanvas(
             }
         }
 
+        fun drawClipFadeOverlay() {
+            if (size.width <= 4f || size.height <= 4f) return
+            val shadeColor = Color(0xFF0E1016).copy(alpha = if (p.isLight) 0.24f else 0.42f)
+            val lineColor = Color.White.copy(alpha = 0.85f)
+            val strokeW = 1.4.dp.toPx()
+            val finBeats = clip.fadeInBeats.coerceIn(0.0, clip.lengthBeats)
+            if (finBeats > 1e-4) {
+                val finW = ((finBeats / clip.lengthBeats) * size.width).toFloat().coerceIn(2f, size.width)
+                val shadePath = Path().apply {
+                    moveTo(0f, 0f)
+                    lineTo(finW, 0f)
+                    lineTo(0f, size.height)
+                    close()
+                }
+                drawPath(shadePath, color = shadeColor)
+                drawLine(lineColor, Offset(0f, size.height), Offset(finW, 0f), strokeWidth = strokeW)
+            }
+            val foutBeats = clip.fadeOutBeats.coerceIn(0.0, (clip.lengthBeats - finBeats).coerceAtLeast(0.0))
+            if (foutBeats > 1e-4) {
+                val foutW = ((foutBeats / clip.lengthBeats) * size.width).toFloat().coerceIn(2f, size.width)
+                val x0 = (size.width - foutW).coerceAtLeast(0f)
+                val shadePath = Path().apply {
+                    moveTo(x0, 0f)
+                    lineTo(size.width, 0f)
+                    lineTo(size.width, size.height)
+                    close()
+                }
+                drawPath(shadePath, color = shadeColor)
+                drawLine(lineColor, Offset(x0, 0f), Offset(size.width, size.height), strokeWidth = strokeW)
+            }
+        }
+
         if (clip.isAudioClip && clip.waveformPeaks.isNotEmpty() && size.width > 4f && size.height > 4f) {
             val totalDurSec = clip.audioDurationSec.coerceAtLeast(0.01)
             val startFrac = (clip.audioOffsetSec / totalDurSec).coerceIn(0.0, 0.99)
@@ -3774,10 +3946,14 @@ private fun ClipContentPreviewCanvas(
                 clipLengthBeats = clip.lengthBeats,
                 flexMarkers = clip.flexMarkers
             )
+            drawClipFadeOverlay()
             return@Canvas
         }
 
-        if (clip.notes.isEmpty()) return@Canvas
+        if (clip.notes.isEmpty()) {
+            drawClipFadeOverlay()
+            return@Canvas
+        }
         val minPitch = (clip.notes.minOf { it.pitch } - 2).coerceAtLeast(0)
         val maxPitch = (clip.notes.maxOf { it.pitch } + 2).coerceAtMost(127)
         val pitchSpan = (maxPitch - minPitch).coerceAtLeast(12).toFloat()
@@ -3835,5 +4011,6 @@ private fun ClipContentPreviewCanvas(
                 }
             }
         }
+        drawClipFadeOverlay()
     }
 }

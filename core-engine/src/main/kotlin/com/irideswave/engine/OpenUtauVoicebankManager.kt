@@ -3,12 +3,15 @@ package com.irideswave.engine
 import android.content.Context
 import android.util.Log
 import com.irideswave.model.ClipArrangementOps
+import com.irideswave.model.EnvelopeParamType
 import com.irideswave.model.InstalledDiffSingerVocoder
 import com.irideswave.model.MidiClipModel
 import com.irideswave.model.OpenUtauBuiltinVoicebanks
+import com.irideswave.model.OpenUtauCharacterYaml
 import com.irideswave.model.OpenUtauOtoEntry
 import com.irideswave.model.OpenUtauOtoParser
 import com.irideswave.model.OpenUtauPhonemizer
+import com.irideswave.model.OpenUtauPrefixMap
 import com.irideswave.model.OpenUtauVoicebank
 import com.irideswave.model.VocalBackendKind
 import com.irideswave.model.VocalSegmentSpec
@@ -23,8 +26,11 @@ import java.net.URL
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
+import java.nio.charset.CodingErrorAction
 import java.util.zip.ZipInputStream
 import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.ceil
 import kotlin.math.cos
 import kotlin.math.max
 import kotlin.math.min
@@ -79,6 +85,8 @@ class OpenUtauVoicebankManager(context: Context) {
     }
 
     private val otoCache = HashMap<String, List<OpenUtauOtoEntry>>()
+    private val prefixMapCache = HashMap<String, OpenUtauPrefixMap>()
+    private val charYamlCache = HashMap<String, OpenUtauCharacterYaml>()
     private val diffSingerEngine = DiffSingerOnnxEngine()
     private val diskCacheLock = Any()
 
@@ -409,9 +417,10 @@ class OpenUtauVoicebankManager(context: Context) {
     private fun inspectVoicebankDirectory(dir: File): OpenUtauVoicebank? {
         // Unwrap single nested folder if zip had a wrapper directory
         val actualRoot = resolveEffectiveRoot(dir)
+        val charYaml = loadCharacterYaml(actualRoot)
         val charFile = File(actualRoot, "character.txt")
         val charMeta = if (charFile.exists()) {
-            OpenUtauOtoParser.parseCharacterTxt(readTextSmartEncoding(charFile))
+            OpenUtauOtoParser.parseCharacterTxt(readTextSmartEncoding(charFile, charYaml.textFileEncoding))
         } else emptyMap()
 
         val dsConfig = findFileRecursive(actualRoot, "dsconfig.yaml", maxDepth = 3)
@@ -430,7 +439,7 @@ class OpenUtauVoicebankManager(context: Context) {
             totalOto = entries.size
         }
 
-        val name = charMeta["name"] ?: actualRoot.name
+        val name = charMeta["name"] ?: charYaml.name ?: actualRoot.name
         val author = charMeta["author"] ?: if (backend == VocalBackendKind.OPENUTAU_DIFFSINGER) "OpenUtau DiffSinger" else "OpenUtau UTAU"
         val lang = detectLanguageHint(charMeta, dsConfig, totalOto)
 
@@ -615,7 +624,8 @@ class OpenUtauVoicebankManager(context: Context) {
         val stageDir = File(appCacheDir, "stage_${System.nanoTime()}").apply { mkdirs() }
         try {
             val extracted = extractZipFileSafe(zipFile, stageDir, Charsets.UTF_8) ||
-                extractZipFileSafe(zipFile, stageDir, Charset.forName("Shift_JIS"))
+                extractZipFileSafe(zipFile, stageDir, Charset.forName("Shift_JIS")) ||
+                runCatching { extractZipFileSafe(zipFile, stageDir, Charset.forName("GBK")) }.getOrDefault(false)
             if (!extracted) return null
 
             val hasVocoderYaml = findFileRecursive(stageDir, "vocoder.yaml", maxDepth = 4) != null
@@ -696,31 +706,121 @@ class OpenUtauVoicebankManager(context: Context) {
         val toDelete = cur ?: return false
         if (toDelete.parentFile?.canonicalPath != rootPath) return false
         otoCache.remove(vb.rootDir)
+        prefixMapCache.remove(vb.rootDir)
+        charYamlCache.remove(vb.rootDir)
         return toDelete.deleteRecursively()
+    }
+
+    private fun loadCharacterYaml(rootDir: File): OpenUtauCharacterYaml {
+        val key = rootDir.absolutePath
+        charYamlCache[key]?.let { return it }
+        val f = File(rootDir, "character.yaml")
+        val parsed = if (f.isFile) {
+            runCatching { OpenUtauOtoParser.parseCharacterYaml(readTextSmartEncoding(f)) }
+                .getOrDefault(OpenUtauCharacterYaml())
+        } else {
+            OpenUtauCharacterYaml()
+        }
+        charYamlCache[key] = parsed
+        return parsed
+    }
+
+    private fun loadPrefixMap(rootDir: File): OpenUtauPrefixMap {
+        val key = rootDir.absolutePath
+        prefixMapCache[key]?.let { return it }
+        val charYaml = loadCharacterYaml(rootDir)
+        val merged = LinkedHashMap<Int, com.irideswave.model.OpenUtauPrefixRule>()
+        // 1. Base overlay from character.yaml subbanks (if present)
+        merged.putAll(charYaml.toPrefixMapOverlay().byMidiPitch)
+        // 2. Explicit prefix.map takes precedence over default subbank map
+        val pmFile = File(rootDir, "prefix.map")
+        if (pmFile.isFile) {
+            val parsed = runCatching {
+                OpenUtauOtoParser.parsePrefixMap(readTextSmartEncoding(pmFile, charYaml.textFileEncoding))
+            }.getOrDefault(OpenUtauPrefixMap())
+            merged.putAll(parsed.byMidiPitch)
+        }
+        val result = OpenUtauPrefixMap(merged)
+        prefixMapCache[key] = result
+        return result
     }
 
     private fun loadOtoEntries(rootDir: File): List<OpenUtauOtoEntry> {
         val key = rootDir.absolutePath
         otoCache[key]?.let { return it }
+        val charYaml = loadCharacterYaml(rootDir)
         val all = mutableListOf<OpenUtauOtoEntry>()
         rootDir.walkTopDown().maxDepth(4)
             .filter { it.isFile && it.name.equals("oto.ini", ignoreCase = true) }
             .forEach { otoFile ->
                 val relDir = otoFile.parentFile?.relativeTo(rootDir)?.path?.replace('\\', '/').orEmpty()
-                val text = readTextSmartEncoding(otoFile)
+                val text = readTextSmartEncoding(otoFile, charYaml.textFileEncoding)
                 all.addAll(OpenUtauOtoParser.parseOtoIni(text, relDir))
             }
         otoCache[key] = all
         return all
     }
 
-    private fun readTextSmartEncoding(file: File): String {
+    /**
+     * T17: Auto-detects UTF-8 (with/without BOM), UTF-16, `character.yaml` `text_file_encoding`,
+     * Shift-JIS (Japanese UTAU banks), and GBK/GB18030 (Chinese UTAU banks).
+     */
+    private fun readTextSmartEncoding(file: File, preferredEncoding: String? = null): String {
         val bytes = file.readBytes()
-        val utf8 = String(bytes, Charsets.UTF_8)
-        // If UTF-8 produced replacement chars (common in Japanese Shift-JIS UTAU voicebanks), decode as Shift_JIS
-        return if (utf8.contains('\uFFFD')) {
-            runCatching { String(bytes, Charset.forName("Shift_JIS")) }.getOrDefault(utf8)
-        } else utf8
+        if (bytes.isEmpty()) return ""
+        // 1. Explicit BOM checks
+        if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
+            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
+            return String(bytes, Charsets.UTF_16LE)
+        }
+        if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
+            return String(bytes, Charsets.UTF_16BE)
+        }
+        // 2. Strict UTF-8 validation (zero malformed sequences)
+        val strictUtf8 = runCatching {
+            val dec = Charsets.UTF_8.newDecoder()
+                .onMalformedInput(CodingErrorAction.REPORT)
+                .onUnmappableCharacter(CodingErrorAction.REPORT)
+            dec.decode(ByteBuffer.wrap(bytes)).toString()
+        }.getOrNull()
+        if (strictUtf8 != null) return strictUtf8
+
+        // 3. Explicit encoding hint from character.yaml (e.g. shift_jis, gbk, cp932)
+        if (!preferredEncoding.isNullOrBlank()) {
+            val mappedName = when (preferredEncoding.trim().lowercase()) {
+                "shift_jis", "shift-jis", "sjis", "cp932", "ms932" -> "Shift_JIS"
+                "gbk", "gb2312", "cp936" -> "GBK"
+                "gb18030" -> "GB18030"
+                "euc-kr", "cp949" -> "EUC-KR"
+                else -> preferredEncoding.trim()
+            }
+            val hinted = runCatching { String(bytes, Charset.forName(mappedName)) }.getOrNull()
+            if (hinted != null && !hinted.contains('\uFFFD')) return hinted
+        }
+
+        // 4. Heuristic scoring between Shift_JIS (Japanese Kana+Kanji) and GBK (Chinese Hanzi)
+        fun scoreDecoded(s: String, preferKanaBonus: Boolean): Int {
+            var score = 0
+            for (ch in s) {
+                when {
+                    ch == '\uFFFD' -> score -= 40
+                    ch in '\u3040'..'\u30FF' -> score += if (preferKanaBonus) 8 else 6 // Hiragana/Katakana
+                    ch in '\u4E00'..'\u9FFF' -> score += 3 // CJK Unified
+                    ch.code in 0x20..0x7E || ch == '\n' || ch == '\r' || ch == '\t' -> score += 1
+                    ch.code < 0x20 -> score -= 12
+                }
+            }
+            return score
+        }
+
+        val sjis = runCatching { String(bytes, Charset.forName("Shift_JIS")) }.getOrNull()
+        val gbk = runCatching { String(bytes, Charset.forName("GBK")) }.getOrNull()
+        if (sjis != null && gbk != null) {
+            return if (scoreDecoded(sjis, true) >= scoreDecoded(gbk, false)) sjis else gbk
+        }
+        return sjis ?: gbk ?: String(bytes, Charsets.UTF_8)
     }
 
     private fun findFileRecursive(root: File, fileName: String, maxDepth: Int = 3): File? =
@@ -789,9 +889,14 @@ class OpenUtauVoicebankManager(context: Context) {
                 if (isCancelled()) return@withContext DiffSingerRenderOutcome.Cancelled
                 val absNotes = collectAbsoluteNotes(singleClip)
                 if (absNotes.isEmpty()) return@withContext DiffSingerRenderOutcome.Failed("No notes")
-                onStageProgressFraction("UTAU 采样拼接渲染…", 0.45f)
+                onStageProgressFraction("UTAU TD-PSOLA 合成渲染…", 0.45f)
                 val res = renderUtauPhrase(
-                    rootDir, absNotes, bpm, sampleRate, params.vibratoDepth, params.vibratoRateHz, params.gender
+                    rootDir = rootDir,
+                    clips = singleClip,
+                    notes = absNotes,
+                    bpm = bpm,
+                    sampleRate = sampleRate,
+                    params = params
                 )
                 if (isCancelled()) DiffSingerRenderOutcome.Cancelled
                 else if (res != null) {
@@ -852,9 +957,14 @@ class OpenUtauVoicebankManager(context: Context) {
             VocalBackendKind.OPENUTAU_UTAU -> {
                 val absNotes = collectAbsoluteNotes(clips)
                 if (absNotes.isEmpty()) return@withContext DiffSingerRenderOutcome.Failed("No notes")
-                onStageProgress("UTAU 采样拼接渲染…")
+                onStageProgress("UTAU TD-PSOLA 合成渲染…")
                 val res = renderUtauPhrase(
-                    rootDir, absNotes, bpm, sampleRate, params.vibratoDepth, params.vibratoRateHz, params.gender
+                    rootDir = rootDir,
+                    clips = clips,
+                    notes = absNotes,
+                    bpm = bpm,
+                    sampleRate = sampleRate,
+                    params = params
                 )
                 if (res != null) DiffSingerRenderOutcome.Success(res) else DiffSingerRenderOutcome.Failed("UTAU render empty")
             }
@@ -923,109 +1033,161 @@ class OpenUtauVoicebankManager(context: Context) {
     }
 
     // =========================================================================
-    // Backend A: OpenUtau / UTAU Concatenative oto.ini + .wav PSOLA Resampler
+    // Backend A: OpenUtau / UTAU Concatenative oto.ini + .frq + Formant-Preserving TD-PSOLA
     // =========================================================================
+    private data class UtauFrqData(
+        val samplesPerFrq: Int,
+        val avgFrqHz: Double,
+        val frameF0Hz: DoubleArray,
+        val frameAmp: DoubleArray
+    )
+
     private fun renderUtauPhrase(
         rootDir: File,
+        clips: List<MidiClipModel>,
         notes: List<AbsVocalNote>,
         bpm: Double,
         sampleRate: Int,
-        vibratoDepth: Float,
-        vibratoRateHz: Float,
-        genderShift: Float
+        params: VocalExpressionParams
     ): RenderedVocalPhraseResult? {
         val otoEntries = loadOtoEntries(rootDir)
         if (otoEntries.isEmpty()) return null
-        val byAlias = otoEntries.associateBy { it.alias.lowercase() }
+        val prefixMap = loadPrefixMap(rootDir)
+        val byAlias = LinkedHashMap<String, OpenUtauOtoEntry>(otoEntries.size * 2)
+        for (entry in otoEntries) {
+            val k = entry.alias.lowercase()
+            if (k.isNotEmpty() && !byAlias.containsKey(k)) {
+                byAlias[k] = entry
+            }
+        }
 
         val safeBpm = bpm.coerceIn(40.0, 240.0)
         val secPerBeat = 60.0 / safeBpm
         val firstBeat = notes.minOf { it.startBeat }
         val lastEndBeat = notes.maxOf { it.startBeat + it.durationBeats }
-        val totalSec = ((lastEndBeat - firstBeat) * secPerBeat + 0.35).coerceIn(0.2, 300.0)
+        val totalSec = ((lastEndBeat - firstBeat) * secPerBeat + 0.45).coerceIn(0.2, 300.0)
         val totalFrames = (totalSec * sampleRate).toInt().coerceAtLeast(1)
         val outMono = FloatArray(totalFrames)
 
+        // Collect Piano Roll expression lanes for UTAU pitch bend, dynamics, vibrato, and gender/formant
+        val envPitchBend = collectUnrolledEnvelope(clips, EnvelopeParamType.PITCH_BEND)
+        val envDynamics = collectUnrolledEnvelope(clips, EnvelopeParamType.VOCAL_DYNAMICS)
+        val envVibrato = collectUnrolledEnvelope(clips, EnvelopeParamType.VOCAL_VIBRATO)
+        val envVibRate = collectUnrolledEnvelope(clips, EnvelopeParamType.VOCAL_VIB_RATE)
+        val envGender = collectUnrolledEnvelope(clips, EnvelopeParamType.VOCAL_GENDER)
+
+        val wavCache = HashMap<String, Pair<Int, FloatArray>?>()
+        val frqCache = HashMap<String, UtauFrqData?>()
+
         var prevVowelChar = "-"
+        var prevEndBeat = Double.NEGATIVE_INFINITY
         var renderedCount = 0
 
-        for (note in notes) {
-            val ph = OpenUtauPhonemizer.analyze(note.lyric)
-            val rawLower = note.lyric.trim().lowercase()
-            // UTAU lookup priority: VCV ("a ka") -> exact raw lyric -> normalized romaji/pinyin -> fallback vowel -> first oto
-            val matched = byAlias["$prevVowelChar $rawLower"]
-                ?: byAlias["$prevVowelChar ${ph.normalizedAlias}"]
-                ?: byAlias[rawLower]
-                ?: byAlias[ph.normalizedAlias]
-                ?: byAlias[vowelIdToChar(ph.vowelId)]
+        for (noteIdx in notes.indices) {
+            val note = notes[noteIdx]
+            val gapFromPrevBeats = if (prevEndBeat.isFinite()) note.startBeat - prevEndBeat else Double.POSITIVE_INFINITY
+            val effectivePrevVowel = if (gapFromPrevBeats > 0.25) "-" else prevVowelChar
+
+            val rawTrim = note.lyric.trim()
+            val isContinuation = rawTrim.isEmpty() || rawTrim == "-" || rawTrim == "+" || rawTrim == "ー"
+            val ph = OpenUtauPhonemizer.analyze(
+                if (isContinuation) effectivePrevVowel.takeIf { it != "-" } ?: "a" else rawTrim
+            )
+            val candidates = OpenUtauPhonemizer.resolveUtauAliasCandidates(
+                lyric = note.lyric,
+                prevVowelChar = effectivePrevVowel,
+                midiPitch = note.pitch,
+                prefixMap = prefixMap
+            )
+            val matched = candidates.firstNotNullOfOrNull { byAlias[it] }
                 ?: otoEntries.firstOrNull()
                 ?: continue
 
-            prevVowelChar = vowelIdToChar(ph.vowelId)
+            prevVowelChar = vowelIdToChar(ph.vowelEndId)
+            prevEndBeat = note.startBeat + note.durationBeats
+
             val wavFile = File(rootDir, matched.wavRelativePath)
-            val pcm = readWavMonoNormalized(wavFile) ?: continue
+            val wavKey = wavFile.absolutePath
+            val pcm = wavCache.getOrPut(wavKey) { readWavMonoNormalized(wavFile) } ?: continue
             val srcSr = pcm.first
-            val samples = pcm.second
-            if (samples.size < 64) continue
+            val rawSamples = pcm.second
+            if (rawSamples.size < 64) continue
 
-            // Parse UTAU oto.ini regions (in samples)
-            val offsetSamp = ((matched.offsetMs / 1000.0) * srcSr).toInt().coerceIn(0, samples.lastIndex)
-            val endSamp = if (matched.cutoffMs < 0.0) {
-                (offsetSamp + ((-matched.cutoffMs) / 1000.0) * srcSr).toInt().coerceIn(offsetSamp + 32, samples.size)
+            // Parse UTAU oto.ini regions in source sample rate
+            val offsetSrc = ((matched.offsetMs / 1000.0) * srcSr).toInt().coerceIn(0, rawSamples.lastIndex)
+            val endSrc = if (matched.cutoffMs < 0.0) {
+                (offsetSrc + ((-matched.cutoffMs) / 1000.0) * srcSr).toInt().coerceIn(offsetSrc + 32, rawSamples.size)
             } else {
-                (samples.size - (matched.cutoffMs / 1000.0) * srcSr).toInt().coerceIn(offsetSamp + 32, samples.size)
+                (rawSamples.size - (matched.cutoffMs / 1000.0) * srcSr).toInt().coerceIn(offsetSrc + 32, rawSamples.size)
             }
-            val consonantLenSamp = ((matched.consonantMs / 1000.0) * srcSr).toInt().coerceIn(0, (endSamp - offsetSamp) / 2)
-            val preuttSec = (matched.preutteranceMs / 1000.0).coerceIn(0.0, 0.18)
+            val consonantSrc = ((matched.consonantMs / 1000.0) * srcSr).toInt().coerceIn(0, max(0, (endSrc - offsetSrc) * 3 / 4))
+            val preuttSec = (matched.preutteranceMs / 1000.0).coerceIn(0.0, 0.25)
+            val overlapSec = (matched.overlapMs / 1000.0).coerceIn(0.0, 0.16)
 
-            // Estimate source recording fundamental (Hz) via lightweight autocorrelation around 100..650 Hz
-            val srcF0 = estimateSamplePitchHz(samples, offsetSamp + consonantLenSamp, endSamp, srcSr)
-            val targetF0 = 440.0 * 2.0.pow((note.pitch - 69.0) / 12.0)
-            val baseRatio = (targetF0 / srcF0).coerceIn(0.45, 2.4) * 2.0.pow(-genderShift * 0.12)
+            // Determine source fundamental frequency: prefer UTAU .frq file, fall back to YIN estimator
+            val frqData = frqCache.getOrPut(wavKey) { readUtauFrqFile(wavFile) }
+            val srcF0 = resolveFrqPitchHz(frqData, offsetSrc + consonantSrc, endSrc)
+                ?: estimateSamplePitchYinHz(rawSamples, offsetSrc + consonantSrc, endSrc, srcSr)
+
+            // Extract active [offsetSrc, endSrc) region and resample to target sampleRate once
+            val sliceSrc = rawSamples.copyOfRange(offsetSrc, endSrc)
+            val clipBuf = if (srcSr == sampleRate) sliceSrc else resampleLinear(sliceSrc, srcSr, sampleRate)
+            if (clipBuf.size < 48) continue
+            val consonantLen = ((consonantSrc.toDouble() / srcSr) * sampleRate).roundToInt()
+                .coerceIn(0, max(0, clipBuf.size - 32))
+
+            // Compute note timing in output buffer honoring preutterance and next-note overlap
+            val nextNote = notes.getOrNull(noteIdx + 1)
+            val nextGapSec = if (nextNote != null) ((nextNote.startBeat - (note.startBeat + note.durationBeats)) * secPerBeat) else 1.0
+            val tailExtendSec = if (nextGapSec < 0.05) 0.035 else 0.045
 
             val noteStartSec = ((note.startBeat - firstBeat) * secPerBeat - preuttSec).coerceAtLeast(0.0)
-            val noteDurSec = (note.durationBeats * secPerBeat + preuttSec + 0.04).coerceIn(0.05, 16.0)
-            val outStart = (noteStartSec * sampleRate).toInt().coerceIn(0, totalFrames - 1)
-            val outLen = (noteDurSec * sampleRate).toInt().coerceAtMost(totalFrames - outStart)
-            if (outLen <= 16) continue
+            val noteDurSec = (note.durationBeats * secPerBeat + preuttSec + tailExtendSec).coerceIn(0.045, 20.0)
+            val outStart = (noteStartSec * sampleRate).roundToInt().coerceIn(0, totalFrames - 1)
+            val outLen = (noteDurSec * sampleRate).roundToInt().coerceAtMost(totalFrames - outStart)
+            if (outLen <= 24) continue
 
-            val vowelStart = (offsetSamp + consonantLenSamp).coerceIn(offsetSamp, endSamp - 16)
-            val vowelLen = (endSamp - vowelStart).coerceAtLeast(32)
-            val srRatio = srcSr.toDouble() / sampleRate.toDouble()
+            val noteMono = renderUtauNoteTdPsola(
+                clipBuf = clipBuf,
+                consonantLen = consonantLen,
+                srcF0Hz = srcF0,
+                outLen = outLen,
+                outStartSample = outStart,
+                firstBeat = firstBeat,
+                secPerBeat = secPerBeat,
+                sampleRate = sampleRate,
+                baseMidiPitch = note.pitch,
+                params = params,
+                envPitchBend = envPitchBend,
+                envVibrato = envVibrato,
+                envVibRate = envVibRate,
+                envGender = envGender
+            )
 
-            var srcPos = offsetSamp.toDouble()
-            val fadeInLen = min(outLen / 5, (0.018 * sampleRate).toInt()).coerceAtLeast(8)
-            val fadeOutLen = min(outLen / 4, (0.045 * sampleRate).toInt()).coerceAtLeast(16)
+            // Crossfade / overlap envelope honoring oto.ini overlapMs
+            val isLegatoEntry = gapFromPrevBeats <= 0.12 && noteIdx > 0
+            val fadeInSec = if (isLegatoEntry && overlapSec > 0.004) overlapSec else max(0.010, overlapSec * 0.5)
+            val fadeInLen = min(outLen / 3, (fadeInSec * sampleRate).roundToInt()).coerceAtLeast(12)
+            val fadeOutSec = if (nextGapSec < 0.05) 0.032 else 0.042
+            val fadeOutLen = min(outLen / 3, (fadeOutSec * sampleRate).roundToInt()).coerceAtLeast(16)
+            val gainBase = (note.velocity.coerceIn(0.15f, 1.0f) * params.gain.coerceIn(0.25f, 2.0f) * 0.85f)
 
             for (i in 0 until outLen) {
-                val tSec = i.toDouble() / sampleRate
-                val vibRamp = ((tSec - 0.20) / 0.30).coerceIn(0.0, 1.0)
-                val vibMult = 2.0.pow((sin(2.0 * PI * vibratoRateHz * tSec) * vibratoDepth * 0.45 * vibRamp) / 12.0)
-                val step = if (srcPos < vowelStart) srRatio else (srRatio * baseRatio * vibMult)
-
-                // Ping-pong / smooth loop inside steady vowel region for sustained notes
-                if (srcPos >= endSamp - 2) {
-                    val loopSpan = max(32, vowelLen - 8)
-                    val over = (srcPos - vowelStart) % (loopSpan * 2.0)
-                    srcPos = if (over < loopSpan) vowelStart + over else (vowelStart + 2.0 * loopSpan - over)
-                }
-                val idx0 = srcPos.toInt().coerceIn(0, samples.lastIndex - 1)
-                val frac = (srcPos - idx0).toFloat()
-                val s = samples[idx0] * (1f - frac) + samples[idx0 + 1] * frac
-
                 val envIn = if (i < fadeInLen) (0.5f - 0.5f * cos(PI * i / fadeInLen).toFloat()) else 1f
                 val envOut = if (i >= outLen - fadeOutLen) {
                     (0.5f - 0.5f * cos(PI * (outLen - 1 - i) / fadeOutLen).toFloat())
                 } else 1f
-
-                outMono[outStart + i] += s * envIn * envOut * note.velocity * 0.85f
-                srcPos += step
+                val dynScale = if (envDynamics.isNotEmpty()) {
+                    val songBeat = firstBeat + (outStart + i).toDouble() / (sampleRate * secPerBeat)
+                    val d = sampleUtauCurve(envDynamics, songBeat) ?: 0.72f
+                    (0.25f + d * 1.15f).coerceIn(0.15f, 1.55f)
+                } else 1f
+                outMono[outStart + i] += noteMono[i] * envIn * envOut * gainBase * dynScale
             }
             renderedCount++
         }
 
         if (renderedCount == 0) return null
-        // Soft-limit stereo mirror
         val left = FloatArray(totalFrames) { kotlin.math.tanh(outMono[it].toDouble()).toFloat() }
         val right = left.copyOf()
         return RenderedVocalPhraseResult(
@@ -1034,8 +1196,356 @@ class OpenUtauVoicebankManager(context: Context) {
             sampleRate = sampleRate,
             left = left,
             right = right,
-            engineSummary = "OpenUtau UTAU ($renderedCount notes)"
+            engineSummary = "OpenUtau UTAU TD-PSOLA ($renderedCount notes)"
         )
+    }
+
+    /**
+     * Formant-preserving TD-PSOLA synthesis for a single UTAU note:
+     *  - Preserves unvoiced/transient consonant region `[0, consonantLen)` at natural speed.
+     *  - Extracts pitch-synchronous Hann grains across voiced vowel region `[consonantLen, clipBuf.size)`.
+     *  - Shifts pitch via synthesis epoch spacing (`synPeriod`) while independently scaling vocal-tract
+     *    formants via `gender` (`grainStep`) without altering pitch!
+     *  - Smoothly ping-pong loops interior vowel pitch marks for arbitrary sustained note durations.
+     */
+    private fun renderUtauNoteTdPsola(
+        clipBuf: FloatArray,
+        consonantLen: Int,
+        srcF0Hz: Double,
+        outLen: Int,
+        outStartSample: Int,
+        firstBeat: Double,
+        secPerBeat: Double,
+        sampleRate: Int,
+        baseMidiPitch: Int,
+        params: VocalExpressionParams,
+        envPitchBend: List<Pair<Double, Float>>,
+        envVibrato: List<Pair<Double, Float>>,
+        envVibRate: List<Pair<Double, Float>>,
+        envGender: List<Pair<Double, Float>>
+    ): FloatArray {
+        val out = FloatArray(outLen)
+        val safeSrcF0 = srcF0Hz.coerceIn(70.0, 900.0)
+        val srcPeriod = (sampleRate.toDouble() / safeSrcF0).coerceIn(sampleRate / 900.0, sampleRate / 65.0)
+        val vowelStart = consonantLen.coerceIn(0, max(0, clipBuf.size - 32))
+        val vowelLen = clipBuf.size - vowelStart
+
+        // 1. Copy natural consonant onset up to vowelStart (with short blend tail into vowel)
+        val blendLen = min(min(consonantLen, outLen - consonantLen), (0.012 * sampleRate).roundToInt()).coerceAtLeast(0)
+        val consCopyEnd = min(consonantLen + blendLen, min(clipBuf.size, outLen))
+        for (i in 0 until consCopyEnd) {
+            val w = if (i >= consonantLen && blendLen > 0) {
+                0.5f + 0.5f * cos(PI * (i - consonantLen) / blendLen).toFloat()
+            } else 1f
+            out[i] = clipBuf[i] * w
+        }
+        if (consonantLen >= outLen - 4 || vowelLen < 32) return out
+
+        // 2. Locate pitch-synchronous analysis marks across the voiced vowel region
+        val marks = findPitchMarks(clipBuf, vowelStart, clipBuf.size, srcPeriod)
+        if (marks.isEmpty()) return out
+
+        // Compute interior loop bounds for sustained vowels (skip edges to avoid boundary clicks)
+        val loopStartIdx = min(marks.size - 1, max(0, (marks.size * 0.15).toInt()))
+        val loopEndIdx = max(loopStartIdx, min(marks.size - 1, (marks.size * 0.85).toInt()))
+        val loopSpan = max(1, loopEndIdx - loopStartIdx)
+
+        val vowelOut = FloatArray(outLen)
+        val weightOut = FloatArray(outLen)
+        val halfWin = srcPeriod.roundToInt().coerceIn(20, (sampleRate / 45).coerceAtLeast(32))
+
+        var synPos = vowelStart.toDouble()
+        var analysisMarkPos = 0.0
+        var vibPhase = 0.0
+        var prevSynPos = synPos
+
+        val invSampleRate = 1.0 / sampleRate.toDouble()
+        val invSamplesPerBeat = 1.0 / (sampleRate.toDouble() * secPerBeat)
+
+        while (synPos < outLen + halfWin * 0.5) {
+            val centerOut = synPos.roundToInt()
+            val tSec = (synPos - vowelStart).coerceAtLeast(0.0) * invSampleRate
+            val songBeat = firstBeat + (outStartSample + synPos) * invSamplesPerBeat
+
+            val bendSemis = if (envPitchBend.isNotEmpty()) {
+                sampleUtauCurve(envPitchBend, songBeat)?.let { (it - 0.5f) * 24f } ?: 0f
+            } else 0f
+            val vibDepth = if (envVibrato.isNotEmpty()) {
+                sampleUtauCurve(envVibrato, songBeat) ?: params.vibratoDepth
+            } else params.vibratoDepth
+            val vibRate = if (envVibRate.isNotEmpty()) {
+                sampleUtauCurve(envVibRate, songBeat)?.let { 3.5f + it * 4.0f } ?: params.vibratoRateHz
+            } else params.vibratoRateHz
+            val genderVal = if (envGender.isNotEmpty()) {
+                sampleUtauCurve(envGender, songBeat)?.let { (it - 0.5f) * 2f } ?: params.gender
+            } else params.gender
+
+            val dtSec = (synPos - prevSynPos).coerceAtLeast(0.0) * invSampleRate
+            vibPhase += 2.0 * PI * vibRate * dtSec
+            prevSynPos = synPos
+
+            val vibRamp = ((tSec - 0.18) / 0.28).coerceIn(0.0, 1.0)
+            val vibSemis = sin(vibPhase) * vibDepth * 0.44 * vibRamp
+            val targetMidi = (baseMidiPitch + bendSemis + vibSemis).coerceIn(28.0, 104.0)
+            val targetF0 = 440.0 * 2.0.pow((targetMidi - 69.0) / 12.0)
+            val synPeriod = (sampleRate.toDouble() / targetF0).coerceIn(sampleRate / 1200.0, sampleRate / 55.0)
+
+            // Gender controls formant scaling independently of pitch (+gender -> deeper formants, -gender -> brighter)
+            val formantStep = 2.0.pow(-genderVal.coerceIn(-1f, 1f) * 0.22)
+
+            // Map continuous analysisMarkPos to pitch mark index with smooth ping-pong sustain
+            val markIdx = if (analysisMarkPos < marks.size) {
+                analysisMarkPos.toInt().coerceIn(0, marks.lastIndex)
+            } else if (loopSpan <= 1) {
+                loopStartIdx
+            } else {
+                val over = (analysisMarkPos - loopStartIdx) % (loopSpan * 2.0)
+                val rel = if (over < loopSpan) over else (2.0 * loopSpan - over)
+                (loopStartIdx + rel.roundToInt()).coerceIn(loopStartIdx, loopEndIdx)
+            }
+            val srcCenter = marks[markIdx].toDouble()
+
+            // Overlap-add Hann-windowed grain centered at centerOut
+            val kMin = max(-halfWin, consonantLen - centerOut)
+            val kMax = min(halfWin, outLen - 1 - centerOut)
+            val invHalfWin = PI / halfWin.toDouble()
+            for (k in kMin..kMax) {
+                val win = (0.5 * (1.0 + cos(k * invHalfWin))).toFloat()
+                if (win <= 1e-4f) continue
+                val srcPos = srcCenter + k * formantStep
+                val sIdx = srcPos.toInt()
+                if (sIdx < 0 || sIdx >= clipBuf.lastIndex) continue
+                val frac = (srcPos - sIdx).toFloat()
+                val sample = clipBuf[sIdx] * (1f - frac) + clipBuf[sIdx + 1] * frac
+                val outIdx = centerOut + k
+                vowelOut[outIdx] += sample * win
+                weightOut[outIdx] += win
+            }
+
+            // Advance synthesis by 1 target pitch period, and analysis proportionally to real time
+            synPos += synPeriod
+            analysisMarkPos += synPeriod / srcPeriod
+        }
+
+        // Normalize overlap-add vowel region and crossfade seamlessly from consonant tail
+        for (i in consonantLen until outLen) {
+            val w = weightOut[i]
+            val vSample = if (w > 1e-4f) vowelOut[i] / max(w, 0.55f) else 0f
+            val blendIn = if (blendLen > 0 && i < consonantLen + blendLen) {
+                0.5f - 0.5f * cos(PI * (i - consonantLen) / blendLen).toFloat()
+            } else 1f
+            out[i] += vSample * blendIn
+        }
+        return out
+    }
+
+    /**
+     * Locates phase-consistent pitch marks across `[start, end)` spaced approximately by `period`.
+     */
+    private fun findPitchMarks(samples: FloatArray, start: Int, end: Int, period: Double): IntArray {
+        val len = end - start
+        if (len < 16 || period < 8.0) return intArrayOf(start)
+        val marks = ArrayList<Int>((len / period).toInt() + 4)
+        val searchRadius = max(4, (period * 0.28).roundToInt())
+
+        // Anchor first mark to strongest positive peak inside first period
+        val firstEnd = min(end - 1, start + period.roundToInt())
+        var bestPos = start
+        var bestVal = Float.NEGATIVE_INFINITY
+        for (i in start..firstEnd) {
+            if (samples[i] > bestVal) {
+                bestVal = samples[i]
+                bestPos = i
+            }
+        }
+        marks.add(bestPos)
+
+        var cursor = bestPos.toDouble() + period
+        while (cursor < end - 4) {
+            val lo = max(marks.last() + max(4, (period * 0.55).roundToInt()), (cursor - searchRadius).roundToInt())
+            val hi = min(end - 1, (cursor + searchRadius).roundToInt())
+            if (lo > hi) break
+            var peakPos = cursor.roundToInt().coerceIn(lo, hi)
+            var peakVal = Float.NEGATIVE_INFINITY
+            for (i in lo..hi) {
+                if (samples[i] > peakVal) {
+                    peakVal = samples[i]
+                    peakPos = i
+                }
+            }
+            marks.add(peakPos)
+            cursor = peakPos.toDouble() + period
+        }
+        return marks.toIntArray()
+    }
+
+    /**
+     * Reads standard UTAU `.frq` (`FREQ0003`) fundamental frequency analysis files alongside `.wav`
+     * (e.g. `a.wav` -> `a_wav.frq`).
+     */
+    private fun readUtauFrqFile(wavFile: File): UtauFrqData? {
+        val parent = wavFile.parentFile ?: return null
+        val nameNoExt = wavFile.nameWithoutExtension
+        val ext = wavFile.extension
+        val candidates = listOf(
+            File(parent, "${nameNoExt}_${ext}.frq"),
+            File(parent, "${nameNoExt}_wav.frq"),
+            File(parent, "${nameNoExt}.frq")
+        )
+        val frqFile = candidates.firstOrNull { it.isFile && it.length() >= 40L && it.length() <= 4_000_000L }
+            ?: return null
+        return runCatching {
+            val bytes = frqFile.readBytes()
+            if (bytes.size < 40) return null
+            val magic = String(bytes, 0, 8, Charsets.US_ASCII)
+            if (magic != "FREQ0003") return null
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            val samplesPerFrq = bb.getInt(8).coerceIn(32, 4096)
+            val avgFrq = bb.getDouble(12)
+            val frameCount = bb.getInt(36).coerceIn(0, (bytes.size - 40) / 16)
+            val f0s = DoubleArray(frameCount)
+            val amps = DoubleArray(frameCount)
+            var offset = 40
+            for (i in 0 until frameCount) {
+                f0s[i] = bb.getDouble(offset)
+                amps[i] = bb.getDouble(offset + 8)
+                offset += 16
+            }
+            UtauFrqData(
+                samplesPerFrq = samplesPerFrq,
+                avgFrqHz = if (avgFrq.isFinite() && avgFrq in 65.0..1100.0) avgFrq else 0.0,
+                frameF0Hz = f0s,
+                frameAmp = amps
+            )
+        }.getOrNull()
+    }
+
+    private fun resolveFrqPitchHz(frq: UtauFrqData?, startSample: Int, endSample: Int): Double? {
+        if (frq == null) return null
+        if (frq.frameF0Hz.isNotEmpty()) {
+            val fStart = (startSample / frq.samplesPerFrq).coerceIn(0, frq.frameF0Hz.lastIndex)
+            val fEnd = (endSample / frq.samplesPerFrq).coerceIn(fStart, frq.frameF0Hz.lastIndex)
+            val voiced = ArrayList<Double>(fEnd - fStart + 1)
+            for (i in fStart..fEnd) {
+                val f0 = frq.frameF0Hz[i]
+                if (f0.isFinite() && f0 in 70.0..1050.0) {
+                    voiced.add(f0)
+                }
+            }
+            if (voiced.size >= 3) {
+                voiced.sort()
+                return voiced[voiced.size / 2]
+            }
+        }
+        return frq.avgFrqHz.takeIf { it in 70.0..1050.0 }
+    }
+
+    /**
+     * YIN fundamental frequency estimator (de Cheveigné & Kawahara 2002) with cumulative mean
+     * normalized difference function + parabolic interpolation — eliminates octave errors when
+     * `.frq` files are absent.
+     */
+    private fun estimateSamplePitchYinHz(samples: FloatArray, start: Int, end: Int, sr: Int): Double {
+        val avail = min(samples.size, end) - start.coerceAtLeast(0)
+        if (avail < 256) return 261.63
+        // Analyze from the steady middle of the vowel slice
+        val winLen = min(2048, avail)
+        val winStart = (start + max(0, (avail - winLen) / 3)).coerceIn(0, samples.size - winLen)
+        val halfWin = winLen / 2
+        val minLag = (sr / 880).coerceAtLeast(16)
+        val maxLag = (sr / 75).coerceAtMost(halfWin - 2)
+        if (maxLag <= minLag + 2) return 261.63
+
+        val diff = DoubleArray(maxLag + 1)
+        val cmndf = DoubleArray(maxLag + 1)
+        cmndf[0] = 1.0
+        var runningSum = 0.0
+
+        for (tau in 1..maxLag) {
+            var sum = 0.0
+            val n = halfWin
+            var i = 0
+            while (i < n) {
+                val d = samples[winStart + i] - samples[winStart + i + tau]
+                sum += d * d
+                i += 2
+            }
+            diff[tau] = sum
+            runningSum += sum
+            cmndf[tau] = if (runningSum > 1e-12) (sum * tau) / runningSum else 1.0
+        }
+
+        // First local minimum below strict YIN threshold (0.15)
+        var bestTau = -1
+        for (tau in minLag until maxLag) {
+            if (cmndf[tau] < 0.15 && cmndf[tau] <= cmndf[tau - 1] && cmndf[tau] <= cmndf[tau + 1]) {
+                bestTau = tau
+                break
+            }
+        }
+        // Fallback: lowest global minimum below relaxed threshold (0.40)
+        if (bestTau < 0) {
+            var bestVal = 0.40
+            for (tau in minLag..maxLag) {
+                if (cmndf[tau] < bestVal) {
+                    bestVal = cmndf[tau]
+                    bestTau = tau
+                }
+            }
+        }
+        if (bestTau <= 0) return 261.63
+
+        // Parabolic interpolation around bestTau for sub-sample precision
+        val refinedTau = if (bestTau in (minLag + 1) until maxLag) {
+            val s0 = cmndf[bestTau - 1]
+            val s1 = cmndf[bestTau]
+            val s2 = cmndf[bestTau + 1]
+            val denom = 2.0 * (s0 - 2.0 * s1 + s2)
+            if (abs(denom) > 1e-9) bestTau + ((s0 - s2) / denom).coerceIn(-0.5, 0.5) else bestTau.toDouble()
+        } else bestTau.toDouble()
+
+        return (sr.toDouble() / refinedTau).coerceIn(75.0, 880.0)
+    }
+
+    private fun collectUnrolledEnvelope(clips: List<MidiClipModel>, param: EnvelopeParamType): List<Pair<Double, Float>> {
+        val pts = mutableListOf<Pair<Double, Float>>()
+        for (clip in clips.sortedBy { it.startBeat }) {
+            if (clip.muted || clip.isAudioClip) continue
+            val env = clip.envelopes.firstOrNull { it.param == param } ?: continue
+            if (env.points.isEmpty()) continue
+            val loopLen = clip.loopLengthBeats.coerceAtLeast(0.25)
+            val reps = if (clip.lengthBeats > loopLen + 1e-4) ceil(clip.lengthBeats / loopLen).toInt().coerceIn(1, 64) else 1
+            val sorted = env.points.sortedBy { it.beat }
+            for (r in 0 until reps) {
+                val off = r * loopLen
+                for (pt in sorted) {
+                    val lb = off + pt.beat
+                    if (lb <= clip.lengthBeats + 1e-4) {
+                        pts.add((clip.startBeat + lb) to pt.value.coerceIn(0f, 1f))
+                    }
+                }
+            }
+        }
+        pts.sortBy { it.first }
+        return pts
+    }
+
+    private fun sampleUtauCurve(pts: List<Pair<Double, Float>>, beat: Double): Float? {
+        if (pts.isEmpty()) return null
+        if (beat <= pts.first().first) return pts.first().second
+        if (beat >= pts.last().first) return pts.last().second
+        var lo = 0
+        var hi = pts.lastIndex
+        while (lo + 1 < hi) {
+            val mid = (lo + hi) ushr 1
+            if (pts[mid].first <= beat) lo = mid else hi = mid
+        }
+        val a = pts[lo]
+        val b = pts[hi]
+        val span = b.first - a.first
+        if (span <= 1e-6) return b.second
+        val t = ((beat - a.first) / span).toFloat()
+        return a.second + (b.second - a.second) * t
     }
 
     private fun vowelIdToChar(vowelId: Int): String = when (vowelId) {
@@ -1044,6 +1554,8 @@ class OpenUtauVoicebankManager(context: Context) {
         3 -> "o"
         4 -> "u"
         5 -> "n"
+        6 -> "v"
+        7 -> "er"
         else -> "a"
     }
 
@@ -1059,28 +1571,6 @@ class OpenUtauVoicebankManager(context: Context) {
             out[i] = input[i0] * (1f - frac) + input[i1] * frac
         }
         return out
-    }
-
-    private fun estimateSamplePitchHz(samples: FloatArray, start: Int, end: Int, sr: Int): Double {
-        val winStart = start.coerceIn(0, max(0, samples.size - 1024))
-        val winLen = min(1024, end - winStart).coerceAtMost(samples.size - winStart)
-        if (winLen < 256) return 261.63
-        val minLag = (sr / 620).coerceAtLeast(24)
-        val maxLag = (sr / 95).coerceAtMost(winLen / 2)
-        var bestLag = (sr / 262)
-        var bestCorr = -1.0
-        for (lag in minLag..maxLag) {
-            var corr = 0.0
-            val n = winLen - lag
-            for (i in 0 until n step 2) {
-                corr += samples[winStart + i] * samples[winStart + i + lag]
-            }
-            if (corr > bestCorr) {
-                bestCorr = corr
-                bestLag = lag
-            }
-        }
-        return if (bestLag > 0) (sr.toDouble() / bestLag.toDouble()).coerceIn(95.0, 620.0) else 261.63
     }
 
     /**

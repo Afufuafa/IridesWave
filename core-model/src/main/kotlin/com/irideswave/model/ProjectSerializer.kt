@@ -1,14 +1,32 @@
 package com.irideswave.model
 
 /**
- * Versioned zero-dependency JSON serializer & parser for IridesWave `.irides` project files
- * (Schema v2, fully backward-compatible with v1 and forward-resilient to unknown keys)
- * and `DawSettingsModel` user preferences.
+ * Versioned zero-dependency JSON serializer, schema migrator & parser for IridesWave `.irides`
+ * project files (Schema v5, backward-compatible with v1..v4 and forward-resilient with unknown
+ * top-level extension passthrough) and `DawSettingsModel` user preferences.
  */
+data class ProjectDecodeReport(
+    val bundle: ProjectBundle,
+    val sourceSchemaVersion: Int,
+    val migratedFromLegacy: Boolean,
+    val createdByNewerVersion: Boolean,
+    val fileMinReaderVersion: Int,
+    val fileAppVersion: String
+)
+
 object ProjectSerializer {
 
-    const val CURRENT_SCHEMA_VERSION = 4
+    const val CURRENT_SCHEMA_VERSION = 5
+    const val APP_VERSION_TAG = "0.4.3dev1"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
+
+    private val KNOWN_PROJECT_ROOT_KEYS = setOf(
+        "version", "schemaVersion", "minReaderVersion", "appVersion", "app", "name", "bpm",
+        "timeSigNumerator", "timeSigDenominator", "scaleEnabled", "scaleRoot", "scaleType",
+        "totalBars", "loopEnabled", "loopStartBeat", "loopEndBeat", "metronomeEnabled",
+        "masterVolume", "workTimeSeconds", "editCount", "createdAtMs", "tracks",
+        "aiChatHistory", "editHistory", "editHistoryCursor"
+    )
 
     fun encodeProject(project: DawProjectModel): String =
         encodeProjectBundle(ProjectBundle(project = project))
@@ -32,6 +50,9 @@ object ProjectSerializer {
     ) {
         append("{")
         append("\"version\":$CURRENT_SCHEMA_VERSION,")
+        append("\"schemaVersion\":$CURRENT_SCHEMA_VERSION,")
+        append("\"minReaderVersion\":${project.minReaderVersion.coerceIn(1, CURRENT_SCHEMA_VERSION)},")
+        append("\"appVersion\":${jsonStr(APP_VERSION_TAG)},")
         append("\"app\":\"IridesWave\",")
         append("\"name\":${jsonStr(project.name)},")
         append("\"bpm\":${project.bpm},")
@@ -80,6 +101,10 @@ object ProjectSerializer {
                 append("\"looping\":${c.looping},")
                 append("\"muted\":${c.muted},")
                 append("\"clipGain\":${c.clipGain},")
+                if (c.fadeInBeats > 1e-6) append("\"fadeInBeats\":${c.fadeInBeats},")
+                if (c.fadeOutBeats > 1e-6) append("\"fadeOutBeats\":${c.fadeOutBeats},")
+                if (kotlin.math.abs(c.fadeInCurve) > 1e-4f) append("\"fadeInCurve\":${c.fadeInCurve},")
+                if (kotlin.math.abs(c.fadeOutCurve) > 1e-4f) append("\"fadeOutCurve\":${c.fadeOutCurve},")
                 append("\"scaleEnabled\":${c.scaleEnabled},")
                 append("\"scaleRoot\":${c.scaleRoot},")
                 append("\"scaleType\":${jsonStr(c.scaleType.name)},")
@@ -184,15 +209,30 @@ object ProjectSerializer {
             }
             append("]")
         }
+        if (project.unknownExtensionsJson.isNotEmpty()) {
+            project.unknownExtensionsJson.forEach { (k, rawJsonVal) ->
+                if (k !in KNOWN_PROJECT_ROOT_KEYS && rawJsonVal.isNotBlank()) {
+                    append(",${jsonStr(k)}:$rawJsonVal")
+                }
+            }
+        }
         append("}")
     }
 
     fun decodeProject(json: String): DawProjectModel = decodeProjectBundle(json).project
 
+    fun decodeProjectBundle(json: String): ProjectBundle = decodeProjectBundleWithReport(json).bundle
+
     @Suppress("UNCHECKED_CAST")
-    fun decodeProjectBundle(json: String): ProjectBundle {
-        val root = MiniJsonParser(json).parseObject()
-        val project = decodeProjectObject(root, emptyMap())
+    fun decodeProjectBundleWithReport(json: String): ProjectDecodeReport {
+        val rawRoot = MiniJsonParser(json).parseObject()
+        val sourceVersion = (rawRoot["schemaVersion"] as? Number)?.toInt()
+            ?: (rawRoot["version"] as? Number)?.toInt()
+            ?: 1
+        val fileMinReader = rawRoot["minReaderVersion"].asInt(1).coerceAtLeast(1)
+        val fileAppVersion = (rawRoot["appVersion"] as? String)?.trim().orEmpty()
+        val root = migrateLegacyRootMap(rawRoot, sourceVersion)
+        val project = decodeProjectObject(root, emptyMap(), sourceVersion, fileMinReader, fileAppVersion)
         val peaksByPath = HashMap<String, List<Float>>()
         project.tracks.forEach { t ->
             t.clips.forEach { c ->
@@ -210,24 +250,85 @@ object ProjectSerializer {
                 id = hm["id"].asLong(0L),
                 label = hm["label"] as? String ?: "Edit",
                 timestampMs = hm["timestampMs"].asLong(0L),
-                snapshot = decodeProjectObject(snapMap, peaksByPath)
+                snapshot = decodeProjectObject(migrateLegacyRootMap(snapMap, sourceVersion), peaksByPath, sourceVersion, 1, fileAppVersion)
             )
         }
         val histCursor = if (editHistory.isNotEmpty()) {
             root["editHistoryCursor"].asInt(editHistory.lastIndex).coerceIn(0, editHistory.lastIndex)
         } else 0
-        return ProjectBundle(
+        val bundle = ProjectBundle(
             project = project,
             aiChatHistory = aiChatHistory,
             editHistory = editHistory,
             editHistoryCursor = histCursor
         )
+        return ProjectDecodeReport(
+            bundle = bundle,
+            sourceSchemaVersion = sourceVersion,
+            migratedFromLegacy = sourceVersion < CURRENT_SCHEMA_VERSION,
+            createdByNewerVersion = sourceVersion > CURRENT_SCHEMA_VERSION,
+            fileMinReaderVersion = fileMinReader,
+            fileAppVersion = fileAppVersion
+        )
+    }
+
+    /**
+     * Explicit schema migration pipeline (v1 -> v2 -> v3 -> v4 -> v5).
+     * Mutates only a shallow copy of the parsed JSON map so legacy projects upgrade deterministically.
+     */
+    @Suppress("UNCHECKED_CAST")
+    private fun migrateLegacyRootMap(raw: Map<String, Any?>, sourceVersion: Int): Map<String, Any?> {
+        if (sourceVersion >= CURRENT_SCHEMA_VERSION) return raw
+        val out = LinkedHashMap<String, Any?>(raw)
+        // v1 -> v2: ensure time signature & scale defaults exist
+        if (sourceVersion < 2) {
+            out.putIfAbsent("timeSigNumerator", 4)
+            out.putIfAbsent("timeSigDenominator", 4)
+            out.putIfAbsent("scaleEnabled", false)
+            out.putIfAbsent("scaleRoot", 0)
+            out.putIfAbsent("scaleType", ScaleType.MAJOR.name)
+        }
+        // v2 -> v3: ensure loop bounds and work metadata are valid
+        if (sourceVersion < 3) {
+            out.putIfAbsent("loopStartBeat", 0.0)
+            out.putIfAbsent("loopEndBeat", 32.0)
+            out.putIfAbsent("workTimeSeconds", 0L)
+            out.putIfAbsent("editCount", 0)
+        }
+        // v3 -> v4: ensure tracks carry trackUid and inferred trackType (AUDIO/VOCAL/MIDI)
+        val rawTracks = (out["tracks"] as? List<Map<String, Any?>>).orEmpty()
+        if (sourceVersion < 4 && rawTracks.isNotEmpty()) {
+            out["tracks"] = rawTracks.mapIndexed { idx, tm ->
+                val tCopy = LinkedHashMap<String, Any?>(tm)
+                tCopy.putIfAbsent("trackUid", "trk_$idx")
+                if (tCopy["trackType"] == null) {
+                    val clips = (tCopy["clips"] as? List<Map<String, Any?>>).orEmpty()
+                    val devs = (tCopy["devices"] as? List<Map<String, Any?>>).orEmpty()
+                    val hasVocal = devs.any { (it["backend"] as? String) == DeviceBackend.OPENUTAU_VOCAL.name }
+                    val hasAudio = clips.isNotEmpty() && clips.all { !(it["audioFilePath"] as? String).isNullOrBlank() }
+                    tCopy["trackType"] = when {
+                        hasVocal -> TrackType.VOCAL.name
+                        hasAudio -> TrackType.AUDIO.name
+                        else -> TrackType.MIDI.name
+                    }
+                }
+                tCopy
+            }
+        }
+        // v4 -> v5: schemaVersion & minReaderVersion normalization (fades default to 0.0)
+        out["schemaVersion"] = CURRENT_SCHEMA_VERSION
+        out["version"] = CURRENT_SCHEMA_VERSION
+        out.putIfAbsent("minReaderVersion", 1)
+        return out
     }
 
     @Suppress("UNCHECKED_CAST")
     private fun decodeProjectObject(
         root: Map<String, Any?>,
-        peakFallbackByPath: Map<String, List<Float>>
+        peakFallbackByPath: Map<String, List<Float>>,
+        sourceSchemaVersion: Int = CURRENT_SCHEMA_VERSION,
+        fileMinReaderVersion: Int = 1,
+        fileAppVersion: String = APP_VERSION_TAG
     ): DawProjectModel {
         val tracksRaw = root["tracks"] as? List<Map<String, Any?>> ?: emptyList()
         val tracks = tracksRaw.mapIndexed { idx, tm ->
@@ -277,6 +378,10 @@ object ProjectSerializer {
                     looping = cm["looping"].asBool(true),
                     muted = cm["muted"].asBool(false),
                     clipGain = cm["clipGain"].asFloat(1.0f).coerceIn(0.1f, 2.0f),
+                    fadeInBeats = cm["fadeInBeats"].asDouble(0.0).coerceAtLeast(0.0),
+                    fadeOutBeats = cm["fadeOutBeats"].asDouble(0.0).coerceAtLeast(0.0),
+                    fadeInCurve = cm["fadeInCurve"].asFloat(0.0f).coerceIn(-1f, 1f),
+                    fadeOutCurve = cm["fadeOutCurve"].asFloat(0.0f).coerceIn(-1f, 1f),
                     scaleEnabled = cm["scaleEnabled"].asBool(false),
                     scaleRoot = cm["scaleRoot"].asInt(0).coerceIn(0, 11),
                     scaleType = runCatching { ScaleType.valueOf(cm["scaleType"] as String) }.getOrDefault(ScaleType.MAJOR),
@@ -391,6 +496,13 @@ object ProjectSerializer {
             )
         }
 
+        val unknownExts = LinkedHashMap<String, String>()
+        root.forEach { (k, v) ->
+            if (k !in KNOWN_PROJECT_ROOT_KEYS && v != null) {
+                unknownExts[k] = encodeAnyJson(v)
+            }
+        }
+
         return DawProjectModel(
             name = root["name"] as? String ?: "Untitled",
             bpm = root["bpm"].asDouble(124.0).coerceIn(40.0, 240.0),
@@ -408,6 +520,10 @@ object ProjectSerializer {
             workTimeSeconds = root["workTimeSeconds"].asLong(0L).coerceAtLeast(0L),
             editCount = root["editCount"].asInt(0).coerceAtLeast(0),
             createdAtMs = root["createdAtMs"].asLong(0L).coerceAtLeast(0L),
+            schemaVersion = sourceSchemaVersion,
+            minReaderVersion = fileMinReaderVersion,
+            appVersion = fileAppVersion.ifBlank { APP_VERSION_TAG },
+            unknownExtensionsJson = unknownExts,
             tracks = tracks
         )
     }
@@ -563,6 +679,8 @@ object ProjectSerializer {
         append("\"audioToVocalExtractExpression\":${s.audioToVocalExtractExpression},")
         append("\"audioToVocalAutoLyrics\":${s.audioToVocalAutoLyrics},")
         append("\"audioToVocalSplitClips\":${s.audioToVocalSplitClips},")
+        if (s.customStorageTreeUri.isNotBlank()) append("\"customStorageTreeUri\":${jsonStr(s.customStorageTreeUri)},")
+        if (s.customStorageDisplayLabel.isNotBlank()) append("\"customStorageDisplayLabel\":${jsonStr(s.customStorageDisplayLabel)},")
         append("\"aiGeneratorToolsEnabled\":${s.aiGeneratorToolsEnabled},")
         append("\"enabledAiSkillIds\":[")
         s.enabledAiSkillIds.forEachIndexed { si, sid -> if (si > 0) append(','); append(jsonStr(sid)) }
@@ -697,6 +815,8 @@ object ProjectSerializer {
             audioToVocalExtractExpression = m["audioToVocalExtractExpression"].asBool(true),
             audioToVocalAutoLyrics = m["audioToVocalAutoLyrics"].asBool(false),
             audioToVocalSplitClips = m["audioToVocalSplitClips"].asBool(true),
+            customStorageTreeUri = (m["customStorageTreeUri"] as? String)?.trim() ?: "",
+            customStorageDisplayLabel = (m["customStorageDisplayLabel"] as? String)?.trim() ?: "",
             aiGeneratorToolsEnabled = m["aiGeneratorToolsEnabled"].asBool(true),
             aiSkills = DefaultAiSkills.presets + decodeCustomAiSkills(m["customAiSkills"]),
             enabledAiSkillIds = ((m["enabledAiSkillIds"] as? List<*>)?.mapNotNull { it as? String }?.toSet() ?: emptySet()),
@@ -954,6 +1074,36 @@ object ProjectSerializer {
                 activeVersionIndex = mm["activeVersionIndex"].asInt(0).coerceAtLeast(0)
             )
         }
+    }
+
+    private fun encodeAnyJson(v: Any?): String = when (v) {
+        null -> "null"
+        is Boolean -> v.toString()
+        is Number -> v.toString()
+        is String -> jsonStr(v)
+        is List<*> -> buildString {
+            append('[')
+            v.forEachIndexed { idx, item ->
+                if (idx > 0) append(',')
+                append(encodeAnyJson(item))
+            }
+            append(']')
+        }
+        is Map<*, *> -> buildString {
+            append('{')
+            var first = true
+            v.forEach { (k, item) ->
+                if (k is String) {
+                    if (!first) append(',')
+                    first = false
+                    append(jsonStr(k))
+                    append(':')
+                    append(encodeAnyJson(item))
+                }
+            }
+            append('}')
+        }
+        else -> jsonStr(v.toString())
     }
 
     private fun jsonStr(s: String): String = buildString {

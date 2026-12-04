@@ -766,6 +766,7 @@ Actions (full create/edit/delete DAW control):
 14.set_track_mixer:{"type":"set_track_mixer","trackIndex":0,"name":"opt","volume":0.85,"pan":0,"sendReverb":0.2,"sendDelay":0.1,"muted":false,"solo":false,"armed":false}
 15.set_clip_automation:{"type":"set_clip_automation","trackIndex":0,"clipId":"opt","param":"FILTER_CUTOFF","points":[{"b":0,"v":0.2},{"b":16,"v":0.9}]} | clear_clip_automation:{"type":"clear_clip_automation","trackIndex":0,"clipId":"opt","param":"opt"}
   param: PITCH_BEND|CLIP_GAIN|PAN|FILTER_CUTOFF|FILTER_RESO|WAVETABLE_MORPH|SEND_DELAY|SEND_REVERB|VOCAL_BREATH|VOCAL_GENDER|VOCAL_TENSION|VOCAL_VIBRATO|VOCAL_VIB_RATE|VOCAL_DYNAMICS.
+  PITCH_BEND SAFETY (CRITICAL): For PITCH_BEND, v=0.5 is 0 semitones (exact pitch) and 0.0..1.0 maps to -12..+12 semitones (or pass "semitones":-0.5..+0.5 instead of "v"). NEVER emit PITCH_BEND on vocal tracks unless the user explicitly asks for vocal pitch tuning/scoops/slides! When you do emit PITCH_BEND, keep deviations subtle (within ±1.5 semitones, i.e. v in 0.44..0.56) and ALWAYS bracket every scoop/slide with v=0.5 neutral anchor points before and after so sustained notes never drift flat/out-of-tune.
 16.set_project_meta:{"type":"set_project_meta","bpm":120,"timeSigNumerator":4,"timeSigDenominator":4,"scaleEnabled":true,"scaleRoot":0,"scaleType":"MAJOR","loopEnabled":true,"loopStartBeat":0,"loopEndBeat":16,"masterVolume":0.9,"metronomeEnabled":false,"playheadBeat":0}
 17.seek_playhead:{"type":"seek_playhead","beat":8.0}
   (Jumps the transport playhead directly to a target beat/bar for review or inspection.)
@@ -1002,7 +1003,12 @@ Pure theory/feedback Q -> "actions":[] with clear diagnostic guidance. Respect B
                 val pts = ((m["points"] as? List<*>) ?: emptyList<Any?>()).mapNotNull { item ->
                     val pm = item as? Map<*, *> ?: return@mapNotNull null
                     val b = (pm["b"] ?: pm["beat"]).asDouble(-1.0)
-                    val v = (pm["v"] ?: pm["value"]).asFloat(-1f)
+                    val semi = (pm["semitones"] ?: pm["semi"] ?: pm["st"] as? Number)?.let { (it as? Number)?.toFloat() }
+                    val v = if (param == EnvelopeParamType.PITCH_BEND && semi != null) {
+                        (0.5f + semi.coerceIn(-12f, 12f) / 24f).coerceIn(0f, 1f)
+                    } else {
+                        (pm["v"] ?: pm["value"]).asFloat(-1f)
+                    }
                     if (b < 0.0 || v < 0f) null
                     else AiEnvelopePointSpec(b.coerceAtLeast(0.0), v.coerceIn(0f, 1f))
                 }.sortedBy { it.beat }
@@ -1777,9 +1783,40 @@ object DawAiCommandExecutor {
                     val targetClip = trk.clips.firstOrNull { !it.isAudioClip && it.id == action.clipId }
                         ?: trk.clips.firstOrNull { !it.isAudioClip && it.id == selectedClipId }
                         ?: trk.clips.firstOrNull { !it.isAudioClip } ?: continue
+                    val rawPts = action.points.map {
+                        EnvelopePoint(it.beat.coerceIn(0.0, targetClip.lengthBeats), it.value.coerceIn(0f, 1f))
+                    }.sortedBy { it.beat }
+                    val safePts = if (action.param == EnvelopeParamType.PITCH_BEND && trk.isVocalTrack) {
+                        // Conservative guardrail for AI vocal pitch curves:
+                        // clamp deviations to +/- 2.5 semitones (0.395..0.605) and ensure neutral 0.5 boundary anchors
+                        // so linear interpolation never drags entire vocal phrases flat/out-of-tune!
+                        val minV = 0.5f - (2.5f / 24f)
+                        val maxV = 0.5f + (2.5f / 24f)
+                        val clamped = rawPts.map { it.copy(value = it.value.coerceIn(minV, maxV)) }.toMutableList()
+                        if (clamped.isNotEmpty()) {
+                            if (clamped.first().beat > 0.05 && kotlin.math.abs(clamped.first().value - 0.5f) > 0.004f) {
+                                clamped.add(0, EnvelopePoint((clamped.first().beat - 0.05).coerceAtLeast(0.0), 0.5f))
+                                if (clamped.first().beat > 0.0) {
+                                    clamped.add(0, EnvelopePoint(0.0, 0.5f))
+                                }
+                            }
+                            if (kotlin.math.abs(clamped.last().value - 0.5f) > 0.004f) {
+                                val tailB = (clamped.last().beat + 0.08).coerceAtMost(targetClip.lengthBeats)
+                                if (tailB > clamped.last().beat + 1e-4) {
+                                    clamped.add(EnvelopePoint(tailB, 0.5f))
+                                }
+                                if (targetClip.lengthBeats > tailB + 1e-4) {
+                                    clamped.add(EnvelopePoint(targetClip.lengthBeats, 0.5f))
+                                }
+                            }
+                        }
+                        clamped.sortedBy { it.beat }
+                    } else {
+                        rawPts
+                    }
                     val newEnv = ClipEnvelopeLane(
                         param = action.param,
-                        points = action.points.map { EnvelopePoint(it.beat.coerceIn(0.0, targetClip.lengthBeats), it.value.coerceIn(0f, 1f)) }
+                        points = safePts
                     )
                     val nextEnvs = targetClip.envelopes.filterNot { it.param == action.param } + newEnv
                     val updatedClip = targetClip.copy(envelopes = nextEnvs)

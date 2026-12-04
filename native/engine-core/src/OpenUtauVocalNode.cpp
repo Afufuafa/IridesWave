@@ -262,13 +262,15 @@ void OpenUtauVocalNode::process(StereoBufferView& audio, const ProcessContext& c
     const double blockEndBeat = ctx.beatPosition + static_cast<double>(n) * beatsPerSample;
 
     if (ctx.transportPlaying && hasRenderedPhrases) {
-        // Resolve real-time per-clip gain at block midpoint (zero re-render when adjusting Clip Gain!)
+        // Resolve real-time per-clip gain & Fade In/Out envelope (zero re-render when adjusting Clip Gain or Fades!)
+        const VocalClipGainSpan* activeSpan = nullptr;
         float clipGain = 1.0f;
         if (clipGains && !clipGains->empty()) {
             const double midBeat = 0.5 * (blockStartBeat + blockEndBeat);
             for (const auto& cg : *clipGains) {
                 if (midBeat >= cg.startBeat - 1e-4 && midBeat <= cg.endBeat + 1e-4) {
                     clipGain = cg.gain;
+                    activeSpan = &cg;
                     break;
                 }
             }
@@ -296,9 +298,32 @@ void OpenUtauVocalNode::process(StereoBufferView& audio, const ProcessContext& c
                 }
             }
         }
+        auto evalVocalFade = [](double t01, float curve) noexcept -> float {
+            const float t = static_cast<float>(std::clamp(t01, 0.0, 1.0));
+            const float c = std::clamp(curve, -1.0f, 1.0f);
+            if (std::fabs(c) < 1e-3f) return t;
+            if (c > 0.0f) {
+                const float ep = std::sin(t * 1.57079632679f);
+                return t + (ep - t) * c;
+            }
+            return t + (t * t - t) * (-c);
+        };
         for (int32_t i = 0; i < n; ++i) {
-            audio.left[i] = std::tanh(audio.left[i] * totalScale);
-            audio.right[i] = std::tanh(audio.right[i] * totalScale);
+            float fadeGain = 1.0f;
+            if (activeSpan && (activeSpan->fadeInBeats > 1e-6 || activeSpan->fadeOutBeats > 1e-6)) {
+                const double bNow = blockStartBeat + static_cast<double>(i) * beatsPerSample;
+                const double rel = bNow - activeSpan->startBeat;
+                const double rem = activeSpan->endBeat - bNow;
+                if (activeSpan->fadeInBeats > 1e-6 && rel < activeSpan->fadeInBeats) {
+                    fadeGain *= evalVocalFade(rel / activeSpan->fadeInBeats, activeSpan->fadeInCurve);
+                }
+                if (activeSpan->fadeOutBeats > 1e-6 && rem < activeSpan->fadeOutBeats) {
+                    fadeGain *= evalVocalFade(rem / activeSpan->fadeOutBeats, activeSpan->fadeOutCurve);
+                }
+            }
+            const float s = totalScale * fadeGain;
+            audio.left[i] = std::tanh(audio.left[i] * s);
+            audio.right[i] = std::tanh(audio.right[i] * s);
         }
     }
 

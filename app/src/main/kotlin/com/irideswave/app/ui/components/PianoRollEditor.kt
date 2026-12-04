@@ -86,8 +86,11 @@ import com.irideswave.model.GridSnap
 import com.irideswave.model.MidiClipModel
 import com.irideswave.model.MidiNoteIdGenerator
 import com.irideswave.model.MidiNoteModel
+import com.irideswave.model.MidiNoteQuantizer
 import com.irideswave.model.PlayheadFollowGuard
 import com.irideswave.model.PlayheadFollowMode
+import com.irideswave.model.QuantizeGrid
+import com.irideswave.model.QuantizeOptions
 import com.irideswave.model.ScaleType
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -143,7 +146,7 @@ fun PianoRollEditor(
     sameTrackOtherClips: List<MidiClipModel>,
     trackColorHex: Long,
     ghostNotesSongTimeline: List<GhostNoteItem>,
-    playheadBeat: Double,
+    playheadBeat: Double = 0.0,
     playheadBeatProvider: () -> Double = { playheadBeat },
     onSeekBeat: (Double) -> Unit = {},
     isVocalTrack: Boolean = false,
@@ -268,6 +271,8 @@ fun PianoRollEditor(
     var foldMode by remember { mutableStateOf(PianoFoldMode.ALL) }
     var showClipInspector by remember { mutableStateOf(true) }
     var gridSnap by remember(defaultGridSnap) { mutableStateOf(defaultGridSnap) }
+    var showQuantizeDialog by remember { mutableStateOf(false) }
+    var quantizeOptions by remember { mutableStateOf(QuantizeOptions()) }
     var audition by remember(auditionEnabledDefault) { mutableStateOf(auditionEnabledDefault) }
     var showGhostNotes by remember { mutableStateOf(true) }
     var selectedNoteIds by remember(clip.id) { mutableStateOf<Set<Long>>(emptySet()) }
@@ -280,11 +285,24 @@ fun PianoRollEditor(
 
     var beatWidthDp by remember { mutableFloatStateOf(72f) }
 
-    // Real-time Chord Detection (analyzes currently playing notes at playhead, or selected notes when paused)
-    val livePlayingPitches = remember(clip.notes, clip.startBeat, clip.lengthBeats, clip.loopLengthBeats, playheadBeat, selectedNoteIds) {
-        val atHead = ChordHarmonyEngine.activePitchesInClipAtBeat(clip, playheadBeat)
-        if (atHead.isNotEmpty()) {
-            atHead
+    // Real-time Chord Detection (polled gently at ~120ms while playing so 60Hz playhead never recomposes PianoRoll!)
+    var polledPlayheadPitches by remember(clip.id) { mutableStateOf<Set<Int>>(emptySet()) }
+    LaunchedEffect(isPlaying, clip.id, clip.notes, clip.startBeat, clip.lengthBeats, clip.loopLengthBeats) {
+        if (!isPlaying) {
+            polledPlayheadPitches = emptySet()
+            return@LaunchedEffect
+        }
+        while (true) {
+            val nextPitches = ChordHarmonyEngine.activePitchesInClipAtBeat(clip, playheadBeatProvider()).toSet()
+            if (nextPitches != polledPlayheadPitches) {
+                polledPlayheadPitches = nextPitches
+            }
+            delay(120L)
+        }
+    }
+    val livePlayingPitches = remember(clip.notes, polledPlayheadPitches, selectedNoteIds) {
+        if (polledPlayheadPitches.isNotEmpty()) {
+            polledPlayheadPitches
         } else if (selectedNoteIds.isNotEmpty()) {
             clip.notes.filter { it.id in selectedNoteIds }.map { it.pitch }.toSet()
         } else {
@@ -348,12 +366,12 @@ fun PianoRollEditor(
     val rulerHeight = 28.dp
     val safeVelHeightDp = velocityLaneHeightDp.coerceIn(28f, 180f)
 
-    // Infinite Song-Timeline Expansion
-    val contentMaxBeat = remember(clip, sameTrackOtherClips, ghostNotesSongTimeline, playheadBeat) {
+    // Infinite Song-Timeline Expansion (decoupled from playheadBeat to avoid 60Hz recomposition!)
+    val contentMaxBeat = remember(clip, sameTrackOtherClips, ghostNotesSongTimeline) {
         val cEnd = clip.startBeat + clip.loopLengthBeats.coerceAtLeast(clip.lengthBeats)
         val oEnd = sameTrackOtherClips.maxOfOrNull { it.endBeat } ?: 0.0
         val gEnd = ghostNotesSongTimeline.maxOfOrNull { it.startBeat + it.durationBeats } ?: 0.0
-        maxOf(cEnd, oEnd, gEnd, playheadBeat)
+        maxOf(cEnd, oEnd, gEnd)
     }
     var extraBars by remember { mutableIntStateOf(16) }
     val minBars = ceil(contentMaxBeat / clipBeatsPerBar).toInt() + 12
@@ -949,6 +967,35 @@ fun PianoRollEditor(
                 }
             }
 
+            // Quantize MIDI Notes Popover Trigger (T8)
+            Box(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.accentPrimary.copy(alpha = 0.16f))
+                    .clickable { showQuantizeDialog = true }
+                    .padding(horizontal = 7.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        Icons.Default.Straighten,
+                        contentDescription = s.quantizeButton,
+                        tint = p.accentPrimary,
+                        modifier = Modifier.size(12.dp)
+                    )
+                    Text(
+                        text = s.quantizeButton,
+                        color = p.accentPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+
             // Ghost Notes Toggle
             IconToolButton(
                 active = showGhostNotes,
@@ -1302,7 +1349,7 @@ fun PianoRollEditor(
                         onAuditionChordUp = onAuditionChordUp,
                         onInsertChord = { suggestion ->
                             editStartCb()
-                            val localPlayBeat = (playheadBeat - clip.startBeat).coerceIn(0.0, 511.0)
+                            val localPlayBeat = (playheadBeatProvider() - clip.startBeat).coerceIn(0.0, 511.0)
                             val step = gridSnap.beats.coerceAtLeast(0.25)
                             val snappedBeat = (kotlin.math.round(localPlayBeat / step) * step).coerceAtLeast(0.0)
                             val dur = (clip.timeSigNumerator.coerceIn(1, 16) * (4.0 / clip.timeSigDenominator.coerceIn(2, 16)))
@@ -3560,6 +3607,151 @@ fun PianoRollEditor(
             }
         }
         }
+    }
+
+    if (showQuantizeDialog) {
+        val targetCount = if (selectedNoteIds.isNotEmpty()) selectedNoteIds.size else clip.notes.size
+        AlertDialog(
+            onDismissRequest = { showQuantizeDialog = false },
+            containerColor = p.bgElevated,
+            shape = RoundedCornerShape(20.dp),
+            title = {
+                Text(
+                    text = s.quantizeTitle,
+                    color = p.textPrimary,
+                    fontSize = 15.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        text = s.quantizeGrid,
+                        color = p.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        QuantizeGrid.entries.forEach { g ->
+                            val active = quantizeOptions.grid == g
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(28.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (active) p.accentPrimary else p.bgSurface)
+                                    .clickable { quantizeOptions = quantizeOptions.copy(grid = g) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = g.label,
+                                    color = if (active) p.onAccent else p.textPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(s.quantizeStrength, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${(quantizeOptions.strength * 100f).roundToInt()}%",
+                            color = p.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    StudioHorizontalSlider(
+                        value = quantizeOptions.strength,
+                        onValueChange = { quantizeOptions = quantizeOptions.copy(strength = it.coerceIn(0f, 1f)) },
+                        valueRange = 0f..1f,
+                        accentColor = p.accentPrimary,
+                        modifier = Modifier.fillMaxWidth().height(26.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(s.quantizeSwing, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        Text(
+                            "${(quantizeOptions.swing * 100f).roundToInt()}%",
+                            color = p.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    StudioHorizontalSlider(
+                        value = quantizeOptions.swing.coerceIn(0f, 0.75f),
+                        onValueChange = { quantizeOptions = quantizeOptions.copy(swing = it.coerceIn(0f, 0.75f)) },
+                        valueRange = 0f..0.75f,
+                        accentColor = p.accentAmber,
+                        modifier = Modifier.fillMaxWidth().height(26.dp)
+                    )
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.bgSurface)
+                            .clickable {
+                                quantizeOptions = quantizeOptions.copy(quantizeDuration = !quantizeOptions.quantizeDuration)
+                            }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(s.quantizeDurationToggle, color = p.textPrimary, fontSize = 11.5.sp)
+                        StudioCheckBadge(
+                            checked = quantizeOptions.quantizeDuration,
+                            accentColor = p.accentPrimary,
+                            size = 16.dp,
+                            onToggle = {
+                                quantizeOptions = quantizeOptions.copy(quantizeDuration = !quantizeOptions.quantizeDuration)
+                            }
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showQuantizeDialog = false
+                        if (clip.notes.isNotEmpty()) {
+                            editStartCb()
+                            val opts = quantizeOptions.copy(selectedOnly = selectedNoteIds.isNotEmpty())
+                            val quantized = MidiNoteQuantizer.quantize(
+                                notes = clip.notes,
+                                options = opts,
+                                selectedNoteIds = selectedNoteIds,
+                                clipLengthBeats = clip.loopLengthBeats.coerceAtLeast(clip.lengthBeats)
+                            )
+                            notesCallback(quantized)
+                            onInfoHint(s.quantizeAppliedToast(targetCount, opts.grid.label))
+                        }
+                    }
+                ) {
+                    Text(s.quantizeApply, color = p.accentPrimary, fontWeight = FontWeight.Bold)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showQuantizeDialog = false }) {
+                    Text(s.cancel, color = p.textSecondary)
+                }
+            }
+        )
     }
 
     if (showLyricDialog) {

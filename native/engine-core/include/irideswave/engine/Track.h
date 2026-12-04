@@ -29,6 +29,10 @@ struct AudioClipData {
     double sourceOffsetSec{0.0};
     double sampleRate{kDefaultSampleRate};
     float gain{1.0f};
+    double fadeInBeats{0.0};
+    double fadeOutBeats{0.0};
+    float fadeInCurve{0.0f};   // -1.0 concave .. 0.0 linear .. +1.0 convex/equal-power
+    float fadeOutCurve{0.0f};
     bool flexEnabled{false};
     int32_t flexMode{0}; // 0=BEAT_SLICE, 1=TONAL_SMOOTH, 2=VOCAL_STUDIO, 3=REPITCH
     double flexOriginalBpm{120.0};

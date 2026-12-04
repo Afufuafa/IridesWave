@@ -824,16 +824,25 @@ fun VerticalStereoMeter(
     peakR: Float,
     modifier: Modifier = Modifier
 ) {
-    val p = LocalStudioPalette.current
-    var holdL by remember { mutableFloatStateOf(0f) }
-    var holdR by remember { mutableFloatStateOf(0f) }
+    VerticalStereoMeter(
+        peaksProvider = { peakL to peakR },
+        modifier = modifier
+    )
+}
 
-    LaunchedEffect(peakL, peakR) {
-        holdL = if (peakL >= holdL) peakL else (holdL - 0.03f).coerceAtLeast(0f)
-        holdR = if (peakR >= holdR) peakR else (holdR - 0.03f).coerceAtLeast(0f)
-    }
+@Composable
+fun VerticalStereoMeter(
+    peaksProvider: () -> Pair<Float, Float>,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val holdState = remember { FloatArray(2) }
 
     Canvas(modifier = modifier.width(10.dp).fillMaxHeight()) {
+        val (peakL, peakR) = peaksProvider()
+        holdState[0] = if (peakL >= holdState[0]) peakL else (holdState[0] - 0.03f).coerceAtLeast(0f)
+        holdState[1] = if (peakR >= holdState[1]) peakR else (holdState[1] - 0.03f).coerceAtLeast(0f)
+
         val gap = 1.6.dp.toPx()
         val chW = (size.width - gap) / 2f
         val segs = 14
@@ -859,8 +868,8 @@ fun VerticalStereoMeter(
                 )
             }
         }
-        drawChannel(0f, peakL, holdL)
-        drawChannel(chW + gap, peakR, holdR)
+        drawChannel(0f, peakL, holdState[0])
+        drawChannel(chW + gap, peakR, holdState[1])
     }
 }
 

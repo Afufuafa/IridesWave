@@ -57,6 +57,7 @@ import com.irideswave.model.CountInSoundType
 import com.irideswave.model.ScaleType
 import com.irideswave.model.TransportTelemetry
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.floor
 
 private val GLOBAL_NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
@@ -71,7 +72,8 @@ private val GLOBAL_NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G
  */
 @Composable
 fun TransportBar(
-    telemetry: TransportTelemetry,
+    telemetry: TransportTelemetry = TransportTelemetry(),
+    telemetryFlow: StateFlow<TransportTelemetry>? = null,
     timeSigNumerator: Int,
     timeSigDenominator: Int,
     globalScaleEnabled: Boolean,
@@ -127,6 +129,8 @@ fun TransportBar(
     onAuditionScaleKeyDown: ((Int) -> Unit)? = null,
     onAuditionScaleKeyUp: ((Int) -> Unit)? = null
 ) {
+    val liveTelemetry = if (telemetryFlow != null) telemetryFlow.collectAsState().value else telemetry
+    val telemetry = liveTelemetry
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val isZh = s.cancel == "取消"

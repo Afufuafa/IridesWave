@@ -59,6 +59,7 @@ import androidx.core.content.FileProvider
 import com.irideswave.app.storage.DiagnosticLogger
 import com.irideswave.app.storage.ProjectPreviewPlayer
 import com.irideswave.app.storage.ProjectStorage
+import com.irideswave.app.storage.RecoverySessionInfo
 import com.irideswave.app.ui.components.*
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.i18n.stringsFor
@@ -153,7 +154,9 @@ fun DawWorkspaceScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val telemetry by engine.telemetry.collectAsState()
+    // T11: Decouple high-frequency 60Hz audio telemetry from root Studio recomposition!
+    var isPlaying by remember { mutableStateOf(engine.telemetry.value.playing) }
+    val trackMetersState = remember { mutableStateOf<List<TrackPeakStereo>>(emptyList()) }
     val audioStats by engine.audioStats.collectAsState()
     val discoveredAap by engine.discoveredAapPlugins.collectAsState()
     val discoveredClap by engine.discoveredClapPlugins.collectAsState()
@@ -191,9 +194,8 @@ fun DawWorkspaceScreen(
     var historyRev by remember { mutableIntStateOf(0) }
 
     val smoothPlayheadState = rememberSmoothPlayheadState(
-        telemetryBeat = telemetry.beatPosition,
-        bpm = telemetry.bpm,
-        isPlaying = telemetry.playing,
+        telemetryFlow = engine.telemetry,
+        isPlaying = isPlaying,
         loopEnabled = project.loopEnabled,
         loopStartBeat = project.loopStartBeat,
         loopEndBeat = project.loopEndBeat
@@ -320,6 +322,7 @@ fun DawWorkspaceScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var settingsInitialCategory by remember { mutableStateOf(SettingsCategory.GENERAL) }
     var showExitUnsavedDialog by remember { mutableStateOf(false) }
+    var pendingRecoveryInfo by remember { mutableStateOf<RecoverySessionInfo?>(null) }
     var isUnsavedNewProject by remember { mutableStateOf(false) }
     var unsavedDraftFileName by remember { mutableStateOf<String?>(null) }
     var exportingTracks by remember { mutableStateOf<List<TrackModel>>(emptyList()) }
@@ -420,7 +423,8 @@ fun DawWorkspaceScreen(
     }
 
     val latestInputTrackIdx by rememberUpdatedState(inputTrackIdx)
-    val latestTelemetry by rememberUpdatedState(telemetry)
+    val latestSettings by rememberUpdatedState(settings)
+    val latestIsRecording by rememberUpdatedState(isRecording)
     val latestCurrentScreen by rememberUpdatedState(currentScreen)
     val latestProject by projectState
     val latestProjectWithLog by rememberUpdatedState(projectWithLiveWorkTime)
@@ -454,30 +458,35 @@ fun DawWorkspaceScreen(
         }
     }
 
-    // Optional Auto-Pause when global Loop is OFF and playback reaches the end of the last clip
-    var prevPlayheadForAutoPause by remember { mutableDoubleStateOf(-1.0) }
-    LaunchedEffect(
-        telemetry.playing,
-        telemetry.beatPosition,
-        project.loopEnabled,
-        settings.autoPauseAfterLastClip,
-        isRecording
-    ) {
-        val beatNow = telemetry.beatPosition
-        if (!telemetry.playing || project.loopEnabled || !settings.autoPauseAfterLastClip || isRecording) {
-            prevPlayheadForAutoPause = beatNow
-            return@LaunchedEffect
-        }
-        val lastClipEnd = project.tracks
-            .asSequence()
-            .filter { !it.isGroupTrack }
-            .flatMap { it.clips.asSequence() }
-            .maxOfOrNull { it.endBeat } ?: 0.0
-        val prev = prevPlayheadForAutoPause
-        prevPlayheadForAutoPause = beatNow
-        if (lastClipEnd > 0.0 && prev >= 0.0 && prev < lastClipEnd - 1e-4 && beatNow >= lastClipEnd - 1e-3) {
-            engine.stop()
-            engine.seekToBeat(lastClipEnd)
+    // T11: Collect 60Hz native telemetry off root composition; only flip `isPlaying` on edge changes,
+    // push `trackMetersState` (read exclusively in Canvas draw phase), and handle Auto-Pause cleanly.
+    LaunchedEffect(engine) {
+        var prevBeat = -1.0
+        engine.telemetry.collect { tel ->
+            if (isPlaying != tel.playing) {
+                isPlaying = tel.playing
+            }
+            if (latestCurrentScreen == AppScreen.STUDIO) {
+                trackMetersState.value = tel.trackMeters
+            }
+            val beatNow = tel.beatPosition
+            val curProj = latestProject
+            val curSet = latestSettings
+            if (!tel.playing || curProj.loopEnabled || !curSet.autoPauseAfterLastClip || latestIsRecording) {
+                prevBeat = beatNow
+            } else {
+                val lastClipEnd = curProj.tracks
+                    .asSequence()
+                    .filter { !it.isGroupTrack }
+                    .flatMap { it.clips.asSequence() }
+                    .maxOfOrNull { it.endBeat } ?: 0.0
+                val prev = prevBeat
+                prevBeat = beatNow
+                if (lastClipEnd > 0.0 && prev >= 0.0 && prev < lastClipEnd - 1e-4 && beatNow >= lastClipEnd - 1e-3) {
+                    engine.stop()
+                    engine.seekToBeat(lastClipEnd)
+                }
+            }
         }
     }
 
@@ -1383,7 +1392,7 @@ fun DawWorkspaceScreen(
         }
     }
 
-    fun saveCurrentProject(customName: String? = null, silentAutoSave: Boolean = false): SavedProjectMeta {
+    suspend fun saveCurrentProjectAsync(customName: String? = null, silentAutoSave: Boolean = false): SavedProjectMeta {
         val oldKey = currentProjectSessionKey
         val stamped = project.copy(
             workTimeSeconds = project.workTimeSeconds + sessionWorkSeconds
@@ -1396,7 +1405,12 @@ fun DawWorkspaceScreen(
             editHistory = history.entries(),
             editHistoryCursor = history.currentIndex
         )
-        val meta = storage.saveProjectBundle(bundle, customName)
+        val safUri = settings.customStorageTreeUri
+        val (meta, refreshedList) = withContext(Dispatchers.IO) {
+            val saved = storage.saveProjectBundle(bundle, customName, customStorageTreeUri = safUri)
+            val list = storage.listProjects()
+            saved to list
+        }
         val renamed = stamped.copy(
             name = meta.projectName,
             createdAtMs = if (stamped.createdAtMs > 0L) stamped.createdAtMs else System.currentTimeMillis()
@@ -1421,8 +1435,34 @@ fun DawWorkspaceScreen(
             unsavedDraftFileName = null
             renderPreviewInBackground(renamed, meta.fileName)
         }
-        savedProjects = storage.listProjects()
+        savedProjects = refreshedList
         return meta
+    }
+
+    // T2: Check for crash recovery snapshot on startup
+    LaunchedEffect(Unit) {
+        val rec = withContext(Dispatchers.IO) { storage.checkPendingRecovery() }
+        if (rec != null) {
+            pendingRecoveryInfo = rec
+        }
+    }
+
+    // T2: Debounced crash-recovery snapshot in Studio (writes off Main thread after 4s idle)
+    LaunchedEffect(currentScreen, project.editCount) {
+        if (currentScreen != AppScreen.STUDIO || project.editCount <= 0) return@LaunchedEffect
+        delay(4000L)
+        val snapProj = latestProject.copy(
+            workTimeSeconds = latestProject.workTimeSeconds + sessionWorkSeconds
+        )
+        val snapBundle = ProjectBundle(
+            project = snapProj,
+            aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
+            editHistory = history.entries(),
+            editHistoryCursor = history.currentIndex
+        )
+        withContext(Dispatchers.IO) {
+            storage.saveRecoverySnapshot(snapBundle)
+        }
     }
 
     // Periodic Auto-Save in Studio (with spinning save indicator in TransportBar!)
@@ -1434,7 +1474,7 @@ fun DawWorkspaceScreen(
             if (isDirty && !isRecording && countInRemaining == 0 && exportingTracks.isEmpty() && !isSavingProject) {
                 isSavingProject = true
                 try {
-                    saveCurrentProject(silentAutoSave = true)
+                    saveCurrentProjectAsync(silentAutoSave = true)
                     delay(420L)
                     val ts = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
                     infoBarHint = strings.autoSavedHint(ts)
@@ -1450,7 +1490,7 @@ fun DawWorkspaceScreen(
         scope.launch {
             isSavingProject = true
             try {
-                val meta = saveCurrentProject(silentAutoSave = false)
+                val meta = saveCurrentProjectAsync(silentAutoSave = false)
                 delay(360L)
                 statusBanner = strings.fileSavedToast(meta.projectName)
             } finally {
@@ -2011,7 +2051,7 @@ fun DawWorkspaceScreen(
             val midiTrack = latestProject.tracks.getOrNull(midiIdx)
             val rawClip = if (midiTrack != null && midiTrack.isMidiTrack) {
                 recorder.stopAndFinalize(
-                    endBeat = latestTelemetry.beatPosition,
+                    endBeat = engine.telemetry.value.beatPosition,
                     clipId = "rec_${midiIdx}_${System.currentTimeMillis()}",
                     clipName = "Rec #${midiTrack.clips.size + 1}",
                     colorHex = midiTrack.colorHex
@@ -2104,7 +2144,7 @@ fun DawWorkspaceScreen(
     fun beginActualRecording() {
         val (audioTarget, midiTarget) = resolveSimultaneousRecordTargets()
         if (audioTarget == null && midiTarget == null) return
-        val startB = latestTelemetry.beatPosition
+        val startB = engine.telemetry.value.beatPosition
 
         var audioStarted = false
         var midiStarted = false
@@ -2138,7 +2178,7 @@ fun DawWorkspaceScreen(
         if (!audioStarted && !midiStarted) return
         isRecording = true
         rebuildLiveRecordingPreviews(startB)
-        if (!latestTelemetry.playing) engine.play()
+        if (!engine.telemetry.value.playing) engine.play()
     }
 
     fun startRecordingWithCountIn() {
@@ -2251,6 +2291,9 @@ fun DawWorkspaceScreen(
         selectedClipId = targetProject.tracks.getOrNull(trackIdx)?.clips?.firstOrNull()?.id
         engine.loadProject(targetProject, resetTransport = true)
         currentScreen = AppScreen.STUDIO
+        scope.launch(Dispatchers.IO) {
+            storage.markSessionActive(targetProject.name)
+        }
     }
 
     fun openProjectInStudio(
@@ -2269,24 +2312,48 @@ fun DawWorkspaceScreen(
         samplePreviewPlayer.stop()
         if (isRecording) stopRecordingAndCommit()
         engine.stop()
-        if (saveFirst) {
-            saveCurrentProject(silentAutoSave = false)
-        } else if (isUnsavedNewProject) {
-            unsavedDraftFileName?.let { draft ->
-                storage.deleteProject(draft)
-            }
-        }
+
+        // Capture lightweight state snapshot on Main, then switch to Home IMMEDIATELY (T10)
+        val oldKey = currentProjectSessionKey
+        val draftToDelete = if (!saveFirst && isUnsavedNewProject) unsavedDraftFileName else null
+        val bundleToSave = if (saveFirst) {
+            val stamped = project.copy(workTimeSeconds = project.workTimeSeconds + sessionWorkSeconds)
+            ProjectBundle(
+                project = stamped,
+                aiChatHistory = toSavedAiMessages(aiMessagesByProject[oldKey].orEmpty()),
+                editHistory = history.entries(),
+                editHistoryCursor = history.currentIndex
+            )
+        } else null
+        val safUri = settings.customStorageTreeUri
+
         isUnsavedNewProject = false
         unsavedDraftFileName = null
-        engine.unloadProjectForHome()
         sessionWorkSeconds = 0L
-        savedProjects = storage.listProjects()
-        projectFolders = storage.listFolders()
         showExitUnsavedDialog = false
         showFilePopover = false
         showHistoryPopover = false
         exportingTracks = emptyList()
         currentScreen = AppScreen.HOME
+
+        scope.launch {
+            val (refreshedProjects, refreshedFolders, savedMeta) = withContext(Dispatchers.IO) {
+                val meta = if (bundleToSave != null) {
+                    storage.saveProjectBundle(bundleToSave, customStorageTreeUri = safUri)
+                } else {
+                    if (draftToDelete != null) storage.deleteProject(draftToDelete)
+                    null
+                }
+                storage.clearSessionLock()
+                engine.unloadProjectForHome()
+                Triple(storage.listProjects(), storage.listFolders(), meta)
+            }
+            savedProjects = refreshedProjects
+            projectFolders = refreshedFolders
+            if (savedMeta != null && bundleToSave != null) {
+                renderPreviewInBackground(bundleToSave.project.copy(name = savedMeta.projectName), savedMeta.fileName)
+            }
+        }
     }
 
     fun requestNavigateHome() {
@@ -2453,7 +2520,7 @@ fun DawWorkspaceScreen(
                 }
             }
             GestureAction.PLAY_STOP -> {
-                if (telemetry.playing) {
+                if (engine.telemetry.value.playing) {
                     if (isRecording || countInRemaining > 0) stopRecordingAndCommit()
                     engine.stop()
                 } else {
@@ -2781,17 +2848,64 @@ fun DawWorkspaceScreen(
     val importProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
         scope.launch {
-            val text = withContext(Dispatchers.IO) {
-                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            val rawBytes = withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
             } ?: return@launch
-            val meta = storage.importProjectJson(text) ?: return@launch
-            savedProjects = storage.listProjects()
-            val loaded = storage.loadProjectBundle(meta.fileName)
+            val (meta, refreshedList, loaded) = withContext(Dispatchers.IO) {
+                val imported = storage.importProjectBytesOrJson(rawBytes) ?: return@withContext Triple(null, emptyList<SavedProjectMeta>(), null)
+                Triple(imported, storage.listProjects(), storage.loadProjectBundle(imported.fileName))
+            }
+            if (meta == null) return@launch
+            savedProjects = refreshedList
             if (loaded != null) {
                 renderPreviewInBackground(loaded.project, meta.fileName)
                 if (currentScreen == AppScreen.STUDIO) openProjectBundleInStudio(loaded, initialTrack = 0)
             }
             statusBanner = strings.importDoneToast(meta.projectName)
+        }
+    }
+
+    // T5: Export self-contained .iridespkg ZIP archive (project.irides + media/*)
+    val exportProjectPackageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val snapProj = latestProject.copy(workTimeSeconds = latestProject.workTimeSeconds + sessionWorkSeconds)
+        val snapBundle = ProjectBundle(
+            project = snapProj,
+            aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
+            editHistory = history.entries(),
+            editHistoryCursor = history.currentIndex
+        )
+        scope.launch {
+            val packagedCount = withContext(Dispatchers.IO) {
+                runCatching {
+                    context.contentResolver.openOutputStream(uri)?.use { out ->
+                        storage.exportProjectPackageZip(snapBundle, out)
+                    }
+                }.getOrNull()
+            }
+            if (packagedCount != null) {
+                statusBanner = strings.exportDoneToast("${sanitizeName(snapProj.name)}.iridespkg ($packagedCount)")
+            }
+        }
+    }
+
+    // T6: Configurable SAF External / SD Card Storage Directory Picker
+    val chooseStorageTreeLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        runCatching { context.contentResolver.takePersistableUriPermission(uri, flags) }
+        val uriStr = uri.toString()
+        val label = storage.resolveSafTreeDisplayLabel(uriStr)
+        updateSettings(
+            settings.copy(
+                customStorageTreeUri = uriStr,
+                customStorageDisplayLabel = label
+            )
+        )
+        scope.launch {
+            val synced = withContext(Dispatchers.IO) { storage.migrateAllProjectsToSafTree(uriStr) }
+            val isZh = settings.language == AppLanguage.ZH_CN
+            statusBanner = if (isZh) "已切换存储目录并镜像 $synced 个工程" else "Storage updated ($synced project(s) mirrored)"
         }
     }
 
@@ -3048,7 +3162,7 @@ fun DawWorkspaceScreen(
                 if (latestCurrentScreen != AppScreen.STUDIO) return
                 val trackIdx = latestInputTrackIdx
                 engine.noteOn(trackIdx, pitch, velocity)
-                if (recorder.isRecording) recorder.onNoteOn(pitch, velocity, latestTelemetry.beatPosition)
+                if (recorder.isRecording) recorder.onNoteOn(pitch, velocity, engine.telemetry.value.beatPosition)
                 scope.launch(Dispatchers.Main.immediate) { externalPressedNotes = externalPressedNotes + pitch }
             }
 
@@ -3056,7 +3170,7 @@ fun DawWorkspaceScreen(
                 if (latestCurrentScreen != AppScreen.STUDIO) return
                 val trackIdx = latestInputTrackIdx
                 engine.noteOff(trackIdx, pitch)
-                if (recorder.isRecording) recorder.onNoteOff(pitch, latestTelemetry.beatPosition)
+                if (recorder.isRecording) recorder.onNoteOff(pitch, engine.telemetry.value.beatPosition)
                 scope.launch(Dispatchers.Main.immediate) { externalPressedNotes = externalPressedNotes - pitch }
             }
 
@@ -3073,9 +3187,10 @@ fun DawWorkspaceScreen(
         onDispose { midiManager.listener = null }
     }
 
-    LaunchedEffect(isRecording, isAudioRecording, isMidiRecording, telemetry.beatPosition) {
-        if (isRecording) {
-            rebuildLiveRecordingPreviews(telemetry.beatPosition)
+    LaunchedEffect(isRecording, isAudioRecording, isMidiRecording) {
+        if (!isRecording) return@LaunchedEffect
+        engine.telemetry.collect { tel ->
+            rebuildLiveRecordingPreviews(tel.beatPosition)
         }
     }
 
@@ -3160,15 +3275,14 @@ fun DawWorkspaceScreen(
                                 performRedo(); true
                             }
                             keyEvent.isCtrlPressed && keyEvent.key == Key.S -> {
-                                val meta = saveCurrentProject()
-                                statusBanner = strings.fileSavedToast(meta.projectName)
+                                triggerManualSave()
                                 true
                             }
                             keyEvent.key == Key.R && renameTarget == null && !showFilePopover && !showSettingsDialog && !showAiCopilot -> {
                                 toggleRecording(); true
                             }
                             keyEvent.key == Key.Spacebar && renameTarget == null && !showFilePopover && !showSettingsDialog && !showAiCopilot -> {
-                                if (telemetry.playing) {
+                                if (engine.telemetry.value.playing) {
                                     if (isRecording) stopRecordingAndCommit()
                                     engine.stop()
                                 } else {
@@ -3389,9 +3503,9 @@ fun DawWorkspaceScreen(
                                 Column(
                                     modifier = Modifier.fillMaxSize()
                                 ) {
-                                    // 1. Floating Glass Top Transport Bar
+                                    // 1. Floating Glass Top Transport Bar (collects telemetryFlow internally!)
                                     TransportBar(
-                                        telemetry = telemetry,
+                                        telemetryFlow = engine.telemetry,
                                         timeSigNumerator = project.timeSigNumerator,
                                         timeSigDenominator = project.timeSigDenominator,
                                         globalScaleEnabled = project.scaleEnabled,
@@ -3738,11 +3852,10 @@ fun DawWorkspaceScreen(
 
                                                     ArrangementView(
                                                         project = project,
-                                                        playheadBeat = telemetry.beatPosition,
                                                         playheadBeatProvider = { smoothPlayheadState.value },
-                                                        isPlaying = telemetry.playing,
+                                                        isPlaying = isPlaying,
                                                         playheadFollowMode = settings.playheadFollowMode,
-                                                        trackMeters = telemetry.trackMeters,
+                                                        trackMetersProvider = { trackMetersState.value },
                                                         recordingPreviews = recordingPreviews,
                                                         vocalClipRenderProgress = vocalClipRenderProgress,
                                                         trackHeightMode = settings.trackHeightMode,
@@ -3991,7 +4104,7 @@ fun DawWorkspaceScreen(
                                                             }
                                                         },
                                                         onSplitClipsAtPlayhead = { keys ->
-                                                            val splitBeat = latestTelemetry.beatPosition
+                                                            val splitBeat = engine.telemetry.value.beatPosition
                                                             val byTrack = keys.groupBy({ it.first }, { it.second })
                                                             var splitCount = 0
                                                             var lastRightClip: Pair<Int, String>? = null
@@ -4157,6 +4270,32 @@ fun DawWorkspaceScreen(
                                                                 )
                                                                 val resolved = ClipArrangementOps.resolveNonOverlapping(track.clips, listOf(resized))
                                                                 updateTrackClips(trackIdx, resolved, recordHistory = false)
+                                                            }
+                                                        },
+                                                        onChangeClipFades = { trackIdx, clipId, fadeIn, fadeOut, commit ->
+                                                            if (commit) {
+                                                                pushDragCheckpoint()
+                                                            } else {
+                                                                val cur = latestProject
+                                                                val track = cur.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                                val updatedClips = track.clips.map { c ->
+                                                                    if (c.id == clipId) {
+                                                                        val fin = fadeIn.coerceIn(0.0, c.lengthBeats)
+                                                                        val fout = fadeOut.coerceIn(0.0, (c.lengthBeats - fin).coerceAtLeast(0.0))
+                                                                        c.copy(fadeInBeats = fin, fadeOutBeats = fout)
+                                                                    } else c
+                                                                }
+                                                                val next = cur.copy(
+                                                                    tracks = cur.tracks.map { t ->
+                                                                        if (t.index == trackIdx) t.copy(clips = updatedClips) else t
+                                                                    }
+                                                                )
+                                                                previewProject(next)
+                                                                if (track.isVocalTrack) {
+                                                                    engine.syncVocalClipGains(next, trackIdx)
+                                                                } else if (track.isAudioTrack) {
+                                                                    scope.launch { engine.syncAudioClipMetaOrReload(trackIdx, updatedClips) }
+                                                                }
                                                             }
                                                         },
                                                         onMoveClipsBatch = { keys, deltaBeats, deltaTracks ->
@@ -4768,7 +4907,8 @@ fun DawWorkspaceScreen(
                                                                             beatsPerBar = project.beatsPerBar,
                                                                             beatStep = (4.0 / project.timeSigDenominator.coerceIn(2, 16)).coerceAtLeast(0.25),
                                                                             trackColorHex = trk.colorHex,
-                                                                            playheadBeat = telemetry.beatPosition,
+                                                                            playheadBeat = 0.0,
+                                                                            playheadBeatProvider = { smoothPlayheadState.value },
                                                                             waveformStyle = settings.waveformStyle,
                                                                             waveformDetail = settings.waveformDetail,
                                                                             isApplyingAudio = isApplyingAudioEdit,
@@ -4820,7 +4960,6 @@ fun DawWorkspaceScreen(
                                                                             sameTrackOtherClips = sameTrackOtherClips,
                                                                             trackColorHex = trk.colorHex,
                                                                             ghostNotesSongTimeline = ghostNotesSongTimeline,
-                                                                            playheadBeat = telemetry.beatPosition,
                                                                             playheadBeatProvider = { smoothPlayheadState.value },
                                                                             onSeekBeat = { beat -> engine.seekToBeat(beat) },
                                                                             isVocalTrack = trk.isVocalTrack || trk.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL },
@@ -4830,7 +4969,7 @@ fun DawWorkspaceScreen(
                                                                             },
                                                                             vocalWaveformPeaks = selectedClip?.let { vocalClipWaveforms[safeTrackIdx to it.id] }.orEmpty(),
                                                                             onOpenChordGenerator = { showChordGeneratorDialog = true },
-                                                                            isPlaying = telemetry.playing,
+                                                                            isPlaying = isPlaying,
                                                                             playheadFollowMode = settings.playheadFollowMode,
                                                                             defaultGridSnap = settings.defaultGridSnap,
                                                                             noteSnapEnabled = settings.noteSnapEnabled,
@@ -5009,9 +5148,10 @@ fun DawWorkspaceScreen(
                                                 val projSnapshot = project
                                                 val selTrkSnapshot = selectedTrackIndex
                                                 val selClipSnapshot = selectedClipId
+                                                val telSnap = engine.telemetry.value
                                                 val liveStateSnapshot = DawAiLiveWorkspaceState(
-                                                    isPlaying = telemetry.playing,
-                                                    cpuLoadPercent = telemetry.cpuLoadPercent,
+                                                    isPlaying = telSnap.playing,
+                                                    cpuLoadPercent = telSnap.cpuLoadPercent,
                                                     checkedTrackIndices = checkedTrackIndices,
                                                     checkedClipKeys = checkedClipKeys,
                                                     activeBottomTab = activeBottomTab.name,
@@ -5032,7 +5172,7 @@ fun DawWorkspaceScreen(
                                                     project = projSnapshot,
                                                     selectedTrackIndex = selTrkSnapshot,
                                                     selectedClipId = selClipSnapshot,
-                                                    playheadBeat = telemetry.beatPosition,
+                                                    playheadBeat = telSnap.beatPosition,
                                                     userPrompt = effectivePrompt,
                                                     liveState = liveStateSnapshot
                                                 )
@@ -5474,28 +5614,30 @@ fun DawWorkspaceScreen(
                                                     liveContextBadge = run {
                                                         val isZhCtx = settings.language == AppLanguage.ZH_CN
                                                         val bpb = project.beatsPerBar.coerceAtLeast(1.0)
-                                                        val barNum = kotlin.math.floor(telemetry.beatPosition / bpb).toInt() + 1
-                                                        val beatInBarNum = kotlin.math.floor(telemetry.beatPosition % bpb).toInt() + 1
+                                                        val beatSnap = engine.telemetry.value.beatPosition
+                                                        val barNum = kotlin.math.floor(beatSnap / bpb).toInt() + 1
+                                                        val beatInBarNum = kotlin.math.floor(beatSnap % bpb).toInt() + 1
                                                         val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
                                                         val scaleTag = if (project.scaleEnabled) {
                                                             "${noteNames[project.scaleRoot.coerceIn(0, 11)]} ${strings.scaleTypeName(project.scaleType)}"
                                                         } else {
                                                             if (isZhCtx) "无调式约束" else "Free Scale"
                                                         }
-                                                        val playPrefix = if (telemetry.playing) "▶ " else ""
+                                                        val playPrefix = if (isPlaying) "▶ " else ""
                                                         "$playPrefix${if (isZhCtx) "第${barNum}.${beatInBarNum}拍" else "Bar $barNum.$beatInBarNum"} · ${"%.0f".format(project.bpm)} BPM · $scaleTag"
                                                     },
                                                     liveContextDetails = run {
                                                         val isZhCtx = settings.language == AppLanguage.ZH_CN
                                                         val list = mutableListOf<String>()
                                                         val bpb = project.beatsPerBar.coerceAtLeast(1.0)
-                                                        val barNum = kotlin.math.floor(telemetry.beatPosition / bpb).toInt() + 1
-                                                        val beatInBarNum = kotlin.math.floor(telemetry.beatPosition % bpb).toInt() + 1
+                                                        val beatSnap = engine.telemetry.value.beatPosition
+                                                        val barNum = kotlin.math.floor(beatSnap / bpb).toInt() + 1
+                                                        val beatInBarNum = kotlin.math.floor(beatSnap % bpb).toInt() + 1
                                                         list.add(
                                                             if (isZhCtx) {
-                                                                "走带：${if (telemetry.playing) "播放中" else "已暂停"} · 第 $barNum 小节第 $beatInBarNum 拍 · 循环${if (project.loopEnabled) "开" else "关"} · 节拍器${if (project.metronomeEnabled) "开" else "关"}"
+                                                                "走带：${if (isPlaying) "播放中" else "已暂停"} · 第 $barNum 小节第 $beatInBarNum 拍 · 循环${if (project.loopEnabled) "开" else "关"} · 节拍器${if (project.metronomeEnabled) "开" else "关"}"
                                                             } else {
-                                                                "Transport: ${if (telemetry.playing) "Playing" else "Paused"} · Bar $barNum.$beatInBarNum · Loop ${if (project.loopEnabled) "ON" else "OFF"} · Metro ${if (project.metronomeEnabled) "ON" else "OFF"}"
+                                                                "Transport: ${if (isPlaying) "Playing" else "Paused"} · Bar $barNum.$beatInBarNum · Loop ${if (project.loopEnabled) "ON" else "OFF"} · Metro ${if (project.metronomeEnabled) "ON" else "OFF"}"
                                                             }
                                                         )
                                                         val selTrkDesc = activeAiTrack?.let { t ->
@@ -5540,7 +5682,24 @@ fun DawWorkspaceScreen(
                                         }
                                     }
 
-                                    // 2b. Floating Rounded Liquid-Glass Bottom Info Bar (Context Hint + Live RAM Footprint!)
+                                    // 2b. Floating Rounded Liquid-Glass Bottom Info Bar (Context Hint + Active Background Task + CPU/RAM)
+                                    val infoBarActiveTask: Pair<String, Color>? = remember(
+                                        convertingLabel,
+                                        audioImportBusyMessage,
+                                        vocalBusyMessage,
+                                        mountingVoicebankLabel,
+                                        settings.language,
+                                        p
+                                    ) {
+                                        val isZhBar = settings.language == AppLanguage.ZH_CN
+                                        when {
+                                            convertingLabel != null -> convertingLabel!! to p.accentPrimary
+                                            audioImportBusyMessage != null -> audioImportBusyMessage!! to p.accentSecondary
+                                            vocalBusyMessage != null -> (if (isZhBar) "正在渲染歌声：$vocalBusyMessage" else "Rendering vocal: $vocalBusyMessage") to Color(0xFFD492B4L)
+                                            mountingVoicebankLabel != null -> (if (isZhBar) "正在加载声库：$mountingVoicebankLabel…" else "Loading voicebank: $mountingVoicebankLabel…") to Color(0xFFD492B4L)
+                                            else -> null
+                                        }
+                                    }
                                     AnimatedVisibility(
                                         visible = settings.layout.showInfoBar,
                                         enter = StudioMotion.bottomDockEnter(animSpeed),
@@ -5548,7 +5707,9 @@ fun DawWorkspaceScreen(
                                     ) {
                                         StudioInfoBar(
                                             hintText = infoBarHint,
-                                            cpuLoadPercent = telemetry.cpuLoadPercent,
+                                            cpuLoadProvider = { engine.telemetry.value.cpuLoadPercent },
+                                            activeTaskLabel = infoBarActiveTask?.first,
+                                            activeTaskAccent = infoBarActiveTask?.second,
                                             modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
                                         )
                                     }
@@ -5710,32 +5871,34 @@ fun DawWorkspaceScreen(
                                     }
                                 }
 
-                                // 2e. Audio-to-MIDI / MIDI-to-Audio Conversion Progress Pill
-                                convertingLabel?.let { lbl ->
-                                    val convShape = RoundedCornerShape(16.dp)
-                                    Row(
-                                        modifier = Modifier
-                                            .align(Alignment.TopCenter)
-                                            .padding(top = 56.dp)
-                                            .shadow(18.dp, convShape)
-                                            .clip(convShape)
-                                            .background(p.bgElevated.copy(alpha = 0.96f))
-                                            .glassBorder(convShape)
-                                            .padding(horizontal = 16.dp, vertical = 10.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                                    ) {
-                                        CircularProgressIndicator(
-                                            color = p.accentPrimary,
-                                            strokeWidth = 2.dp,
-                                            modifier = Modifier.size(16.dp)
-                                        )
-                                        Text(
-                                            text = lbl,
-                                            color = p.textPrimary,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
+                                // 2e. Audio-to-MIDI / MIDI-to-Audio Conversion Progress Pill (fallback only when Bottom InfoBar is hidden)
+                                if (!settings.layout.showInfoBar) {
+                                    convertingLabel?.let { lbl ->
+                                        val convShape = RoundedCornerShape(16.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomCenter)
+                                                .padding(bottom = 14.dp)
+                                                .shadow(18.dp, convShape)
+                                                .clip(convShape)
+                                                .background(p.bgElevated.copy(alpha = 0.96f))
+                                                .glassBorder(convShape)
+                                                .padding(horizontal = 16.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            CircularProgressIndicator(
+                                                color = p.accentPrimary,
+                                                strokeWidth = 2.dp,
+                                                modifier = Modifier.size(15.dp)
+                                            )
+                                            Text(
+                                                text = lbl,
+                                                color = p.textPrimary,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
                                     }
                                 }
 
@@ -5748,19 +5911,27 @@ fun DawWorkspaceScreen(
                                 val pianoScaleRoot = pianoActiveClip?.scaleRoot ?: project.scaleRoot
                                 val pianoScaleType = pianoActiveClip?.scaleType ?: project.scaleType
                                 val pianoAccentColor = pianoActiveClip?.colorHex ?: pianoTargetTrack?.colorHex ?: 0xFF8CA6DB
-                                val pianoActiveSongPitches = remember(project.tracks, telemetry.playing, telemetry.beatPosition) {
-                                    if (!telemetry.playing) emptySet()
-                                    else {
+                                var pianoActiveSongPitches by remember { mutableStateOf<Set<Int>>(emptySet()) }
+                                LaunchedEffect(settings.layout.showKeyboardDock, isPlaying, project.tracks) {
+                                    if (!settings.layout.showKeyboardDock || !isPlaying) {
+                                        if (pianoActiveSongPitches.isNotEmpty()) pianoActiveSongPitches = emptySet()
+                                        return@LaunchedEffect
+                                    }
+                                    while (true) {
+                                        val beatNow = engine.telemetry.value.beatPosition
                                         val set = mutableSetOf<Int>()
                                         for (t in project.tracks) {
                                             if (t.muted || !t.acceptsNoteClips) continue
                                             for (c in t.clips) {
                                                 if (!c.muted && !c.isAudioClip) {
-                                                    set.addAll(ChordHarmonyEngine.activePitchesInClipAtBeat(c, telemetry.beatPosition))
+                                                    set.addAll(ChordHarmonyEngine.activePitchesInClipAtBeat(c, beatNow))
                                                 }
                                             }
                                         }
-                                        set
+                                        if (set != pianoActiveSongPitches) {
+                                            pianoActiveSongPitches = set
+                                        }
+                                        delay(75L)
                                     }
                                 }
                                 val pianoMaxHeightDp = (studioMaxHeight.value * (if (isCompactPhoneStudio) 0.56f else 0.78f)).coerceIn(180f, 760f)
@@ -5811,15 +5982,15 @@ fun DawWorkspaceScreen(
                                             onNoteOn = { pitch, vel ->
                                                 engine.noteOn(pianoTargetTrack.index, pitch, vel)
                                                 if (recorder.isRecording) {
-                                                    recorder.onNoteOn(pitch, vel, latestTelemetry.beatPosition)
-                                                    rebuildLiveRecordingPreviews(latestTelemetry.beatPosition)
+                                                    recorder.onNoteOn(pitch, vel, engine.telemetry.value.beatPosition)
+                                                    rebuildLiveRecordingPreviews(engine.telemetry.value.beatPosition)
                                                 }
                                             },
                                             onNoteOff = { pitch ->
                                                 engine.noteOff(pianoTargetTrack.index, pitch)
                                                 if (recorder.isRecording) {
-                                                    recorder.onNoteOff(pitch, latestTelemetry.beatPosition)
-                                                    rebuildLiveRecordingPreviews(latestTelemetry.beatPosition)
+                                                    recorder.onNoteOff(pitch, engine.telemetry.value.beatPosition)
+                                                    rebuildLiveRecordingPreviews(engine.telemetry.value.beatPosition)
                                                 }
                                             },
                                             onClose = {
@@ -5883,8 +6054,15 @@ fun DawWorkspaceScreen(
                                     project = projectWithLiveWorkTime,
                                     savedProjects = savedProjects,
                                     onSaveLocalProject = { chosenName ->
-                                        val meta = saveCurrentProject(chosenName)
-                                        statusBanner = strings.fileSavedToast(meta.projectName)
+                                        scope.launch {
+                                            isSavingProject = true
+                                            try {
+                                                val meta = saveCurrentProjectAsync(chosenName, silentAutoSave = false)
+                                                statusBanner = strings.fileSavedToast(meta.projectName)
+                                            } finally {
+                                                isSavingProject = false
+                                            }
+                                        }
                                     },
                                     onExportSaveFormat = { fmt, range ->
                                         val exportProj = if (range != null) {
@@ -5911,6 +6089,24 @@ fun DawWorkspaceScreen(
                                     },
                                     onImportAudio = { importAudioLauncher.launch(arrayOf("audio/*")) },
                                     onImportProjectFile = { importProjectLauncher.launch(arrayOf("*/*")) },
+                                    onCollectAllMedia = {
+                                        scope.launch {
+                                            isSavingProject = true
+                                            try {
+                                                val (collectedProj, count) = withContext(Dispatchers.IO) {
+                                                    storage.collectProjectMedia(latestProject)
+                                                }
+                                                commitProject(collectedProj, fullEngineReload = false, label = "Collect All")
+                                                saveCurrentProjectAsync(silentAutoSave = false)
+                                                statusBanner = strings.fileCollectAllDone(count)
+                                            } finally {
+                                                isSavingProject = false
+                                            }
+                                        }
+                                    },
+                                    onExportProjectPackage = {
+                                        exportProjectPackageLauncher.launch("${sanitizeName(latestProjectWithLog.name)}.iridespkg")
+                                    },
                                     onNewProject = {
                                         val fresh = DemoProjectFactory.createBlankProject(
                                             name = "Untitled ${savedProjects.size + 1}",
@@ -5965,17 +6161,19 @@ fun DawWorkspaceScreen(
                     }
                 }
 
-                // Audio Import/Decode OR Voicebank Loading/Rendering Progress Pill OR Missing Vocoder Alert
+                // Audio Import/Decode OR Voicebank Loading/Rendering Progress Pill (T15: shown in Bottom InfoBar in Studio; fallback floating pill at BottomCenter only when InfoBar hidden or on Home)
                 val activeAudioImporting = audioImportBusyMessage
                 val activeVocalLoading = vocalBusyMessage ?: mountingVoicebankLabel
-                if (activeAudioImporting != null || activeVocalLoading != null) {
+                val showFloatingBusyPill = (activeAudioImporting != null || activeVocalLoading != null) &&
+                    (currentScreen != AppScreen.STUDIO || !settings.layout.showInfoBar)
+                if (showFloatingBusyPill) {
                     val loadingShape = RoundedCornerShape(16.dp)
                     val isAudioImportPill = activeAudioImporting != null
                     val pillAccent = if (isAudioImportPill) p.accentSecondary else Color(0xFFD492B4L)
                     Row(
                         modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .padding(top = 56.dp)
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 14.dp)
                             .shadow(14.dp, loadingShape)
                             .clip(loadingShape)
                             .background(p.bgElevated.copy(alpha = 0.96f))
@@ -6058,6 +6256,42 @@ fun DawWorkspaceScreen(
                     },
                     onDismiss = { homeExportMeta = null }
                 )
+
+                // T2: Crash Auto-Recovery Dialog on startup
+                pendingRecoveryInfo?.let { recInfo ->
+                    AlertDialog(
+                        onDismissRequest = { pendingRecoveryInfo = null },
+                        containerColor = p.bgElevated,
+                        shape = RoundedCornerShape(22.dp),
+                        title = { Text(strings.recoveryDialogTitle, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                        text = { Text(strings.recoveryDialogBody(recInfo.projectName), color = p.textSecondary, fontSize = 13.sp) },
+                        dismissButton = {
+                            TextButton(
+                                onClick = {
+                                    pendingRecoveryInfo = null
+                                    scope.launch(Dispatchers.IO) { storage.clearRecovery() }
+                                }
+                            ) { Text(strings.recoveryDiscardAction, color = p.textSecondary) }
+                        },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    pendingRecoveryInfo = null
+                                    scope.launch {
+                                        val recovered = withContext(Dispatchers.IO) {
+                                            val b = storage.loadRecoveryBundle()
+                                            storage.clearRecovery()
+                                            b
+                                        }
+                                        if (recovered != null) {
+                                            openProjectBundleInStudio(recovered, initialTrack = 0, isNewUnsaved = false)
+                                        }
+                                    }
+                                }
+                            ) { Text(strings.recoveryRestoreAction, color = p.accentPrimary, fontWeight = FontWeight.Bold) }
+                        }
+                    )
+                }
 
                 // Unsaved Changes Exit Confirmation Modal (不保存 = 3 chars!)
                 if (showExitUnsavedDialog) {
@@ -6268,6 +6502,17 @@ fun DawWorkspaceScreen(
                         }
                     },
                     onRescanMidiDevices = { midiManager.rescan() },
+                    onChooseStorageFolder = { chooseStorageTreeLauncher.launch(null) },
+                    onResetStorageFolder = {
+                        updateSettings(
+                            settings.copy(
+                                customStorageTreeUri = "",
+                                customStorageDisplayLabel = ""
+                            )
+                        )
+                        val isZh = settings.language == AppLanguage.ZH_CN
+                        statusBanner = if (isZh) "已恢复默认应用内部存储目录" else "Reset to default app storage"
+                    },
                     onTestAiConnection = { prov, model -> DawAiApiClient.testConnection(prov, model) },
                     onFetchAiModels = { prov -> DawAiApiClient.fetchModels(prov) },
                     onCopyDiagLogs = { text ->

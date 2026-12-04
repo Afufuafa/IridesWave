@@ -545,6 +545,38 @@ interface AppStrings {
     val menuPaste: String
     val menuPasteHere: String
     val cpuLoadLabel: String
+    // v0.4.3dev1 Quantizer, Fades, Recovery, Collect All, Storage & Browser/Settings Polish
+    val quantizeButton: String
+    val quantizeTitle: String
+    val quantizeGrid: String
+    val quantizeStrength: String
+    val quantizeSwing: String
+    val quantizeDurationToggle: String
+    val quantizeApply: String
+    val quantizeAppliedToast: (Int, String) -> String
+    val fadeInLabel: String
+    val fadeOutLabel: String
+    val menuResetFades: String
+    val recoveryDialogTitle: String
+    val recoveryDialogBody: (String) -> String
+    val recoveryRestoreAction: String
+    val recoveryDiscardAction: String
+    val fileCollectAll: String
+    val fileCollectAllDone: (Int) -> String
+    val fileExportPackage: String
+    val settingsStorageTitle: String
+    val settingsStorageCurrent: String
+    val settingsStorageDefaultDesc: String
+    val settingsStorageChooseFolder: String
+    val settingsStorageResetDefault: String
+    val settingsStorageTip: String
+    val browserPluginFilterAll: String
+    val browserPluginFilterClap: String
+    val browserPluginFilterAap: String
+    val browserPluginFilterPc: String
+    val settingsPluginsGroupLocal: String
+    val settingsPluginsGroupStudioLink: String
+    val settingsPluginsGroupVocal: String
 }
 
 object ZhStrings : AppStrings {
@@ -666,7 +698,7 @@ object ZhStrings : AppStrings {
     override val numericPanTitle: String = "声像 (-50..50)"
     override val numericMasterTitle: String = "总输出 (dB)"
     override val menuRename: String = "重命名"
-    override val menuDuplicate: String = "复制"
+    override val menuDuplicate: String = "向后复写"
     override val menuDelete: String = "删除"
     override val menuAddClip: String = "新建片段"
     override val menuExportTrack: String = "导出音轨"
@@ -1215,6 +1247,37 @@ object ZhStrings : AppStrings {
     override val menuPaste: String = "粘贴"
     override val menuPasteHere: String = "粘贴片段到此处"
     override val cpuLoadLabel: String = "CPU"
+    override val quantizeButton: String = "量化"
+    override val quantizeTitle: String = "MIDI 音符量化"
+    override val quantizeGrid: String = "量化网格"
+    override val quantizeStrength: String = "吸附强度"
+    override val quantizeSwing: String = "摇摆 (Swing)"
+    override val quantizeDurationToggle: String = "同时量化时值"
+    override val quantizeApply: String = "应用量化"
+    override val quantizeAppliedToast: (Int, String) -> String = { n, g -> "已按 $g 量化 $n 个音符" }
+    override val fadeInLabel: String = "淡入"
+    override val fadeOutLabel: String = "淡出"
+    override val menuResetFades: String = "清除淡入淡出"
+    override val recoveryDialogTitle: String = "发现未正常关闭的工程"
+    override val recoveryDialogBody: (String) -> String = { name -> "检测到上次会话（$name）异常中断，已为您自动保存最新编辑快照。是否立即恢复？" }
+    override val recoveryRestoreAction: String = "恢复上次编辑"
+    override val recoveryDiscardAction: String = "放弃恢复"
+    override val fileCollectAll: String = "打包所有音频 (Collect All)"
+    override val fileCollectAllDone: (Int) -> String = { n -> "已归集 $n 个音频文件至工程媒体目录" }
+    override val fileExportPackage: String = "导出工程包 (.iridespkg)"
+    override val settingsStorageTitle: String = "工程与资源存储位置"
+    override val settingsStorageCurrent: String = "当前目录"
+    override val settingsStorageDefaultDesc: String = "应用内部安全目录（默认）"
+    override val settingsStorageChooseFolder: String = "选择外部目录 / SD 卡"
+    override val settingsStorageResetDefault: String = "恢复默认目录"
+    override val settingsStorageTip: String = "推荐使用 Documents/IridesWave 或外置 SD 卡目录保存工程镜像；缓存与日志保留在高速内部存储。"
+    override val browserPluginFilterAll: String = "全部"
+    override val browserPluginFilterClap: String = "CLAP"
+    override val browserPluginFilterAap: String = "AAP"
+    override val browserPluginFilterPc: String = "PC 桥接"
+    override val settingsPluginsGroupLocal: String = "本机插件 (CLAP / AAP)"
+    override val settingsPluginsGroupStudioLink: String = "PC 伴侣 IridesStudioLink (桥接与远端歌声)"
+    override val settingsPluginsGroupVocal: String = "本地歌声合成引擎 (OpenUtau / DiffSinger)"
 }
 
 object EnStrings : AppStrings {
@@ -1885,6 +1948,37 @@ object EnStrings : AppStrings {
     override val menuPaste: String = "Paste"
     override val menuPasteHere: String = "Paste Clips Here"
     override val cpuLoadLabel: String = "CPU"
+    override val quantizeButton: String = "Quantize"
+    override val quantizeTitle: String = "MIDI Note Quantize"
+    override val quantizeGrid: String = "Grid"
+    override val quantizeStrength: String = "Strength"
+    override val quantizeSwing: String = "Swing"
+    override val quantizeDurationToggle: String = "Quantize Duration"
+    override val quantizeApply: String = "Apply Quantize"
+    override val quantizeAppliedToast: (Int, String) -> String = { n, g -> "Quantized $n notes ($g)" }
+    override val fadeInLabel: String = "Fade In"
+    override val fadeOutLabel: String = "Fade Out"
+    override val menuResetFades: String = "Clear Fades"
+    override val recoveryDialogTitle: String = "Recover Unsaved Session"
+    override val recoveryDialogBody: (String) -> String = { name -> "IridesWave closed unexpectedly during \"$name\". Restore your latest automatic recovery snapshot?" }
+    override val recoveryRestoreAction: String = "Restore Session"
+    override val recoveryDiscardAction: String = "Discard"
+    override val fileCollectAll: String = "Collect All & Save"
+    override val fileCollectAllDone: (Int) -> String = { n -> "Collected $n audio files into project media/" }
+    override val fileExportPackage: String = "Export Package (.iridespkg)"
+    override val settingsStorageTitle: String = "Project & Asset Storage"
+    override val settingsStorageCurrent: String = "Active Location"
+    override val settingsStorageDefaultDesc: String = "App Private Storage (Default)"
+    override val settingsStorageChooseFolder: String = "Choose External / SD Folder"
+    override val settingsStorageResetDefault: String = "Reset to Default"
+    override val settingsStorageTip: String = "Recommended: Documents/IridesWave or SD card folder for project backups. Caches & logs remain in fast internal storage."
+    override val browserPluginFilterAll: String = "All"
+    override val browserPluginFilterClap: String = "CLAP"
+    override val browserPluginFilterAap: String = "AAP"
+    override val browserPluginFilterPc: String = "PC Bridge"
+    override val settingsPluginsGroupLocal: String = "Local Plugins (CLAP / AAP)"
+    override val settingsPluginsGroupStudioLink: String = "PC Companion IridesStudioLink (Bridge & Remote Vocal)"
+    override val settingsPluginsGroupVocal: String = "Local Vocal Engine (OpenUtau / DiffSinger)"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

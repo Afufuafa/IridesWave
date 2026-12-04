@@ -1217,6 +1217,8 @@ class DiffSingerPcEngine:
         segments: List[Tuple[str, float, int, int]],
         ph_dur: Any,
         note_entries: List[Tuple[float, float, bool]],
+        aligned_note_dur: List[int],
+        init_pitch_midi: Any,
         total_frames: int,
         steps: int,
         pref: str,
@@ -1241,10 +1243,7 @@ class DiffSingerPcEngine:
                 return None
             sess, _ = self._create_session(pitch_file, pref)
             in_names = {x.name for x in sess.get_inputs()}
-            note_dur = durations_ms_to_frames([e[0] for e in note_entries], p_cfg.frame_ms)
-            diff = total_frames - sum(note_dur)
-            if note_dur and note_dur[-1] + diff >= 1:
-                note_dur[-1] += diff
+            note_dur = aligned_note_dur
             feeds: Dict[str, Any] = {}
             if "encoder_out" in in_names:
                 feeds["encoder_out"] = enc_out.astype(np.float32)
@@ -1257,9 +1256,9 @@ class DiffSingerPcEngine:
             if "note_rest" in in_names:
                 feeds["note_rest"] = np.array([[e[2] for e in note_entries]], dtype=np.bool_)
             if "pitch" in in_names:
-                feeds["pitch"] = np.full((1, total_frames), 60.0, dtype=np.float32)
+                feeds["pitch"] = np.asarray(init_pitch_midi, dtype=np.float32).reshape(1, total_frames)
             if "expr" in in_names:
-                feeds["expr"] = np.ones((1, total_frames), dtype=np.float32)
+                feeds["expr"] = np.full((1, total_frames), 0.72, dtype=np.float32)
             if "retake" in in_names:
                 feeds["retake"] = np.ones((1, total_frames), dtype=np.bool_)
             if "depth" in in_names:
@@ -1468,9 +1467,11 @@ class DiffSingerPcEngine:
             frame_ms = ds_cfg.frame_ms
             first_beat = notes[0]["startBeat"]
 
-            # Build phoneme & note timelines
-            segments: List[Tuple[str, float, int, int]] = [("SP", HEAD_FRAMES * frame_ms, -1, 60)]
-            note_entries: List[Tuple[float, float, bool]] = [(HEAD_FRAMES * frame_ms, 60.0, True)]
+            # Build phoneme & note timelines with exact phoneme-to-note grouping
+            first_pitch = int(notes[0]["pitch"])
+            segments: List[Tuple[str, float, int, int]] = [("SP", HEAD_FRAMES * frame_ms, -1, first_pitch)]
+            note_entries: List[Tuple[float, float, bool]] = [(HEAD_FRAMES * frame_ms, float(first_pitch), True)]
+            note_ph_counts: List[int] = [1]
 
             cursor_beat = first_beat
             for n_idx, n in enumerate(notes):
@@ -1479,6 +1480,7 @@ class DiffSingerPcEngine:
                     gap_ms = gap_beats * ms_per_beat
                     segments.append(("SP", gap_ms, -1, n["pitch"]))
                     note_entries.append((gap_ms, float(n["pitch"]), True))
+                    note_ph_counts.append(1)
                 note_ms = max(frame_ms * 2.0, n["durationBeats"] * ms_per_beat)
                 note_entries.append((note_ms, float(n["pitch"]), False))
 
@@ -1487,6 +1489,7 @@ class DiffSingerPcEngine:
                 phones = lyric_to_phonemes(eff_token, phoneme_tokens, def_entries, by_lang)
                 if len(phones) == 1:
                     segments.append((phones[0], note_ms, n_idx, n["pitch"]))
+                    note_ph_counts.append(1)
                 else:
                     v_idx = next(
                         (idx for idx, p in enumerate(phones) if (p in vowels or p.split("/")[-1] in vowels)),
@@ -1497,16 +1500,24 @@ class DiffSingerPcEngine:
                     vowel_ms = max(frame_ms * 2.0, note_ms - cons_ms * non_v)
                     for pi, ph in enumerate(phones):
                         segments.append((ph, vowel_ms if pi == v_idx else cons_ms, n_idx, n["pitch"]))
+                    note_ph_counts.append(len(phones))
                 cursor_beat = max(cursor_beat, n["startBeat"] + n["durationBeats"])
 
             segments.append(("SP", TAIL_FRAMES * frame_ms, -1, notes[-1]["pitch"]))
             note_entries.append((TAIL_FRAMES * frame_ms, float(notes[-1]["pitch"]), True))
+            note_ph_counts.append(1)
 
             sp_id = phoneme_tokens.get("SP", 0)
             token_ids = np.array([[phoneme_tokens.get(s[0], sp_id) for s in segments]], dtype=np.int64)
             ph_durs_list = durations_ms_to_frames([s[1] for s in segments], frame_ms)
             ph_dur = np.array([ph_durs_list], dtype=np.int64)
             total_frames = max(HEAD_FRAMES + TAIL_FRAMES + 4, sum(ph_durs_list))
+            aligned_note_dur: List[int] = []
+            ph_cursor = 0
+            for cnt in note_ph_counts:
+                s_frames = sum(ph_durs_list[ph_cursor : ph_cursor + cnt])
+                ph_cursor += cnt
+                aligned_note_dur.append(max(1, int(s_frames)))
             lang_by_ph = np.array(
                 [[lang_ids_map.get(s[0].split("/", 1)[0] if "/" in s[0] else "", 0) for s in segments]],
                 dtype=np.int64,
@@ -1527,8 +1538,16 @@ class DiffSingerPcEngine:
                 ) / 10.0
 
             pred_midi = self._run_pitch_predictor(
-                bank_root, ac_dir, ds_cfg, segments, ph_dur, note_entries, total_frames, min(steps, 10), device_pref
+                bank_root, ac_dir, ds_cfg, segments, ph_dur, note_entries, aligned_note_dur, smoothed, total_frames, min(steps, 12), device_pref
             )
+
+            # Conservative Pitch Guardrail (prevents sudden flat/low pitch collapses on sustained notes)
+            is_transition = [False] * total_frames
+            for t in range(1, total_frames):
+                if abs(float(base_midi[t]) - float(base_midi[t - 1])) > 0.25:
+                    for j in range(max(0, t - 4), min(total_frames, t + 5)):
+                        is_transition[j] = True
+            pitch_auto_blend = 0.45
 
             head_offset_beats = (HEAD_FRAMES * frame_ms) / ms_per_beat
             phrase_start_padded = first_beat - head_offset_beats
@@ -1546,7 +1565,17 @@ class DiffSingerPcEngine:
                 vib_rate = (3.5 + vr_v * 4.0) if vr_v is not None else p_vib_rate
                 vib_phase += 2.0 * math.pi * vib_rate * dt_sec
                 vib_semis = math.sin(vib_phase) * vib_depth * 0.42
-                base_p = float(pred_midi[t]) if (pred_midi is not None and t < len(pred_midi)) else float(smoothed[t])
+                ref_p = float(smoothed[t])
+                if pred_midi is not None and t < len(pred_midi) and math.isfinite(float(pred_midi[t])):
+                    raw_delta = float(pred_midi[t]) - float(base_midi[t])
+                    if abs(raw_delta) > 5.5:
+                        base_p = ref_p
+                    else:
+                        max_dev = 3.2 if is_transition[t] else 1.8
+                        clamped_pred = float(base_midi[t]) + max(-max_dev, min(max_dev, raw_delta))
+                        base_p = ref_p + (clamped_pred - ref_p) * pitch_auto_blend
+                else:
+                    base_p = ref_p
                 midi = max(24.0, min(108.0, base_p + bend_semis + vib_semis))
                 final_midi[t] = midi
                 f0_hz[t] = 440.0 * (2.0 ** ((midi - 69.0) / 12.0))

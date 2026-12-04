@@ -138,9 +138,13 @@ object ClipArrangementOps {
                 else n.copy(durationBeats = n.durationBeats.coerceAtMost(len - n.startBeat).coerceAtLeast(0.0625))
             }
         }
+        val newFadeIn = clip.fadeInBeats.coerceIn(0.0, len)
+        val newFadeOut = clip.fadeOutBeats.coerceIn(0.0, (len - newFadeIn).coerceAtLeast(0.0))
         return clip.copy(
             lengthBeats = len,
             loopLengthBeats = clip.loopLengthBeats.coerceAtMost(len).coerceAtLeast(0.125),
+            fadeInBeats = newFadeIn,
+            fadeOutBeats = newFadeOut,
             notes = filteredNotes
         )
     }
@@ -160,11 +164,15 @@ object ClipArrangementOps {
                 n.copy(startBeat = clampedStart, durationBeats = dur)
             }
         }
+        val newFadeIn = (clip.fadeInBeats - shiftBeats).coerceIn(0.0, len)
+        val newFadeOut = clip.fadeOutBeats.coerceIn(0.0, (len - newFadeIn).coerceAtLeast(0.0))
         return clip.copy(
             startBeat = newStartBeat,
             lengthBeats = len,
             loopLengthBeats = len,
             looping = false,
+            fadeInBeats = newFadeIn,
+            fadeOutBeats = newFadeOut,
             notes = shiftedNotes
         )
     }
@@ -539,7 +547,9 @@ object ClipArrangementOps {
             val left = clip.copy(
                 lengthBeats = leftLen,
                 loopLengthBeats = leftLen,
-                looping = false
+                looping = false,
+                fadeInBeats = clip.fadeInBeats.coerceIn(0.0, leftLen),
+                fadeOutBeats = 0.0
             )
             val right = clip.copy(
                 id = rightId,
@@ -547,6 +557,8 @@ object ClipArrangementOps {
                 lengthBeats = rightLen,
                 loopLengthBeats = rightLen,
                 looping = false,
+                fadeInBeats = 0.0,
+                fadeOutBeats = clip.fadeOutBeats.coerceIn(0.0, rightLen),
                 audioOffsetSec = (clip.audioOffsetSec + deltaSec).coerceAtLeast(0.0)
             )
             return left to right
@@ -594,6 +606,8 @@ object ClipArrangementOps {
             lengthBeats = leftLen,
             loopLengthBeats = leftLen,
             looping = false,
+            fadeInBeats = clip.fadeInBeats.coerceIn(0.0, leftLen),
+            fadeOutBeats = 0.0,
             notes = leftNotes.sortedBy { it.startBeat },
             envelopes = leftEnvs
         )
@@ -603,6 +617,8 @@ object ClipArrangementOps {
             lengthBeats = rightLen,
             loopLengthBeats = rightLen,
             looping = false,
+            fadeInBeats = 0.0,
+            fadeOutBeats = clip.fadeOutBeats.coerceIn(0.0, rightLen),
             notes = rightNotes.sortedBy { it.startBeat },
             envelopes = rightEnvs
         )

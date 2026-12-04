@@ -9,6 +9,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Info
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -38,6 +39,9 @@ import kotlin.math.roundToInt
 fun StudioInfoBar(
     hintText: String?,
     cpuLoadPercent: Float = 0f,
+    cpuLoadProvider: () -> Float = { cpuLoadPercent },
+    activeTaskLabel: String? = null,
+    activeTaskAccent: Color? = null,
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -49,11 +53,11 @@ fun StudioInfoBar(
     var sysTotalGb by remember { mutableFloatStateOf(0f) }
 
     // Throttled CPU readout (~700ms cadence) + fixed-width pill so 1-digit <-> 2-digit transitions never jitter layout!
-    val latestRawCpu by rememberUpdatedState(cpuLoadPercent)
-    var displayedCpuPct by remember { mutableFloatStateOf(cpuLoadPercent.coerceIn(0f, 100f)) }
+    val latestCpuProvider by rememberUpdatedState(cpuLoadProvider)
+    var displayedCpuPct by remember { mutableFloatStateOf(cpuLoadProvider().coerceIn(0f, 100f)) }
     LaunchedEffect(Unit) {
         while (true) {
-            displayedCpuPct = latestRawCpu.coerceIn(0f, 100f)
+            displayedCpuPct = latestCpuProvider().coerceIn(0f, 100f)
             delay(700L)
         }
     }
@@ -114,27 +118,44 @@ fun StudioInfoBar(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Box(
-                modifier = Modifier
-                    .size(16.dp)
-                    .clip(CircleShape)
-                    .background(p.accentPrimary.copy(alpha = 0.16f)),
-                contentAlignment = Alignment.Center
-            ) {
-                Icon(
-                    Icons.Default.Info,
-                    contentDescription = null,
-                    tint = p.accentPrimary,
-                    modifier = Modifier.size(11.dp)
+            if (!activeTaskLabel.isNullOrBlank()) {
+                val taskColor = activeTaskAccent ?: p.accentPrimary
+                CircularProgressIndicator(
+                    modifier = Modifier.size(12.dp),
+                    strokeWidth = 1.6.dp,
+                    color = taskColor
+                )
+                Text(
+                    text = activeTaskLabel,
+                    color = taskColor,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(p.accentPrimary.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.Info,
+                        contentDescription = null,
+                        tint = p.accentPrimary,
+                        modifier = Modifier.size(11.dp)
+                    )
+                }
+                Text(
+                    text = hintText?.takeIf { it.isNotBlank() } ?: s.infoBarDefault,
+                    color = p.textSecondary,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = hintText?.takeIf { it.isNotBlank() } ?: s.infoBarDefault,
-                color = p.textSecondary,
-                fontSize = 10.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
         }
 
         val safeCpuPct = displayedCpuPct.coerceIn(0f, 100f)

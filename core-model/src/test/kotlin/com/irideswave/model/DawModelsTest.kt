@@ -2192,4 +2192,286 @@ class DawModelsTest {
         assertNotNull(fullRes.newPlayheadBeat)
         assertEquals(12.5, fullRes.newPlayheadBeat!!, 1e-6)
     }
+
+    @Test
+    fun quantizerSupportsGridsStrengthSwingDurationAndSelection() {
+        val notes = listOf(
+            MidiNoteModel(id = 10L, pitch = 60, startBeat = 0.08, durationBeats = 0.42),
+            MidiNoteModel(id = 11L, pitch = 62, startBeat = 0.54, durationBeats = 0.30),
+            MidiNoteModel(id = 12L, pitch = 64, startBeat = 1.07, durationBeats = 0.60)
+        )
+        // 1) Hard 1/8 quantize, start only
+        val hard = MidiNoteQuantizer.quantize(
+            notes = notes,
+            options = QuantizeOptions(grid = QuantizeGrid.EIGHTH_1_8, strength = 1.0f, swing = 0.0f, quantizeDuration = false)
+        )
+        assertEquals(0.0, hard[0].startBeat, 1e-5)
+        assertEquals(0.42, hard[0].durationBeats, 1e-5)
+        assertEquals(0.5, hard[1].startBeat, 1e-5)
+        assertEquals(1.0, hard[2].startBeat, 1e-5)
+
+        // 2) 50% strength interpolates halfway toward grid
+        val half = MidiNoteQuantizer.quantize(
+            notes = notes,
+            options = QuantizeOptions(grid = QuantizeGrid.EIGHTH_1_8, strength = 0.5f, swing = 0.0f, quantizeDuration = false)
+        )
+        assertEquals(0.04, half[0].startBeat, 1e-5)
+        assertEquals(0.52, half[1].startBeat, 1e-5)
+
+        // 3) Swing 50% delays odd subdivision (step 1 at 0.5) by grid * (0.5 * 2/3) = 0.5 * 1/3 = 1/6 beat
+        val swung = MidiNoteQuantizer.quantize(
+            notes = notes,
+            options = QuantizeOptions(grid = QuantizeGrid.EIGHTH_1_8, strength = 1.0f, swing = 0.5f, quantizeDuration = true)
+        )
+        assertEquals(0.0, swung[0].startBeat, 1e-5)
+        assertEquals(0.5 + (0.5 / 3.0), swung[1].startBeat, 1e-5)
+        assertEquals(1.0, swung[2].startBeat, 1e-5)
+        assertEquals(0.5, swung[0].durationBeats, 1e-5)
+        assertEquals(0.5, swung[1].durationBeats, 1e-5)
+
+        // 4) Triplet 1/8T + selectedOnly leaves unselected notes untouched
+        val tripletSel = MidiNoteQuantizer.quantize(
+            notes = notes,
+            options = QuantizeOptions(grid = QuantizeGrid.EIGHTH_TRIPLET_1_8T, strength = 1.0f, selectedOnly = true),
+            selectedNoteIds = setOf(11L)
+        )
+        assertEquals(0.08, tripletSel[0].startBeat, 1e-5)
+        assertEquals(2.0 / 3.0, tripletSel[1].startBeat, 1e-4)
+        assertEquals(1.07, tripletSel[2].startBeat, 1e-5)
+    }
+
+    @Test
+    fun clipFadesRoundtripAndClampOnSplitAndTrim() {
+        val clip = MidiClipModel(
+            id = "fade_audio",
+            name = "Pad Stem",
+            colorHex = 0xFF879ED1,
+            startBeat = 0.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 8.0,
+            looping = false,
+            fadeInBeats = 2.0,
+            fadeOutBeats = 1.5,
+            fadeInCurve = 0.35f,
+            fadeOutCurve = -0.25f,
+            audioFilePath = "media/pad.wav",
+            audioDurationSec = 4.0
+        )
+        val project = DemoProjectFactory.createStarterSession().let { p ->
+            p.copy(tracks = listOf(p.tracks.first().copy(trackType = TrackType.AUDIO, clips = listOf(clip))))
+        }
+        val decoded = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(project))
+        val rtClip = decoded.tracks[0].clips[0]
+        assertEquals(2.0, rtClip.fadeInBeats, 1e-5)
+        assertEquals(1.5, rtClip.fadeOutBeats, 1e-5)
+        assertEquals(0.35f, rtClip.fadeInCurve, 1e-4f)
+        assertEquals(-0.25f, rtClip.fadeOutCurve, 1e-4f)
+
+        val split = ClipArrangementOps.splitClipAtBeat(rtClip, splitBeat = 4.0, bpm = 120.0)
+        assertNotNull(split)
+        assertEquals(2.0, split!!.first.fadeInBeats, 1e-5)
+        assertEquals(0.0, split.first.fadeOutBeats, 1e-5)
+        assertEquals(0.0, split.second.fadeInBeats, 1e-5)
+        assertEquals(1.5, split.second.fadeOutBeats, 1e-5)
+    }
+
+    @Test
+    fun schemaV5MigrationAndUnknownExtensionsRoundtrip() {
+        // Legacy v1 payload missing timeSig, scale, trackUid, trackType, fades
+        val legacyV1 = """
+            {
+              "version": 1,
+              "app": "IridesWave",
+              "name": "Legacy 0.1 Song",
+              "bpm": 118.0,
+              "tracks": [
+                {
+                  "index": 0,
+                  "name": "Vocal Legacy",
+                  "colorHex": 4287078097,
+                  "clips": [
+                    {
+                      "id": "c0",
+                      "name": "Verse",
+                      "startBeat": 0.0,
+                      "lengthBeats": 4.0,
+                      "notes": [[1, 60, 0.0, 1.0, 0.85, 0, "la"]]
+                    }
+                  ],
+                  "devices": [
+                    {
+                      "slotIndex": 0,
+                      "pluginId": "openutau:builtin_sora",
+                      "displayName": "Sora",
+                      "isInstrument": true,
+                      "backend": "OPENUTAU_VOCAL",
+                      "params": [[0, 0]]
+                    }
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val report = ProjectSerializer.decodeProjectBundleWithReport(legacyV1)
+        assertEquals(1, report.sourceSchemaVersion)
+        assertTrue(report.migratedFromLegacy)
+        assertFalse(report.createdByNewerVersion)
+        assertEquals(TrackType.VOCAL, report.bundle.project.tracks[0].trackType)
+        assertEquals("trk_0", report.bundle.project.tracks[0].trackUid)
+        assertEquals(0.0, report.bundle.project.tracks[0].clips[0].fadeInBeats, 1e-6)
+
+        // Future v99 payload with unknown top-level extension must survive roundtrip
+        val futureV99 = """
+            {
+              "version": 99,
+              "schemaVersion": 99,
+              "minReaderVersion": 5,
+              "appVersion": "0.9.0",
+              "name": "Future Song",
+              "bpm": 128.0,
+              "futureBusMatrix": {"buses": [1, 2], "pdc": true},
+              "tracks": []
+            }
+        """.trimIndent()
+        val futureReport = ProjectSerializer.decodeProjectBundleWithReport(futureV99)
+        assertTrue(futureReport.createdByNewerVersion)
+        assertEquals("0.9.0", futureReport.fileAppVersion)
+        assertTrue(futureReport.bundle.project.unknownExtensionsJson.containsKey("futureBusMatrix"))
+        val reencoded = ProjectSerializer.encodeProject(futureReport.bundle.project)
+        assertTrue(reencoded.contains("\"futureBusMatrix\""))
+        val redecoded = ProjectSerializer.decodeProject(reencoded)
+        assertTrue(redecoded.unknownExtensionsJson.containsKey("futureBusMatrix"))
+    }
+
+    @Test
+    fun aiVocalPitchBendClampsWildDipsAndAddsNeutralAnchors() {
+        val vocalTrack = TrackModel(
+            index = 0,
+            name = "Lead Vocal",
+            colorHex = 0xFFD492B4,
+            trackType = TrackType.VOCAL,
+            clips = listOf(
+                MidiClipModel(
+                    id = "v_clip",
+                    name = "Chorus",
+                    colorHex = 0xFFD492B4,
+                    startBeat = 0.0,
+                    lengthBeats = 8.0,
+                    loopLengthBeats = 8.0,
+                    notes = listOf(MidiNoteModel(1, 64, 1.0, 2.0, lyric = "ah"))
+                )
+            ),
+            devices = listOf(
+                DeviceModel(
+                    slotIndex = 0,
+                    pluginId = "openutau:builtin_sora",
+                    displayName = "Sora",
+                    isInstrument = true,
+                    backend = DeviceBackend.OPENUTAU_VOCAL,
+                    parameters = DemoProjectFactory.defaultOpenUtauVocalParams(0)
+                )
+            )
+        )
+        val project = DawProjectModel(name = "VocalSafety", bpm = 120.0, tracks = listOf(vocalTrack))
+        val badAiJson = """
+            {
+              "summary": "Add vocal bend",
+              "actions": [
+                {
+                  "type": "set_clip_automation",
+                  "trackIndex": 0,
+                  "clipId": "v_clip",
+                  "param": "PITCH_BEND",
+                  "points": [
+                    {"b": 1.0, "v": 0.0},
+                    {"b": 2.0, "v": 0.1},
+                    {"b": 3.0, "v": 1.0}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(badAiJson)
+        assertNotNull(plan)
+        val res = DawAiCommandExecutor.applyPlan(project, plan!!, DawSettingsModel(), 0, "v_clip")
+        val env = res.updatedProject.tracks[0].clips[0].envelopes.firstOrNull { it.param == EnvelopeParamType.PITCH_BEND }
+        assertNotNull(env)
+        // Must clamp extreme 0.0 / 1.0 (-12/+12st) within ±2.5st around 0.5 (~0.3958..0.6042)
+        val minV = env!!.points.minOf { it.value }
+        val maxV = env.points.maxOf { it.value }
+        assertTrue("Expected vocal pitch bend min >= 0.39, got $minV", minV >= 0.39f)
+        assertTrue("Expected vocal pitch bend max <= 0.61, got $maxV", maxV <= 0.61f)
+        // Must bracket with neutral 0.5 anchors at boundaries
+        assertEquals(0.5f, env.points.first().value, 1e-4f)
+        assertEquals(0.5f, env.points.last().value, 1e-4f)
+    }
+
+    @Test
+    fun utauPrefixMapCharacterYamlAndAliasCandidatesResolveMultiPitchVcv() {
+        assertEquals(60, OpenUtauOtoParser.parseMidiNoteName("C4"))
+        assertEquals(61, OpenUtauOtoParser.parseMidiNoteName("C#4"))
+        assertEquals(58, OpenUtauOtoParser.parseMidiNoteName("Bb3"))
+        assertEquals(69, OpenUtauOtoParser.parseMidiNoteName("A4"))
+
+        val prefixMapText = """
+            # Multi-pitch prefix.map
+            C3	low_	_C3
+            C4		_C4
+            A4		_A4
+        """.trimIndent()
+        val pm = OpenUtauOtoParser.parsePrefixMap(prefixMapText)
+        assertEquals("_C4", pm.resolveForPitch(60)?.suffix)
+        assertEquals("low_", pm.resolveForPitch(48)?.prefix)
+        // Nearest fallback for F4 (65) -> C4 (60) or A4 (69): distance 5 vs 4 -> A4
+        assertEquals("_A4", pm.resolveForPitch(65)?.suffix)
+
+        val charYamlText = """
+            name: Defoko Test
+            text_file_encoding: shift_jis
+            default_phonemizer: OpenUtau.Plugin.Builtin.JapaneseVCVPhonemizer
+            subbanks:
+              - color: ""
+                prefix: ""
+                suffix: "_soft"
+                tone_ranges:
+                  - C3-B3
+              - color: "Power"
+                suffix: "_pwr"
+                tone_ranges: [C4-C5]
+        """.trimIndent()
+        val charYaml = OpenUtauOtoParser.parseCharacterYaml(charYamlText)
+        assertEquals("Defoko Test", charYaml.name)
+        assertEquals("shift_jis", charYaml.textFileEncoding)
+        assertEquals(2, charYaml.subbanks.size)
+        val overlay = charYaml.toPrefixMapOverlay()
+        assertEquals("_soft", overlay.resolveForPitch(55)?.suffix)
+
+        // Katakana & Hiragana digraph analysis
+        assertEquals("kya", OpenUtauPhonemizer.analyze("きゃ").normalizedAlias)
+        assertEquals("sha", OpenUtauPhonemizer.analyze("シャ").normalizedAlias)
+        assertEquals("va", OpenUtauPhonemizer.analyze("ヴァ").normalizedAlias)
+        assertEquals("ga", OpenUtauPhonemizer.analyze("ガ").normalizedAlias)
+
+        // VCV + prefix.map candidate resolution
+        val cands = OpenUtauPhonemizer.resolveUtauAliasCandidates(
+            lyric = "か",
+            prevVowelChar = "a",
+            midiPitch = 60,
+            prefixMap = pm
+        )
+        assertTrue("Expected VCV+suffix 'a か_c4' in $cands", cands.contains("a か_c4"))
+        assertTrue("Expected VCV 'a か' in $cands", cands.contains("a か"))
+        assertTrue("Expected romaji VCV 'a ka_c4' in $cands", cands.contains("a ka_c4"))
+        assertTrue("Expected CV 'か_c4' in $cands", cands.contains("か_c4"))
+        assertTrue(cands.indexOf("a か_c4") < cands.indexOf("か"))
+
+        // Continuation dash preserves previous vowel
+        val contCands = OpenUtauPhonemizer.resolveUtauAliasCandidates(
+            lyric = "ー",
+            prevVowelChar = "i",
+            midiPitch = 60,
+            prefixMap = pm
+        )
+        assertTrue("Expected vowel continuation 'i i_c4' or 'i_c4' in $contCands", contCands.any { it.contains("i") })
+    }
 }

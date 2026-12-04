@@ -405,12 +405,23 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
 
         bool wrappedLoop = false;
         if (transport_.isPlaying() && transport_.isLoopEnabled()) {
-            const double curBeat = transport_.getBeatPosition();
+            const double loopStart = transport_.getLoopStartBeat();
             const double loopEnd = transport_.getLoopEndBeat();
-            const double endBeat = curBeat + transport_.samplesToBeats(static_cast<double>(chunk));
-            if (curBeat < loopEnd - 1e-9 && endBeat >= loopEnd - 1e-9) {
-                const int32_t toLoopEnd = static_cast<int32_t>(std::ceil(transport_.beatsToSamples(loopEnd - curBeat)));
-                if (toLoopEnd > 0 && toLoopEnd <= chunk) {
+            if (loopEnd > loopStart + 1e-6) {
+                double curBeat = transport_.getBeatPosition();
+                // Defensive guard: if playhead is already at or past loopEnd (e.g. loop enabled
+                // past loopEnd or floating-point rounding on prior block), wrap immediately!
+                if (curBeat >= loopEnd - 1e-9) {
+                    transport_.seekToBeat(loopStart);
+                    transportDiscontinuity_ = true;
+                    curBeat = loopStart;
+                }
+                const double endBeat = curBeat + transport_.samplesToBeats(static_cast<double>(chunk));
+                if (endBeat >= loopEnd - 1e-9) {
+                    const double remSamples = transport_.beatsToSamples(std::max(0.0, loopEnd - curBeat));
+                    const int32_t toLoopEnd = std::clamp(
+                        static_cast<int32_t>(std::floor(remSamples + 0.5)),
+                        1, chunk);
                     chunk = toLoopEnd;
                     wrappedLoop = true;
                 }
@@ -503,7 +514,10 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
         telMasterRmsR_.store(std::sqrt(sumSqR * invN), std::memory_order_relaxed);
 
         transport_.endBlock(chunk);
-        if (wrappedLoop) {
+        if (wrappedLoop ||
+            (transport_.isPlaying() && transport_.isLoopEnabled() &&
+             transport_.getLoopEndBeat() > transport_.getLoopStartBeat() + 1e-6 &&
+             transport_.getBeatPosition() >= transport_.getLoopEndBeat() - 1e-9)) {
             transport_.seekToBeat(transport_.getLoopStartBeat());
             transportDiscontinuity_ = true;
         }

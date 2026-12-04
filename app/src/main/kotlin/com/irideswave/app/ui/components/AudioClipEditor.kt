@@ -68,6 +68,7 @@ fun AudioClipEditor(
     beatStep: Double,
     trackColorHex: Long,
     playheadBeat: Double,
+    playheadBeatProvider: () -> Double = { playheadBeat },
     waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
     waveformDetail: WaveformDetail = WaveformDetail.HIGH,
     isApplyingAudio: Boolean = false,
@@ -159,7 +160,7 @@ fun AudioClipEditor(
     val safeBeatsPerBar = beatsPerBar.coerceAtLeast(1.0)
     val safeBeatStep = beatStep.coerceAtLeast(0.25)
 
-    val contentEndBeat = max(clip.endBeat, playheadBeat)
+    val contentEndBeat = clip.endBeat
     val visibleBars = (ceil(contentEndBeat / safeBeatsPerBar).toInt() + 8).coerceAtLeast(16)
     val totalSongBeats = visibleBars * safeBeatsPerBar
     val gridWidthDp = (totalSongBeats * beatWidthDp).dp
@@ -723,8 +724,8 @@ fun AudioClipEditor(
                             }
                         }
 
-                        // 7. Playhead Line
-                        val playX = (playheadBeat * beatPx).toFloat().coerceIn(0f, size.width)
+                        // 7. Playhead Line (Draw-phase read avoids 60Hz recomposition!)
+                        val playX = (playheadBeatProvider() * beatPx).toFloat().coerceIn(0f, size.width)
                         drawLine(
                             color = p.playheadLine,
                             start = Offset(playX, 0f),

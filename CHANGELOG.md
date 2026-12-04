@@ -2,6 +2,33 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.4.3dev1] - 2026-12-05
+### 0.4 稳定化全量落地（T1–T17）：循环无声修复 + 崩溃恢复与必达日志 + Schema v5 兼容 + 歌声弯音修复 + Collect All / SAF 存储 + 淡入淡出与交叉淡化 + 钢琴窗量化 + 60Hz 掉帧/保存卡顿治理 + 传统 UTAU TD-PSOLA 引擎 + Release R8/ABI 分包
+- **P0 阻塞 Bug 与数据安全（T1–T4）**：
+  - **T1 修复循环播放回绕后无声**：重构 C++17 `DawEngine::renderPlanar` 为防御性闭区间循环回绕，彻底杜绝浮点 1-ULP 误差导致跳过回绕点、播放头移动但音频无声的问题，并补充多 BPM（123.7 / 97.3 BPM）× 多块大小（96–512 frames）10 轮连续循环压力单测；
+  - **T2 崩溃自动恢复与必达崩溃日志**：新增异步信号安全 POSIX Native 崩溃钩子（捕获 `SIGSEGV/SIGABRT/SIGBUS/SIGFPE/SIGILL` 并落盘 `native_crash.log`）、JVM 崩溃强制 `fd.sync()` 刷盘、API 30+ 系统进程退出原因（`getHistoricalProcessExitReasons`）采集，以及独立 `recovery/` 4 秒防抖自动快照与重启恢复弹窗；
+  - **T3 工程格式前后向兼容（Schema v5）**：顶层引入 `schemaVersion`、`minReaderVersion`、`appVersion` 与顺序迁移器（`v1..v4 -> v5`），新增未知扩展字段透传（`unknownExtensionsJson`）与新版工程打开提醒，写入自动维护 `.bak` 旋转备份并在损坏时自动回退；
+  - **T4 修复 AI / DiffSinger 歌声弯音骤降跑调**：Android 与 PC 端 `IridesStudioLink` 同步修复 DiffSinger 首尾 `SP` 音高继承、`note_dur` 与 `ph_dur` 精确帧对齐、以 `smoothedMidi` 初始化音高预测张量并加入保守限幅护栏；Irides 编曲助手补齐 `PITCH_BEND` 安全语义（支持 `semitones`、歌声轨自动 ±2.5 半音护栏与首尾 `0.5` 归零锚点），音频转歌声 F0 提取同步加固。
+- **P1 基础编曲、工程管理与正式构建（T5–T9）**：
+  - **T5 `Collect All` 资源打包**：文件菜单新增「收集全部资源并保存（Collect All）」与「导出完整工程包（`.iridespkg` ZIP）」，支持导入与导出含全部音频资产的自包含工程包；
+  - **T6 可自定义存储位置（SAF 友好）**：设置 → 常规新增存储目录管理，支持 Android SAF（`ACTION_OPEN_DOCUMENT_TREE`）授权自定义工作目录（如 `Documents/IridesWave` 或 SD 卡），支持工程镜像与一键迁移；
+  - **T7 音频/歌声片段淡入淡出与自动交叉淡化**：数据模型与 C++17 实时引擎全面支持 `fadeInBeats/fadeOutBeats` 与曲线控制（含 2ms 防爆音微淡化），同轨音频片段重叠自动应用等功率（Equal-Power `sin`）交叉淡化；编曲窗支持片段首尾淡化拖动手柄与曲线阴影实时预览；
+  - **T8 钢琴窗音符量化（Quantize）**：新增 `MidiNoteQuantizer` 与钢琴窗量化工具栏/参数弹窗，支持 `1/4`–`1/32` 及三连音 `1/8T` / `1/16T` 网格、强度（0–100%）、摇摆度（Swing 0–75%）及「仅起点 / 起点+时值」量化；
+  - **T9 正式签名与优化的 Release 构建**：配置 `app/proguard-rules.pro`（保留 JNI、AAP、ONNX Runtime、OkHttp、jump3r 与 Coroutines）、`signingConfigs.release`（环境变量或本地未入库 `keystore.properties`，严禁密钥入库）、R8 代码裁剪与资源压缩，以及 `arm64-v8a` / `x86_64` + Universal ABI 分包。
+- **P2 性能与流畅度治理（T10–T11）**：
+  - **T10 保存卡顿与退出冻结治理**：工程保存改为纯异步 `Dispatchers.IO`（主线程零阻塞），新增 `projects_index.json` 元数据增量缓存，点击退出工程秒切主页并在后台完成保存与原生引擎/ONNX 卸载；
+  - **T11 播放期间 60Hz 掉帧优化**：拆除顶层 60Hz `telemetry.collectAsState()` 重组源，播放头、声道电平表、底部 CPU 占用全面下沉至 Draw 阶段按需读取，`ArrangementView` 移除 `playheadBeat` 布局依赖，`PianoRollEditor` 和弦检测改为低频节流，播放期间 Compose 重组大幅收敛。
+- **P3 交互与布局清理（T12–T16）**：
+  - **T12** 主页搜索框接入 `ImeAction.Search`、点击外部区域失焦与返回键优先失焦；
+  - **T13** 资源浏览器解耦：乐器/效果器不再重复混入外来插件，统一在「插件」页提供 `全部 / CLAP / AAP / 电脑桥接` 清晰分组与子筛选；
+  - **T14** 设置页「插件与扩展」按运行位置重组为「本地插件」「电脑伴侣联机（IridesStudioLink）」「本地歌声引擎」三大区块；
+  - **T15** 音频导入与歌声渲染持续进度迁入底部 `StudioInfoBar`（隐藏底栏时回退底部居中胶囊），不再遮挡顶部时间尺与轨道工具栏；
+  - **T16** 编曲窗片段二级菜单明确区分「复制（Copy）」与「向后复写（Duplicate）」。
+- **P4 传统 UTAU / OpenUtau 声库支持增强（T17）**：
+  - 支持 `Shift-JIS` / `GBK` / `UTF-8` / `UTF-16` 智能编码检测读取 `oto.ini`、`character.txt`、`prefix.map` 与 `character.yaml`（含多音高子库 `subbanks` 与 `tone_ranges`）；
+  - 完整升级日语平/片假名浊音/拗音/促音与 VCV/CVVC 别名候选路由；
+  - 读取 UTAU `.frq`（`FREQ0003`）基频分析文件并配备 YIN 基频估计算法兜底；将线性变速替换为保共振峰 **TD-PSOLA** 合成引擎（`gender` 独立控制共振峰而非误改音高），完整接入 `oto.ini` `preutterance` / `overlap` 交叉淡化及钢琴窗 `PITCH_BEND` / `VOCAL_DYNAMICS` / `VOCAL_VIBRATO` / `VOCAL_VIB_RATE` / `VOCAL_GENDER` 表达曲线。
+
 ## [0.4.2] - 2026-12-04
 ### 正式版发布：GNU GPL v3.0 开源 + C++17 内核内存安全三道护栏 + 0.4.2 全量体验汇总
 - **以 GNU GPL v3.0 正式开源发布**：

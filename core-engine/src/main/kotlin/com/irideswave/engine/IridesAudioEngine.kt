@@ -67,6 +67,13 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         init {
             System.loadLibrary("irides_android_engine")
         }
+
+        fun installNativeCrashHandler(crashMarkerFilePath: String) {
+            runCatching { nativeInstallCrashHandler(crashMarkerFilePath) }
+        }
+
+        @JvmStatic
+        private external fun nativeInstallCrashHandler(crashMarkerFilePath: String)
     }
 
     private val appContext = context.applicationContext
@@ -1228,7 +1235,11 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         val starts = DoubleArray(n) { activeClips[it].startBeat }
         val ends = DoubleArray(n) { activeClips[it].endBeat }
         val gains = FloatArray(n) { activeClips[it].clipGain.coerceIn(0.05f, 4.0f) }
-        nativeSetVocalClipGains(handle, trackIdx, slot, starts, ends, gains)
+        val fadeIns = DoubleArray(n) { activeClips[it].fadeInBeats.coerceIn(0.0, activeClips[it].lengthBeats) }
+        val fadeOuts = DoubleArray(n) { activeClips[it].fadeOutBeats.coerceIn(0.0, activeClips[it].lengthBeats) }
+        val fadeInCurves = FloatArray(n) { activeClips[it].fadeInCurve.coerceIn(-1f, 1f) }
+        val fadeOutCurves = FloatArray(n) { activeClips[it].fadeOutCurve.coerceIn(-1f, 1f) }
+        nativeSetVocalClipGains(handle, trackIdx, slot, starts, ends, gains, fadeIns, fadeOuts, fadeInCurves, fadeOutCurves)
     }
 
     /**
@@ -1431,9 +1442,14 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         val lengths = DoubleArray(activeAudio.size) { activeAudio[it].lengthBeats }
         val offsets = DoubleArray(activeAudio.size) { activeAudio[it].audioOffsetSec }
         val gains = FloatArray(activeAudio.size) { activeAudio[it].clipGain.coerceIn(0f, 4f) }
+        val fadeIns = DoubleArray(activeAudio.size) { activeAudio[it].fadeInBeats.coerceIn(0.0, activeAudio[it].lengthBeats) }
+        val fadeOuts = DoubleArray(activeAudio.size) { activeAudio[it].fadeOutBeats.coerceIn(0.0, activeAudio[it].lengthBeats) }
+        val fadeInCurves = FloatArray(activeAudio.size) { activeAudio[it].fadeInCurve.coerceIn(-1f, 1f) }
+        val fadeOutCurves = FloatArray(activeAudio.size) { activeAudio[it].fadeOutCurve.coerceIn(-1f, 1f) }
         val flex = packFlexArrays(activeAudio)
         val fastOk = nativeUpdateAudioClipMeta(
             nativeHandle, trackIndex, starts, lengths, offsets, gains,
+            fadeIns, fadeOuts, fadeInCurves, fadeOutCurves,
             flex.enabled, flex.mode, flex.origBpm, flex.pitch,
             flex.markerCounts, flex.markerSrcSecs, flex.markerDstBeats
         )
@@ -1513,6 +1529,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             nativeSetTrackAudioClipsByPath(
                 handle, trackIndex,
                 emptyArray(), DoubleArray(0), DoubleArray(0), DoubleArray(0), FloatArray(0),
+                DoubleArray(0), DoubleArray(0), FloatArray(0), FloatArray(0),
                 BooleanArray(0), IntArray(0), DoubleArray(0), FloatArray(0),
                 IntArray(0), DoubleArray(0), DoubleArray(0)
             )
@@ -1531,11 +1548,16 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         val aLengths = DoubleArray(resolved.size) { resolved[it].first.lengthBeats }
         val aOffsets = DoubleArray(resolved.size) { resolved[it].first.audioOffsetSec }
         val aGains = FloatArray(resolved.size) { resolved[it].first.clipGain.coerceIn(0f, 4f) }
+        val aFadeIns = DoubleArray(resolved.size) { resolved[it].first.fadeInBeats.coerceIn(0.0, resolved[it].first.lengthBeats) }
+        val aFadeOuts = DoubleArray(resolved.size) { resolved[it].first.fadeOutBeats.coerceIn(0.0, resolved[it].first.lengthBeats) }
+        val aFadeInCurves = FloatArray(resolved.size) { resolved[it].first.fadeInCurve.coerceIn(-1f, 1f) }
+        val aFadeOutCurves = FloatArray(resolved.size) { resolved[it].first.fadeOutCurve.coerceIn(-1f, 1f) }
         val flex = packFlexArrays(resolved.map { it.first })
 
         nativeSetTrackAudioClipsByPath(
             handle, trackIndex,
             aPaths, aStarts, aLengths, aOffsets, aGains,
+            aFadeIns, aFadeOuts, aFadeInCurves, aFadeOutCurves,
             flex.enabled, flex.mode, flex.origBpm, flex.pitch,
             flex.markerCounts, flex.markerSrcSecs, flex.markerDstBeats
         )
@@ -1965,7 +1987,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     )
     private external fun nativeSetVocalClipGains(
         handle: Long, trackIndex: Int, deviceSlot: Int,
-        startBeats: DoubleArray, endBeats: DoubleArray, gains: FloatArray
+        startBeats: DoubleArray, endBeats: DoubleArray, gains: FloatArray,
+        fadeInBeats: DoubleArray, fadeOutBeats: DoubleArray,
+        fadeInCurves: FloatArray, fadeOutCurves: FloatArray
     )
     private external fun nativeSetArrangementClips(
         handle: Long, trackIndex: Int,
@@ -1985,6 +2009,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         handle: Long, trackIndex: Int,
         clipPaths: Array<String>, clipStarts: DoubleArray, clipLengths: DoubleArray,
         clipOffsetsSec: DoubleArray, clipGains: FloatArray,
+        fadeInBeats: DoubleArray, fadeOutBeats: DoubleArray,
+        fadeInCurves: FloatArray, fadeOutCurves: FloatArray,
         flexEnabled: BooleanArray, flexMode: IntArray,
         flexOriginalBpm: DoubleArray, flexPitchSemitones: FloatArray,
         flexMarkerCounts: IntArray, flexMarkerSrcSecs: DoubleArray, flexMarkerDstBeats: DoubleArray
@@ -1993,6 +2019,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         handle: Long, trackIndex: Int,
         clipStarts: DoubleArray, clipLengths: DoubleArray,
         clipOffsetsSec: DoubleArray, clipGains: FloatArray,
+        fadeInBeats: DoubleArray, fadeOutBeats: DoubleArray,
+        fadeInCurves: FloatArray, fadeOutCurves: FloatArray,
         flexEnabled: BooleanArray, flexMode: IntArray,
         flexOriginalBpm: DoubleArray, flexPitchSemitones: FloatArray,
         flexMarkerCounts: IntArray, flexMarkerSrcSecs: DoubleArray, flexMarkerDstBeats: DoubleArray

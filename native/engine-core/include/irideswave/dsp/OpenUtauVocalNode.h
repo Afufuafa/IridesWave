@@ -91,6 +91,10 @@ struct VocalClipGainSpan {
     double startBeat{0.0};
     double endBeat{0.0};
     float gain{1.0f};
+    double fadeInBeats{0.0};
+    double fadeOutBeats{0.0};
+    float fadeInCurve{0.0f};
+    float fadeOutCurve{0.0f};
 };
 
 using VocalNoteCueListPtr = std::shared_ptr<const std::vector<VocalNoteCue>>;

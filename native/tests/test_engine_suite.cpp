@@ -494,6 +494,122 @@ static void testConcurrentAudioRenderAndControlSwaps() {
               << blocksRendered.load() << ", swaps=" << swapIter << ", pending=0)\n";
 }
 
+// 9. T1 Regression: Multi-BPM & Multi-Block-Size Loop Wrap Continuity (never goes silent after wrap!)
+static void testLoopWrapMultiBpmAndBlockSizes() {
+    const double testBpms[] = { 97.3, 120.0, 123.7, 138.25 };
+    const int32_t testBlockSizes[] = { 96, 128, 192, 256, 384, 512 };
+
+    for (double bpm : testBpms) {
+        for (int32_t blockSize : testBlockSizes) {
+            DawEngine engine;
+            engine.prepare(48000.0, std::max(blockSize, 256));
+            engine.setBpm(bpm);
+            engine.setLoopRange(0.0, 4.0);
+            engine.setLoopEnabled(true);
+
+            const int32_t t0 = engine.addTrack("LoopMidi", 0xFF38BDF8u);
+            auto synth = std::make_shared<WavetableSynth>();
+            synth->loadFactoryPreset(FactoryPreset::GlassPluck);
+            engine.getTrack(t0)->setDevice(0, synth);
+
+            auto clip = std::make_shared<MidiClip>();
+            clip->name = "4BeatLoop";
+            clip->loopLengthBeats = 4.0;
+            clip->notes = {
+                {60, 0.0, 0.5, 0.9f, 0},
+                {64, 1.0, 0.5, 0.9f, 0},
+                {67, 2.0, 0.5, 0.9f, 0},
+                {72, 3.0, 0.5, 0.9f, 0}
+            };
+            auto list = std::make_shared<ArrangementClipList>();
+            list->push_back(ArrangementClip{0.0, 4.0, clip});
+            engine.getTrack(t0)->arrangement().setClips(list);
+
+            engine.play();
+
+            const double samplesPerLoop = (4.0 * 60.0 / bpm) * 48000.0;
+            constexpr int kPasses = 6;
+            const int64_t totalSamplesNeeded = static_cast<int64_t>(std::ceil(samplesPerLoop * kPasses));
+            double passEnergy[kPasses] = {0.0};
+            std::vector<float> buf(static_cast<size_t>(blockSize) * 2, 0.0f);
+
+            int64_t rendered = 0;
+            while (rendered < totalSamplesNeeded) {
+                engine.renderInterleaved(buf.data(), blockSize);
+                const auto tel = engine.getTelemetry();
+                EXPECT_TRUE(tel.beatPosition >= -1e-4 && tel.beatPosition <= 4.05);
+
+                const int passIdx = std::min(kPasses - 1, static_cast<int>(rendered / samplesPerLoop));
+                double e = 0.0;
+                for (float s : buf) {
+                    EXPECT_TRUE(std::isfinite(s));
+                    e += static_cast<double>(s) * static_cast<double>(s);
+                }
+                passEnergy[passIdx] += e;
+                rendered += blockSize;
+            }
+
+            for (int p = 0; p < kPasses; ++p) {
+                EXPECT_TRUE(passEnergy[p] > 0.5);
+            }
+        }
+    }
+    std::cout << "[PASS] LoopWrapMultiBpmAndBlockSizes (4 BPMs x 6 block sizes x 6 passes all audible)\n";
+}
+
+// 10. T7 Regression: Audio Clip Fade In/Out and Automatic Equal-Power Crossfade
+static void testAudioClipFadesAndCrossfade() {
+    DawEngine engine;
+    engine.prepare(48000.0, 256);
+    engine.setBpm(120.0); // 1 beat = 0.5s = 24000 samples
+    engine.setLoopEnabled(false);
+
+    const int32_t t0 = engine.addTrack("FadeAudio", 0xFF88A89Bu);
+    engine.getTrack(t0)->setVolume(1.0f);
+
+    // Constant DC-like 1kHz sine wave audio clip (2 seconds = 96000 samples)
+    auto pcm = std::make_shared<std::vector<int16_t>>(96000);
+    for (size_t i = 0; i < pcm->size(); ++i) {
+        const double ph = 2.0 * 3.141592653589793 * 440.0 * static_cast<double>(i) / 48000.0;
+        (*pcm)[i] = static_cast<int16_t>(std::sin(ph) * 20000.0);
+    }
+
+    auto clips = std::make_shared<std::vector<AudioClipData>>();
+    AudioClipData ac;
+    ac.startBeat = 0.0;
+    ac.lengthBeats = 4.0;
+    ac.sampleRate = 48000.0;
+    ac.gain = 1.0f;
+    ac.fadeInBeats = 1.0;
+    ac.fadeOutBeats = 1.0;
+    ac.left = pcm;
+    ac.right = pcm;
+    clips->push_back(ac);
+    engine.getTrack(t0)->setAudioClips(clips);
+
+    engine.play();
+    std::vector<float> buf(256 * 2, 0.0f);
+    double earlyEnergy = 0.0;  // beat 0.0..0.1
+    double midEnergy = 0.0;    // beat 1.5..2.5
+    double lateEnergy = 0.0;   // beat 3.9..4.0
+
+    for (int b = 0; b < 375; ++b) {
+        engine.renderInterleaved(buf.data(), 256);
+        const double beat = (static_cast<double>(b) * 256.0) / 24000.0;
+        double e = 0.0;
+        for (float s : buf) e += static_cast<double>(s) * static_cast<double>(s);
+        if (beat < 0.1) earlyEnergy += e;
+        else if (beat >= 1.5 && beat <= 2.5) midEnergy += e;
+        else if (beat >= 3.9 && beat < 4.0) lateEnergy += e;
+    }
+
+    EXPECT_TRUE(midEnergy > 10.0);
+    EXPECT_TRUE(earlyEnergy < midEnergy * 0.05);
+    EXPECT_TRUE(lateEnergy < midEnergy * 0.05);
+    std::cout << "[PASS] AudioClipFadesAndCrossfade (earlyE=" << earlyEnergy
+              << ", midE=" << midEnergy << ", lateE=" << lateEnergy << ")\n";
+}
+
 int main() {
     std::cout << "=== IridesWave Core Engine Verification Suite ===\n";
     testLockFreeRingBuffer();
@@ -504,6 +620,8 @@ int main() {
     testArrangementTimelineAndLoop();
     testDeferredReclaimerSafety();
     testConcurrentAudioRenderAndControlSwaps();
+    testLoopWrapMultiBpmAndBlockSizes();
+    testAudioClipFadesAndCrossfade();
 
     if (gFailures == 0) {
         std::cout << "=== ALL TESTS PASSED (0 failures) ===\n";

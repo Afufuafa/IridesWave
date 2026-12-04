@@ -92,6 +92,8 @@ fun FileExportPopover(
     onSyncLoopRangeToTimeline: (Double, Double) -> Unit = { _, _ -> },
     onImportAudio: () -> Unit,
     onImportProjectFile: () -> Unit,
+    onCollectAllMedia: () -> Unit = {},
+    onExportProjectPackage: () -> Unit = {},
     onNewProject: () -> Unit,
     onLoadProject: (String) -> Unit,
     onDeleteProject: (String) -> Unit,
@@ -347,6 +349,19 @@ fun FileExportPopover(
                     }
                     CompactActionTile(Icons.AutoMirrored.Filled.NoteAdd, s.fileNewProject, p.textSecondary, Modifier.weight(0.75f)) {
                         onDismiss(); onNewProject()
+                    }
+                }
+
+                // 4b. Collect All & Self-Contained .iridespkg Package Export (T5)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    CompactActionTile(Icons.Default.Inventory2, s.fileCollectAll, p.accentAmber, Modifier.weight(1f)) {
+                        onDismiss(); onCollectAllMedia()
+                    }
+                    CompactActionTile(Icons.Default.FolderZip, s.fileExportPackage, p.accentPrimary, Modifier.weight(1f)) {
+                        onDismiss(); onExportProjectPackage()
                     }
                 }
 

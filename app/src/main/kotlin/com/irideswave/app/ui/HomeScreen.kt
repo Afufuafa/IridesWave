@@ -19,7 +19,16 @@ import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.*
@@ -119,8 +128,17 @@ fun HomeScreen(
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
     val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
 
     var searchQuery by remember { mutableStateOf("") }
+    var searchFocused by remember { mutableStateOf(false) }
+    var searchBoxBounds by remember { mutableStateOf<Rect?>(null) }
+
+    BackHandler(enabled = searchFocused) {
+        focusManager.clearFocus()
+        keyboardController?.hide()
+    }
     var openedFolderId by remember { mutableStateOf<String?>(null) }
     var rememberedOpenFolder by remember { mutableStateOf<ProjectFolder?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
@@ -191,6 +209,21 @@ fun HomeScreen(
         modifier = Modifier
             .fillMaxSize()
             .background(p.bgDeepest)
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        if (ev.type == PointerEventType.Press && searchFocused) {
+                            val pt = ev.changes.firstOrNull()?.position
+                            val box = searchBoxBounds
+                            if (pt != null && (box == null || !box.contains(pt))) {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            }
+                        }
+                    }
+                }
+            }
     ) {
         val isCompactPortrait = maxWidth < 640.dp
         val hPad = if (isCompactPortrait) 14.dp else 30.dp
@@ -297,6 +330,7 @@ fun HomeScreen(
                         modifier = Modifier
                             .weight(1f)
                             .height(34.dp)
+                            .onGloballyPositioned { searchBoxBounds = it.boundsInRoot() }
                             .clip(searchShape)
                             .background(p.bgPanel)
                             .glassBorder(searchShape)
@@ -313,9 +347,18 @@ fun HomeScreen(
                                 value = searchQuery,
                                 onValueChange = { searchQuery = it },
                                 singleLine = true,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                                keyboardActions = KeyboardActions(
+                                    onSearch = {
+                                        focusManager.clearFocus()
+                                        keyboardController?.hide()
+                                    }
+                                ),
                                 textStyle = TextStyle(color = p.textPrimary, fontSize = 11.5.sp),
                                 cursorBrush = SolidColor(p.accentPrimary),
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onFocusChanged { searchFocused = it.isFocused }
                             )
                         }
                         if (searchQuery.isNotEmpty()) {
@@ -323,7 +366,11 @@ fun HomeScreen(
                                 Icons.Default.Close,
                                 contentDescription = null,
                                 tint = p.textMuted,
-                                modifier = Modifier.size(14.dp).clickable { searchQuery = "" }
+                                modifier = Modifier.size(14.dp).clickable {
+                                    searchQuery = ""
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                }
                             )
                         }
                     }
@@ -409,6 +456,7 @@ fun HomeScreen(
                     modifier = Modifier
                         .width(210.dp)
                         .height(36.dp)
+                        .onGloballyPositioned { searchBoxBounds = it.boundsInRoot() }
                         .clip(searchShape)
                         .background(p.bgPanel)
                         .glassBorder(searchShape)
@@ -425,9 +473,18 @@ fun HomeScreen(
                             value = searchQuery,
                             onValueChange = { searchQuery = it },
                             singleLine = true,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                            keyboardActions = KeyboardActions(
+                                onSearch = {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                }
+                            ),
                             textStyle = TextStyle(color = p.textPrimary, fontSize = 12.sp),
                             cursorBrush = SolidColor(p.accentPrimary),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .onFocusChanged { searchFocused = it.isFocused }
                         )
                     }
                     if (searchQuery.isNotEmpty()) {
@@ -435,7 +492,11 @@ fun HomeScreen(
                             Icons.Default.Close,
                             contentDescription = null,
                             tint = p.textMuted,
-                            modifier = Modifier.size(15.dp).clickable { searchQuery = "" }
+                            modifier = Modifier.size(15.dp).clickable {
+                                searchQuery = ""
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            }
                         )
                     }
                 }

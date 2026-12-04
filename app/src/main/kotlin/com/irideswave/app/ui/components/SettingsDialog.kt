@@ -117,6 +117,8 @@ fun SettingsDialog(
     onImportVocalVoicebank: () -> Unit = {},
     onDeleteVocalVoicebank: (OpenUtauVoicebank) -> Unit = {},
     onRescanMidiDevices: () -> Unit,
+    onChooseStorageFolder: () -> Unit = {},
+    onResetStorageFolder: () -> Unit = {},
     onTestAiConnection: (suspend (LlmProviderProfile, String) -> Result<String>)? = null,
     onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
     onCopyDiagLogs: (String) -> Unit = {},
@@ -272,6 +274,8 @@ fun SettingsDialog(
                         onImportVocalVoicebank = onImportVocalVoicebank,
                         onDeleteVocalVoicebank = onDeleteVocalVoicebank,
                         onRescanMidiDevices = onRescanMidiDevices,
+                        onChooseStorageFolder = onChooseStorageFolder,
+                        onResetStorageFolder = onResetStorageFolder,
                         onTestAiConnection = onTestAiConnection,
                         onFetchAiModels = onFetchAiModels,
                         onCopyDiagLogs = onCopyDiagLogs,
@@ -401,6 +405,8 @@ fun SettingsDialog(
                         onImportVocalVoicebank = onImportVocalVoicebank,
                         onDeleteVocalVoicebank = onDeleteVocalVoicebank,
                         onRescanMidiDevices = onRescanMidiDevices,
+                        onChooseStorageFolder = onChooseStorageFolder,
+                        onResetStorageFolder = onResetStorageFolder,
                         onTestAiConnection = onTestAiConnection,
                         onFetchAiModels = onFetchAiModels,
                         onCopyDiagLogs = onCopyDiagLogs,
@@ -451,6 +457,8 @@ private fun SettingsCategoryContent(
     onImportVocalVoicebank: () -> Unit,
     onDeleteVocalVoicebank: (OpenUtauVoicebank) -> Unit,
     onRescanMidiDevices: () -> Unit,
+    onChooseStorageFolder: () -> Unit = {},
+    onResetStorageFolder: () -> Unit = {},
     onTestAiConnection: (suspend (LlmProviderProfile, String) -> Result<String>)? = null,
     onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
     onCopyDiagLogs: (String) -> Unit = {},
@@ -607,6 +615,69 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
+                                    }
+
+                                    SettingsCard(title = s.settingsStorageTitle) {
+                                        val hasCustomStorage = settings.customStorageTreeUri.isNotBlank()
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(p.bgSurface)
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = if (hasCustomStorage) Icons.Default.SdStorage else Icons.Default.Folder,
+                                                contentDescription = null,
+                                                tint = if (hasCustomStorage) p.accentPlay else p.accentPrimary,
+                                                modifier = Modifier.size(16.dp)
+                                            )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = s.settingsStorageCurrent,
+                                                    color = p.textMuted,
+                                                    fontSize = 10.sp
+                                                )
+                                                Text(
+                                                    text = if (hasCustomStorage) {
+                                                        settings.customStorageDisplayLabel.ifBlank { settings.customStorageTreeUri }
+                                                    } else {
+                                                        s.settingsStorageDefaultDesc
+                                                    },
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            ActionPill(
+                                                text = s.settingsStorageChooseFolder,
+                                                accent = p.accentPrimary,
+                                                onClick = onChooseStorageFolder
+                                            )
+                                            if (hasCustomStorage) {
+                                                ActionPill(
+                                                    text = s.settingsStorageResetDefault,
+                                                    accent = p.accentArm,
+                                                    onClick = onResetStorageFolder
+                                                )
+                                            }
+                                        }
+                                        Text(
+                                            text = s.settingsStorageTip,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
                                     }
 
                                     SettingsCard(title = s.settingsWorkspaceLayout) {
@@ -1784,44 +1855,42 @@ private fun SettingsCategoryContent(
                                     }
                                 }
 
-                                // ---------- 6. PLUGINS (OPENUTAU + CLAP v1.2 + LAN PC BRIDGE + AAP v0.12.2!) ----------
+                                // ---------- 6. PLUGINS (GROUPED: LOCAL PLUGINS / PC COMPANION / VOCAL ENGINE) ----------
                                 SettingsCategory.PLUGINS -> {
                                     val isZh = settings.language == AppLanguage.ZH_CN
 
-                                    // 6A. OpenUtau Dual-Backend Singing Engine (UTAU oto.ini + DiffSinger ONNX)
-                                    SettingsCard(title = if (isZh) "OpenUtau 歌声合成引擎（DiffSinger ONNX + UTAU）" else "OpenUtau Vocal Engine (DiffSinger ONNX + UTAU)") {
+                                    // ===== GROUP 1: LOCAL PLUGINS (CLAP v1.2 + AAP v0.12.2) =====
+                                    SettingsGroupBanner(
+                                        icon = Icons.Default.Extension,
+                                        title = s.settingsPluginsGroupLocal,
+                                        accent = Color(0xFF7FA8B4L)
+                                    )
+
+                                    // 6A. Native Android ARM64 CLAP v1.2 Plugins
+                                    SettingsCard(title = if (isZh) "原生 CLAP v1.2 插件（Android ARM64）" else "Native CLAP v1.2 Plugins (ARM64)") {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = if (isZh) {
-                                                    "声库 ${vocalVoicebanks.size} · 声码器 $installedVocoderCount"
-                                                } else {
-                                                    "${vocalVoicebanks.size} bank(s) · $installedVocoderCount vocoder(s)"
-                                                },
+                                                text = if (isZh) "已发现 ${discoveredClapPlugins.size} 个原生 CLAP 插件" else "${discoveredClapPlugins.size} CLAP plugin(s)",
                                                 color = p.textSecondary,
                                                 fontSize = 11.5.sp,
                                                 modifier = Modifier.weight(1f)
                                             )
                                             ActionPill(
-                                                text = if (isZh) "下载开源声库/声码器" else "Download Hub",
-                                                accent = Color(0xFFA596C4L),
-                                                onClick = onOpenDiffSingerHub
+                                                text = if (isZh) "导入 .clap" else "Import .clap",
+                                                accent = Color(0xFF7FA8B4L),
+                                                onClick = onImportClapPlugin
                                             )
                                             ActionPill(
-                                                text = if (isZh) "导入本地" else "Import",
-                                                accent = Color(0xFFD492B4L),
-                                                onClick = onImportVocalVoicebank
+                                                text = s.aapRescan,
+                                                accent = p.accentSecondary,
+                                                onClick = onRescanClapPlugins
                                             )
                                         }
-                                        vocalVoicebanks.forEach { vb ->
-                                            val tag = when (vb.backend) {
-                                                VocalBackendKind.OPENUTAU_DIFFSINGER -> "DiffSinger"
-                                                VocalBackendKind.OPENUTAU_UTAU -> "UTAU"
-                                                VocalBackendKind.BUILTIN_FORMANT -> if (isZh) "内置歌声" else "Built-in"
-                                            }
+                                        discoveredClapPlugins.forEach { clap ->
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -1831,71 +1900,323 @@ private fun SettingsCategoryContent(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                Icon(Icons.Default.RecordVoiceOver, null, tint = Color(vb.accentHex), modifier = Modifier.size(15.dp))
+                                                Icon(
+                                                    if (clap.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
+                                                    null,
+                                                    tint = Color(0xFF7FA8B4L),
+                                                    modifier = Modifier.size(15.dp)
+                                                )
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Text(vb.name, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text("${vb.author} · ${vb.language}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(clap.displayName, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("${clap.vendor} · v${clap.version} · ${if (clap.isBundled) (if (isZh) "内置原生包" else "Bundled") else (if (isZh) "已导入" else "Imported")}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 }
-                                                Text(tag, color = Color(vb.accentHex), fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
-                                                if (!vb.isBundled) {
-                                                    IconToolButton(width = 22.dp, height = 22.dp, onClick = { onDeleteVocalVoicebank(vb) }) { fg ->
-                                                        Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                                                Text(
+                                                    text = if (clap.isInstrument) s.aapInstrument else s.aapEffect,
+                                                    color = Color(0xFF7FA8B4L),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 6B. Android Audio Plugin (AAP v0.12.2)
+                                    SettingsCard(title = s.settingsAapSection) {
+                                        SettingsRow(label = s.settingsAapDiscovered(discoveredAapPlugins.size)) {
+                                            ActionPill(text = s.aapRescan, accent = p.accentSecondary, onClick = onRescanAapPlugins)
+                                        }
+
+                                        // Built-in Wavetable AAP Plugin Badge
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(p.bgSurface)
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(p.accentPlay))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("IridesWave Wavetable Synth", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                                Text(s.aboutBuiltinAap, color = p.textMuted, fontSize = 10.sp)
+                                            }
+                                            Text("AAP 0.12", color = p.accentSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+
+                                        discoveredAapPlugins.forEach { plug ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.bgSurface)
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    if (plug.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
+                                                    contentDescription = null,
+                                                    tint = if (plug.isInstrument) p.accentPrimary else p.accentSecondary,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(plug.displayName, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(plug.developer.ifBlank { plug.packageName }, color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                Text(
+                                                    text = if (plug.isInstrument) s.aapInstrument else s.aapEffect,
+                                                    color = if (plug.isInstrument) p.accentPrimary else p.accentSecondary,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // ===== GROUP 2: PC COMPANION (IridesStudioLink — PLUGIN BRIDGE + REMOTE VOCAL) =====
+                                    SettingsGroupBanner(
+                                        icon = Icons.Default.Lan,
+                                        title = s.settingsPluginsGroupStudioLink,
+                                        accent = Color(0xFFD4A276L)
+                                    )
+
+                                    // 6C. LAN / USB-C PC Plugin Bridge (IridesStudioLink)
+                                    SettingsCard(title = if (isZh) "电脑插件桥接（IridesStudioLink）" else "PC Plugin Bridge (IridesStudioLink)") {
+                                        var draftHost by remember(settings.lanBridgeHost) { mutableStateOf(settings.lanBridgeHost) }
+                                        var draftPort by remember(settings.lanBridgePort) { mutableStateOf(settings.lanBridgePort.toString()) }
+                                        val isUsbConnected = connectedLanServer?.host == "127.0.0.1"
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1.7f)
+                                                    .height(32.dp)
+                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .background(p.bgSurface)
+                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .padding(horizontal = 9.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (draftHost.isEmpty()) {
+                                                    Text(if (isZh) "电脑 IP（如 192.168.1.8 或 127.0.0.1）" else "PC IP (e.g. 192.168.1.8 / 127.0.0.1)", color = p.textMuted, fontSize = 10.5.sp, maxLines = 1)
+                                                }
+                                                BasicTextField(
+                                                    value = draftHost,
+                                                    onValueChange = { draftHost = it },
+                                                    singleLine = true,
+                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                                    cursorBrush = SolidColor(p.accentPrimary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(68.dp)
+                                                    .height(32.dp)
+                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .background(p.bgSurface)
+                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .padding(horizontal = 8.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                BasicTextField(
+                                                    value = draftPort,
+                                                    onValueChange = { draftPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                                                    singleLine = true,
+                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                                    cursorBrush = SolidColor(p.accentPrimary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            // One-tap USB-C Direct Connect button (sets 127.0.0.1:24860 bridge + 127.0.0.1:24861 vocal)
+                                            val usbShape = RoundedCornerShape(10.dp)
+                                            val usbAccent = if (isUsbConnected) p.accentPlay else p.accentPrimary
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(usbShape)
+                                                    .background(usbAccent.copy(alpha = if (isUsbConnected) 0.22f else 0.16f))
+                                                    .border(0.75.dp, usbAccent.copy(alpha = 0.45f), usbShape)
+                                                    .clickable {
+                                                        draftHost = "127.0.0.1"
+                                                        draftPort = "24860"
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                lanBridgeHost = "127.0.0.1",
+                                                                lanBridgePort = 24860,
+                                                                remoteVocalServerHost = "127.0.0.1",
+                                                                remoteVocalServerPort = 24861
+                                                            )
+                                                        )
+                                                        onConnectLanBridge("127.0.0.1", 24860)
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Usb,
+                                                    contentDescription = null,
+                                                    tint = usbAccent,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Text(
+                                                    text = s.settingsUsbDirectConnect,
+                                                    color = usbAccent,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            ActionPill(
+                                                text = if (lanBridgeBusy) (if (isZh) "扫描中…" else "Scanning…") else (if (isZh) "扫描局域网" else "Scan LAN"),
+                                                accent = p.accentSecondary,
+                                                onClick = onScanLanBridgeServers
+                                            )
+                                            ActionPill(
+                                                text = if (isZh) "连接电脑" else "Connect",
+                                                accent = Color(0xFFD4A276L),
+                                                onClick = {
+                                                    val h = draftHost.trim()
+                                                    val pt = draftPort.toIntOrNull()?.coerceIn(1024, 65535) ?: 24860
+                                                    if (h.isNotEmpty()) {
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                lanBridgeHost = h,
+                                                                lanBridgePort = pt,
+                                                                remoteVocalServerHost = settings.remoteVocalServerHost.ifBlank { h }
+                                                            )
+                                                        )
+                                                        onConnectLanBridge(h, pt)
+                                                    }
+                                                }
+                                            )
+                                            if (connectedLanServer != null) {
+                                                ActionPill(
+                                                    text = if (isZh) "断开" else "Disconnect",
+                                                    accent = p.accentArm,
+                                                    onClick = onDisconnectLanBridge
+                                                )
+                                            }
+                                        }
+
+                                        Text(
+                                            text = s.settingsUsbDirectTip,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+
+                                        if (discoveredLanServers.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                discoveredLanServers.forEach { srv ->
+                                                    val isConn = connectedLanServer?.host == srv.host && connectedLanServer.port == srv.port
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .background(if (isConn) p.accentPlay.copy(alpha = 0.20f) else p.bgSurface)
+                                                            .clickable {
+                                                                draftHost = srv.host
+                                                                draftPort = srv.port.toString()
+                                                                onUpdateSettings(
+                                                                    settings.copy(
+                                                                        lanBridgeHost = srv.host,
+                                                                        lanBridgePort = srv.port,
+                                                                        remoteVocalServerHost = settings.remoteVocalServerHost.ifBlank { srv.host }
+                                                                    )
+                                                                )
+                                                                onConnectLanBridge(srv.host, srv.port)
+                                                            }
+                                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                    ) {
+                                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (isConn) p.accentPlay else Color(0xFFD4A276L)))
+                                                        Text(
+                                                            text = "${srv.hostName} (${srv.host}) · ${srv.pluginCount}" +
+                                                                if (srv.rttMs > 0) " · ${srv.rttMs}ms" else "",
+                                                            color = p.textPrimary,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = if (isConn) FontWeight.SemiBold else FontWeight.Normal
+                                                        )
                                                     }
                                                 }
                                             }
                                         }
-                                        // Vocal Disk Cache + Audio-to-Vocal options
-                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
-                                        Row(
-                                            modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                                Text(s.settingsVocalCacheTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+
+                                        if (connectedLanServer != null) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.accentPlay.copy(alpha = 0.12f))
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(p.accentPlay))
                                                 Text(
-                                                    text = vocalCacheSummary.ifBlank { s.settingsVocalCacheEmpty },
-                                                    color = p.textMuted,
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = 10.sp,
-                                                    maxLines = 1,
-                                                    overflow = TextOverflow.Ellipsis
+                                                    text = if (isZh) {
+                                                        "已连接 ${connectedLanServer.hostName} (${connectedLanServer.host}:${connectedLanServer.port}) · ${discoveredLanPlugins.size} 个电脑插件" +
+                                                            if (connectedLanServer.rttMs > 0) " · ${connectedLanServer.rttMs}ms" else ""
+                                                    } else {
+                                                        "Connected: ${connectedLanServer.hostName} (${connectedLanServer.host}:${connectedLanServer.port}) · ${discoveredLanPlugins.size} plugin(s)" +
+                                                            if (connectedLanServer.rttMs > 0) " · ${connectedLanServer.rttMs}ms" else ""
+                                                    },
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
                                                 )
                                             }
-                                            ActionPill(
-                                                text = s.settingsVocalCacheClear,
-                                                accent = p.accentArm,
-                                                onClick = onClearVocalCache
-                                            )
-                                        }
-                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
-                                        Text(
-                                            text = s.settingsAudioToVocalSection,
-                                            color = p.textSecondary,
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.SemiBold
-                                        )
-                                        SettingsSwitchRow(
-                                            label = s.settingsAudioToVocalExtractExpr,
-                                            checked = settings.audioToVocalExtractExpression
-                                        ) {
-                                            onUpdateSettings(settings.copy(audioToVocalExtractExpression = it))
-                                        }
-                                        SettingsSwitchRow(
-                                            label = s.settingsAudioToVocalAutoLyrics,
-                                            checked = settings.audioToVocalAutoLyrics
-                                        ) {
-                                            onUpdateSettings(settings.copy(audioToVocalAutoLyrics = it))
-                                        }
-                                        SettingsSwitchRow(
-                                            label = s.settingsAudioToVocalSplitClips,
-                                            checked = settings.audioToVocalSplitClips
-                                        ) {
-                                            onUpdateSettings(settings.copy(audioToVocalSplitClips = it))
+                                            discoveredLanPlugins.forEach { lp ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(
+                                                        if (lp.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
+                                                        null,
+                                                        tint = Color(0xFFD4A276L),
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(lp.displayName, color = p.textPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        Text("${lp.vendor} · PC ${lp.formatLabel}", color = p.textMuted, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                    Text(
+                                                        text = if (lp.isInstrument) s.aapInstrument else s.aapEffect,
+                                                        color = Color(0xFFD4A276L),
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
                                         }
                                     }
 
-                                    // 6A2. Remote PC Vocal Render Server (IridesStudioLink)
+                                    // 6D. Remote PC Vocal Render Server (IridesStudioLink — shares PC host)
                                     SettingsCard(title = s.settingsRemoteVocalTitle) {
                                         var draftVocalHost by remember(settings.remoteVocalServerHost) { mutableStateOf(settings.remoteVocalServerHost) }
                                         var draftVocalPort by remember(settings.remoteVocalServerPort) { mutableStateOf(settings.remoteVocalServerPort.toString()) }
@@ -2021,31 +2342,47 @@ private fun SettingsCategoryContent(
                                         }
                                     }
 
-                                    // 6B. Native Android ARM64 CLAP v1.2 Plugins
-                                    SettingsCard(title = if (isZh) "原生 CLAP v1.2 插件（Android ARM64）" else "Native CLAP v1.2 Plugins (ARM64)") {
+                                    // ===== GROUP 3: LOCAL VOCAL SYNTHESIS ENGINE (OpenUtau / DiffSinger ONNX + UTAU) =====
+                                    SettingsGroupBanner(
+                                        icon = Icons.Default.RecordVoiceOver,
+                                        title = s.settingsPluginsGroupVocal,
+                                        accent = Color(0xFFD492B4L)
+                                    )
+
+                                    // 6E. OpenUtau Dual-Backend Singing Engine (UTAU oto.ini + DiffSinger ONNX)
+                                    SettingsCard(title = if (isZh) "OpenUtau 歌声合成引擎（DiffSinger ONNX + UTAU）" else "OpenUtau Vocal Engine (DiffSinger ONNX + UTAU)") {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             Text(
-                                                text = if (isZh) "已发现 ${discoveredClapPlugins.size} 个原生 CLAP 插件" else "${discoveredClapPlugins.size} CLAP plugin(s)",
+                                                text = if (isZh) {
+                                                    "声库 ${vocalVoicebanks.size} · 声码器 $installedVocoderCount"
+                                                } else {
+                                                    "${vocalVoicebanks.size} bank(s) · $installedVocoderCount vocoder(s)"
+                                                },
                                                 color = p.textSecondary,
                                                 fontSize = 11.5.sp,
                                                 modifier = Modifier.weight(1f)
                                             )
                                             ActionPill(
-                                                text = if (isZh) "导入 .clap" else "Import .clap",
-                                                accent = Color(0xFF7FA8B4L),
-                                                onClick = onImportClapPlugin
+                                                text = if (isZh) "下载开源声库/声码器" else "Download Hub",
+                                                accent = Color(0xFFA596C4L),
+                                                onClick = onOpenDiffSingerHub
                                             )
                                             ActionPill(
-                                                text = s.aapRescan,
-                                                accent = p.accentSecondary,
-                                                onClick = onRescanClapPlugins
+                                                text = if (isZh) "导入本地" else "Import",
+                                                accent = Color(0xFFD492B4L),
+                                                onClick = onImportVocalVoicebank
                                             )
                                         }
-                                        discoveredClapPlugins.forEach { clap ->
+                                        vocalVoicebanks.forEach { vb ->
+                                            val tag = when (vb.backend) {
+                                                VocalBackendKind.OPENUTAU_DIFFSINGER -> "DiffSinger"
+                                                VocalBackendKind.OPENUTAU_UTAU -> "UTAU"
+                                                VocalBackendKind.BUILTIN_FORMANT -> if (isZh) "内置歌声" else "Built-in"
+                                            }
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
@@ -2055,300 +2392,67 @@ private fun SettingsCategoryContent(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
-                                                Icon(
-                                                    if (clap.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
-                                                    null,
-                                                    tint = Color(0xFF7FA8B4L),
-                                                    modifier = Modifier.size(15.dp)
-                                                )
+                                                Icon(Icons.Default.RecordVoiceOver, null, tint = Color(vb.accentHex), modifier = Modifier.size(15.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Text(clap.displayName, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text("${clap.vendor} · v${clap.version} · ${if (clap.isBundled) (if (isZh) "内置原生包" else "Bundled") else (if (isZh) "已导入" else "Imported")}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(vb.name, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("${vb.author} · ${vb.language}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 }
-                                                Text(
-                                                    text = if (clap.isInstrument) s.aapInstrument else s.aapEffect,
-                                                    color = Color(0xFF7FA8B4L),
-                                                    fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
+                                                Text(tag, color = Color(vb.accentHex), fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                                                if (!vb.isBundled) {
+                                                    IconToolButton(width = 22.dp, height = 22.dp, onClick = { onDeleteVocalVoicebank(vb) }) { fg ->
+                                                        Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                                                    }
+                                                }
                                             }
                                         }
-                                    }
-
-                                    // 6C. LAN / USB-C PC Plugin Bridge (IridesStudioLink)
-                                    SettingsCard(title = if (isZh) "电脑插件桥接（IridesStudioLink）" else "PC Plugin Bridge (IridesStudioLink)") {
-                                        var draftHost by remember(settings.lanBridgeHost) { mutableStateOf(settings.lanBridgeHost) }
-                                        var draftPort by remember(settings.lanBridgePort) { mutableStateOf(settings.lanBridgePort.toString()) }
-                                        val isUsbConnected = connectedLanServer?.host == "127.0.0.1"
-
+                                        // Vocal Disk Cache + Audio-to-Vocal options
+                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .weight(1.7f)
-                                                    .height(32.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
-                                                    .background(p.bgSurface)
-                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
-                                                    .padding(horizontal = 9.dp),
-                                                contentAlignment = Alignment.CenterStart
-                                            ) {
-                                                if (draftHost.isEmpty()) {
-                                                    Text(if (isZh) "电脑 IP（如 192.168.1.8 或 127.0.0.1）" else "PC IP (e.g. 192.168.1.8 / 127.0.0.1)", color = p.textMuted, fontSize = 10.5.sp, maxLines = 1)
-                                                }
-                                                BasicTextField(
-                                                    value = draftHost,
-                                                    onValueChange = { draftHost = it },
-                                                    singleLine = true,
-                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                                                    cursorBrush = SolidColor(p.accentPrimary),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                )
-                                            }
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(68.dp)
-                                                    .height(32.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
-                                                    .background(p.bgSurface)
-                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
-                                                    .padding(horizontal = 8.dp),
-                                                contentAlignment = Alignment.CenterStart
-                                            ) {
-                                                BasicTextField(
-                                                    value = draftPort,
-                                                    onValueChange = { draftPort = it.filter { ch -> ch.isDigit() }.take(5) },
-                                                    singleLine = true,
-                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
-                                                    cursorBrush = SolidColor(p.accentPrimary),
-                                                    modifier = Modifier.fillMaxWidth()
-                                                )
-                                            }
-                                        }
-
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .horizontalScroll(rememberScrollState()),
-                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            // One-tap USB-C Direct Connect button (sets 127.0.0.1:24860 bridge + 127.0.0.1:24861 vocal)
-                                            val usbShape = RoundedCornerShape(10.dp)
-                                            val usbAccent = if (isUsbConnected) p.accentPlay else p.accentPrimary
-                                            Row(
-                                                modifier = Modifier
-                                                    .clip(usbShape)
-                                                    .background(usbAccent.copy(alpha = if (isUsbConnected) 0.22f else 0.16f))
-                                                    .border(0.75.dp, usbAccent.copy(alpha = 0.45f), usbShape)
-                                                    .clickable {
-                                                        draftHost = "127.0.0.1"
-                                                        draftPort = "24860"
-                                                        onUpdateSettings(
-                                                            settings.copy(
-                                                                lanBridgeHost = "127.0.0.1",
-                                                                lanBridgePort = 24860,
-                                                                remoteVocalServerHost = "127.0.0.1",
-                                                                remoteVocalServerPort = 24861
-                                                            )
-                                                        )
-                                                        onConnectLanBridge("127.0.0.1", 24860)
-                                                    }
-                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                            ) {
-                                                Icon(
-                                                    imageVector = Icons.Default.Usb,
-                                                    contentDescription = null,
-                                                    tint = usbAccent,
-                                                    modifier = Modifier.size(13.dp)
-                                                )
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(s.settingsVocalCacheTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                                                 Text(
-                                                    text = s.settingsUsbDirectConnect,
-                                                    color = usbAccent,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    maxLines = 1
-                                                )
-                                            }
-                                            ActionPill(
-                                                text = if (lanBridgeBusy) (if (isZh) "扫描中…" else "Scanning…") else (if (isZh) "扫描局域网" else "Scan LAN"),
-                                                accent = p.accentSecondary,
-                                                onClick = onScanLanBridgeServers
-                                            )
-                                            ActionPill(
-                                                text = if (isZh) "连接电脑" else "Connect",
-                                                accent = Color(0xFFD4A276L),
-                                                onClick = {
-                                                    val h = draftHost.trim()
-                                                    val pt = draftPort.toIntOrNull()?.coerceIn(1024, 65535) ?: 24860
-                                                    if (h.isNotEmpty()) {
-                                                        onUpdateSettings(settings.copy(lanBridgeHost = h, lanBridgePort = pt))
-                                                        onConnectLanBridge(h, pt)
-                                                    }
-                                                }
-                                            )
-                                            if (connectedLanServer != null) {
-                                                ActionPill(
-                                                    text = if (isZh) "断开" else "Disconnect",
-                                                    accent = p.accentArm,
-                                                    onClick = onDisconnectLanBridge
-                                                )
-                                            }
-                                        }
-
-                                        Text(
-                                            text = s.settingsUsbDirectTip,
-                                            color = p.textMuted,
-                                            fontSize = 10.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis
-                                        )
-
-                                        if (discoveredLanServers.isNotEmpty()) {
-                                            Row(
-                                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                            ) {
-                                                discoveredLanServers.forEach { srv ->
-                                                    val isConn = connectedLanServer?.host == srv.host && connectedLanServer.port == srv.port
-                                                    Row(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(9.dp))
-                                                            .background(if (isConn) p.accentPlay.copy(alpha = 0.20f) else p.bgSurface)
-                                                            .clickable {
-                                                                draftHost = srv.host
-                                                                draftPort = srv.port.toString()
-                                                                onUpdateSettings(settings.copy(lanBridgeHost = srv.host, lanBridgePort = srv.port))
-                                                                onConnectLanBridge(srv.host, srv.port)
-                                                            }
-                                                            .padding(horizontal = 9.dp, vertical = 5.dp),
-                                                        verticalAlignment = Alignment.CenterVertically,
-                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                                    ) {
-                                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (isConn) p.accentPlay else Color(0xFFD4A276L)))
-                                                        Text(
-                                                            text = "${srv.hostName} (${srv.host}) · ${srv.pluginCount}" +
-                                                                if (srv.rttMs > 0) " · ${srv.rttMs}ms" else "",
-                                                            color = p.textPrimary,
-                                                            fontSize = 10.sp,
-                                                            fontWeight = if (isConn) FontWeight.SemiBold else FontWeight.Normal
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        }
-
-                                        if (connectedLanServer != null) {
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(p.accentPlay.copy(alpha = 0.12f))
-                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(p.accentPlay))
-                                                Text(
-                                                    text = if (isZh) {
-                                                        "已连接 ${connectedLanServer.hostName} (${connectedLanServer.host}:${connectedLanServer.port}) · ${discoveredLanPlugins.size} 个电脑插件" +
-                                                            if (connectedLanServer.rttMs > 0) " · ${connectedLanServer.rttMs}ms" else ""
-                                                    } else {
-                                                        "Connected: ${connectedLanServer.hostName} (${connectedLanServer.host}:${connectedLanServer.port}) · ${discoveredLanPlugins.size} plugin(s)" +
-                                                            if (connectedLanServer.rttMs > 0) " · ${connectedLanServer.rttMs}ms" else ""
-                                                    },
-                                                    color = p.textPrimary,
-                                                    fontSize = 11.sp,
-                                                    fontWeight = FontWeight.Medium
-                                                )
-                                            }
-                                            discoveredLanPlugins.forEach { lp ->
-                                                Row(
-                                                    modifier = Modifier
-                                                        .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(10.dp))
-                                                        .background(p.bgSurface)
-                                                        .padding(horizontal = 12.dp, vertical = 7.dp),
-                                                    verticalAlignment = Alignment.CenterVertically,
-                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                                ) {
-                                                    Icon(
-                                                        if (lp.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
-                                                        null,
-                                                        tint = Color(0xFFD4A276L),
-                                                        modifier = Modifier.size(14.dp)
-                                                    )
-                                                    Column(modifier = Modifier.weight(1f)) {
-                                                        Text(lp.displayName, color = p.textPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                        Text("${lp.vendor} · PC ${lp.formatLabel}", color = p.textMuted, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    }
-                                                    Text(
-                                                        text = if (lp.isInstrument) s.aapInstrument else s.aapEffect,
-                                                        color = Color(0xFFD4A276L),
-                                                        fontSize = 9.5.sp,
-                                                        fontWeight = FontWeight.Medium
-                                                    )
-                                                }
-                                            }
-                                        }
-                                    }
-
-                                    // 6D. Android Audio Plugin (AAP v0.12.2)
-                                    SettingsCard(title = s.settingsAapSection) {
-                                        SettingsRow(label = s.settingsAapDiscovered(discoveredAapPlugins.size)) {
-                                            ActionPill(text = s.aapRescan, accent = p.accentSecondary, onClick = onRescanAapPlugins)
-                                        }
-
-                                        // Built-in Wavetable AAP Plugin Badge
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
-                                                .background(p.bgSurface)
-                                                .padding(horizontal = 12.dp, vertical = 9.dp),
-                                            verticalAlignment = Alignment.CenterVertically,
-                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                        ) {
-                                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(p.accentPlay))
-                                            Column(modifier = Modifier.weight(1f)) {
-                                                Text("IridesWave Wavetable Synth", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
-                                                Text(s.aboutBuiltinAap, color = p.textMuted, fontSize = 10.sp)
-                                            }
-                                            Text("AAP 0.12", color = p.accentSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                                        }
-
-                                        discoveredAapPlugins.forEach { plug ->
-                                            Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(p.bgSurface)
-                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                            ) {
-                                                Icon(
-                                                    if (plug.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
-                                                    contentDescription = null,
-                                                    tint = if (plug.isInstrument) p.accentPrimary else p.accentSecondary,
-                                                    modifier = Modifier.size(15.dp)
-                                                )
-                                                Column(modifier = Modifier.weight(1f)) {
-                                                    Text(plug.displayName, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                    Text(plug.developer.ifBlank { plug.packageName }, color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                                }
-                                                Text(
-                                                    text = if (plug.isInstrument) s.aapInstrument else s.aapEffect,
-                                                    color = if (plug.isInstrument) p.accentPrimary else p.accentSecondary,
+                                                    text = vocalCacheSummary.ifBlank { s.settingsVocalCacheEmpty },
+                                                    color = p.textMuted,
+                                                    fontFamily = FontFamily.Monospace,
                                                     fontSize = 10.sp,
-                                                    fontWeight = FontWeight.Medium
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             }
+                                            ActionPill(
+                                                text = s.settingsVocalCacheClear,
+                                                accent = p.accentArm,
+                                                onClick = onClearVocalCache
+                                            )
+                                        }
+                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+                                        Text(
+                                            text = s.settingsAudioToVocalSection,
+                                            color = p.textSecondary,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        SettingsSwitchRow(
+                                            label = s.settingsAudioToVocalExtractExpr,
+                                            checked = settings.audioToVocalExtractExpression
+                                        ) {
+                                            onUpdateSettings(settings.copy(audioToVocalExtractExpression = it))
+                                        }
+                                        SettingsSwitchRow(
+                                            label = s.settingsAudioToVocalAutoLyrics,
+                                            checked = settings.audioToVocalAutoLyrics
+                                        ) {
+                                            onUpdateSettings(settings.copy(audioToVocalAutoLyrics = it))
+                                        }
+                                        SettingsSwitchRow(
+                                            label = s.settingsAudioToVocalSplitClips,
+                                            checked = settings.audioToVocalSplitClips
+                                        ) {
+                                            onUpdateSettings(settings.copy(audioToVocalSplitClips = it))
                                         }
                                     }
                                 }
@@ -2481,6 +2585,14 @@ private fun SettingsCategoryContent(
                                             accent = p.accentPrimary,
                                             onDismiss = { showChangelogModal = false }
                                         ) {
+                                            ChangelogEntryRow(
+                                                version = "v0.4.3dev1",
+                                                notes = if (isZh) {
+                                                    "0.4 稳定化全量预览版（T1–T17）：① 修复循环回绕后播放头移动但无声的浮点边界缺陷，并新增多 BPM/块长循环压力测试；② 新增崩溃自动恢复、POSIX Native 信号崩溃日志、JVM 强刷盘日志与 API 30+ 退出原因采集；③ 工程格式升级 Schema v5（前后向兼容、未知字段透传、.bak 自动回退），新增 Collect All 资源收集、.iridespkg 工程包导出/导入与 SAF 自定义存储目录；④ 修复 AI 与 DiffSinger 歌声弯音骤降跑调；⑤ 新增音频/歌声片段淡入淡出与重叠自动等功率交叉淡化、钢琴窗音符量化（含强度/摇摆/三连音）；⑥ 保存与退出全面异步化并新增工程元数据索引缓存，彻底隔离播放期 60Hz 重组掉帧；⑦ 优化主页搜索失焦、资源浏览器插件统一归类、设置页插件/联机分组重排、导入与歌声进度迁入底栏、菜单区分「复制」与「向后复写」；⑧ 全面升级传统 UTAU 声库引擎（Shift-JIS/GBK 自动解码、prefix.map/character.yaml、.frq/YIN 基频估计与保共振峰 TD-PSOLA 合成）并配置 R8/ABI 分包 Release 构建。"
+                                                } else {
+                                                    "0.4 Stabilization Full Preview (T1–T17): 1) Fixed loop-wrap silence edge bug in C++17 engine with multi-BPM/block-size stress tests; 2) Added crash auto-recovery, POSIX native signal crash logger, fsync JVM crash logs, and API 30+ exit-reason capture; 3) Upgraded project format to Schema v5 (forward/backward compatibility, unknown extension passthrough, rotating .bak fallback), Collect All media bundling, .iridespkg ZIP export/import, and SAF custom storage directory; 4) Fixed AI & DiffSinger vocal pitch-bend dips; 5) Added audio/vocal clip Fade In/Out + equal-power overlap Crossfade and Piano Roll Quantize (strength/swing/triplets); 6) Made save/exit fully async with projects_index.json caching and isolated 60Hz telemetry from root Compose recomposition; 7) Fixed Home search focus dismissal, unified Resource Browser plugins tab, reorganized Settings plugins/companion groups, moved busy progress to bottom StudioInfoBar, and differentiated Copy vs Duplicate; 8) Upgraded classic UTAU backend (Shift-JIS/GBK, prefix.map/character.yaml, .frq/YIN F0, formant-preserving TD-PSOLA) and configured R8/ABI-split Release builds."
+                                                }
+                                            )
                                             ChangelogEntryRow(
                                                 version = "v0.4.2",
                                                 notes = if (isZh) {
@@ -3004,6 +3116,34 @@ private fun CategoryNavItem(
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun SettingsGroupBanner(icon: ImageVector, title: String, accent: Color) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(top = 4.dp, bottom = 1.dp, start = 2.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
+        Text(
+            text = title,
+            color = accent,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .height(0.75.dp)
+                .background(accent.copy(alpha = 0.28f))
         )
     }
 }

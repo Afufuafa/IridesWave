@@ -23,6 +23,7 @@ desktop-bridge/studio-link/vocoders/
 *.keystore
 *.jks
 *.p12
+keystore.properties
 
 # --- Gradle, Kotlin, CMake & Android NDK Build Directories ---
 .gradle/

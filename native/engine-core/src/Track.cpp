@@ -156,11 +156,59 @@ void Track::processBlock(const TransportSnapshot& transport,
             const double beatsPerFrame = (transport.sampleRate > 0.0)
                 ? (transport.bpm / (60.0 * transport.sampleRate))
                 : 0.0;
-            for (const auto& ac : *clips) {
+            const double microFadeBeats = std::min(0.02, 0.002 / std::max(0.05, secPerBeat));
+            auto evalFadeGain = [](double t01, float curve, bool equalPowerCrossfade) noexcept -> float {
+                const float t = static_cast<float>(std::clamp(t01, 0.0, 1.0));
+                if (equalPowerCrossfade) {
+                    return std::sin(t * 1.57079632679f);
+                }
+                const float c = std::clamp(curve, -1.0f, 1.0f);
+                if (std::fabs(c) < 1e-3f) return t;
+                if (c > 0.0f) {
+                    const float ep = std::sin(t * 1.57079632679f);
+                    return t + (ep - t) * c;
+                }
+                const float concave = t * t * (2.0f - t * 0.0f);
+                return t + (concave - t) * (-c);
+            };
+            for (size_t clipIdx = 0; clipIdx < clips->size(); ++clipIdx) {
+                const auto& ac = (*clips)[clipIdx];
                 if (!ac.left || !ac.right || ac.left->empty() || ac.lengthBeats <= 0.0) continue;
                 const double clipEndBeat = ac.startBeat + ac.lengthBeats;
                 if (transport.blockEndBeat <= ac.startBeat || transport.beatPosition >= clipEndBeat) {
                     continue;
+                }
+                // Compute effective Fade In / Fade Out + automatic Equal-Power Crossfade on overlapping same-track clips
+                double effFadeIn = std::clamp(ac.fadeInBeats, 0.0, ac.lengthBeats * 0.95);
+                double effFadeOut = std::clamp(ac.fadeOutBeats, 0.0, ac.lengthBeats * 0.95);
+                bool autoXfadeIn = false;
+                bool autoXfadeOut = false;
+                for (size_t otherIdx = 0; otherIdx < clips->size(); ++otherIdx) {
+                    if (otherIdx == clipIdx) continue;
+                    const auto& oc = (*clips)[otherIdx];
+                    if (oc.lengthBeats <= 0.0) continue;
+                    const double ocEnd = oc.startBeat + oc.lengthBeats;
+                    if (oc.startBeat < ac.startBeat - 1e-6 && ocEnd > ac.startBeat + 1e-6) {
+                        const double ov = std::min(ac.lengthBeats * 0.5, ocEnd - ac.startBeat);
+                        if (effFadeIn <= 1e-6 && ov > effFadeIn) {
+                            effFadeIn = ov;
+                            autoXfadeIn = true;
+                        }
+                    }
+                    if (oc.startBeat > ac.startBeat + 1e-6 && oc.startBeat < clipEndBeat - 1e-6) {
+                        const double ov = std::min(ac.lengthBeats * 0.5, clipEndBeat - oc.startBeat);
+                        if (effFadeOut <= 1e-6 && ov > effFadeOut) {
+                            effFadeOut = ov;
+                            autoXfadeOut = true;
+                        }
+                    }
+                }
+                if (effFadeIn <= 1e-6) effFadeIn = std::min(microFadeBeats, ac.lengthBeats * 0.25);
+                if (effFadeOut <= 1e-6) effFadeOut = std::min(microFadeBeats, ac.lengthBeats * 0.25);
+                if (effFadeIn + effFadeOut > ac.lengthBeats) {
+                    const double k = ac.lengthBeats / (effFadeIn + effFadeOut);
+                    effFadeIn *= k;
+                    effFadeOut *= k;
                 }
                 const size_t totalSamples = std::min(ac.left->size(), ac.right->size());
                 if (totalSamples < 2) continue;
@@ -423,8 +471,17 @@ void Track::processBlock(const TransportSnapshot& transport,
                         sL = aL * wA + bL * wB;
                         sR = aR * wA + bR * wB;
                     }
-                    audio.left[i]  += sL * scale;
-                    audio.right[i] += sR * scale;
+                    float fadeGain = 1.0f;
+                    if (effFadeIn > 1e-6 && relBeat < effFadeIn) {
+                        fadeGain *= evalFadeGain(relBeat / effFadeIn, ac.fadeInCurve, autoXfadeIn);
+                    }
+                    const double remBeat = ac.lengthBeats - relBeat;
+                    if (effFadeOut > 1e-6 && remBeat < effFadeOut) {
+                        fadeGain *= evalFadeGain(remBeat / effFadeOut, ac.fadeOutCurve, autoXfadeOut);
+                    }
+                    const float sampleScale = scale * fadeGain;
+                    audio.left[i]  += sL * sampleScale;
+                    audio.right[i] += sR * sampleScale;
                 }
             }
         }

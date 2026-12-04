@@ -104,6 +104,7 @@ fun ResourceBrowserPanel(
     val view = LocalView.current
 
     var activeCategory by remember { mutableStateOf(ResourceCategory.INSTRUMENTS) }
+    var activePluginSubFilter by remember { mutableStateOf(0) } // 0=All, 1=CLAP, 2=AAP, 3=PC Bridge
     var activeGroupFilter by remember { mutableStateOf<String?>(null) }
     var searchQuery by remember { mutableStateOf("") }
     var showNewGroupDialog by remember { mutableStateOf(false) }
@@ -259,23 +260,13 @@ fun ResourceBrowserPanel(
             )
         }
 
-        // 4. Native Android ARM64 CLAP v1.2 Plugins (Instruments & FX)
+        // 4. Native Android ARM64 CLAP v1.2 Plugins (Unified under Plugins tab at same tier as AAP & PC Bridge)
         discoveredClapPlugins.forEach { clap ->
-            list.add(
-                ResourceItem(
-                    id = "clap_${clap.pluginId}",
-                    name = clap.displayName,
-                    subtitle = "CLAP 1.2 · ${clap.vendor}",
-                    category = if (clap.isInstrument) ResourceCategory.INSTRUMENTS else ResourceCategory.EFFECTS,
-                    accentHex = if (clap.isInstrument) 0xFF7FA8B4L else 0xFFA596C4L,
-                    clapPlugin = clap
-                )
-            )
             list.add(
                 ResourceItem(
                     id = "plug_clap_${clap.pluginId}",
                     name = clap.displayName,
-                    subtitle = "CLAP · ${if (clap.isInstrument) s.aapInstrument else s.aapEffect}",
+                    subtitle = "CLAP 1.2 · ${if (clap.isInstrument) s.aapInstrument else s.aapEffect} · ${clap.vendor}",
                     category = ResourceCategory.AAP_PLUGINS,
                     accentHex = if (clap.isInstrument) 0xFF7FA8B4L else 0xFFA596C4L,
                     clapPlugin = clap
@@ -283,23 +274,13 @@ fun ResourceBrowserPanel(
             )
         }
 
-        // 5. LAN / USB-C PC Bridge Plugins (Desktop VST/CLAP streamed over Wi-Fi / USB-C)
+        // 5. LAN / USB-C PC Bridge Plugins (Unified under Plugins tab alongside CLAP & AAP)
         discoveredLanPlugins.forEach { lan ->
-            list.add(
-                ResourceItem(
-                    id = "lan_${lan.pluginId}",
-                    name = lan.displayName,
-                    subtitle = "PC ${lan.formatLabel} · ${lan.serverName.ifBlank { lan.serverHost }}",
-                    category = if (lan.isInstrument) ResourceCategory.INSTRUMENTS else ResourceCategory.EFFECTS,
-                    accentHex = if (lan.isInstrument) 0xFFD4A276L else 0xFFC8929AL,
-                    lanPlugin = lan
-                )
-            )
             list.add(
                 ResourceItem(
                     id = "plug_lan_${lan.pluginId}",
                     name = lan.displayName,
-                    subtitle = "LAN PC · ${if (lan.isInstrument) s.aapInstrument else s.aapEffect}",
+                    subtitle = "PC ${lan.formatLabel} · ${if (lan.isInstrument) s.aapInstrument else s.aapEffect} · ${lan.serverName.ifBlank { lan.serverHost }}",
                     category = ResourceCategory.AAP_PLUGINS,
                     accentHex = if (lan.isInstrument) 0xFFD4A276L else 0xFFC8929AL,
                     lanPlugin = lan
@@ -313,7 +294,7 @@ fun ResourceBrowserPanel(
                 ResourceItem(
                     id = "aap_${plug.pluginId}",
                     name = plug.displayName,
-                    subtitle = if (plug.isInstrument) s.aapInstrument else s.aapEffect,
+                    subtitle = "AAP · ${if (plug.isInstrument) s.aapInstrument else s.aapEffect}",
                     category = ResourceCategory.AAP_PLUGINS,
                     accentHex = if (plug.isInstrument) 0xFF879ED1L else 0xFFCBB590L,
                     aapPlugin = plug
@@ -336,16 +317,24 @@ fun ResourceBrowserPanel(
         list
     }
 
-    val filtered = remember(allItems, activeCategory, activeGroupFilter, resourceGroupAssignments, searchQuery, pluginNotes) {
+    val filtered = remember(allItems, activeCategory, activePluginSubFilter, activeGroupFilter, resourceGroupAssignments, searchQuery, pluginNotes) {
         val q = searchQuery.trim().lowercase()
         allItems.filter { item ->
             val matchGroup = activeGroupFilter == null || resourceGroupAssignments[item.id] == activeGroupFilter
             val matchCat = if (q.isNotEmpty() || activeGroupFilter != null) true else item.category == activeCategory
+            val matchPluginSub = if (q.isEmpty() && activeGroupFilter == null && activeCategory == ResourceCategory.AAP_PLUGINS) {
+                when (activePluginSubFilter) {
+                    1 -> item.clapPlugin != null
+                    2 -> item.aapPlugin != null
+                    3 -> item.lanPlugin != null
+                    else -> true
+                }
+            } else true
             val matchQ = q.isEmpty() ||
                 item.name.lowercase().contains(q) ||
                 item.subtitle.lowercase().contains(q) ||
                 (item.resolveUserNote(pluginNotes)?.lowercase()?.contains(q) == true)
-            matchGroup && matchCat && matchQ
+            matchGroup && matchCat && matchPluginSub && matchQ
         }
     }
     val validItemIds = remember(allItems) { allItems.map { it.id }.toSet() }
@@ -455,6 +444,44 @@ fun ResourceBrowserPanel(
                         fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                         maxLines = 1
                     )
+                }
+            }
+        }
+
+        // 2b. Unified Plugin Format Sub-Filter Chips (CLAP / AAP / PC Bridge at same tier!)
+        if (activeCategory == ResourceCategory.AAP_PLUGINS && activeGroupFilter == null && searchQuery.isBlank()) {
+            val subChips = listOf(
+                0 to "${s.browserPluginFilterAll} (${discoveredClapPlugins.size + discoveredAapPlugins.size + discoveredLanPlugins.size})",
+                1 to "${s.browserPluginFilterClap} (${discoveredClapPlugins.size})",
+                2 to "${s.browserPluginFilterAap} (${discoveredAapPlugins.size})",
+                3 to "${s.browserPluginFilterPc} (${discoveredLanPlugins.size})"
+            )
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                subChips.forEach { (idx, label) ->
+                    val sel = activePluginSubFilter == idx
+                    Box(
+                        modifier = Modifier
+                            .height(21.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(if (sel) p.accentPrimary.copy(alpha = 0.22f) else p.bgSurface)
+                            .clickable { activePluginSubFilter = idx }
+                            .padding(horizontal = 8.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = label,
+                            color = if (sel) p.accentPrimary else p.textSecondary,
+                            fontSize = 9.sp,
+                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
         }
@@ -901,181 +928,6 @@ fun ResourceBrowserPanel(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
-                        }
-                    }
-                }
-
-                // ===== LAYER GROUP 4: NATIVE ARM64 CLAP v1.2 INSTRUMENTS =====
-                val clapInstItems = discoveredClapPlugins.filter { it.isInstrument }.mapNotNull { itemById["clap_${it.pluginId}"] }
-                item(key = "hdr_grp_native_clap") {
-                    InstrumentLayerGroupHeader(
-                        title = if (isZhUi) "原生 CLAP 乐器 (ARM64)" else "Native CLAP Instruments",
-                        badge = "CLAP · ${clapInstItems.size}",
-                        accent = Color(0xFF7FA8B4L),
-                        expanded = "grp_native_clap" in expandedGroups,
-                        indentLevel = 0,
-                        isRootBank = true,
-                        onToggle = { toggleGroupExpanded("grp_native_clap") }
-                    )
-                }
-                if ("grp_native_clap" in expandedGroups) {
-                    items(clapInstItems, key = { it.id }) { item ->
-                        val isChecked = item.id in activeCheckedIds
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(2.dp)
-                                    .height(32.dp)
-                                    .clip(CircleShape)
-                                    .background(Color(0xFF7FA8B4L).copy(alpha = 0.45f))
-                            )
-                            Spacer(Modifier.width(5.dp))
-                            Box(modifier = Modifier.weight(1f)) {
-                                ResourceDraggableRow(
-                                    item = item,
-                                    assignedGroup = resourceGroupAssignments[item.id],
-                                    userNote = item.resolveUserNote(pluginNotes),
-                                    canEditNote = item.resolveNoteKey() != null,
-                                    isAudioItem = false,
-                                    canPreview = false,
-                                    isChecked = isChecked,
-                                    isPreviewPlaying = false,
-                                    isPreviewLoading = false,
-                                    doubleTapAction = doubleTapAction,
-                                    onToggleChecked = {
-                                        checkedItemIds = if (isChecked) checkedItemIds - item.id else checkedItemIds + item.id
-                                    },
-                                    onTogglePreview = {},
-                                    onRenameAudio = {},
-                                    onDeleteAudio = {},
-                                    onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
-                                    onApplyToTrack = { onQuickApplyItem(item) },
-                                    onCreateTrackWith = { onCreateTrackWithItem(item) },
-                                    onAssignGroup = { assignGroupItem = item },
-                                    onDragStart = { rootPos ->
-                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                        onDragStart(item, rootPos)
-                                    },
-                                    onDragMove = onDragMove,
-                                    onDragEnd = onDragEnd,
-                                    onDragCancel = onDragCancel
-                                )
-                            }
-                        }
-                    }
-                    item(key = "act_import_clap") {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(start = 16.dp, top = 2.dp, bottom = 2.dp)
-                                .height(28.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(p.bgSurface)
-                                .clickable { onImportClapClick() }
-                                .padding(horizontal = 8.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Icon(Icons.Default.FileUpload, null, tint = Color(0xFF7FA8B4L), modifier = Modifier.size(13.dp))
-                            Text(
-                                text = if (isZhUi) "导入 ARM64 .clap 插件" else "Import ARM64 .clap Plugin",
-                                color = p.textSecondary,
-                                fontSize = 9.5.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                    }
-                }
-
-                // ===== LAYER GROUP 5: LAN / USB-C PC BRIDGE INSTRUMENTS =====
-                val lanInstItems = discoveredLanPlugins.filter { it.isInstrument }.mapNotNull { itemById["lan_${it.pluginId}"] }
-                item(key = "hdr_grp_lan_pc") {
-                    InstrumentLayerGroupHeader(
-                        title = if (isZhUi) "局域网电脑插件 (PC Bridge)" else "LAN PC Plugins (Bridge)",
-                        badge = if (connectedLanServer != null) "${connectedLanServer.hostName.take(8)} · ${lanInstItems.size}" else if (isZhUi) "未连接" else "Offline",
-                        accent = if (connectedLanServer != null) Color(0xFFD4A276L) else p.textMuted,
-                        expanded = "grp_lan_pc" in expandedGroups,
-                        indentLevel = 0,
-                        isRootBank = true,
-                        onToggle = { toggleGroupExpanded("grp_lan_pc") }
-                    )
-                }
-                if ("grp_lan_pc" in expandedGroups) {
-                    if (lanInstItems.isEmpty()) {
-                        item(key = "act_connect_lan_pc") {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 16.dp, top = 2.dp, bottom = 2.dp)
-                                    .height(28.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(p.bgSurface)
-                                    .clickable { onOpenLanBridgeSettings() }
-                                    .padding(horizontal = 8.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(5.dp)
-                            ) {
-                                Icon(Icons.Default.Lan, null, tint = Color(0xFFD4A276L), modifier = Modifier.size(13.dp))
-                                Text(
-                                    text = if (isZhUi) "连接电脑 IridesBridgeServer…" else "Connect PC IridesBridgeServer…",
-                                    color = p.textSecondary,
-                                    fontSize = 9.5.sp,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
-                            }
-                        }
-                    } else {
-                        items(lanInstItems, key = { it.id }) { item ->
-                            val isChecked = item.id in activeCheckedIds
-                            Row(
-                                modifier = Modifier.fillMaxWidth().padding(start = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Box(
-                                    modifier = Modifier
-                                        .width(2.dp)
-                                        .height(32.dp)
-                                        .clip(CircleShape)
-                                        .background(Color(0xFFD4A276L).copy(alpha = 0.45f))
-                                )
-                                Spacer(Modifier.width(5.dp))
-                                Box(modifier = Modifier.weight(1f)) {
-                                    ResourceDraggableRow(
-                                        item = item,
-                                        assignedGroup = resourceGroupAssignments[item.id],
-                                        userNote = item.resolveUserNote(pluginNotes),
-                                        canEditNote = item.resolveNoteKey() != null,
-                                        isAudioItem = false,
-                                        canPreview = false,
-                                        isChecked = isChecked,
-                                        isPreviewPlaying = false,
-                                        isPreviewLoading = false,
-                                        doubleTapAction = doubleTapAction,
-                                        onToggleChecked = {
-                                            checkedItemIds = if (isChecked) checkedItemIds - item.id else checkedItemIds + item.id
-                                        },
-                                        onTogglePreview = {},
-                                        onRenameAudio = {},
-                                        onDeleteAudio = {},
-                                        onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
-                                        onApplyToTrack = { onQuickApplyItem(item) },
-                                        onCreateTrackWith = { onCreateTrackWithItem(item) },
-                                        onAssignGroup = { assignGroupItem = item },
-                                        onDragStart = { rootPos ->
-                                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                            onDragStart(item, rootPos)
-                                        },
-                                        onDragMove = onDragMove,
-                                        onDragEnd = onDragEnd,
-                                        onDragCancel = onDragCancel
-                                    )
-                                }
-                            }
                         }
                     }
                 }

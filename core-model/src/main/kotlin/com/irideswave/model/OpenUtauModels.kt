@@ -37,6 +37,62 @@ data class OpenUtauOtoEntry(
     val overlapMs: Double = 15.0
 )
 
+data class OpenUtauPrefixRule(
+    val prefix: String = "",
+    val suffix: String = ""
+)
+
+data class OpenUtauPrefixMap(
+    val byMidiPitch: Map<Int, OpenUtauPrefixRule> = emptyMap()
+) {
+    fun resolveForPitch(midiPitch: Int): OpenUtauPrefixRule? {
+        byMidiPitch[midiPitch]?.let { return it }
+        if (byMidiPitch.isEmpty()) return null
+        // Nearest defined pitch entry (standard UTAU prefix.map fallback)
+        var bestKey: Int? = null
+        var bestDist = Int.MAX_VALUE
+        for (k in byMidiPitch.keys) {
+            val d = kotlin.math.abs(k - midiPitch)
+            if (d < bestDist) {
+                bestDist = d
+                bestKey = k
+            }
+        }
+        return bestKey?.let { byMidiPitch[it] }
+    }
+}
+
+data class OpenUtauSubbank(
+    val color: String = "",
+    val prefix: String = "",
+    val suffix: String = "",
+    val toneRanges: List<IntRange> = emptyList()
+)
+
+data class OpenUtauCharacterYaml(
+    val name: String? = null,
+    val textFileEncoding: String? = null,
+    val defaultPhonemizer: String? = null,
+    val subbanks: List<OpenUtauSubbank> = emptyList()
+) {
+    fun toPrefixMapOverlay(): OpenUtauPrefixMap {
+        if (subbanks.isEmpty()) return OpenUtauPrefixMap()
+        val map = LinkedHashMap<Int, OpenUtauPrefixRule>()
+        for (sb in subbanks) {
+            if (sb.color.isNotBlank()) continue // default voice color first
+            val rule = OpenUtauPrefixRule(prefix = sb.prefix, suffix = sb.suffix)
+            if (sb.toneRanges.isEmpty()) {
+                for (p in 24..107) map.putIfAbsent(p, rule)
+            } else {
+                for (r in sb.toneRanges) {
+                    for (p in r) map[p] = rule
+                }
+            }
+        }
+        return OpenUtauPrefixMap(map)
+    }
+}
+
 data class VocalPhonemeAnalysis(
     val normalizedAlias: String,
     val vowelId: Int,           // Primary / start vowel: 0=a, 1=e, 2=i, 3=o, 4=u, 5=n/hum, 6=yu/v, 7=er
@@ -135,6 +191,188 @@ object OpenUtauOtoParser {
         }
         return out
     }
+
+    /**
+     * Parses a note name such as `C4`, `A#3`, `Bb3`, `F#5` into a MIDI pitch (C4 = 60).
+     */
+    fun parseMidiNoteName(raw: String): Int? {
+        val s = raw.trim()
+        if (s.length < 2) return null
+        val letter = s[0].uppercaseChar()
+        val baseSemitone = when (letter) {
+            'C' -> 0
+            'D' -> 2
+            'E' -> 4
+            'F' -> 5
+            'G' -> 7
+            'A' -> 9
+            'B' -> 11
+            else -> return null
+        }
+        var idx = 1
+        var accidental = 0
+        if (idx < s.length && (s[idx] == '#' || s[idx] == '♯')) {
+            accidental = 1
+            idx++
+        } else if (idx < s.length && (s[idx] == 'b' || s[idx] == '♭')) {
+            accidental = -1
+            idx++
+        }
+        val octave = s.substring(idx).toIntOrNull() ?: return null
+        return ((octave + 1) * 12 + baseSemitone + accidental).coerceIn(0, 127)
+    }
+
+    /**
+     * Parses UTAU `prefix.map` tab-separated lines:
+     *   `C4\t<prefix>\t<suffix>`
+     */
+    fun parsePrefixMap(text: String): OpenUtauPrefixMap {
+        val map = LinkedHashMap<Int, OpenUtauPrefixRule>()
+        text.lineSequence().forEach { raw ->
+            val line = raw.removePrefix("\uFEFF").trimEnd('\r', '\n')
+            if (line.isBlank() || line.trimStart().startsWith("#")) return@forEach
+            val parts = line.split('\t')
+            val noteToken = parts.getOrNull(0)?.trim().orEmpty()
+            val midi = parseMidiNoteName(noteToken) ?: return@forEach
+            val prefix = parts.getOrNull(1)?.trim().orEmpty()
+            val suffix = parts.getOrNull(2)?.trim().orEmpty()
+            if (prefix.isNotEmpty() || suffix.isNotEmpty()) {
+                map[midi] = OpenUtauPrefixRule(prefix = prefix, suffix = suffix)
+            }
+        }
+        return OpenUtauPrefixMap(map)
+    }
+
+    /**
+     * Parses OpenUtau `character.yaml` (name, text_file_encoding, default_phonemizer, and subbanks).
+     */
+    fun parseCharacterYaml(text: String): OpenUtauCharacterYaml {
+        var name: String? = null
+        var encoding: String? = null
+        var phonemizer: String? = null
+        val subbanks = mutableListOf<OpenUtauSubbank>()
+
+        var inSubbanks = false
+        var curColor = ""
+        var curPrefix = ""
+        var curSuffix = ""
+        var curRanges = mutableListOf<IntRange>()
+        var hasSubbank = false
+
+        fun flushSubbank() {
+            if (hasSubbank) {
+                subbanks.add(
+                    OpenUtauSubbank(
+                        color = curColor,
+                        prefix = curPrefix,
+                        suffix = curSuffix,
+                        toneRanges = curRanges.toList()
+                    )
+                )
+            }
+            curColor = ""
+            curPrefix = ""
+            curSuffix = ""
+            curRanges = mutableListOf()
+            hasSubbank = false
+        }
+
+        fun cleanYamlVal(v: String): String =
+            v.trim().removeSurrounding("\"").removeSurrounding("'").trim()
+
+        fun parseToneRangeToken(tok: String): IntRange? {
+            val clean = cleanYamlVal(tok)
+            if (clean.isEmpty()) return null
+            val dash = clean.indexOf('-')
+            return if (dash > 0) {
+                val lo = parseMidiNoteName(clean.substring(0, dash))
+                val hi = parseMidiNoteName(clean.substring(dash + 1))
+                if (lo != null && hi != null) minOf(lo, hi)..maxOf(lo, hi) else null
+            } else {
+                parseMidiNoteName(clean)?.let { it..it }
+            }
+        }
+
+        var inToneRangesList = false
+        for (rawLine in text.lineSequence()) {
+            val line = rawLine.removePrefix("\uFEFF")
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) continue
+            val indent = line.indexOfFirst { !it.isWhitespace() }.coerceAtLeast(0)
+
+            if (indent == 0) {
+                if (inSubbanks) {
+                    flushSubbank()
+                    inSubbanks = false
+                    inToneRangesList = false
+                }
+                val colon = trimmed.indexOf(':')
+                if (colon > 0) {
+                    val key = trimmed.substring(0, colon).trim().lowercase()
+                    val value = cleanYamlVal(trimmed.substring(colon + 1))
+                    when (key) {
+                        "name" -> if (value.isNotEmpty()) name = value
+                        "text_file_encoding" -> if (value.isNotEmpty()) encoding = value
+                        "default_phonemizer" -> if (value.isNotEmpty()) phonemizer = value
+                        "subbanks" -> inSubbanks = true
+                    }
+                }
+            } else if (inSubbanks) {
+                if (trimmed.startsWith("- ")) {
+                    val body = trimmed.removePrefix("- ").trim()
+                    if (inToneRangesList && !body.contains(':')) {
+                        parseToneRangeToken(body)?.let { curRanges.add(it) }
+                    } else {
+                        flushSubbank()
+                        hasSubbank = true
+                        inToneRangesList = false
+                        val colon = body.indexOf(':')
+                        if (colon > 0) {
+                            val k = body.substring(0, colon).trim().lowercase()
+                            val v = cleanYamlVal(body.substring(colon + 1))
+                            when (k) {
+                                "color" -> curColor = v
+                                "prefix" -> curPrefix = v
+                                "suffix" -> curSuffix = v
+                            }
+                        }
+                    }
+                } else {
+                    val colon = trimmed.indexOf(':')
+                    if (colon > 0) {
+                        val k = trimmed.substring(0, colon).trim().lowercase()
+                        val rawV = trimmed.substring(colon + 1).trim()
+                        val v = cleanYamlVal(rawV)
+                        inToneRangesList = false
+                        when (k) {
+                            "color" -> { hasSubbank = true; curColor = v }
+                            "prefix" -> { hasSubbank = true; curPrefix = v }
+                            "suffix" -> { hasSubbank = true; curSuffix = v }
+                            "tone_ranges" -> {
+                                hasSubbank = true
+                                if (rawV.startsWith("[") && rawV.endsWith("]")) {
+                                    rawV.removePrefix("[").removeSuffix("]")
+                                        .split(',')
+                                        .mapNotNull { parseToneRangeToken(it) }
+                                        .forEach { curRanges.add(it) }
+                                } else {
+                                    inToneRangesList = true
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (inSubbanks) flushSubbank()
+
+        return OpenUtauCharacterYaml(
+            name = name,
+            textFileEncoding = encoding,
+            defaultPhonemizer = phonemizer,
+            subbanks = subbanks
+        )
+    }
 }
 
 /**
@@ -145,8 +383,46 @@ object OpenUtauOtoParser {
  *      3) consonant onset class (0=none, 1=sibilant, 2=aspirated, 3=nasal/liquid, 4=plosive).
  */
 object OpenUtauPhonemizer {
+    // Multi-character Japanese Youon / foreign-loan digraphs (Hiragana + Katakana)
+    private val kanaDigraphToRomaji: Map<String, String> = mapOf(
+        "きゃ" to "kya", "きゅ" to "kyu", "きょ" to "kyo",
+        "しゃ" to "sha", "しゅ" to "shu", "しょ" to "sho", "しぇ" to "she",
+        "ちゃ" to "cha", "ちゅ" to "chu", "ちょ" to "cho", "ちぇ" to "che",
+        "にゃ" to "nya", "にゅ" to "nyu", "にょ" to "nyo",
+        "ひゃ" to "hya", "ひゅ" to "hyu", "ひょ" to "hyo",
+        "みゃ" to "mya", "みゅ" to "myu", "みょ" to "myo",
+        "りゃ" to "rya", "りゅ" to "ryu", "りょ" to "ryo",
+        "ぎゃ" to "gya", "ぎゅ" to "gyu", "ぎょ" to "gyo",
+        "じゃ" to "ja", "じゅ" to "ju", "じょ" to "jo", "じぇ" to "je",
+        "びゃ" to "bya", "びゅ" to "byu", "びょ" to "byo",
+        "ぴゃ" to "pya", "ぴゅ" to "pyu", "ぴょ" to "pyo",
+        "てぃ" to "ti", "でぃ" to "di", "とぅ" to "tu", "どぅ" to "du",
+        "ふぁ" to "fa", "ふぃ" to "fi", "ふぇ" to "fe", "ふぉ" to "fo",
+        "うぃ" to "wi", "うぇ" to "we", "うぉ" to "wo",
+        "つぁ" to "tsa", "つぃ" to "tsi", "つぇ" to "tse", "つぉ" to "tso",
+        "ゔぁ" to "va", "ゔぃ" to "vi", "ゔぇ" to "ve", "ゔぉ" to "vo",
+        // Katakana digraphs
+        "キャ" to "kya", "キュ" to "kyu", "キョ" to "kyo",
+        "シャ" to "sha", "シュ" to "shu", "ショ" to "sho", "シェ" to "she",
+        "チャ" to "cha", "チュ" to "chu", "チョ" to "cho", "チェ" to "che",
+        "ニャ" to "nya", "ニュ" to "nyu", "ニョ" to "nyo",
+        "ヒャ" to "hya", "ヒュ" to "hyu", "ヒョ" to "hyo",
+        "ミャ" to "mya", "ミュ" to "myu", "ミョ" to "myo",
+        "リャ" to "rya", "リュ" to "ryu", "リョ" to "ryo",
+        "ギャ" to "gya", "ギュ" to "gyu", "ギョ" to "gyo",
+        "ジャ" to "ja", "ジュ" to "ju", "ジョ" to "jo", "ジェ" to "je",
+        "ビャ" to "bya", "ビュ" to "byu", "ビョ" to "byo",
+        "ピャ" to "pya", "ピュ" to "pyu", "ピョ" to "pyo",
+        "ティ" to "ti", "ディ" to "di", "トゥ" to "tu", "ドゥ" to "du",
+        "ファ" to "fa", "フィ" to "fi", "フェ" to "fe", "フォ" to "fo",
+        "ウィ" to "wi", "ウェ" to "we", "ウォ" to "wo",
+        "ツァ" to "tsa", "ツィ" to "tsi", "ツェ" to "tse", "ツォ" to "tso",
+        "ヴァ" to "va", "ヴィ" to "vi", "ヴェ" to "ve", "ヴォ" to "vo"
+    )
+
     private val kanaToRomaji: Map<Char, String> = mapOf(
         'あ' to "a", 'い' to "i", 'う' to "u", 'え' to "e", 'お' to "o",
+        'ぁ' to "a", 'ぃ' to "i", 'ぅ' to "u", 'ぇ' to "e", 'ぉ' to "o",
         'か' to "ka", 'き' to "ki", 'く' to "ku", 'け' to "ke", 'こ' to "ko",
         'さ' to "sa", 'し' to "shi", 'す' to "su", 'せ' to "se", 'そ' to "so",
         'た' to "ta", 'ち' to "chi", 'つ' to "tsu", 'て' to "te", 'と' to "to",
@@ -155,14 +431,15 @@ object OpenUtauPhonemizer {
         'ま' to "ma", 'み' to "mi", 'む' to "mu", 'め' to "me", 'も' to "mo",
         'や' to "ya", 'ゆ' to "yu", 'よ' to "yo",
         'ら' to "ra", 'り' to "ri", 'る' to "ru", 'れ' to "re", 'ろ' to "ro",
-        'わ' to "wa", 'を' to "wo", 'ん' to "n",
+        'わ' to "wa", 'を' to "wo", 'ん' to "n", 'っ' to "t", 'ゔ' to "vu",
         'が' to "ga", 'ぎ' to "gi", 'ぐ' to "gu", 'げ' to "ge", 'ご' to "go",
         'ざ' to "za", 'じ' to "ji", 'ず' to "zu", 'ぜ' to "ze", 'ぞ' to "zo",
         'だ' to "da", 'ぢ' to "ji", 'づ' to "zu", 'で' to "de", 'ど' to "do",
         'ば' to "ba", 'び' to "bi", 'ぶ' to "bu", 'べ' to "be", 'ぼ' to "bo",
         'ぱ' to "pa", 'ぴ' to "pi", 'ぷ' to "pu", 'ぺ' to "pe", 'ぽ' to "po",
-        // Katakana
+        // Katakana (full including dakuten / handakuten / small / vu)
         'ア' to "a", 'イ' to "i", 'ウ' to "u", 'エ' to "e", 'オ' to "o",
+        'ァ' to "a", 'ィ' to "i", 'ゥ' to "u", 'ェ' to "e", 'ォ' to "o",
         'カ' to "ka", 'キ' to "ki", 'ク' to "ku", 'ケ' to "ke", 'コ' to "ko",
         'サ' to "sa", 'シ' to "shi", 'ス' to "su", 'セ' to "se", 'ソ' to "so",
         'タ' to "ta", 'チ' to "chi", 'ツ' to "tsu", 'テ' to "te", 'ト' to "to",
@@ -171,8 +448,41 @@ object OpenUtauPhonemizer {
         'マ' to "ma", 'ミ' to "mi", 'ム' to "mu", 'メ' to "me", 'モ' to "mo",
         'ヤ' to "ya", 'ユ' to "yu", 'ヨ' to "yo",
         'ラ' to "ra", 'リ' to "ri", 'ル' to "ru", 'レ' to "re", 'ロ' to "ro",
-        'ワ' to "wa", 'ヲ' to "wo", 'ン' to "n"
+        'ワ' to "wa", 'ヲ' to "wo", 'ン' to "n", 'ッ' to "t", 'ヴ' to "vu",
+        'ガ' to "ga", 'ギ' to "gi", 'グ' to "gu", 'ゲ' to "ge", 'ゴ' to "go",
+        'ザ' to "za", 'ジ' to "ji", 'ズ' to "zu", 'ゼ' to "ze", 'ゾ' to "zo",
+        'ダ' to "da", 'ヂ' to "ji", 'ヅ' to "zu", 'デ' to "de", 'ド' to "do",
+        'バ' to "ba", 'ビ' to "bi", 'ブ' to "bu", 'ベ' to "be", 'ボ' to "bo",
+        'パ' to "pa", 'ピ' to "pi", 'プ' to "pu", 'ペ' to "pe", 'ポ' to "po"
     )
+
+    private val romajiToHiraganaMap: Map<String, String> by lazy {
+        val m = LinkedHashMap<String, String>()
+        // Single hiragana first
+        for ((ch, rom) in kanaToRomaji) {
+            if (ch in 'あ'..'ん' || ch == 'ゔ') {
+                m.putIfAbsent(rom, ch.toString())
+            }
+        }
+        // Digraph hiragana
+        for ((dig, rom) in kanaDigraphToRomaji) {
+            if (dig[0] in 'あ'..'ゔ') {
+                m.putIfAbsent(rom, dig)
+            }
+        }
+        // Common Hepburn/Kunrei aliases
+        m["si"] = "し"; m["ti"] = "ち"; m["tu"] = "つ"; m["hu"] = "ふ"; m["zi"] = "じ"
+        m
+    }
+
+    fun katakanaToHiragana(text: String): String = buildString(text.length) {
+        for (ch in text) {
+            if (ch in '\u30A1'..'\u30F6') append((ch.code - 0x60).toChar())
+            else append(ch)
+        }
+    }
+
+    fun romajiToHiragana(romaji: String): String? = romajiToHiraganaMap[romaji.lowercase()]
 
     // Common Chinese singing characters -> Pinyin syllable
     private val commonHanziPinyin: Map<Char, String> = mapOf(
@@ -295,11 +605,21 @@ object OpenUtauPhonemizer {
 
     fun analyze(lyric: String): VocalPhonemeAnalysis {
         val raw = lyric.trim()
-        if (raw.isEmpty() || raw == "-" || raw == "+") {
+        if (raw.isEmpty() || raw == "-" || raw == "+" || raw == "ー") {
             return VocalPhonemeAnalysis(normalizedAlias = "a", vowelId = 0, consonantKind = 0)
         }
         val firstChar = raw.first()
         val syllable = when {
+            raw.length >= 2 && raw.substring(0, 2) in kanaDigraphToRomaji ->
+                kanaDigraphToRomaji[raw.substring(0, 2)]!!
+            (firstChar == 'っ' || firstChar == 'ッ') && raw.length >= 2 -> {
+                val rest = raw.substring(1)
+                if (rest.length >= 2 && rest.substring(0, 2) in kanaDigraphToRomaji) {
+                    kanaDigraphToRomaji[rest.substring(0, 2)]!!
+                } else {
+                    kanaToRomaji[rest.first()] ?: "a"
+                }
+            }
             firstChar in kanaToRomaji -> kanaToRomaji[firstChar]!!
             firstChar.code in 0x3400..0x9FFF || firstChar.code in 0xF900..0xFAFF -> {
                 resolveHanziPinyin(firstChar) ?: run {
@@ -388,5 +708,74 @@ object OpenUtauPhonemizer {
             consonantKind = consonantKind,
             consonantFreqHz = consonantFreqHz
         )
+    }
+
+    /**
+     * Generates an ordered priority list of UTAU `oto.ini` alias candidates for a note, supporting:
+     *  - Multi-pitch `prefix.map` / `character.yaml` prefix+suffix rules
+     *  - Japanese VCV (`"a か"`, `"- か"`, `"a ka"`) & Hiragana/Katakana/Romaji normalization
+     *  - Chinese CVVC & Pinyin direct CV aliases
+     *  - Sustained vowel continuation (`"-"` / `"ー"`)
+     */
+    fun resolveUtauAliasCandidates(
+        lyric: String,
+        prevVowelChar: String,
+        midiPitch: Int,
+        prefixMap: OpenUtauPrefixMap? = null
+    ): List<String> {
+        val rawTrim = lyric.trim()
+        val isContinuation = rawTrim.isEmpty() || rawTrim == "-" || rawTrim == "+" || rawTrim == "ー"
+        val ph = analyze(if (isContinuation) prevVowelChar.takeIf { it != "-" } ?: "a" else rawTrim)
+        val romaji = ph.normalizedAlias.lowercase()
+        val rawLower = rawTrim.lowercase()
+        val hiraFromRaw = katakanaToHiragana(rawTrim).lowercase()
+        val hiraFromRomaji = romajiToHiragana(romaji)
+
+        val coreForms = LinkedHashSet<String>()
+        if (!isContinuation) {
+            if (rawLower.isNotEmpty()) coreForms.add(rawLower)
+            if (hiraFromRaw.isNotEmpty()) coreForms.add(hiraFromRaw)
+            if (!hiraFromRomaji.isNullOrEmpty()) coreForms.add(hiraFromRomaji)
+            if (romaji.isNotEmpty()) coreForms.add(romaji)
+        } else {
+            val v = prevVowelChar.takeIf { it != "-" } ?: "a"
+            coreForms.add(v)
+            romajiToHiragana(v)?.let { coreForms.add(it) }
+        }
+
+        val rule = prefixMap?.resolveForPitch(midiPitch)
+        val pre = rule?.prefix.orEmpty().lowercase()
+        val suf = rule?.suffix.orEmpty().lowercase()
+        val hasAffix = pre.isNotEmpty() || suf.isNotEmpty()
+        val pv = prevVowelChar.lowercase().ifBlank { "-" }
+
+        val out = LinkedHashSet<String>()
+
+        fun addWithOptionalAffix(base: String) {
+            if (hasAffix) {
+                out.add("$pre$base$suf")
+                if (suf.isNotEmpty()) out.add("$base$suf")
+                if (pre.isNotEmpty()) out.add("$pre$base")
+            }
+            out.add(base)
+        }
+
+        // 1. VCV priority ("a か", "- か", "a ka", with prefix.map affixes first)
+        for (c in coreForms) {
+            addWithOptionalAffix("$pv $c")
+            if (pv != "-") addWithOptionalAffix("- $c")
+        }
+        // 2. Direct CV / Hiragana / Romaji / Pinyin (with prefix.map affixes first)
+        for (c in coreForms) {
+            addWithOptionalAffix(c)
+        }
+        // 3. Chinese CVVC / vowel-nucleus fallback
+        val vowelChar = when (ph.vowelId) {
+            1 -> "e"; 2 -> "i"; 3 -> "o"; 4 -> "u"; 5 -> "n"; 6 -> "v"; 7 -> "er"; else -> "a"
+        }
+        addWithOptionalAffix("$pv $vowelChar")
+        addWithOptionalAffix(vowelChar)
+        romajiToHiragana(vowelChar)?.let { addWithOptionalAffix(it) }
+        return out.toList()
     }
 }

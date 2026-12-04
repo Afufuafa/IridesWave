@@ -12,7 +12,10 @@
 #include <unordered_map>
 #include <vector>
 #if defined(__ANDROID__)
+#include <fcntl.h>
 #include <malloc.h>
+#include <signal.h>
+#include <unistd.h>
 #endif
 
 #include "AapRemoteProcessor.h"
@@ -46,6 +49,68 @@ struct NativeEngineHolder {
 std::shared_mutex gEngineRegistryMutex;
 std::unordered_map<jlong, std::shared_ptr<NativeEngineHolder>> gEngineRegistry;
 std::atomic<jlong> gNextEngineHandle{1};
+
+#if defined(__ANDROID__)
+char gNativeCrashLogPath[512] = {0};
+struct sigaction gPrevSigSegv {};
+struct sigaction gPrevSigAbrt {};
+struct sigaction gPrevSigBus {};
+struct sigaction gPrevSigFpe {};
+struct sigaction gPrevSigIll {};
+std::atomic<bool> gCrashHandlerInstalled{false};
+
+inline void writeAllSafe(int fd, const char* buf, size_t len) {
+    size_t written = 0;
+    while (written < len) {
+        ssize_t n = ::write(fd, buf + written, len - written);
+        if (n <= 0) break;
+        written += static_cast<size_t>(n);
+    }
+}
+
+void iridesNativeCrashHandler(int sig, siginfo_t* info, void* ctx) {
+    // Async-signal-safe minimal crash marker write (no heap alloc, no stdio, no locks)
+    if (gNativeCrashLogPath[0] != '\0') {
+        int fd = ::open(gNativeCrashLogPath, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (fd >= 0) {
+            const char* hdr = "NATIVE_SIGNAL=";
+            writeAllSafe(fd, hdr, 14);
+            const char* name = "UNKNOWN";
+            switch (sig) {
+                case SIGSEGV: name = "SIGSEGV"; break;
+                case SIGABRT: name = "SIGABRT"; break;
+                case SIGBUS:  name = "SIGBUS";  break;
+                case SIGFPE:  name = "SIGFPE";  break;
+                case SIGILL:  name = "SIGILL";  break;
+                default: break;
+            }
+            size_t nlen = 0;
+            while (name[nlen] != '\0') ++nlen;
+            writeAllSafe(fd, name, nlen);
+            writeAllSafe(fd, "\n", 1);
+            ::fsync(fd);
+            ::close(fd);
+        }
+    }
+    struct sigaction* prev = nullptr;
+    switch (sig) {
+        case SIGSEGV: prev = &gPrevSigSegv; break;
+        case SIGABRT: prev = &gPrevSigAbrt; break;
+        case SIGBUS:  prev = &gPrevSigBus;  break;
+        case SIGFPE:  prev = &gPrevSigFpe;  break;
+        case SIGILL:  prev = &gPrevSigIll;  break;
+        default: break;
+    }
+    if (prev && (prev->sa_flags & SA_SIGINFO) && prev->sa_sigaction) {
+        prev->sa_sigaction(sig, info, ctx);
+    } else if (prev && prev->sa_handler != SIG_DFL && prev->sa_handler != SIG_IGN && prev->sa_handler) {
+        prev->sa_handler(sig);
+    } else {
+        ::signal(sig, SIG_DFL);
+        ::raise(sig);
+    }
+}
+#endif
 
 inline std::shared_ptr<NativeEngineHolder> fromHandle(jlong h) {
     if (h <= 0) return nullptr;
@@ -152,6 +217,39 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeGetAudioStats(JNIEnv* env, jo
     }
     env->SetIntArrayRegion(arr, 0, 4, vals);
     return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeInstallCrashHandler(JNIEnv* env, jclass, jstring pathStr) {
+#if defined(__ANDROID__)
+    if (!pathStr) return;
+    const char* raw = env->GetStringUTFChars(pathStr, nullptr);
+    if (!raw) return;
+    size_t i = 0;
+    while (raw[i] != '\0' && i + 1 < sizeof(gNativeCrashLogPath)) {
+        gNativeCrashLogPath[i] = raw[i];
+        ++i;
+    }
+    gNativeCrashLogPath[i] = '\0';
+    env->ReleaseStringUTFChars(pathStr, raw);
+
+    bool expected = false;
+    if (!gCrashHandlerInstalled.compare_exchange_strong(expected, true)) {
+        return;
+    }
+    struct sigaction sa {};
+    sa.sa_sigaction = iridesNativeCrashHandler;
+    sa.sa_flags = SA_SIGINFO | SA_RESETHAND;
+    sigemptyset(&sa.sa_mask);
+    ::sigaction(SIGSEGV, &sa, &gPrevSigSegv);
+    ::sigaction(SIGABRT, &sa, &gPrevSigAbrt);
+    ::sigaction(SIGBUS,  &sa, &gPrevSigBus);
+    ::sigaction(SIGFPE,  &sa, &gPrevSigFpe);
+    ::sigaction(SIGILL,  &sa, &gPrevSigIll);
+#else
+    (void)env;
+    (void)pathStr;
+#endif
 }
 
 JNIEXPORT jint JNICALL
@@ -624,7 +722,9 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetVocalRenderedSegments(
 JNIEXPORT void JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeSetVocalClipGains(
     JNIEnv* env, jobject, jlong handle, jint trackIndex, jint deviceSlot,
-    jdoubleArray startBeats, jdoubleArray endBeats, jfloatArray gains) {
+    jdoubleArray startBeats, jdoubleArray endBeats, jfloatArray gains,
+    jdoubleArray fadeInBeats, jdoubleArray fadeOutBeats,
+    jfloatArray fadeInCurves, jfloatArray fadeOutCurves) {
     auto h = fromHandle(handle);
     if (!h) return;
     auto* track = h->engine.getTrack(trackIndex);
@@ -641,13 +741,29 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetVocalClipGains(
         auto* sb = env->GetDoubleArrayElements(startBeats, nullptr);
         auto* eb = env->GetDoubleArrayElements(endBeats, nullptr);
         auto* gn = env->GetFloatArrayElements(gains, nullptr);
+        auto* fi = (fadeInBeats && env->GetArrayLength(fadeInBeats) >= count) ? env->GetDoubleArrayElements(fadeInBeats, nullptr) : nullptr;
+        auto* fo = (fadeOutBeats && env->GetArrayLength(fadeOutBeats) >= count) ? env->GetDoubleArrayElements(fadeOutBeats, nullptr) : nullptr;
+        auto* fic = (fadeInCurves && env->GetArrayLength(fadeInCurves) >= count) ? env->GetFloatArrayElements(fadeInCurves, nullptr) : nullptr;
+        auto* foc = (fadeOutCurves && env->GetArrayLength(fadeOutCurves) >= count) ? env->GetFloatArrayElements(fadeOutCurves, nullptr) : nullptr;
         list->reserve(static_cast<size_t>(count));
         for (jsize i = 0; i < count; ++i) {
-            list->push_back(VocalClipGainSpan{sb[i], eb[i], std::clamp(gn[i], 0.0f, 3.0f)});
+            VocalClipGainSpan span;
+            span.startBeat = sb[i];
+            span.endBeat = eb[i];
+            span.gain = std::clamp(gn[i], 0.0f, 3.0f);
+            span.fadeInBeats = fi ? std::max(0.0, fi[i]) : 0.0;
+            span.fadeOutBeats = fo ? std::max(0.0, fo[i]) : 0.0;
+            span.fadeInCurve = fic ? std::clamp(fic[i], -1.0f, 1.0f) : 0.0f;
+            span.fadeOutCurve = foc ? std::clamp(foc[i], -1.0f, 1.0f) : 0.0f;
+            list->push_back(span);
         }
         env->ReleaseDoubleArrayElements(startBeats, sb, JNI_ABORT);
         env->ReleaseDoubleArrayElements(endBeats, eb, JNI_ABORT);
         env->ReleaseFloatArrayElements(gains, gn, JNI_ABORT);
+        if (fi) env->ReleaseDoubleArrayElements(fadeInBeats, fi, JNI_ABORT);
+        if (fo) env->ReleaseDoubleArrayElements(fadeOutBeats, fo, JNI_ABORT);
+        if (fic) env->ReleaseFloatArrayElements(fadeInCurves, fic, JNI_ABORT);
+        if (foc) env->ReleaseFloatArrayElements(fadeOutCurves, foc, JNI_ABORT);
     }
     vocal->setClipGains(std::move(list));
 }
@@ -1008,6 +1124,8 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackAudioClipsByPath(
     JNIEnv* env, jobject, jlong handle, jint trackIndex,
     jobjectArray clipPaths, jdoubleArray clipStarts, jdoubleArray clipLengths,
     jdoubleArray clipOffsetsSec, jfloatArray clipGains,
+    jdoubleArray fadeInBeatsArr, jdoubleArray fadeOutBeatsArr,
+    jfloatArray fadeInCurveArr, jfloatArray fadeOutCurveArr,
     jbooleanArray flexEnabledArr, jintArray flexModeArr,
     jdoubleArray flexOrigBpmArr, jfloatArray flexPitchArr,
     jintArray flexMarkerCounts, jdoubleArray flexMarkerSrcSecs, jdoubleArray flexMarkerDstBeats) {
@@ -1027,6 +1145,10 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackAudioClipsByPath(
     jdouble* cl = env->GetDoubleArrayElements(clipLengths, nullptr);
     jdouble* co = env->GetDoubleArrayElements(clipOffsetsSec, nullptr);
     jfloat* cg = clipGains ? env->GetFloatArrayElements(clipGains, nullptr) : nullptr;
+    jdouble* fib = (fadeInBeatsArr && env->GetArrayLength(fadeInBeatsArr) >= numClips) ? env->GetDoubleArrayElements(fadeInBeatsArr, nullptr) : nullptr;
+    jdouble* fob = (fadeOutBeatsArr && env->GetArrayLength(fadeOutBeatsArr) >= numClips) ? env->GetDoubleArrayElements(fadeOutBeatsArr, nullptr) : nullptr;
+    jfloat* fic = (fadeInCurveArr && env->GetArrayLength(fadeInCurveArr) >= numClips) ? env->GetFloatArrayElements(fadeInCurveArr, nullptr) : nullptr;
+    jfloat* foc = (fadeOutCurveArr && env->GetArrayLength(fadeOutCurveArr) >= numClips) ? env->GetFloatArrayElements(fadeOutCurveArr, nullptr) : nullptr;
     jboolean* fe = flexEnabledArr ? env->GetBooleanArrayElements(flexEnabledArr, nullptr) : nullptr;
     jint* fm = flexModeArr ? env->GetIntArrayElements(flexModeArr, nullptr) : nullptr;
     jdouble* fb = flexOrigBpmArr ? env->GetDoubleArrayElements(flexOrigBpmArr, nullptr) : nullptr;
@@ -1053,6 +1175,10 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackAudioClipsByPath(
                 item.sourceOffsetSec = std::max(0.0, co[i]);
                 item.sampleRate = static_cast<double>(it->second.sampleRate);
                 item.gain = cg ? std::clamp(cg[i], 0.0f, 4.0f) : 1.0f;
+                item.fadeInBeats = fib ? std::clamp(fib[i], 0.0, item.lengthBeats) : 0.0;
+                item.fadeOutBeats = fob ? std::clamp(fob[i], 0.0, item.lengthBeats) : 0.0;
+                item.fadeInCurve = fic ? std::clamp(fic[i], -1.0f, 1.0f) : 0.0f;
+                item.fadeOutCurve = foc ? std::clamp(foc[i], -1.0f, 1.0f) : 0.0f;
                 item.flexEnabled = fe ? (fe[i] == JNI_TRUE) : false;
                 item.flexMode = fm ? std::clamp<int32_t>(fm[i], 0, 3) : 0;
                 item.flexOriginalBpm = fb ? std::clamp(fb[i], 40.0, 240.0) : 120.0;
@@ -1075,6 +1201,10 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackAudioClipsByPath(
     env->ReleaseDoubleArrayElements(clipLengths, cl, JNI_ABORT);
     env->ReleaseDoubleArrayElements(clipOffsetsSec, co, JNI_ABORT);
     if (cg) env->ReleaseFloatArrayElements(clipGains, cg, JNI_ABORT);
+    if (fib) env->ReleaseDoubleArrayElements(fadeInBeatsArr, fib, JNI_ABORT);
+    if (fob) env->ReleaseDoubleArrayElements(fadeOutBeatsArr, fob, JNI_ABORT);
+    if (fic) env->ReleaseFloatArrayElements(fadeInCurveArr, fic, JNI_ABORT);
+    if (foc) env->ReleaseFloatArrayElements(fadeOutCurveArr, foc, JNI_ABORT);
     if (fe) env->ReleaseBooleanArrayElements(flexEnabledArr, fe, JNI_ABORT);
     if (fm) env->ReleaseIntArrayElements(flexModeArr, fm, JNI_ABORT);
     if (fb) env->ReleaseDoubleArrayElements(flexOrigBpmArr, fb, JNI_ABORT);
@@ -1091,6 +1221,8 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeUpdateAudioClipMeta(
     JNIEnv* env, jobject, jlong handle, jint trackIndex,
     jdoubleArray clipStarts, jdoubleArray clipLengths,
     jdoubleArray clipOffsetsSec, jfloatArray clipGains,
+    jdoubleArray fadeInBeatsArr, jdoubleArray fadeOutBeatsArr,
+    jfloatArray fadeInCurveArr, jfloatArray fadeOutCurveArr,
     jbooleanArray flexEnabledArr, jintArray flexModeArr,
     jdoubleArray flexOrigBpmArr, jfloatArray flexPitchArr,
     jintArray flexMarkerCounts, jdoubleArray flexMarkerSrcSecs, jdoubleArray flexMarkerDstBeats) {
@@ -1109,6 +1241,10 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeUpdateAudioClipMeta(
     jdouble* cl = env->GetDoubleArrayElements(clipLengths, nullptr);
     jdouble* co = env->GetDoubleArrayElements(clipOffsetsSec, nullptr);
     jfloat* cg = env->GetFloatArrayElements(clipGains, nullptr);
+    jdouble* fib = (fadeInBeatsArr && env->GetArrayLength(fadeInBeatsArr) >= numClips) ? env->GetDoubleArrayElements(fadeInBeatsArr, nullptr) : nullptr;
+    jdouble* fob = (fadeOutBeatsArr && env->GetArrayLength(fadeOutBeatsArr) >= numClips) ? env->GetDoubleArrayElements(fadeOutBeatsArr, nullptr) : nullptr;
+    jfloat* fic = (fadeInCurveArr && env->GetArrayLength(fadeInCurveArr) >= numClips) ? env->GetFloatArrayElements(fadeInCurveArr, nullptr) : nullptr;
+    jfloat* foc = (fadeOutCurveArr && env->GetArrayLength(fadeOutCurveArr) >= numClips) ? env->GetFloatArrayElements(fadeOutCurveArr, nullptr) : nullptr;
     jboolean* fe = flexEnabledArr ? env->GetBooleanArrayElements(flexEnabledArr, nullptr) : nullptr;
     jint* fm = flexModeArr ? env->GetIntArrayElements(flexModeArr, nullptr) : nullptr;
     jdouble* fb = flexOrigBpmArr ? env->GetDoubleArrayElements(flexOrigBpmArr, nullptr) : nullptr;
@@ -1128,6 +1264,10 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeUpdateAudioClipMeta(
         copy.lengthBeats = std::max(0.125, cl[i]);
         copy.sourceOffsetSec = std::max(0.0, co[i]);
         copy.gain = std::clamp(cg[i], 0.0f, 4.0f);
+        copy.fadeInBeats = fib ? std::clamp(fib[i], 0.0, copy.lengthBeats) : 0.0;
+        copy.fadeOutBeats = fob ? std::clamp(fob[i], 0.0, copy.lengthBeats) : 0.0;
+        copy.fadeInCurve = fic ? std::clamp(fic[i], -1.0f, 1.0f) : 0.0f;
+        copy.fadeOutCurve = foc ? std::clamp(foc[i], -1.0f, 1.0f) : 0.0f;
         copy.flexEnabled = fe ? (fe[i] == JNI_TRUE) : false;
         copy.flexMode = fm ? std::clamp<int32_t>(fm[i], 0, 3) : 0;
         copy.flexOriginalBpm = fb ? std::clamp(fb[i], 40.0, 240.0) : 120.0;
@@ -1147,6 +1287,10 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeUpdateAudioClipMeta(
     env->ReleaseDoubleArrayElements(clipLengths, cl, JNI_ABORT);
     env->ReleaseDoubleArrayElements(clipOffsetsSec, co, JNI_ABORT);
     env->ReleaseFloatArrayElements(clipGains, cg, JNI_ABORT);
+    if (fib) env->ReleaseDoubleArrayElements(fadeInBeatsArr, fib, JNI_ABORT);
+    if (fob) env->ReleaseDoubleArrayElements(fadeOutBeatsArr, fob, JNI_ABORT);
+    if (fic) env->ReleaseFloatArrayElements(fadeInCurveArr, fic, JNI_ABORT);
+    if (foc) env->ReleaseFloatArrayElements(fadeOutCurveArr, foc, JNI_ABORT);
     if (fe) env->ReleaseBooleanArrayElements(flexEnabledArr, fe, JNI_ABORT);
     if (fm) env->ReleaseIntArrayElements(flexModeArr, fm, JNI_ABORT);
     if (fb) env->ReleaseDoubleArrayElements(flexOrigBpmArr, fb, JNI_ABORT);
@@ -2070,14 +2214,35 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         return out;
     };
 
-    // Cleaner DiffSinger pitch-bend curve:
-    //  1) Clamp raw F0 deviation to +/- 2.2 semitones around the active note pitch
-    //  2) Apply 3-frame moving average within matching note frames
-    //  3) Taper smoothly toward 0.5 center in the first/last 20ms of every note
+    // Cleaner & more conservative DiffSinger pitch-bend curve:
+    //  1) Clamp raw F0 deviation to +/- 1.8 semitones around the active note pitch
+    //  2) Apply 5-frame median filter within matching note frames to reject octave/fricative spikes
+    //  3) Apply 3-frame moving average within matching note frames
+    //  4) Taper smoothly toward 0.5 center in the first/last 24ms of every note
     std::vector<double> pbDiffRaw(numFrames, 0.0);
     for (size_t f = 0; f < numFrames; ++f) {
         if (rawF0Track[f] > 0.0 && frameNotePitch[f] >= 0) {
-            pbDiffRaw[f] = std::clamp(rawF0Track[f] - static_cast<double>(frameNotePitch[f]), -2.2, 2.2);
+            const double rawSt = rawF0Track[f] - static_cast<double>(frameNotePitch[f]);
+            // Reject severe octave/subharmonic mis-detections (> 4.5 semitones off note)
+            pbDiffRaw[f] = (std::fabs(rawSt) <= 4.5) ? std::clamp(rawSt, -1.8, 1.8) : 0.0;
+        }
+    }
+    std::vector<double> pbDiffMed(numFrames, 0.0);
+    for (size_t f = 0; f < numFrames; ++f) {
+        const int np = frameNotePitch[f];
+        if (np < 0 || rawF0Track[f] <= 0.0) continue;
+        double win[5];
+        int cnt = 0;
+        const size_t lo = (f >= 2) ? (f - 2) : 0;
+        const size_t hi = std::min(numFrames - 1, f + 2);
+        for (size_t j = lo; j <= hi && cnt < 5; ++j) {
+            if (frameNotePitch[j] == np && rawF0Track[j] > 0.0) {
+                win[cnt++] = pbDiffRaw[j];
+            }
+        }
+        if (cnt > 0) {
+            std::sort(win, win + cnt);
+            pbDiffMed[f] = win[cnt / 2];
         }
     }
     std::vector<double> pbDiffSmooth(numFrames, 0.0);
@@ -2090,13 +2255,13 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         int cnt = 0;
         for (size_t j = lo; j <= hi; ++j) {
             if (frameNotePitch[j] == np && rawF0Track[j] > 0.0) {
-                sum += pbDiffRaw[j];
+                sum += pbDiffMed[j];
                 ++cnt;
             }
         }
-        pbDiffSmooth[f] = (cnt > 0) ? (sum / static_cast<double>(cnt)) : pbDiffRaw[f];
+        pbDiffSmooth[f] = (cnt > 0) ? (sum / static_cast<double>(cnt)) : pbDiffMed[f];
     }
-    const double taperFrames = std::max(1.0, 0.020 / frameDurSec); // 20ms boundary taper
+    const double taperFrames = std::max(1.0, 0.024 / frameDurSec); // 24ms boundary taper
     for (const auto& rn : notes) {
         const size_t sF = std::min(numFrames, rn.startFrame);
         const size_t eF = std::min(numFrames, rn.endFrame);

@@ -843,6 +843,8 @@ data class DawSettingsModel(
     val audioToVocalExtractExpression: Boolean = true,
     val audioToVocalAutoLyrics: Boolean = false,
     val audioToVocalSplitClips: Boolean = true,
+    val customStorageTreeUri: String = "",
+    val customStorageDisplayLabel: String = "",
     val aiGeneratorToolsEnabled: Boolean = true,
     val aiSkills: List<AiSkillModel> = DefaultAiSkills.presets,
     val enabledAiSkillIds: Set<String> = emptySet(),
@@ -928,6 +930,10 @@ data class MidiClipModel(
     val looping: Boolean = true,
     val muted: Boolean = false,
     val clipGain: Float = 1.0f,
+    val fadeInBeats: Double = 0.0,
+    val fadeOutBeats: Double = 0.0,
+    val fadeInCurve: Float = 0.0f,
+    val fadeOutCurve: Float = 0.0f,
     val scaleEnabled: Boolean = false,
     val scaleRoot: Int = 0,
     val scaleType: ScaleType = ScaleType.MAJOR,
@@ -1069,6 +1075,10 @@ data class DawProjectModel(
     val workTimeSeconds: Long = 0L,
     val editCount: Int = 0,
     val createdAtMs: Long = 0L,
+    val schemaVersion: Int = ProjectSerializer.CURRENT_SCHEMA_VERSION,
+    val minReaderVersion: Int = 1,
+    val appVersion: String = ProjectSerializer.APP_VERSION_TAG,
+    val unknownExtensionsJson: Map<String, String> = emptyMap(),
     val tracks: List<TrackModel>
 ) {
     val beatsPerBar: Double
