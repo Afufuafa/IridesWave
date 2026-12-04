@@ -16,7 +16,7 @@
 
 ---
 
-**IridesWave** (`com.irideswave.daw`) is an open-source, desktop-class digital audio workstation built from the ground up for **Android tablets (landscape-first) and phones**, combining an Ableton-style modular workflow, a **zero-JUCE C++17 real-time audio kernel**, native **CLAP v1.2 + AAP v0.12.2** plugin hosting, **OpenUtau + DiffSinger** singing synthesis, a Windows **VST3/CLAP + GPU vocal companion (`IridesStudioLink`)**, and a BYOK human-first AI co-pilot (**Irides Assistant**).
+**IridesWave** (`com.irideswave.daw`) is an open-source, desktop-class digital audio workstation built from the ground up for **Android tablets (landscape-first) and phones**, using a modular workflow, a **zero-JUCE C++17 real-time audio kernel**, native **CLAP v1.2 + AAP v0.12.2** plugin hosting, **OpenUtau + DiffSinger** singing synthesis, a Windows **VST3/CLAP + GPU vocal companion (`IridesStudioLink`)**, and a BYOK human-first AI co-pilot (**Irides Assistant**).
 
 Maintained by **Afufuafa** and permanently licensed under **GNU GPL v3.0 (`GPL-3.0-only`)**. See [TRUST.md](TRUST.md) for our irrevocable open-source, branding, and ethical-AI commitments.
 
