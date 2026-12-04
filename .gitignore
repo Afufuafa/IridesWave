@@ -1,0 +1,68 @@
+# =============================================================================
+# IridesWave (.gitignore)
+# =============================================================================
+
+# --- Third-party CC BY-NC-SA 4.0 Vocoders & Neural Model Weights (NEVER commit) ---
+desktop-bridge/studio-link/vocoders/
+*.onnx
+
+# --- Build Outputs, Native Binaries & Signing Keystores ---
+*.apk
+*.aab
+*.ap_
+*.dex
+*.exe
+*.dll
+*.pdb
+*.so
+*.dylib
+*.a
+*.lib
+*.obj
+*.o
+*.keystore
+*.jks
+*.p12
+
+# --- Gradle, Kotlin, CMake & Android NDK Build Directories ---
+.gradle/
+.kotlin/
+build/
+*/build/
+build-native/
+desktop-bridge/build-*/
+.cxx/
+*/.cxx/
+.externalNativeBuild/
+*/.externalNativeBuild/
+
+# --- IDE & Local Machine Configuration ---
+.idea/
+*.iml
+*.ipr
+*.iws
+.vscode/
+local.properties
+.DS_Store
+Thumbs.db
+captures/
+*.hprof
+*.log
+
+# --- IridesStudioLink Python Companion Runtime & Local Config ---
+desktop-bridge/studio-link/__pycache__/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+desktop-bridge/studio-link/studio_link_config.json
+
+# --- Temporary Test Renders & Local Screenshots ---
+demo_session_render.wav
+tablet_screenshot*.png
+
+# --- Explicitly Retained Assets ---
+# GeneralUser GS v2.0.3 SoundFont (~30 MB, GeneralUser GS License v2.0 — freely distributable)
+!app/src/main/assets/soundfonts/GeneralUser-GS.sf2
+# Gradle Wrapper JAR
+!gradle/wrapper/gradle-wrapper.jar

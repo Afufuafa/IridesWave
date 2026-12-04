@@ -1,0 +1,2030 @@
+package com.irideswave.engine
+
+import android.content.Context
+import com.irideswave.model.AudioEngineStats
+import com.irideswave.model.ClipArrangementOps
+import com.irideswave.model.ClipEnvelopeLane
+import com.irideswave.model.CountInSoundType
+import com.irideswave.model.DawProjectModel
+import com.irideswave.model.DemoProjectFactory
+import com.irideswave.model.DeviceBackend
+import com.irideswave.model.DeviceModel
+import com.irideswave.model.DiscoveredAapPlugin
+import com.irideswave.model.DiscoveredClapPlugin
+import com.irideswave.model.DiscoveredLanPlugin
+import com.irideswave.model.EnvelopeParamType
+import com.irideswave.model.EnvelopePoint
+import com.irideswave.model.InstalledDiffSingerVocoder
+import com.irideswave.model.LanBridgeServerInfo
+import com.irideswave.model.MidiClipModel
+import com.irideswave.model.MidiNoteModel
+import com.irideswave.model.OpenUtauBuiltinVoicebanks
+import com.irideswave.model.OpenUtauPhonemizer
+import com.irideswave.model.OpenUtauVoicebank
+import com.irideswave.model.ParameterModel
+import com.irideswave.model.TrackModel
+import com.irideswave.model.VocalBackendKind
+import com.irideswave.model.VocalDownloadItem
+import com.irideswave.model.VocalDownloadProgress
+import com.irideswave.model.VocalPhraseSegmenter
+import com.irideswave.model.VocalSegmentSpec
+import com.irideswave.model.VocalSynthFingerprintParams
+import com.irideswave.model.TrackPeakStereo
+import com.irideswave.model.TrackType
+import com.irideswave.model.TransportTelemetry
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.roundToInt
+
+data class VocalAudioAnalysisResult(
+    val notes: List<MidiNoteModel>,
+    val envelopes: List<ClipEnvelopeLane>
+)
+
+/**
+ * High-level Kotlin facade over the native C++ DawEngine + OboeAudioDriver + AapHostManager.
+ * Supports atomic full-project reload, imported audio clip playback, muted/deactivated clips,
+ * and isolated offline WAV bouncing (for Audio Export & Home Screen preview playback!).
+ */
+class IridesAudioEngine(context: Context) : AutoCloseable {
+
+    companion object {
+        init {
+            System.loadLibrary("irides_android_engine")
+        }
+    }
+
+    private val appContext = context.applicationContext
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var nativeHandle: Long = nativeCreate()
+    private var telemetryJob: Job? = null
+    private val audioCache = ConcurrentHashMap<String, DecodedAudioBuffer>()
+    private val decodeLocks = ConcurrentHashMap<String, Any>()
+    @Volatile
+    private var defaultSf2Loaded = false
+
+    /**
+     * Lazily extracts bundled GeneralUser-GS.sf2 once to app filesDir and loads it into the
+     * shared native SoundFontBankPool ONLY when a SoundFont instrument is actually attached.
+     * Saves ~65–95 MB RAM on sessions that don't use SoundFont instruments.
+     */
+    fun ensureDefaultSoundFontLoaded(): Boolean {
+        if (defaultSf2Loaded) return true
+        synchronized(this) {
+            if (defaultSf2Loaded) return true
+            val ok = runCatching {
+                val sfDir = File(appContext.filesDir, "soundfonts").apply { mkdirs() }
+                val target = File(sfDir, "GeneralUser-GS.sf2")
+                if (!target.exists() || target.length() < 10_000_000L) {
+                    appContext.assets.open("soundfonts/GeneralUser-GS.sf2").use { input ->
+                        val tmp = File(sfDir, "GeneralUser-GS.sf2.tmp")
+                        tmp.outputStream().use { output -> input.copyTo(output, bufferSize = 65536) }
+                        if (!tmp.renameTo(target)) {
+                            tmp.copyTo(target, overwrite = true)
+                            tmp.delete()
+                        }
+                    }
+                }
+                nativeLoadSoundFontBank(target.absolutePath)
+            }.getOrDefault(false)
+            defaultSf2Loaded = ok
+            return ok
+        }
+    }
+
+    fun releaseUnusedSoundFontIfIdle() {
+        synchronized(this) {
+            if (defaultSf2Loaded && nativeUnloadSoundFontBankIfUnused()) {
+                defaultSf2Loaded = false
+            }
+        }
+    }
+
+    fun trimMemory(activeAudioPaths: Set<String>? = null, releaseOnnxIfIdle: Boolean = true) {
+        if (activeAudioPaths != null) {
+            val stale = audioCache.keys.filterNot { it in activeAudioPaths }
+            for (p in stale) {
+                audioCache.remove(p)
+                nativeAudioPoolRemove(p)
+            }
+        }
+        releaseUnusedSoundFontIfIdle()
+        if (releaseOnnxIfIdle) {
+            // Idle-safe: NEVER closes an OrtSession while DiffSinger inference is actively running!
+            vocalManager.closeOnnxSessionsIfIdle()
+        }
+        if (activeAudioPaths == null) {
+            // System memory pressure (onTrimMemory): shrink cached vocal PCM gently without killing active sessions
+            vocalManager.trimSegmentCache(targetMaxBytes = 16L * 1024L * 1024L)
+        }
+        nativePurgeAllocator()
+    }
+
+    val aapHost = AapHostManager(context) { trackIndex, slotIndex, pluginId ->
+        android.util.Log.w("IridesAudioEngine", "Slot ($trackIndex,$slotIndex) plugin crashed: $pluginId")
+    }
+
+    val clapHost = ClapHostManager(context) { path -> nativeScanClapFile(path) }
+    val vocalManager = OpenUtauVoicebankManager(context)
+
+    private val _telemetry = MutableStateFlow(TransportTelemetry())
+    val telemetry: StateFlow<TransportTelemetry> = _telemetry.asStateFlow()
+
+    private val _audioStats = MutableStateFlow(AudioEngineStats())
+    val audioStats: StateFlow<AudioEngineStats> = _audioStats.asStateFlow()
+
+    private val _discoveredAapPlugins = MutableStateFlow<List<DiscoveredAapPlugin>>(emptyList())
+    val discoveredAapPlugins: StateFlow<List<DiscoveredAapPlugin>> = _discoveredAapPlugins.asStateFlow()
+
+    private val _discoveredClapPlugins = MutableStateFlow<List<DiscoveredClapPlugin>>(emptyList())
+    val discoveredClapPlugins: StateFlow<List<DiscoveredClapPlugin>> = _discoveredClapPlugins.asStateFlow()
+
+    private val _discoveredLanServers = MutableStateFlow<List<LanBridgeServerInfo>>(emptyList())
+    val discoveredLanServers: StateFlow<List<LanBridgeServerInfo>> = _discoveredLanServers.asStateFlow()
+
+    private val _connectedLanServer = MutableStateFlow<LanBridgeServerInfo?>(null)
+    val connectedLanServer: StateFlow<LanBridgeServerInfo?> = _connectedLanServer.asStateFlow()
+
+    private val _discoveredLanPlugins = MutableStateFlow<List<DiscoveredLanPlugin>>(emptyList())
+    val discoveredLanPlugins: StateFlow<List<DiscoveredLanPlugin>> = _discoveredLanPlugins.asStateFlow()
+
+    private val _vocalVoicebanks = MutableStateFlow<List<OpenUtauVoicebank>>(OpenUtauBuiltinVoicebanks.bundled)
+    val vocalVoicebanks: StateFlow<List<OpenUtauVoicebank>> = _vocalVoicebanks.asStateFlow()
+
+    private val _installedVocoders = MutableStateFlow<List<InstalledDiffSingerVocoder>>(emptyList())
+    val installedVocoders: StateFlow<List<InstalledDiffSingerVocoder>> = _installedVocoders.asStateFlow()
+
+    private val _vocalBusyMessage = MutableStateFlow<String?>(null)
+    val vocalBusyMessage: StateFlow<String?> = _vocalBusyMessage.asStateFlow()
+
+    /**
+     * Per-clip vocal render completion progress (`(trackIndex to clipId) -> 0f..1f`).
+     * Absent entries mean either 100% rendered or non-external-voicebank clips.
+     * Drives the Vocaloid-style bottom-to-top progress fill directly inside Arrangement clips!
+     */
+    private val _vocalClipRenderProgress = MutableStateFlow<Map<Pair<Int, String>, Float>>(emptyMap())
+    val vocalClipRenderProgress: StateFlow<Map<Pair<Int, String>, Float>> = _vocalClipRenderProgress.asStateFlow()
+
+    /**
+     * Per-clip rendered vocal mono waveform peaks (`(trackIndex to clipId) -> ~240 normalized peaks 0f..1f`),
+     * aligned to `[clip.startBeat, clip.endBeat)` for direct Arrangement / Piano Roll waveform overlays!
+     */
+    private val _vocalClipWaveforms = MutableStateFlow<Map<Pair<Int, String>, List<Float>>>(emptyMap())
+    val vocalClipWaveforms: StateFlow<Map<Pair<Int, String>, List<Float>>> = _vocalClipWaveforms.asStateFlow()
+
+    private val _vocalMissingVocoder = MutableStateFlow<String?>(null)
+    val vocalMissingVocoder: StateFlow<String?> = _vocalMissingVocoder.asStateFlow()
+
+    private val _vocalDownloadProgress = MutableStateFlow<VocalDownloadProgress?>(null)
+    val vocalDownloadProgress: StateFlow<VocalDownloadProgress?> = _vocalDownloadProgress.asStateFlow()
+
+    @Volatile
+    private var diffSingerSteps: Int = 10
+
+    @Volatile
+    private var isClosed: Boolean = false
+
+    private val engineGeneration = AtomicLong(0L)
+    private val vocalRenderJobs = ConcurrentHashMap<Int, Job>()
+    private val vocalRenderCancelFlags = ConcurrentHashMap<Int, AtomicBoolean>()
+    private val vocalTrackMountedSignature = ConcurrentHashMap<Int, String>()
+
+    fun cancelVocalRenderJob(trackIdx: Int) {
+        vocalRenderCancelFlags.remove(trackIdx)?.set(true)
+        vocalRenderJobs.remove(trackIdx)?.cancel()
+        clearTrackVocalProgress(trackIdx)
+        refreshVocalBusyMessageIfIdle()
+    }
+
+    fun cancelAllVocalRenderJobs() {
+        vocalRenderCancelFlags.values.forEach { it.set(true) }
+        vocalRenderCancelFlags.clear()
+        vocalRenderJobs.values.forEach { it.cancel() }
+        vocalRenderJobs.clear()
+        vocalTrackMountedSignature.clear()
+        _vocalClipRenderProgress.value = emptyMap()
+        _vocalClipWaveforms.value = emptyMap()
+        _vocalBusyMessage.value = null
+    }
+
+    private fun clearTrackVocalWaveforms(trackIdx: Int) {
+        _vocalClipWaveforms.update { cur ->
+            if (cur.keys.none { it.first == trackIdx }) cur
+            else cur.filterKeys { it.first != trackIdx }
+        }
+    }
+
+    private fun publishVocalClipWaveforms(
+        trackIdx: Int,
+        activeClips: List<MidiClipModel>,
+        segments: Collection<RenderedVocalPhraseResult>
+    ) {
+        val bucketCount = 240
+        val trackMap = LinkedHashMap<String, List<Float>>(activeClips.size)
+        for (clip in activeClips) {
+            val clipLen = clip.lengthBeats
+            if (clipLen <= 1e-4) continue
+            val clipStart = clip.startBeat
+            val clipEnd = clip.endBeat
+            val raw = FloatArray(bucketCount)
+            var maxPeak = 0f
+            var anyOverlap = false
+            for (seg in segments) {
+                val left = seg.left
+                val sr = seg.sampleRate
+                if (left.isEmpty() || sr <= 0) continue
+                val secPerBeat = 60.0 / seg.bpm.coerceIn(40.0, 240.0)
+                val segStart = seg.startBeat
+                val segDurBeats = (left.size.toDouble() / sr.toDouble()) / secPerBeat
+                val segEnd = segStart + segDurBeats
+                if (segEnd <= clipStart || segStart >= clipEnd) continue
+                anyOverlap = true
+
+                val b0 = (((kotlin.math.max(clipStart, segStart) - clipStart) / clipLen) * bucketCount)
+                    .toInt().coerceIn(0, bucketCount - 1)
+                val b1 = (kotlin.math.ceil(((kotlin.math.min(clipEnd, segEnd) - clipStart) / clipLen) * bucketCount))
+                    .toInt().coerceIn(b0 + 1, bucketCount)
+                val right = seg.right
+                val hasRight = right.size == left.size
+
+                for (b in b0 until b1) {
+                    val bStartBeat = clipStart + (b.toDouble() / bucketCount) * clipLen
+                    val bEndBeat = clipStart + ((b + 1).toDouble() / bucketCount) * clipLen
+                    val s0 = (((bStartBeat - segStart) * secPerBeat) * sr).toInt().coerceIn(0, left.lastIndex)
+                    val s1 = (((bEndBeat - segStart) * secPerBeat) * sr).toInt().coerceIn(s0 + 1, left.size)
+                    val span = s1 - s0
+                    val step = if (span > 256) (span / 128).coerceAtLeast(1) else 1
+                    var peak = raw[b]
+                    var idx = s0
+                    while (idx < s1) {
+                        val v = if (hasRight) {
+                            kotlin.math.abs(0.5f * (left[idx] + right[idx]))
+                        } else {
+                            kotlin.math.abs(left[idx])
+                        }
+                        if (v > peak) peak = v
+                        idx += step
+                    }
+                    raw[b] = peak
+                    if (peak > maxPeak) maxPeak = peak
+                }
+            }
+            if (anyOverlap) {
+                val norm = if (maxPeak > 1e-4f) (1f / maxPeak) else 0f
+                trackMap[clip.id] = List(bucketCount) { i -> (raw[i] * norm).coerceIn(0f, 1f) }
+            }
+        }
+
+        _vocalClipWaveforms.update { cur ->
+            val next = LinkedHashMap<Pair<Int, String>, List<Float>>(cur.size + trackMap.size)
+            for ((k, v) in cur) {
+                if (k.first != trackIdx) next[k] = v
+            }
+            for ((cid, peaks) in trackMap) {
+                next[trackIdx to cid] = peaks
+            }
+            next
+        }
+    }
+
+    fun setRemoteVocalServer(enabled: Boolean, host: String, port: Int = LanBridgeManager.DEFAULT_CONTROL_PORT) {
+        vocalManager.setRemoteVocalServer(enabled, host, port)
+        val cleanHost = host.trim()
+        if (enabled && cleanHost.isNotEmpty()) {
+            scope.launch {
+                runCatching { probeRemoteStudioStatus(cleanHost, port) }
+            }
+        }
+    }
+
+    fun configureRemoteVocalServer(enabled: Boolean, host: String, port: Int = LanBridgeManager.DEFAULT_CONTROL_PORT) {
+        setRemoteVocalServer(enabled, host, port)
+    }
+
+    suspend fun probeRemoteStudioStatus(host: String, port: Int = LanBridgeManager.DEFAULT_CONTROL_PORT): RemoteStudioStatus? {
+        val status = LanBridgeManager.probeRemoteStudioStatus(host, port)
+        if (status != null) {
+            vocalManager.updateRemotePcVoicebanks(
+                names = status.voicebanks,
+                providerLabel = status.vocalProvider.ifBlank { "PC" },
+                host = status.host,
+                controlPort = status.controlPort
+            )
+            _vocalVoicebanks.value = vocalManager.scanVoicebanks()
+        }
+        return status
+    }
+
+    fun getVocalDiskCacheStats(): Pair<Int, Long> = vocalManager.getVocalDiskCacheStats()
+
+    fun clearVocalDiskCache(): Boolean {
+        vocalTrackMountedSignature.clear()
+        _vocalClipWaveforms.value = emptyMap()
+        return vocalManager.clearVocalDiskCache()
+    }
+
+    private fun clearTrackVocalProgress(trackIdx: Int) {
+        _vocalClipRenderProgress.update { cur ->
+            if (cur.keys.none { it.first == trackIdx }) cur
+            else cur.filterKeys { it.first != trackIdx }
+        }
+    }
+
+    private fun updateTrackVocalProgress(trackIdx: Int, byClipId: Map<String, Float>) {
+        _vocalClipRenderProgress.update { cur ->
+            val next = LinkedHashMap<Pair<Int, String>, Float>(cur.size + byClipId.size)
+            for ((k, v) in cur) {
+                if (k.first != trackIdx) next[k] = v
+            }
+            for ((cid, prog) in byClipId) {
+                if (prog < 0.999f) {
+                    next[trackIdx to cid] = prog.coerceIn(0f, 1f)
+                }
+            }
+            next
+        }
+    }
+
+    private fun refreshVocalBusyMessageIfIdle() {
+        if (vocalRenderCancelFlags.isEmpty() || vocalRenderJobs.values.none { it.isActive }) {
+            _vocalBusyMessage.value = null
+        }
+    }
+
+    fun setDiffSingerSteps(steps: Int) {
+        diffSingerSteps = steps.coerceIn(4, 50)
+    }
+
+    fun dismissMissingVocoderHint() {
+        _vocalMissingVocoder.value = null
+    }
+
+    init {
+        installAndroidIcuHanziPinyinResolver()
+        scanClapPlugins()
+        scanVocalVoicebanks()
+    }
+
+    /**
+     * Installs Android API 29+ built-in ICU4J `Han-Latin` transliterator covering all 20,992+
+     * CJK Unified Ideographs so NO Chinese lyric character ever falls back to a random vowel!
+     */
+    private fun installAndroidIcuHanziPinyinResolver() {
+        if (OpenUtauPhonemizer.externalHanziPinyinResolver != null) return
+        val transliterator = runCatching {
+            android.icu.text.Transliterator.getInstance("Han-Latin")
+        }.getOrNull() ?: return
+        val icuLock = Any()
+        OpenUtauPhonemizer.externalHanziPinyinResolver = { ch ->
+            runCatching {
+                val rawLatin = synchronized(icuLock) { transliterator.transliterate(ch.toString()) }
+                // Preserve ü (lv/nv/lve/nve) as 'v' BEFORE stripping NFD tone diacritics!
+                val withV = rawLatin.lowercase()
+                    .replace('ǖ', 'v').replace('ǘ', 'v').replace('ǚ', 'v').replace('ǜ', 'v').replace('ü', 'v')
+                val nfd = java.text.Normalizer.normalize(withV, java.text.Normalizer.Form.NFD)
+                val ascii = nfd.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                    .replace(Regex("[^a-z]"), "")
+                ascii.takeIf { it.isNotEmpty() }
+            }.getOrNull()
+        }
+    }
+
+    fun start(): Boolean {
+        val ok = nativeStartAudio(nativeHandle)
+        refreshAudioStats()
+        if (ok && telemetryJob == null) {
+            telemetryJob = scope.launch {
+                var idleZeroTicks = 0
+                while (isActive) {
+                    val raw = nativePollTelemetry(nativeHandle)
+                    var playingNow = false
+                    if (raw.size >= 11) {
+                        playingNow = raw[0] > 0.5f
+                        val masterL = raw[6]
+                        val masterR = raw[7]
+                        val cpuPct = raw[10].coerceIn(0f, 100f)
+                        val stereoCount = (raw.size - 11) / 2
+                        var maxPeak = maxOf(masterL, masterR)
+                        for (idx in 0 until stereoCount) {
+                            val pl = raw[11 + idx * 2]
+                            val pr = raw[11 + idx * 2 + 1]
+                            if (pl > maxPeak) maxPeak = pl
+                            if (pr > maxPeak) maxPeak = pr
+                        }
+                        val prev = _telemetry.value
+                        val cpuChanged = kotlin.math.abs(cpuPct - prev.cpuLoadPercent) >= 0.5f
+                        val posChanged = kotlin.math.abs(raw[2].toDouble() - prev.beatPosition) > 1e-4 ||
+                            kotlin.math.abs(raw[1].toDouble() - prev.bpm) > 1e-3 ||
+                            playingNow != prev.playing ||
+                            (raw[8] > 0.5f) != prev.loopEnabled ||
+                            (raw[9] > 0.5f) != prev.metronomeEnabled ||
+                            cpuChanged ||
+                            stereoCount != prev.trackMeters.size
+                        val activeSignal = playingNow || maxPeak > 0.002f
+                        if (activeSignal || posChanged || idleZeroTicks < 2) {
+                            idleZeroTicks = if (activeSignal || posChanged) 0 else (idleZeroTicks + 1)
+                            val meters = List(stereoCount) { idx ->
+                                TrackPeakStereo(
+                                    left = raw[11 + idx * 2],
+                                    right = raw[11 + idx * 2 + 1]
+                                )
+                            }
+                            _telemetry.value = TransportTelemetry(
+                                playing = playingNow,
+                                bpm = raw[1].toDouble(),
+                                beatPosition = raw[2].toDouble(),
+                                bar = raw[3].toInt().coerceAtLeast(1),
+                                beatInBar = raw[4].toInt().coerceAtLeast(1),
+                                beatPhase = raw[5],
+                                masterPeakL = masterL,
+                                masterPeakR = masterR,
+                                loopEnabled = raw[8] > 0.5f,
+                                metronomeEnabled = raw[9] > 0.5f,
+                                cpuLoadPercent = cpuPct,
+                                trackMeters = meters
+                            )
+                        }
+                    }
+                    delay(if (playingNow) 16L else 80L)
+                }
+            }
+        }
+        return ok
+    }
+
+    fun restartAudio(): Boolean {
+        val ok = nativeRestartAudio(nativeHandle)
+        refreshAudioStats()
+        return ok
+    }
+
+    fun setBufferMultiplier(multiplier: Int) {
+        nativeSetBufferMultiplier(nativeHandle, multiplier)
+        refreshAudioStats()
+    }
+
+    fun setOutputDeviceId(deviceId: Int): Boolean {
+        val ok = nativeSetOutputDeviceId(nativeHandle, deviceId)
+        refreshAudioStats()
+        return ok
+    }
+
+    fun refreshAudioStats() {
+        val s = nativeGetAudioStats(nativeHandle)
+        if (s.size >= 4) {
+            _audioStats.value = AudioEngineStats(
+                sampleRate = s[0],
+                framesPerBurst = s[1],
+                bufferSizeFrames = s[2],
+                bufferMultiplier = s[3]
+            )
+        }
+    }
+
+    private val nativePcmSink = object : NativePcmSink {
+        override fun begin(filePath: String, sampleRate: Int, estimatedFrames: Int): Long {
+            return nativeAudioPoolBegin(sampleRate, estimatedFrames)
+        }
+        override fun append(sessionId: Long, left: ShortArray, right: ShortArray, count: Int) {
+            nativeAudioPoolAppend(sessionId, left, right, count)
+        }
+        override fun finish(sessionId: Long, filePath: String, sampleRate: Int): Long {
+            return nativeAudioPoolFinish(sessionId, filePath, sampleRate)
+        }
+        override fun abort(sessionId: Long) {
+            nativeAudioPoolAbort(sessionId)
+        }
+    }
+
+    fun cacheDecodedAudio(buffer: DecodedAudioBuffer) {
+        audioCache[buffer.filePath] = buffer
+    }
+
+    fun decodeAndCacheAudio(file: File): DecodedAudioBuffer? {
+        return getOrDecodeAudio(file.absolutePath)
+    }
+
+    fun getOrDecodeAudio(path: String): DecodedAudioBuffer? {
+        val fastCached = audioCache[path]
+        if (fastCached != null && nativeAudioPoolHas(path)) {
+            return fastCached
+        }
+        val lock = decodeLocks.computeIfAbsent(path) { Any() }
+        synchronized(lock) {
+            val cached = audioCache[path]
+            if (cached != null && nativeAudioPoolHas(path)) {
+                return cached
+            }
+            val decoded = AudioFileImporter.decodeFile(File(path), nativePcmSink) ?: return null
+            audioCache[path] = decoded
+            return decoded
+        }
+    }
+
+    fun renameCachedAudio(oldPath: String, newPath: String) {
+        val oldBuf = audioCache.remove(oldPath)
+        if (oldBuf != null) {
+            audioCache[newPath] = oldBuf.copy(filePath = newPath)
+        }
+        nativeAudioPoolRename(oldPath, newPath)
+    }
+
+    fun removeCachedAudio(path: String) {
+        audioCache.remove(path)
+        nativeAudioPoolRemove(path)
+    }
+
+    fun loadProject(project: DawProjectModel, resetTransport: Boolean = false) {
+        engineGeneration.incrementAndGet()
+        cancelAllVocalRenderJobs()
+        if (resetTransport) {
+            nativeResetTransport(nativeHandle)
+        }
+        loadProjectIntoHandle(nativeHandle, project, offlineSync = false)
+        if (resetTransport) {
+            nativeStop(nativeHandle)
+            nativeSeekBeat(nativeHandle, 0.0)
+            _telemetry.value = _telemetry.value.copy(
+                playing = false,
+                bpm = project.bpm,
+                beatPosition = 0.0,
+                bar = 1,
+                beatInBar = 1,
+                beatPhase = 0f,
+                masterPeakL = 0f,
+                masterPeakR = 0f
+            )
+        }
+        val referencedAudio = project.tracks.flatMap { t -> t.clips.mapNotNull { it.audioFilePath } }.toSet()
+        val hasExternalVocal = project.tracks.any { t ->
+            t.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL && resolveVoicebankForDevice(it).backend != VocalBackendKind.BUILTIN_FORMANT }
+        }
+        // Keep warm ONNX sessions alive when the project actively uses DiffSinger/UTAU; only close when idle & unused!
+        trimMemory(referencedAudio, releaseOnnxIfIdle = !hasExternalVocal)
+    }
+
+    fun unloadProjectForHome() {
+        engineGeneration.incrementAndGet()
+        cancelAllVocalRenderJobs()
+        nativeResetTransport(nativeHandle)
+        nativeClearTracks(nativeHandle)
+        _telemetry.value = _telemetry.value.copy(
+            playing = false,
+            beatPosition = 0.0,
+            bar = 1,
+            beatInBar = 1,
+            beatPhase = 0f,
+            masterPeakL = 0f,
+            masterPeakR = 0f,
+            trackMeters = emptyList()
+        )
+        trimMemory(emptySet(), releaseOnnxIfIdle = true)
+    }
+
+    private fun loadProjectIntoHandle(handle: Long, project: DawProjectModel, offlineSync: Boolean = false) {
+        nativeClearTracks(handle)
+        nativeSetBpm(handle, project.bpm)
+        nativeSetLoop(handle, project.loopEnabled, project.loopStartBeat, project.loopEndBeat)
+        nativeSetMetronome(handle, project.metronomeEnabled)
+        nativeSetMasterVolume(handle, project.masterVolume)
+        val groupByUid = project.tracks.filter { it.isGroupTrack }.associateBy { it.trackUid }
+        project.tracks.forEach { track ->
+            val parentGroup = track.groupId?.let { groupByUid[it] }
+            addTrackToHandle(handle, track, parentGroup, bpm = project.bpm, offlineSync = offlineSync)
+        }
+    }
+
+    fun addTrack(track: TrackModel, parentGroup: TrackModel? = null, bpm: Double = 124.0): Int =
+        addTrackToHandle(nativeHandle, track, parentGroup, bpm = bpm, offlineSync = false)
+
+    /**
+     * Re-applies effective mixer gains (volume * groupVolume, pan + groupPan, mute || groupMute,
+     * sends + groupSends) for all tracks in real time without resetting DSP voices!
+     */
+    fun syncAllTrackMixers(project: DawProjectModel) {
+        val groupByUid = project.tracks.filter { it.isGroupTrack }.associateBy { it.trackUid }
+        project.tracks.forEach { t ->
+            if (t.isGroupTrack) {
+                nativeSetTrackMixer(nativeHandle, t.index, 0f, 0f, true, false, 0f, 0f)
+            } else {
+                val grp = t.groupId?.let { groupByUid[it] }
+                applyEffectiveMixer(nativeHandle, t.index, t, grp)
+            }
+        }
+    }
+
+    /**
+     * Updates a device parameter on a track — OR if targeting a Group track, propagates
+     * that FX parameter to every member track inside the group!
+     */
+    fun setDeviceParameterWithGroups(project: DawProjectModel, trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float) {
+        val trk = project.tracks.getOrNull(trackIndex) ?: return
+        if (!trk.isGroupTrack) {
+            nativeSetDeviceParam(nativeHandle, trackIndex, deviceSlot, paramId, value)
+            return
+        }
+        val groupFxIdx = trk.devices.indexOfFirst { it.slotIndex == deviceSlot }
+        if (groupFxIdx < 0) return
+        project.tracks.forEach { child ->
+            if (child.groupId == trk.trackUid && !child.isGroupTrack) {
+                val childSlot = computeChildGroupFxSlot(child, groupFxIdx)
+                if (childSlot in 0..7) {
+                    nativeSetDeviceParam(nativeHandle, child.index, childSlot, paramId, value)
+                }
+            }
+        }
+    }
+
+    fun setDeviceBypassWithGroups(project: DawProjectModel, trackIndex: Int, deviceSlot: Int, bypassed: Boolean) {
+        val trk = project.tracks.getOrNull(trackIndex) ?: return
+        if (!trk.isGroupTrack) {
+            nativeSetDeviceBypass(nativeHandle, trackIndex, deviceSlot, bypassed)
+            return
+        }
+        val groupFxIdx = trk.devices.indexOfFirst { it.slotIndex == deviceSlot }
+        if (groupFxIdx < 0) return
+        project.tracks.forEach { child ->
+            if (child.groupId == trk.trackUid && !child.isGroupTrack) {
+                val childSlot = computeChildGroupFxSlot(child, groupFxIdx)
+                if (childSlot in 0..7) {
+                    nativeSetDeviceBypass(nativeHandle, child.index, childSlot, bypassed)
+                }
+            }
+        }
+    }
+
+    private fun computeChildGroupFxSlot(child: TrackModel, groupFxIndex: Int): Int {
+        val base = (child.devices.maxOfOrNull { it.slotIndex } ?: -1) + 1
+        return (base + groupFxIndex).coerceAtMost(7)
+    }
+
+    private fun applyEffectiveMixer(handle: Long, idx: Int, track: TrackModel, grp: TrackModel?) {
+        val effVol = if (grp != null) (track.volume * grp.volume).coerceIn(0f, 1.5f) else track.volume
+        val effPan = if (grp != null) (track.pan + grp.pan).coerceIn(-1f, 1f) else track.pan
+        val effMuted = track.muted || (grp?.muted == true)
+        val effSolo = track.solo || (grp?.solo == true)
+        val effDelay = if (grp != null) (track.sendDelay + grp.sendDelay).coerceIn(0f, 1f) else track.sendDelay
+        val effReverb = if (grp != null) (track.sendReverb + grp.sendReverb).coerceIn(0f, 1f) else track.sendReverb
+        nativeSetTrackMixer(handle, idx, effVol, effPan, effMuted, effSolo, effDelay, effReverb)
+    }
+
+    private fun resolveClapPathForDevice(dev: DeviceModel): String {
+        val raw = dev.sourcePath.trim()
+        if (raw.isNotEmpty() && File(raw).exists()) return raw
+        val matched = _discoveredClapPlugins.value.firstOrNull { it.pluginId == dev.pluginId }
+        if (matched != null && File(matched.filePath).exists()) return matched.filePath
+        val bundled = appContext.applicationInfo?.nativeLibraryDir?.let { File(it, "libirides_clap_pack.so") }
+        if (bundled != null && bundled.exists() && dev.pluginId.startsWith("com.irideswave.clap.")) {
+            return bundled.absolutePath
+        }
+        return raw
+    }
+
+    private fun parseHostPort(spec: String): Pair<String, Int>? {
+        val clean = spec.trim()
+        if (clean.isEmpty()) return null
+        val idx = clean.lastIndexOf(':')
+        return if (idx > 0) {
+            val h = clean.substring(0, idx).trim()
+            val p = clean.substring(idx + 1).trim().toIntOrNull() ?: LanBridgeManager.DEFAULT_TCP_PORT
+            if (h.isEmpty()) null else (h to p)
+        } else {
+            clean to LanBridgeManager.DEFAULT_TCP_PORT
+        }
+    }
+
+    private fun parseNativeParamDescriptors(rows: Array<String>?): List<ParameterModel> {
+        if (rows == null) return emptyList()
+        return rows.mapNotNull { row ->
+            val cols = row.split('\t')
+            if (cols.size < 6) null else {
+                val id = cols[0].toIntOrNull() ?: return@mapNotNull null
+                val minV = cols[1].toFloatOrNull() ?: 0f
+                val rawMax = cols[2].toFloatOrNull() ?: 1f
+                val maxV = if (rawMax > minV) rawMax else minV + 1f
+                val curV = (cols[3].toFloatOrNull() ?: minV).coerceIn(minV, maxV)
+                ParameterModel(
+                    id = id,
+                    name = cols[5].ifBlank { "Param $id" },
+                    group = cols[4].ifBlank { "Plugin" },
+                    minValue = minV,
+                    maxValue = maxV,
+                    value = curV
+                )
+            }
+        }
+    }
+
+    private fun attachDeviceToSlot(
+        handle: Long,
+        trackIdx: Int,
+        slotIdx: Int,
+        dev: DeviceModel,
+        offlineSync: Boolean = false
+    ) {
+        when (dev.backend) {
+            DeviceBackend.BUILTIN_WAVETABLE_AAP -> {
+                val presetParam = dev.parameters.firstOrNull { it.id == 27 }?.value?.toInt() ?: 0
+                nativeAttachBuiltinWavetable(handle, trackIdx, slotIdx, presetParam)
+                dev.parameters.forEach { p ->
+                    if (p.id != 27) nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                }
+            }
+            DeviceBackend.BUILTIN_INSTRUMENT -> {
+                val instType = when (dev.pluginId) {
+                    DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID -> 0
+                    DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID -> 1
+                    DemoProjectFactory.BUILTIN_ORCHESTRA_PLUGIN_ID -> 2
+                    DemoProjectFactory.BUILTIN_FM_PLUGIN_ID -> 3
+                    DemoProjectFactory.BUILTIN_PAD_PLUGIN_ID -> 4
+                    DemoProjectFactory.BUILTIN_GUITAR_PLUGIN_ID -> 5
+                    DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID -> 6
+                    DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID -> 7
+                    DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID -> 8
+                    DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID -> {
+                        ensureDefaultSoundFontLoaded()
+                        9
+                    }
+                    else -> 0
+                }
+                nativeAttachBuiltinInstrument(handle, trackIdx, slotIdx, instType)
+                dev.parameters.forEach { p ->
+                    nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                }
+            }
+            DeviceBackend.BUILTIN_FX -> {
+                val fxType = when (dev.pluginId) {
+                    DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID -> 0
+                    DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID -> 1
+                    DemoProjectFactory.BUILTIN_DELAY_PLUGIN_ID -> 2
+                    DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID -> 3
+                    DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID -> 4
+                    DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID -> 5
+                    DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID -> 6
+                    else -> 2
+                }
+                nativeAttachBuiltinFx(handle, trackIdx, slotIdx, fxType)
+                dev.parameters.forEach { p ->
+                    nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                }
+            }
+            DeviceBackend.LOCAL_CLAP_PLUGIN -> {
+                val path = resolveClapPathForDevice(dev)
+                if (path.isNotEmpty()) {
+                    val res = nativeAttachClapPlugin(handle, trackIdx, slotIdx, path, dev.pluginId)
+                    if (res != null) {
+                        dev.parameters.forEach { p ->
+                            nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                        }
+                    }
+                }
+            }
+            DeviceBackend.REMOTE_LAN_BRIDGE -> {
+                val hp = parseHostPort(dev.sourcePath)
+                    ?: _connectedLanServer.value?.let { it.host to it.port }
+                if (hp != null) {
+                    val (host, port) = hp
+                    if (offlineSync) {
+                        val res = nativeAttachRemoteBridgePlugin(
+                            handle, trackIdx, slotIdx, host, port, dev.pluginId, dev.isInstrument, true
+                        )
+                        if (res != null) {
+                            dev.parameters.forEach { p ->
+                                nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                            }
+                        }
+                    } else {
+                        scope.launch(Dispatchers.IO) {
+                            val res = nativeAttachRemoteBridgePlugin(
+                                handle, trackIdx, slotIdx, host, port, dev.pluginId, dev.isInstrument, false
+                            )
+                            if (res != null) {
+                                dev.parameters.forEach { p ->
+                                    nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                                }
+                                nativeSetDeviceBypass(handle, trackIdx, slotIdx, dev.bypassed)
+                            }
+                        }
+                    }
+                }
+            }
+            DeviceBackend.OPENUTAU_VOCAL -> {
+                val prof = dev.parameters.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
+                nativeAttachOpenUtauVocal(handle, trackIdx, slotIdx, prof)
+                dev.parameters.forEach { p ->
+                    nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                }
+            }
+            DeviceBackend.REMOTE_AAP_PLUGIN -> {
+                // Remote AAP plugins are attached asynchronously via mountRemoteAapPlugin
+            }
+        }
+        nativeSetDeviceBypass(handle, trackIdx, slotIdx, dev.bypassed)
+    }
+
+    private fun addTrackToHandle(
+        handle: Long,
+        track: TrackModel,
+        parentGroup: TrackModel?,
+        bpm: Double = 124.0,
+        offlineSync: Boolean = false
+    ): Int {
+        val idx = nativeAddTrack(handle, track.name, track.colorHex.toInt())
+        if (idx < 0) return idx
+
+        // Group tracks act as virtual group buses whose mixer & FX cascade to all child tracks
+        if (track.isGroupTrack) {
+            nativeSetTrackMixer(handle, idx, 0f, 0f, true, false, 0f, 0f)
+            return idx
+        }
+
+        // Attach track's own devices (MIDI tracks get synth + FX; Audio tracks get pure FX chain!)
+        track.devices.forEach { dev ->
+            if (dev.slotIndex in 0..7) {
+                attachDeviceToSlot(handle, idx, dev.slotIndex, dev, offlineSync)
+            }
+        }
+
+        // Append parent Group Track's FX chain onto this child track so group FX/plugins process all members!
+        parentGroup?.devices?.forEachIndexed { gIdx, gDev ->
+            val targetSlot = computeChildGroupFxSlot(track, gIdx)
+            if (targetSlot in 0..7 && !gDev.isInstrument) {
+                attachDeviceToSlot(handle, idx, targetSlot, gDev, offlineSync)
+            }
+        }
+
+        applyEffectiveMixer(handle, idx, track, parentGroup)
+        syncTrackClipsToHandle(handle, idx, track.clips)
+        syncVocalTrackToHandle(handle, idx, track, bpm = bpm, offlineSync = offlineSync)
+        return idx
+    }
+
+    private fun resolveVoicebankForDevice(dev: DeviceModel): OpenUtauVoicebank {
+        val all = _vocalVoicebanks.value
+        val pkgId = dev.packageName.trim()
+        val src = dev.sourcePath.trim()
+        val pluginSuffix = dev.pluginId.trim()
+            .removePrefix("openutau:")
+            .removePrefix("vocal:")
+            .trim()
+        val dispName = dev.displayName.trim()
+
+        return all.firstOrNull { pkgId.isNotEmpty() && it.id.equals(pkgId, ignoreCase = true) }
+            ?: all.firstOrNull { src.isNotEmpty() && it.id.equals(src, ignoreCase = true) }
+            ?: all.firstOrNull { src.isNotEmpty() && it.rootDir.isNotEmpty() && it.rootDir == src }
+            ?: all.firstOrNull { pluginSuffix.isNotEmpty() && it.id.equals(pluginSuffix, ignoreCase = true) }
+            ?: all.firstOrNull { dispName.isNotEmpty() && it.name.equals(dispName, ignoreCase = true) }
+            ?: OpenUtauBuiltinVoicebanks.bundled.getOrElse(
+                (dev.parameters.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0).coerceIn(0, 2)
+            ) { OpenUtauBuiltinVoicebanks.bundled.first() }
+    }
+
+    private fun syncVocalTrackToHandle(
+        handle: Long,
+        trackIdx: Int,
+        track: TrackModel,
+        bpm: Double,
+        offlineSync: Boolean,
+        debounceMs: Long = 0L,
+        forceReuploadToNative: Boolean = false
+    ) {
+        val vocalDev = track.devices.firstOrNull { it.backend == DeviceBackend.OPENUTAU_VOCAL } ?: return
+        val slot = vocalDev.slotIndex
+        val activeClips = track.clips.filterNot { it.muted || it.isAudioClip }
+        val absNotes = activeClips.flatMap { clip ->
+            ClipArrangementOps.unrollClipNotes(clip).map { n ->
+                Triple(clip.startBeat + n.startBeat, clip.startBeat + n.startBeat + n.durationBeats, n)
+            }
+        }.sortedBy { it.first }
+
+        val sb = DoubleArray(absNotes.size)
+        val eb = DoubleArray(absNotes.size)
+        val pt = IntArray(absNotes.size)
+        val vStart = IntArray(absNotes.size)
+        val vEnd = IntArray(absNotes.size)
+        val cs = IntArray(absNotes.size)
+        val cf = FloatArray(absNotes.size)
+        absNotes.forEachIndexed { i, (s, e, n) ->
+            sb[i] = s
+            eb[i] = e
+            pt[i] = n.pitch
+            val ph = OpenUtauPhonemizer.analyze(n.lyric)
+            vStart[i] = ph.vowelId
+            vEnd[i] = ph.vowelEndId
+            cs[i] = ph.consonantKind
+            cf[i] = ph.consonantFreqHz
+        }
+        nativeSetVocalNoteCues(handle, trackIdx, slot, sb, eb, pt, vStart, vEnd, cs, cf)
+
+        // Pack all 6 vocal expression automation lanes (unrolled across looped clips)
+        val vocalParams = listOf(
+            EnvelopeParamType.VOCAL_BREATH,
+            EnvelopeParamType.VOCAL_GENDER,
+            EnvelopeParamType.VOCAL_TENSION,
+            EnvelopeParamType.VOCAL_VIBRATO,
+            EnvelopeParamType.VOCAL_VIB_RATE,
+            EnvelopeParamType.VOCAL_DYNAMICS
+        )
+        val laneCounts = IntArray(vocalParams.size)
+        val allEnvBeats = mutableListOf<Double>()
+        val allEnvVals = mutableListOf<Float>()
+        vocalParams.forEachIndexed { laneIdx, pType ->
+            val lanePts = mutableListOf<Pair<Double, Float>>()
+            for (clip in activeClips.sortedBy { it.startBeat }) {
+                val env = clip.envelopes.firstOrNull { it.param == pType } ?: continue
+                if (env.points.isEmpty()) continue
+                val loopLen = clip.loopLengthBeats.coerceAtLeast(0.25)
+                val reps = if (clip.lengthBeats > loopLen + 1e-4) {
+                    kotlin.math.ceil(clip.lengthBeats / loopLen).toInt().coerceIn(1, 64)
+                } else 1
+                val sortedPts = env.points.sortedBy { it.beat }
+                for (r in 0 until reps) {
+                    val repOffset = r * loopLen
+                    for (point in sortedPts) {
+                        val localB = repOffset + point.beat
+                        if (localB <= clip.lengthBeats + 1e-4) {
+                            lanePts.add((clip.startBeat + localB) to point.value.coerceIn(0f, 1f))
+                        }
+                    }
+                }
+            }
+            lanePts.sortBy { it.first }
+            laneCounts[laneIdx] = lanePts.size
+            lanePts.forEach { (b, v) ->
+                allEnvBeats.add(b)
+                allEnvVals.add(v)
+            }
+        }
+        nativeSetVocalAutomation(
+            handle, trackIdx, slot,
+            laneCounts,
+            allEnvBeats.toDoubleArray(),
+            allEnvVals.toFloatArray()
+        )
+        pushVocalClipGainsToHandle(handle, trackIdx, slot, activeClips)
+
+        val vb = resolveVoicebankForDevice(vocalDev)
+        if (vb.backend == VocalBackendKind.BUILTIN_FORMANT) {
+            if (!offlineSync && handle == nativeHandle) {
+                cancelVocalRenderJob(trackIdx)
+                vocalTrackMountedSignature.remove(trackIdx)
+                clearTrackVocalWaveforms(trackIdx)
+            }
+            pushVocalSegmentsToHandle(handle, trackIdx, slot, externalMode = false, segments = emptyList())
+            return
+        }
+
+        val exprParams = VocalExpressionParams(
+            breath = vocalDev.parameters.firstOrNull { it.id == 1 }?.value ?: 0.20f,
+            gender = vocalDev.parameters.firstOrNull { it.id == 2 }?.value ?: 0f,
+            tension = vocalDev.parameters.firstOrNull { it.id == 3 }?.value ?: 0.45f,
+            vibratoDepth = vocalDev.parameters.firstOrNull { it.id == 4 }?.value ?: 0.30f,
+            vibratoRateHz = vocalDev.parameters.firstOrNull { it.id == 5 }?.value ?: 5.4f,
+            gain = vocalDev.parameters.firstOrNull { it.id == 6 }?.value ?: 1.10f,
+            diffSingerSteps = diffSingerSteps
+        )
+        val fpParams = VocalSynthFingerprintParams(
+            voicebankId = vb.id,
+            voicebankRootDir = vb.rootDir,
+            bpm = bpm,
+            breath = exprParams.breath,
+            gender = exprParams.gender,
+            tension = exprParams.tension,
+            vibratoDepth = exprParams.vibratoDepth,
+            vibratoRateHz = exprParams.vibratoRateHz,
+            diffSingerSteps = exprParams.diffSingerSteps
+        )
+
+        // Split vocal clips into independent silence-gap phrase segments with content hashes!
+        val segmentSpecs = VocalPhraseSegmenter.segmentClips(activeClips, bpm, fpParams)
+        if (segmentSpecs.isEmpty()) {
+            if (!offlineSync && handle == nativeHandle) {
+                cancelVocalRenderJob(trackIdx)
+                vocalTrackMountedSignature[trackIdx] = ""
+                clearTrackVocalWaveforms(trackIdx)
+            }
+            pushVocalSegmentsToHandle(handle, trackIdx, slot, externalMode = true, segments = emptyList())
+            return
+        }
+
+        val desiredSignature = segmentSpecs.joinToString("|") {
+            "${it.segmentKey}@${(it.startBeat * 100.0).roundToInt()}:${it.synthHash}"
+        }
+
+        // Fast no-op exit: if nothing synthesis-relevant changed (e.g. Gain, ClipGain, Pan, Scale,
+        // Color, Note Velocity, or unrelated clips), NEVER cancel or re-trigger rendering!
+        if (!offlineSync && !forceReuploadToNative && handle == nativeHandle &&
+            vocalTrackMountedSignature[trackIdx] == desiredSignature &&
+            vocalRenderJobs[trackIdx]?.isActive != true
+        ) {
+            return
+        }
+
+        // Check LRU segment cache synchronously for instant reuse (including Undo / clip move / duplicate!)
+        val readyByKey = LinkedHashMap<String, RenderedVocalPhraseResult>(segmentSpecs.size)
+        val segProgress = LinkedHashMap<String, Float>(segmentSpecs.size)
+        val missingSegments = mutableListOf<VocalSegmentSpec>()
+        for (spec in segmentSpecs) {
+            val cached = vocalManager.getCachedSegment(spec)
+            if (cached != null) {
+                readyByKey[spec.segmentKey] = cached
+                segProgress[spec.segmentKey] = 1.0f
+            } else {
+                segProgress[spec.segmentKey] = 0.0f
+                missingSegments.add(spec)
+            }
+        }
+
+        if (offlineSync) {
+            // Offline WAV bounce: render every missing segment cleanly on IO thread
+            kotlinx.coroutines.runBlocking(Dispatchers.IO) {
+                for (spec in missingSegments) {
+                    val outcome = vocalManager.renderSegmentOutcome(
+                        voicebank = vb,
+                        segment = spec,
+                        bpm = bpm,
+                        sampleRate = 48000,
+                        params = exprParams
+                    )
+                    if (outcome is DiffSingerRenderOutcome.Success) {
+                        readyByKey[spec.segmentKey] = outcome.result
+                    }
+                }
+            }
+            pushVocalSegmentsToHandle(handle, trackIdx, slot, externalMode = true, segments = readyByKey.values.toList())
+            return
+        }
+
+        // 100% cache hit (e.g. Undo back to previous notes, moving clips, duplicating clips, toggling mute):
+        // IMMEDIATELY cancel any in-flight render job and hot-swap cached audio in <2ms!
+        if (missingSegments.isEmpty()) {
+            cancelVocalRenderJob(trackIdx)
+            val readyList = readyByKey.values.toList()
+            pushVocalSegmentsToHandle(handle, trackIdx, slot, externalMode = true, segments = readyList)
+            if (handle == nativeHandle) {
+                publishVocalClipWaveforms(trackIdx, activeClips, readyList)
+            }
+            vocalTrackMountedSignature[trackIdx] = desiredSignature
+            clearTrackVocalProgress(trackIdx)
+            refreshVocalBusyMessageIfIdle()
+            return
+        }
+
+        // Cancel any superseded job for this track before scheduling incremental segment rendering
+        vocalRenderCancelFlags.remove(trackIdx)?.set(true)
+        vocalRenderJobs.remove(trackIdx)?.cancel()
+
+        // Immediately push all already-cached segments so unchanged parts of the song play right away!
+        val initialReady = readyByKey.values.toList()
+        pushVocalSegmentsToHandle(handle, trackIdx, slot, externalMode = true, segments = initialReady)
+        if (handle == nativeHandle) {
+            publishVocalClipWaveforms(trackIdx, activeClips, initialReady)
+        }
+        // Immediately publish initial clip progress (cached portions colored, dirty portions gray)
+        updateTrackVocalProgress(trackIdx, VocalPhraseSegmenter.computeClipProgress(segmentSpecs, segProgress))
+
+        val cancelFlag = AtomicBoolean(false)
+        vocalRenderCancelFlags[trackIdx] = cancelFlag
+        val capturedGen = engineGeneration.get()
+
+        val job = scope.launch(Dispatchers.IO) {
+            fun isStale(): Boolean = cancelFlag.get() || !isActive || isClosed || capturedGen != engineGeneration.get()
+            try {
+                if (debounceMs > 0L) {
+                    delay(debounceMs)
+                }
+                if (isStale()) return@launch
+
+                val remaining = missingSegments.toMutableList()
+                var missingVocoderHit = false
+
+                while (remaining.isNotEmpty() && !isStale()) {
+                    // Dynamically pick the segment at or right ahead of the live playhead!
+                    val liveTel = _telemetry.value
+                    val nextSpec = VocalPhraseSegmenter.orderByPlayheadPriority(
+                        remaining, liveTel.beatPosition, liveTel.playing
+                    ).first()
+                    remaining.remove(nextSpec)
+
+                    val outcome = vocalManager.renderSegmentOutcome(
+                        voicebank = vb,
+                        segment = nextSpec,
+                        bpm = bpm,
+                        sampleRate = 48000,
+                        params = exprParams,
+                        isCancelled = { isStale() },
+                        onStageProgressFraction = { stage, frac ->
+                            if (!isStale()) {
+                                segProgress[nextSpec.segmentKey] = frac.coerceIn(0f, 0.99f)
+                                val clipProg = VocalPhraseSegmenter.computeClipProgress(segmentSpecs, segProgress)
+                                updateTrackVocalProgress(trackIdx, clipProg)
+                                val overallPct = ((segProgress.values.sum() / segmentSpecs.size.coerceAtLeast(1)) * 100f)
+                                    .roundToInt().coerceIn(0, 99)
+                                _vocalBusyMessage.value = "${vb.name} · ${overallPct}% · $stage"
+                            }
+                        }
+                    )
+
+                    if (isStale()) break
+
+                    when (outcome) {
+                        is DiffSingerRenderOutcome.Success -> {
+                            _vocalMissingVocoder.value = null
+                            readyByKey[nextSpec.segmentKey] = outcome.result
+                            segProgress[nextSpec.segmentKey] = 1.0f
+                            // Stream this finished segment straight into C++ immediately!
+                            if (!isStale() && handle == nativeHandle) {
+                                val readyList = readyByKey.values.toList()
+                                pushVocalSegmentsToHandle(
+                                    handle, trackIdx, slot,
+                                    externalMode = true,
+                                    segments = readyList
+                                )
+                                publishVocalClipWaveforms(trackIdx, activeClips, readyList)
+                            }
+                            updateTrackVocalProgress(trackIdx, VocalPhraseSegmenter.computeClipProgress(segmentSpecs, segProgress))
+                        }
+                        is DiffSingerRenderOutcome.MissingVocoder -> {
+                            _vocalMissingVocoder.value = outcome.requiredVocoder
+                            missingVocoderHit = true
+                            break
+                        }
+                        is DiffSingerRenderOutcome.Cancelled -> {
+                            break
+                        }
+                        is DiffSingerRenderOutcome.Failed -> {
+                            // Don't leave clip stuck gray forever on a bad lyric/empty segment
+                            segProgress[nextSpec.segmentKey] = 1.0f
+                            updateTrackVocalProgress(trackIdx, VocalPhraseSegmenter.computeClipProgress(segmentSpecs, segProgress))
+                        }
+                    }
+                }
+
+                if (!isStale()) {
+                    if (!missingVocoderHit) {
+                        vocalTrackMountedSignature[trackIdx] = desiredSignature
+                    }
+                    clearTrackVocalProgress(trackIdx)
+                }
+            } finally {
+                if (vocalRenderCancelFlags[trackIdx] === cancelFlag) {
+                    vocalRenderCancelFlags.remove(trackIdx)
+                    vocalRenderJobs.remove(trackIdx)
+                }
+                refreshVocalBusyMessageIfIdle()
+            }
+        }
+        vocalRenderJobs[trackIdx] = job
+    }
+
+    private fun pushVocalSegmentsToHandle(
+        handle: Long,
+        trackIdx: Int,
+        slot: Int,
+        externalMode: Boolean,
+        segments: List<RenderedVocalPhraseResult>
+    ) {
+        if (handle == 0L || (handle == nativeHandle && isClosed)) return
+        if (segments.isEmpty()) {
+            nativeSetVocalRenderedSegments(
+                handle, trackIdx, slot, externalMode,
+                DoubleArray(0), DoubleArray(0), IntArray(0),
+                emptyArray(), emptyArray()
+            )
+            return
+        }
+        val n = segments.size
+        val starts = DoubleArray(n) { segments[it].startBeat }
+        val bpms = DoubleArray(n) { segments[it].bpm }
+        val srs = IntArray(n) { segments[it].sampleRate }
+        val lefts = Array(n) { segments[it].left }
+        val rights = Array(n) { segments[it].right }
+        nativeSetVocalRenderedSegments(handle, trackIdx, slot, externalMode, starts, bpms, srs, lefts, rights)
+    }
+
+    private fun pushVocalClipGainsToHandle(
+        handle: Long,
+        trackIdx: Int,
+        slot: Int,
+        activeClips: List<MidiClipModel>
+    ) {
+        if (handle == 0L || (handle == nativeHandle && isClosed)) return
+        val n = activeClips.size
+        val starts = DoubleArray(n) { activeClips[it].startBeat }
+        val ends = DoubleArray(n) { activeClips[it].endBeat }
+        val gains = FloatArray(n) { activeClips[it].clipGain.coerceIn(0.05f, 4.0f) }
+        nativeSetVocalClipGains(handle, trackIdx, slot, starts, ends, gains)
+    }
+
+    /**
+     * Real-time zero-copy clip gain update in C++ (0ms, NEVER triggers DiffSinger re-rendering!).
+     */
+    fun syncVocalClipGains(project: DawProjectModel, trackIndex: Int) {
+        val trk = project.tracks.getOrNull(trackIndex) ?: return
+        val vocalDev = trk.devices.firstOrNull { it.backend == DeviceBackend.OPENUTAU_VOCAL } ?: return
+        val activeClips = trk.clips.filterNot { it.muted || it.isAudioClip }
+        pushVocalClipGainsToHandle(nativeHandle, trackIndex, vocalDev.slotIndex, activeClips)
+    }
+
+    fun syncVocalTrackLyrics(project: DawProjectModel, trackIndex: Int, debounceMs: Long = 380L) {
+        val trk = project.tracks.getOrNull(trackIndex) ?: return
+        syncVocalTrackToHandle(
+            handle = nativeHandle,
+            trackIdx = trackIndex,
+            track = trk,
+            bpm = project.bpm,
+            offlineSync = false,
+            debounceMs = debounceMs
+        )
+    }
+
+    fun scanVocalVoicebanks() {
+        scope.launch {
+            _vocalVoicebanks.value = vocalManager.scanVoicebanks()
+            _installedVocoders.value = vocalManager.listInstalledVocoders()
+        }
+    }
+
+    suspend fun importVocalVoicebank(inputStream: java.io.InputStream, fileName: String): OpenUtauVoicebank? {
+        val vb = vocalManager.importVoicebankOrVocoder(inputStream, fileName)
+        _vocalVoicebanks.value = vocalManager.scanVoicebanks()
+        _installedVocoders.value = vocalManager.listInstalledVocoders()
+        if (_installedVocoders.value.isNotEmpty()) {
+            _vocalMissingVocoder.value = null
+        }
+        return vb
+    }
+
+    suspend fun downloadVocalPackage(item: VocalDownloadItem, displayTitle: String): Result<String> {
+        if (_vocalDownloadProgress.value != null) {
+            return Result.failure(IllegalStateException("Another download is in progress"))
+        }
+        _vocalDownloadProgress.value = VocalDownloadProgress(item.id, displayTitle, 0L, -1L, "准备下载…")
+        return try {
+            val res = vocalManager.downloadAndInstallPackage(
+                primaryUrl = item.primaryUrl,
+                mirrorUrl = item.mirrorUrl,
+                fileName = item.fileName,
+                isVocoder = item.isVocoder
+            ) { dl, tot, stage ->
+                _vocalDownloadProgress.value = VocalDownloadProgress(item.id, displayTitle, dl, tot, stage)
+            }
+            _vocalVoicebanks.value = vocalManager.scanVoicebanks()
+            _installedVocoders.value = vocalManager.listInstalledVocoders()
+            if (res.isSuccess && item.isVocoder) {
+                _vocalMissingVocoder.value = null
+            }
+            res
+        } finally {
+            _vocalDownloadProgress.value = null
+        }
+    }
+
+    suspend fun downloadCustomVocalUrl(url: String, isVocoder: Boolean): Result<String> {
+        val trimmed = url.trim()
+        val guessName = trimmed.substringAfterLast('/').substringBefore('?').ifBlank {
+            if (isVocoder) "custom_vocoder.oudep" else "custom_voicebank.zip"
+        }
+        val item = VocalDownloadItem(
+            id = "custom_${System.currentTimeMillis()}",
+            titleZh = guessName,
+            titleEn = guessName,
+            subtitleZh = trimmed,
+            subtitleEn = trimmed,
+            isVocoder = isVocoder,
+            sizeLabel = "",
+            licenseLabel = "Custom",
+            primaryUrl = trimmed,
+            fileName = guessName
+        )
+        return downloadVocalPackage(item, guessName)
+    }
+
+    fun deleteVocoder(vocoderId: String): Boolean {
+        val ok = vocalManager.deleteVocoder(vocoderId)
+        if (ok) scanVocalVoicebanks()
+        return ok
+    }
+
+    fun deleteVocalVoicebank(vb: OpenUtauVoicebank): Boolean {
+        val ok = vocalManager.deleteVoicebank(vb)
+        if (ok) scanVocalVoicebanks()
+        return ok
+    }
+
+    /**
+     * In-place lock-free update of a single track's (or Group track's children's) FX/device chain!
+     * Never calls clearTracks() and NEVER re-uploads heavy audio PCM buffers -> zero glitch, zero OOM!
+     */
+    fun syncTrackDevicesInPlace(project: DawProjectModel, trackIndex: Int) {
+        val groupByUid = project.tracks.filter { it.isGroupTrack }.associateBy { it.trackUid }
+        val target = project.tracks.getOrNull(trackIndex) ?: return
+        val tracksToSync = if (target.isGroupTrack) {
+            project.tracks.filter { !it.isGroupTrack && it.groupId == target.trackUid }
+        } else {
+            listOf(target)
+        }
+        for (trk in tracksToSync) {
+            val parentGroup = trk.groupId?.let { groupByUid[it] }
+            val occupiedSlots = mutableSetOf<Int>()
+            trk.devices.sortedBy { it.slotIndex }.forEach { dev ->
+                if (dev.slotIndex in 0..7) {
+                    attachDeviceToSlot(nativeHandle, trk.index, dev.slotIndex, dev)
+                    occupiedSlots.add(dev.slotIndex)
+                }
+            }
+            parentGroup?.devices?.sortedBy { it.slotIndex }?.forEachIndexed { gIdx, gDev ->
+                val targetSlot = computeChildGroupFxSlot(trk, gIdx)
+                if (targetSlot in 0..7 && !gDev.isInstrument) {
+                    attachDeviceToSlot(nativeHandle, trk.index, targetSlot, gDev)
+                    occupiedSlots.add(targetSlot)
+                }
+            }
+            for (slot in 0..7) {
+                if (slot !in occupiedSlots) {
+                    nativeRemoveDevice(nativeHandle, trk.index, slot)
+                }
+            }
+            if (trk.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL }) {
+                syncVocalTrackToHandle(
+                    nativeHandle, trk.index, trk, project.bpm,
+                    offlineSync = false,
+                    debounceMs = 0L,
+                    forceReuploadToNative = true
+                )
+            }
+        }
+        releaseUnusedSoundFontIfIdle()
+    }
+
+    fun setMetronomeSoundType(soundType: CountInSoundType) {
+        nativeSetMetronomeSound(nativeHandle, soundType.ordinal)
+    }
+
+    fun removeTrack(trackIndex: Int) {
+        cancelVocalRenderJob(trackIndex)
+        clearTrackVocalWaveforms(trackIndex)
+        nativeRemoveTrack(nativeHandle, trackIndex)
+        releaseUnusedSoundFontIfIdle()
+    }
+
+    fun syncTrackClips(trackIndex: Int, clips: List<MidiClipModel>) {
+        syncTrackClipsToHandle(nativeHandle, trackIndex, clips)
+    }
+
+    /**
+     * Packs FlexSync metadata and markers for a list of active audio clips into flat JNI arrays.
+     */
+    private class PackedFlexArrays(
+        val enabled: BooleanArray,
+        val mode: IntArray,
+        val origBpm: DoubleArray,
+        val pitch: FloatArray,
+        val markerCounts: IntArray,
+        val markerSrcSecs: DoubleArray,
+        val markerDstBeats: DoubleArray
+    )
+
+    private fun packFlexArrays(clips: List<MidiClipModel>): PackedFlexArrays {
+        val enabled = BooleanArray(clips.size) { clips[it].flexEnabled }
+        val mode = IntArray(clips.size) { clips[it].flexMode.ordinal }
+        val origBpm = DoubleArray(clips.size) { clips[it].flexOriginalBpm.coerceIn(40.0, 240.0) }
+        val pitch = FloatArray(clips.size) { clips[it].flexPitchSemitones.coerceIn(-12f, 12f) }
+        val sortedMarkersList = clips.map { c -> c.flexMarkers.sortedBy { it.targetBeat } }
+        val counts = IntArray(clips.size) { sortedMarkersList[it].size }
+        val total = counts.sum()
+        val srcSecs = DoubleArray(total)
+        val dstBeats = DoubleArray(total)
+        var k = 0
+        for (ml in sortedMarkersList) {
+            for (m in ml) {
+                srcSecs[k] = m.sourceSec
+                dstBeats[k] = m.targetBeat
+                k++
+            }
+        }
+        return PackedFlexArrays(enabled, mode, origBpm, pitch, counts, srcSecs, dstBeats)
+    }
+
+    /**
+     * Fast zero-copy audio clip metadata update (gain, startBeat, lengthBeats, offsetSec, FlexSync).
+     * Falls back to full background sync on Dispatchers.IO if clip count changed.
+     */
+    suspend fun syncAudioClipMetaOrReload(trackIndex: Int, clips: List<MidiClipModel>) = withContext(Dispatchers.IO) {
+        val activeAudio = clips.filter { !it.muted && it.isAudioClip }
+        val starts = DoubleArray(activeAudio.size) { activeAudio[it].startBeat }
+        val lengths = DoubleArray(activeAudio.size) { activeAudio[it].lengthBeats }
+        val offsets = DoubleArray(activeAudio.size) { activeAudio[it].audioOffsetSec }
+        val gains = FloatArray(activeAudio.size) { activeAudio[it].clipGain.coerceIn(0f, 4f) }
+        val flex = packFlexArrays(activeAudio)
+        val fastOk = nativeUpdateAudioClipMeta(
+            nativeHandle, trackIndex, starts, lengths, offsets, gains,
+            flex.enabled, flex.mode, flex.origBpm, flex.pitch,
+            flex.markerCounts, flex.markerSrcSecs, flex.markerDstBeats
+        )
+        if (!fastOk) {
+            syncTrackClipsToHandle(nativeHandle, trackIndex, clips)
+        }
+    }
+
+    suspend fun syncTrackClipsAsync(trackIndex: Int, clips: List<MidiClipModel>) = withContext(Dispatchers.IO) {
+        syncTrackClipsToHandle(nativeHandle, trackIndex, clips)
+    }
+
+    private fun syncTrackClipsToHandle(handle: Long, trackIndex: Int, clips: List<MidiClipModel>) {
+        // Deactivated (muted) clips are excluded from both MIDI & Audio playback!
+        val activeClips = clips.filterNot { it.muted }
+        val midiClips = activeClips.filterNot { it.isAudioClip }
+        val audioClips = activeClips.filter { it.isAudioClip }
+
+        // 1. Sync MIDI clips
+        val clipStarts = DoubleArray(midiClips.size) { midiClips[it].startBeat }
+        val clipLengths = DoubleArray(midiClips.size) { midiClips[it].lengthBeats }
+        val clipLoopLengths = DoubleArray(midiClips.size) { midiClips[it].loopLengthBeats }
+        val clipLooping = BooleanArray(midiClips.size) { midiClips[it].looping }
+        val clipNoteCounts = IntArray(midiClips.size) { midiClips[it].notes.size }
+
+        val totalNotes = midiClips.sumOf { it.notes.size }
+        val notePitches = IntArray(totalNotes)
+        val noteStarts = DoubleArray(totalNotes)
+        val noteDurations = DoubleArray(totalNotes)
+        val noteVelocities = FloatArray(totalNotes)
+
+        var cursor = 0
+        for (clip in midiClips) {
+            val gainScale = clip.clipGain.coerceIn(0.05f, 4.0f)
+            for (n in clip.notes) {
+                notePitches[cursor] = n.pitch
+                noteStarts[cursor] = n.startBeat
+                noteDurations[cursor] = n.durationBeats
+                noteVelocities[cursor] = (n.velocity * gainScale).coerceIn(0.05f, 1.0f)
+                cursor++
+            }
+        }
+
+        nativeSetArrangementClips(
+            handle, trackIndex,
+            clipStarts, clipLengths, clipLoopLengths, clipLooping, clipNoteCounts,
+            notePitches, noteStarts, noteDurations, noteVelocities
+        )
+
+        // 1b. Sync Pitch Bend Automation Envelopes across all active MIDI clips on this track
+        val pitchPoints = mutableListOf<Pair<Double, Float>>()
+        for (clip in midiClips.sortedBy { it.startBeat }) {
+            val env = clip.envelopes.firstOrNull { it.param == EnvelopeParamType.PITCH_BEND } ?: continue
+            if (env.points.isEmpty()) continue
+            val sortedPts = env.points.sortedBy { it.beat }
+            // Reset to 0 just before clip and after clip if needed
+            for (pt in sortedPts) {
+                val songBeat = clip.startBeat + pt.beat.coerceIn(0.0, clip.lengthBeats)
+                val bipolar = ((pt.value.coerceIn(0f, 1f) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                pitchPoints.add(songBeat to bipolar)
+            }
+        }
+        if (pitchPoints.isEmpty()) {
+            nativeSetTrackPitchEnvelope(handle, trackIndex, DoubleArray(0), FloatArray(0))
+        } else {
+            val sorted = pitchPoints.sortedBy { it.first }
+            nativeSetTrackPitchEnvelope(
+                handle,
+                trackIndex,
+                DoubleArray(sorted.size) { sorted[it].first },
+                FloatArray(sorted.size) { sorted[it].second }
+            )
+        }
+
+        // 2. Sync Audio clips via zero-copy Native C++ Audio Pool (no Java heap float arrays!)
+        if (audioClips.isEmpty()) {
+            nativeSetTrackAudioClipsByPath(
+                handle, trackIndex,
+                emptyArray(), DoubleArray(0), DoubleArray(0), DoubleArray(0), FloatArray(0),
+                BooleanArray(0), IntArray(0), DoubleArray(0), FloatArray(0),
+                IntArray(0), DoubleArray(0), DoubleArray(0)
+            )
+            return
+        }
+
+        val resolved = audioClips.mapNotNull { clip ->
+            val path = clip.audioFilePath ?: return@mapNotNull null
+            if (!nativeAudioPoolHas(path)) {
+                getOrDecodeAudio(path) ?: return@mapNotNull null
+            }
+            clip to path
+        }
+        val aPaths = Array(resolved.size) { resolved[it].second }
+        val aStarts = DoubleArray(resolved.size) { resolved[it].first.startBeat }
+        val aLengths = DoubleArray(resolved.size) { resolved[it].first.lengthBeats }
+        val aOffsets = DoubleArray(resolved.size) { resolved[it].first.audioOffsetSec }
+        val aGains = FloatArray(resolved.size) { resolved[it].first.clipGain.coerceIn(0f, 4f) }
+        val flex = packFlexArrays(resolved.map { it.first })
+
+        nativeSetTrackAudioClipsByPath(
+            handle, trackIndex,
+            aPaths, aStarts, aLengths, aOffsets, aGains,
+            flex.enabled, flex.mode, flex.origBpm, flex.pitch,
+            flex.markerCounts, flex.markerSrcSecs, flex.markerDstBeats
+        )
+    }
+
+    /**
+     * Estimates tempo (BPM) of an audio clip using C++ onset-flux autocorrelation.
+     */
+    suspend fun estimateAudioBpm(
+        filePath: String,
+        offsetSec: Double = 0.0,
+        durationSec: Double = 30.0
+    ): Double = withContext(Dispatchers.IO) {
+        if (!nativeAudioPoolHas(filePath)) {
+            getOrDecodeAudio(filePath) ?: return@withContext 120.0
+        }
+        nativeEstimateAudioBpm(filePath, offsetSec.coerceAtLeast(0.0), durationSec).coerceIn(40.0, 240.0)
+    }
+
+    /**
+     * Analyzes an Audio Clip with C++ YIN pitch & onset segmentation and returns quantized MidiNoteModels.
+     */
+    suspend fun analyzeAudioClipToMidi(
+        clip: MidiClipModel,
+        projectBpm: Double
+    ): List<MidiNoteModel> = withContext(Dispatchers.IO) {
+        val path = clip.audioFilePath ?: return@withContext emptyList()
+        if (!nativeAudioPoolHas(path)) {
+            getOrDecodeAudio(path) ?: return@withContext emptyList()
+        }
+        val effectiveBpm = if (clip.flexEnabled) clip.flexOriginalBpm.coerceIn(40.0, 240.0) else projectBpm.coerceIn(40.0, 240.0)
+        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
+        val packed = nativeAnalyzeAudioToMidi(path, clip.audioOffsetSec, clipDurationSec, effectiveBpm)
+        val count = packed.size / 4
+        val notes = ArrayList<MidiNoteModel>(count)
+        val pitchShift = if (clip.flexEnabled) clip.flexPitchSemitones.toInt() else 0
+        for (i in 0 until count) {
+            val base = i * 4
+            val startBeat = packed[base].coerceIn(0.0, (clip.lengthBeats - 0.125).coerceAtLeast(0.0))
+            val durBeat = packed[base + 1].coerceIn(0.125, (clip.lengthBeats - startBeat).coerceAtLeast(0.125))
+            val pitch = (packed[base + 2].toInt() + pitchShift).coerceIn(24, 108)
+            val velocity = packed[base + 3].toFloat().coerceIn(0.15f, 1.0f)
+            notes.add(
+                MidiNoteModel(
+                    pitch = pitch,
+                    startBeat = startBeat,
+                    durationBeats = durBeat,
+                    velocity = velocity
+                )
+            )
+        }
+        notes
+    }
+
+    /**
+     * Analyzes a singing Audio Clip with continuous vibrato/ornament-tolerant YIN + Viterbi note
+     * segmentation and optionally extracts 5 vocal expression automation lanes:
+     * PITCH_BEND, VOCAL_DYNAMICS, VOCAL_BREATH, VOCAL_TENSION, and VOCAL_VIBRATO.
+     */
+    suspend fun analyzeAudioClipToVocal(
+        clip: MidiClipModel,
+        bpm: Double,
+        extractExpression: Boolean = true
+    ): VocalAudioAnalysisResult = withContext(Dispatchers.IO) {
+        val path = clip.audioFilePath ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        if (!nativeAudioPoolHas(path)) {
+            getOrDecodeAudio(path) ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        }
+        val effectiveBpm = if (clip.flexEnabled) {
+            clip.flexOriginalBpm.coerceIn(40.0, 240.0)
+        } else {
+            bpm.coerceIn(40.0, 240.0)
+        }
+        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
+        val packed = nativeAnalyzeAudioToVocal(path, clip.audioOffsetSec, clipDurationSec, effectiveBpm)
+        if (packed.size < 6) return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+
+        val noteCount = packed[0].toInt().coerceAtLeast(0)
+        val pbCount = packed[1].toInt().coerceAtLeast(0)
+        val dynCount = packed[2].toInt().coerceAtLeast(0)
+        val breCount = packed[3].toInt().coerceAtLeast(0)
+        val tenCount = packed[4].toInt().coerceAtLeast(0)
+        val vibCount = packed[5].toInt().coerceAtLeast(0)
+
+        var cursor = 6
+        val pitchShift = if (clip.flexEnabled) clip.flexPitchSemitones.toInt() else 0
+        val notes = ArrayList<MidiNoteModel>(noteCount)
+        for (i in 0 until noteCount) {
+            if (cursor + 3 >= packed.size) break
+            val pitch = (packed[cursor].toInt() + pitchShift).coerceIn(24, 108)
+            val startBeat = packed[cursor + 1].coerceIn(0.0, (clip.lengthBeats - 0.125).coerceAtLeast(0.0))
+            val durBeat = packed[cursor + 2].coerceIn(0.125, (clip.lengthBeats - startBeat).coerceAtLeast(0.125))
+            val velocity = packed[cursor + 3].toFloat().coerceIn(0.15f, 1.0f)
+            cursor += 4
+            notes.add(
+                MidiNoteModel(
+                    pitch = pitch,
+                    startBeat = startBeat,
+                    durationBeats = durBeat,
+                    velocity = velocity
+                )
+            )
+        }
+
+        if (!extractExpression) {
+            return@withContext VocalAudioAnalysisResult(notes = notes, envelopes = emptyList())
+        }
+
+        fun unpackLane(param: EnvelopeParamType, count: Int): ClipEnvelopeLane? {
+            if (count <= 0) return null
+            val pts = ArrayList<EnvelopePoint>(count)
+            for (i in 0 until count) {
+                if (cursor + 1 >= packed.size) break
+                val beat = packed[cursor].coerceIn(0.0, clip.lengthBeats)
+                val value = packed[cursor + 1].toFloat().coerceIn(0f, 1f)
+                cursor += 2
+                pts.add(EnvelopePoint(beat = beat, value = value))
+            }
+            return if (pts.isEmpty()) null else ClipEnvelopeLane(param = param, points = pts)
+        }
+
+        val lanes = mutableListOf<ClipEnvelopeLane>()
+        unpackLane(EnvelopeParamType.PITCH_BEND, pbCount)?.let { lanes.add(it) }
+        unpackLane(EnvelopeParamType.VOCAL_DYNAMICS, dynCount)?.let { lanes.add(it) }
+        unpackLane(EnvelopeParamType.VOCAL_BREATH, breCount)?.let { lanes.add(it) }
+        unpackLane(EnvelopeParamType.VOCAL_TENSION, tenCount)?.let { lanes.add(it) }
+        unpackLane(EnvelopeParamType.VOCAL_VIBRATO, vibCount)?.let { lanes.add(it) }
+
+        VocalAudioAnalysisResult(notes = notes, envelopes = lanes)
+    }
+
+    /**
+     * Offline bounces a single MIDI clip through its source track's full instrument + FX chain into a stereo 16-bit WAV file.
+     * Uses an isolated C++ DawEngine instance so live audio playback is never interrupted.
+     */
+    suspend fun renderMidiClipToWav(
+        project: DawProjectModel,
+        sourceTrack: TrackModel,
+        clip: MidiClipModel,
+        outputFile: File,
+        sampleRate: Int = 48000
+    ): Boolean = withContext(Dispatchers.IO) {
+        val bounceClip = clip.copy(
+            startBeat = 0.0,
+            muted = false
+        )
+        val bounceTrack = sourceTrack.copy(
+            index = 0,
+            muted = false,
+            solo = false,
+            volume = 1.0f,
+            pan = 0.0f,
+            clips = listOf(bounceClip),
+            groupId = null
+        )
+        val bounceProject = project.copy(
+            tracks = listOf(bounceTrack),
+            masterVolume = 1.0f,
+            metronomeEnabled = false,
+            loopEnabled = false
+        )
+        val durationBeats = bounceClip.lengthBeats.coerceIn(0.5, 1024.0)
+        val offlineHandle = nativeCreate()
+        try {
+            outputFile.parentFile?.mkdirs()
+            loadProjectIntoHandle(offlineHandle, bounceProject, offlineSync = true)
+            nativeBounceOfflineWav(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate)
+        } finally {
+            nativeDestroy(offlineHandle)
+        }
+    }
+
+    /**
+     * Renders any DawProjectModel offline into a 16-bit stereo WAV file using an isolated
+     * temporary C++ DawEngine instance — never disturbs live Oboe playback!
+     */
+    suspend fun renderProjectToWav(
+        project: DawProjectModel,
+        outputFile: File,
+        maxBeatsCap: Double = 2400.0,
+        sampleRate: Int = 48000
+    ): Boolean = withContext(Dispatchers.IO) {
+        val durationBeats = ClipArrangementOps.computeProjectLengthBeats(project)
+            .coerceIn(4.0, maxBeatsCap)
+        val offlineHandle = nativeCreate()
+        try {
+            outputFile.parentFile?.mkdirs()
+            loadProjectIntoHandle(offlineHandle, project, offlineSync = true)
+            nativeBounceOfflineWav(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate)
+        } finally {
+            nativeDestroy(offlineHandle)
+        }
+    }
+
+    /**
+     * Renders any DawProjectModel (or isolated single-track project) to WAV / MP3 / M4A / FLAC.
+     */
+    suspend fun renderProjectToFormat(
+        project: DawProjectModel,
+        outputFile: File,
+        format: AudioExportFormat,
+        maxBeatsCap: Double = 2400.0,
+        sampleRate: Int = 48000
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (format == AudioExportFormat.WAV) {
+            return@withContext renderProjectToWav(project, outputFile, maxBeatsCap, sampleRate)
+        }
+        val tempWav = File(outputFile.parentFile ?: appContext.cacheDir, ".bounce_tmp_${System.nanoTime()}.wav")
+        try {
+            val rendered = renderProjectToWav(project, tempWav, maxBeatsCap, sampleRate)
+            if (!rendered) return@withContext false
+            AudioFormatExporter.transcodeWav(tempWav, outputFile, format)
+        } finally {
+            tempWav.delete()
+        }
+    }
+
+    fun scanAapPlugins() {
+        scope.launch {
+            _discoveredAapPlugins.value = aapHost.scanInstalledPlugins()
+        }
+    }
+
+    fun scanClapPlugins() {
+        scope.launch {
+            _discoveredClapPlugins.value = clapHost.scanInstalledClapPlugins()
+        }
+    }
+
+    suspend fun importClapPlugin(inputStream: java.io.InputStream, fileName: String): List<DiscoveredClapPlugin> {
+        val imported = clapHost.importClapFile(inputStream, fileName)?.second.orEmpty()
+        _discoveredClapPlugins.value = clapHost.scanInstalledClapPlugins()
+        return imported
+    }
+
+    suspend fun mountLocalClapPlugin(
+        trackIndex: Int,
+        deviceSlot: Int,
+        plugin: DiscoveredClapPlugin
+    ): List<ParameterModel>? = withContext(Dispatchers.IO) {
+        val rows = nativeAttachClapPlugin(nativeHandle, trackIndex, deviceSlot, plugin.filePath, plugin.pluginId)
+            ?: return@withContext null
+        parseNativeParamDescriptors(rows)
+    }
+
+    suspend fun discoverLanBridgeServers(): List<LanBridgeServerInfo> {
+        val servers = LanBridgeManager.discoverLanServers()
+        _discoveredLanServers.value = servers
+        return servers
+    }
+
+    suspend fun connectLanBridgeServer(host: String, port: Int = LanBridgeManager.DEFAULT_TCP_PORT): Pair<LanBridgeServerInfo, List<DiscoveredLanPlugin>>? {
+        val result = LanBridgeManager.fetchRemotePlugins(host, port)
+        if (result != null) {
+            _connectedLanServer.value = result.first
+            _discoveredLanPlugins.value = result.second
+            val existing = _discoveredLanServers.value.filterNot { it.host == result.first.host && it.port == result.first.port }
+            _discoveredLanServers.value = listOf(result.first) + existing
+            // Also probe PC StudioLink HTTP status so PC Cloud DiffSinger voicebanks (e.g. Chiaki) sync automatically
+            scope.launch {
+                runCatching { probeRemoteStudioStatus(result.first.host, result.first.port) }
+            }
+        }
+        return result
+    }
+
+    fun disconnectLanBridge() {
+        _connectedLanServer.value = null
+        _discoveredLanPlugins.value = emptyList()
+    }
+
+    suspend fun mountRemoteLanPlugin(
+        trackIndex: Int,
+        deviceSlot: Int,
+        plugin: DiscoveredLanPlugin
+    ): List<ParameterModel>? = withContext(Dispatchers.IO) {
+        val rows = nativeAttachRemoteBridgePlugin(
+            nativeHandle,
+            trackIndex,
+            deviceSlot,
+            plugin.serverHost,
+            plugin.serverPort,
+            plugin.pluginId,
+            plugin.isInstrument,
+            false
+        ) ?: return@withContext null
+        parseNativeParamDescriptors(rows)
+    }
+
+    fun openRemoteBridgeGui(trackIndex: Int, deviceSlot: Int): Boolean =
+        nativeOpenRemoteBridgeGui(nativeHandle, trackIndex, deviceSlot)
+
+    fun getRemoteBridgeRttMs(trackIndex: Int, deviceSlot: Int): Int {
+        val us = nativeGetRemoteBridgeRttUs(nativeHandle, trackIndex, deviceSlot)
+        return if (us < 0) -1 else (us / 1000).coerceAtLeast(1)
+    }
+
+    suspend fun mountRemoteAapPlugin(
+        trackIndex: Int,
+        deviceSlot: Int,
+        plugin: DiscoveredAapPlugin
+    ): Boolean {
+        val sr = nativeGetSampleRate(nativeHandle)
+        val bound = aapHost.instantiateForSlot(trackIndex, deviceSlot, plugin.pluginId, sr) ?: return false
+        return nativeAttachRemoteAapPlugin(
+            nativeHandle,
+            trackIndex,
+            deviceSlot,
+            bound.instance.client,
+            plugin.pluginId,
+            plugin.displayName,
+            bound.instance.instanceId,
+            plugin.isInstrument
+        )
+    }
+
+    fun play() = nativePlay(nativeHandle)
+    fun stop() = nativeStop(nativeHandle)
+    fun seekToBeat(beat: Double) = nativeSeekBeat(nativeHandle, beat)
+    fun setLoop(enabled: Boolean, startBeat: Double, endBeat: Double) =
+        nativeSetLoop(nativeHandle, enabled, startBeat, endBeat)
+    fun setMetronome(enabled: Boolean) = nativeSetMetronome(nativeHandle, enabled)
+    fun setBpm(bpm: Double) = nativeSetBpm(nativeHandle, bpm)
+    fun setMasterVolume(gain: Float) = nativeSetMasterVolume(nativeHandle, gain)
+
+    fun noteOn(trackIndex: Int, pitch: Int, velocity: Float = 0.85f) =
+        nativeSendNote(nativeHandle, trackIndex, pitch, velocity, true)
+
+    fun noteOff(trackIndex: Int, pitch: Int) =
+        nativeSendNote(nativeHandle, trackIndex, pitch, 0f, false)
+
+    fun sendCc(trackIndex: Int, ccNumber: Int, normValue: Float) =
+        nativeSendCc(nativeHandle, trackIndex, ccNumber, normValue)
+
+    fun sendPitchBend(trackIndex: Int, bipolarValue: Float) =
+        nativeSendPitchBend(nativeHandle, trackIndex, bipolarValue)
+
+    fun setTrackMixer(
+        trackIndex: Int,
+        volume: Float,
+        pan: Float,
+        muted: Boolean,
+        solo: Boolean,
+        sendA: Float,
+        sendB: Float
+    ) = nativeSetTrackMixer(nativeHandle, trackIndex, volume, pan, muted, solo, sendA, sendB)
+
+    fun setDeviceParameter(trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float) =
+        nativeSetDeviceParam(nativeHandle, trackIndex, deviceSlot, paramId, value)
+
+    fun getWavetablePreview(tableIndex: Int, morph: Float): FloatArray =
+        nativeGetWavetablePreview(tableIndex, morph)
+
+    override fun close() {
+        isClosed = true
+        engineGeneration.incrementAndGet()
+        cancelAllVocalRenderJobs()
+        telemetryJob?.cancel()
+        scope.cancel()
+        vocalManager.closeOnnxSessions()
+        aapHost.close()
+        if (nativeHandle != 0L) {
+            nativeStopAudio(nativeHandle)
+            nativeDestroy(nativeHandle)
+            nativeHandle = 0L
+        }
+    }
+
+    // JNI bindings
+    private external fun nativeCreate(): Long
+    private external fun nativeDestroy(handle: Long)
+    private external fun nativeStartAudio(handle: Long): Boolean
+    private external fun nativeRestartAudio(handle: Long): Boolean
+    private external fun nativeStopAudio(handle: Long)
+    private external fun nativeSetBufferMultiplier(handle: Long, multiplier: Int)
+    private external fun nativeSetOutputDeviceId(handle: Long, deviceId: Int): Boolean
+    private external fun nativeGetAudioStats(handle: Long): IntArray
+    private external fun nativeGetSampleRate(handle: Long): Int
+    private external fun nativeAddTrack(handle: Long, name: String, colorArgb: Int): Int
+    private external fun nativeRemoveTrack(handle: Long, trackIndex: Int)
+    private external fun nativeClearTracks(handle: Long)
+    private external fun nativeAttachBuiltinWavetable(handle: Long, trackIndex: Int, deviceSlot: Int, preset: Int)
+    private external fun nativeAttachBuiltinInstrument(handle: Long, trackIndex: Int, deviceSlot: Int, instType: Int)
+    private external fun nativeLoadSoundFontBank(sf2Path: String): Boolean
+    private external fun nativeUnloadSoundFontBankIfUnused(): Boolean
+    private external fun nativePurgeAllocator()
+    private external fun nativeAttachBuiltinFx(handle: Long, trackIndex: Int, deviceSlot: Int, fxType: Int)
+    private external fun nativeRemoveDevice(handle: Long, trackIndex: Int, deviceSlot: Int)
+    private external fun nativeAttachRemoteAapPlugin(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        clientPtr: Long, pluginId: String, displayName: String,
+        instanceId: Int, isInstrument: Boolean
+    ): Boolean
+    private external fun nativeScanClapFile(filePath: String): Array<String>
+    private external fun nativeAttachClapPlugin(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        filePath: String, pluginId: String
+    ): Array<String>?
+    private external fun nativeAttachRemoteBridgePlugin(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        host: String, port: Int, remotePluginId: String,
+        isInstrument: Boolean, offlineSync: Boolean
+    ): Array<String>?
+    private external fun nativeOpenRemoteBridgeGui(handle: Long, trackIndex: Int, deviceSlot: Int): Boolean
+    private external fun nativeGetRemoteBridgeRttUs(handle: Long, trackIndex: Int, deviceSlot: Int): Int
+    private external fun nativeAttachOpenUtauVocal(handle: Long, trackIndex: Int, deviceSlot: Int, voiceProfile: Int): Boolean
+    private external fun nativeSetVocalNoteCues(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        startBeats: DoubleArray, endBeats: DoubleArray, pitches: IntArray,
+        vowelStartIds: IntArray, vowelEndIds: IntArray,
+        consonantKinds: IntArray, consonantFreqs: FloatArray
+    )
+    private external fun nativeSetVocalAutomation(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        laneCounts: IntArray, songBeats: DoubleArray, values: FloatArray
+    )
+    private external fun nativeSetVocalRenderedPhrase(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        startBeat: Double, bpm: Double, sampleRate: Int,
+        left: FloatArray?, right: FloatArray?
+    )
+    private external fun nativeSetVocalRenderedSegments(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        externalMode: Boolean,
+        startBeats: DoubleArray, bpms: DoubleArray, sampleRates: IntArray,
+        leftArrays: Array<FloatArray>, rightArrays: Array<FloatArray>
+    )
+    private external fun nativeSetVocalClipGains(
+        handle: Long, trackIndex: Int, deviceSlot: Int,
+        startBeats: DoubleArray, endBeats: DoubleArray, gains: FloatArray
+    )
+    private external fun nativeSetArrangementClips(
+        handle: Long, trackIndex: Int,
+        clipStarts: DoubleArray, clipLengths: DoubleArray,
+        clipLoopLengths: DoubleArray, clipLooping: BooleanArray, clipNoteCounts: IntArray,
+        notePitches: IntArray, noteStarts: DoubleArray,
+        noteDurations: DoubleArray, noteVelocities: FloatArray
+    )
+    private external fun nativeAudioPoolBegin(sampleRate: Int, reserveFrames: Int): Long
+    private external fun nativeAudioPoolAppend(sessionId: Long, leftChunk: ShortArray, rightChunk: ShortArray, count: Int)
+    private external fun nativeAudioPoolFinish(sessionId: Long, path: String, sampleRate: Int): Long
+    private external fun nativeAudioPoolAbort(sessionId: Long)
+    private external fun nativeAudioPoolRename(oldPath: String, newPath: String)
+    private external fun nativeAudioPoolRemove(path: String)
+    private external fun nativeAudioPoolHas(path: String): Boolean
+    private external fun nativeSetTrackAudioClipsByPath(
+        handle: Long, trackIndex: Int,
+        clipPaths: Array<String>, clipStarts: DoubleArray, clipLengths: DoubleArray,
+        clipOffsetsSec: DoubleArray, clipGains: FloatArray,
+        flexEnabled: BooleanArray, flexMode: IntArray,
+        flexOriginalBpm: DoubleArray, flexPitchSemitones: FloatArray,
+        flexMarkerCounts: IntArray, flexMarkerSrcSecs: DoubleArray, flexMarkerDstBeats: DoubleArray
+    )
+    private external fun nativeUpdateAudioClipMeta(
+        handle: Long, trackIndex: Int,
+        clipStarts: DoubleArray, clipLengths: DoubleArray,
+        clipOffsetsSec: DoubleArray, clipGains: FloatArray,
+        flexEnabled: BooleanArray, flexMode: IntArray,
+        flexOriginalBpm: DoubleArray, flexPitchSemitones: FloatArray,
+        flexMarkerCounts: IntArray, flexMarkerSrcSecs: DoubleArray, flexMarkerDstBeats: DoubleArray
+    ): Boolean
+    private external fun nativeEstimateAudioBpm(path: String, offsetSec: Double, durationSec: Double): Double
+    private external fun nativeAnalyzeAudioToMidi(path: String, offsetSec: Double, durationSec: Double, bpm: Double): DoubleArray
+    private external fun nativeAnalyzeAudioToVocal(path: String, offsetSec: Double, durationSec: Double, bpm: Double): DoubleArray
+    private external fun nativeSetTrackPitchEnvelope(
+        handle: Long, trackIndex: Int,
+        songBeats: DoubleArray, bipolarBends: FloatArray
+    )
+    private external fun nativeSetMetronomeSound(handle: Long, soundType: Int)
+    private external fun nativeBounceOfflineWav(
+        handle: Long, outputPath: String, bpm: Double, durationBeats: Double, sampleRate: Int
+    ): Boolean
+    private external fun nativePlay(handle: Long)
+    private external fun nativeStop(handle: Long)
+    private external fun nativeResetTransport(handle: Long)
+    private external fun nativeSeekBeat(handle: Long, beat: Double)
+    private external fun nativeSetLoop(handle: Long, enabled: Boolean, startBeat: Double, endBeat: Double)
+    private external fun nativeSetMetronome(handle: Long, enabled: Boolean)
+    private external fun nativeSetBpm(handle: Long, bpm: Double)
+    private external fun nativeSetMasterVolume(handle: Long, gain: Float)
+    private external fun nativeSendNote(handle: Long, trackIndex: Int, pitch: Int, velocity: Float, isNoteOn: Boolean)
+    private external fun nativeSendCc(handle: Long, trackIndex: Int, ccNumber: Int, normValue: Float)
+    private external fun nativeSendPitchBend(handle: Long, trackIndex: Int, bipolarValue: Float)
+    private external fun nativeSetTrackMixer(
+        handle: Long, trackIndex: Int,
+        volume: Float, pan: Float, muted: Boolean, solo: Boolean, sendA: Float, sendB: Float
+    )
+    private external fun nativeSetDeviceParam(handle: Long, trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float)
+    private external fun nativeSetDeviceBypass(handle: Long, trackIndex: Int, deviceSlot: Int, bypassed: Boolean)
+    private external fun nativePollTelemetry(handle: Long): FloatArray
+    private external fun nativeGetWavetablePreview(tableIndex: Int, morph: Float): FloatArray
+}

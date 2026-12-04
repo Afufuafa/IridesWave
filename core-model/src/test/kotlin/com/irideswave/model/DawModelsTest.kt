@@ -1,0 +1,2195 @@
+package com.irideswave.model
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+class DawModelsTest {
+
+    @Test
+    fun starterArrangementHasValidTracksAndClips() {
+        val project = DemoProjectFactory.createStarterSession()
+        assertEquals(4, project.tracks.size)
+        assertEquals(124.0, project.bpm, 1e-6)
+        assertTrue(project.loopEnabled)
+        assertTrue(project.tracks.all { it.devices.isNotEmpty() && it.clips.isNotEmpty() })
+        assertTrue(project.tracks.any { it.armed })
+    }
+
+    @Test
+    fun parameterNormalizationRoundtripsCleanly() {
+        val param = ParameterModel(
+            id = 7, name = "Semi", group = "OSC2",
+            minValue = -24f, maxValue = 24f, value = 12f
+        )
+        assertEquals(0.75f, param.normalized(), 1e-4f)
+        val updated = param.withNormalized(0.25f)
+        assertEquals(-12f, updated.value, 1e-4f)
+    }
+
+    @Test
+    fun undoRedoHistoryWorksReliably() {
+        val p0 = DemoProjectFactory.createStarterSession()
+        val history = ProjectHistory(p0)
+        assertFalse(history.canUndo)
+        assertFalse(history.canRedo)
+
+        val p1 = p0.copy(bpm = 132.0)
+        val p2 = p1.copy(name = "Renamed Song")
+        history.commit(p1)
+        history.commit(p2)
+
+        assertTrue(history.canUndo)
+        assertEquals(2, history.undoCount)
+
+        val u1 = history.undo()
+        assertNotNull(u1)
+        assertEquals(132.0, u1!!.bpm, 1e-6)
+        assertEquals(p0.name, u1.name)
+        assertTrue(history.canRedo)
+
+        val u2 = history.undo()
+        assertEquals(124.0, u2!!.bpm, 1e-6)
+        assertFalse(history.canUndo)
+
+        val r1 = history.redo()
+        assertEquals(132.0, r1!!.bpm, 1e-6)
+    }
+
+    @Test
+    fun projectAndSettingsJsonRoundtrip() {
+        val original = DemoProjectFactory.createStarterSession()
+        val encoded = ProjectSerializer.encodeProject(original)
+        val decoded = ProjectSerializer.decodeProject(encoded)
+
+        assertEquals(original.name, decoded.name)
+        assertEquals(original.bpm, decoded.bpm, 1e-6)
+        assertEquals(original.tracks.size, decoded.tracks.size)
+        assertEquals(original.tracks[0].clips.size, decoded.tracks[0].clips.size)
+        assertEquals(original.tracks[1].clips[0].notes.size, decoded.tracks[1].clips[0].notes.size)
+        assertEquals(original.tracks[2].pan, decoded.tracks[2].pan, 1e-4f)
+
+        val settings = DawSettingsModel(
+            language = AppLanguage.EN,
+            surfaceSkin = SurfaceSkin.MORANDI_LIGHT,
+            accentPreset = AccentPreset.MORANDI_SAGE,
+            uiScale = 1.15f,
+            trackColorMode = TrackColorMode.FIXED,
+            fixedTrackColorHex = 0xFFC8929A,
+            trackColorPalette = TrackColorPalette.WARM_SUNSET,
+            layout = WorkspaceLayoutConfig(trackHeaderWidthDp = 290f, bottomPanelRatio = 0.45f)
+        )
+        val decodedSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(settings.language, decodedSettings.language)
+        assertEquals(settings.surfaceSkin, decodedSettings.surfaceSkin)
+        assertEquals(settings.accentPreset, decodedSettings.accentPreset)
+        assertEquals(1.15f, decodedSettings.uiScale, 0.01f)
+        assertEquals(TrackColorMode.FIXED, decodedSettings.trackColorMode)
+        assertEquals(0xFFC8929A, decodedSettings.fixedTrackColorHex)
+        assertEquals(TrackColorPalette.WARM_SUNSET, decodedSettings.trackColorPalette)
+        assertEquals(290f, decodedSettings.layout.trackHeaderWidthDp, 0.1f)
+        assertEquals(0.45f, decodedSettings.layout.bottomPanelRatio, 0.01f)
+    }
+
+    @Test
+    fun trackColorResolverHonorsFixedAndPaletteModes() {
+        val fixedSettings = DawSettingsModel(
+            trackColorMode = TrackColorMode.FIXED,
+            fixedTrackColorHex = 0xFF88A89B
+        )
+        assertEquals(0xFF88A89B, TrackColorResolver.resolveNewTrackColor(fixedSettings))
+
+        val paletteSettings = DawSettingsModel(
+            trackColorMode = TrackColorMode.RANDOM_PALETTE,
+            trackColorPalette = TrackColorPalette.MORANDI
+        )
+        val picked = TrackColorResolver.resolveNewTrackColor(paletteSettings)
+        assertTrue(picked in TrackColorPalette.MORANDI.swatches)
+    }
+
+    @Test
+    fun midiRecorderCapturesQuantizesAndAlignsToBars() {
+        val recorder = MidiRecorder()
+        recorder.start(trackIndex = 1, startBeat = 4.2, quantizeBeats = 0.25)
+        recorder.onNoteOn(60, 0.9f, 4.26)
+        recorder.onNoteOff(60, 5.02)
+        recorder.onNoteOn(64, 0.85f, 5.51)
+        // Leave note 64 held when stopping -> must auto-close cleanly!
+        val preview = recorder.updatePlayhead(6.5)
+        assertNotNull(preview)
+        assertEquals(2, preview!!.notes.size)
+
+        val clip = recorder.stopAndFinalize(
+            endBeat = 6.5,
+            clipId = "rec_1",
+            clipName = "Take 1",
+            colorHex = 0xFFEF5350
+        )
+        assertNotNull(clip)
+        assertEquals(4.0, clip!!.startBeat, 1e-6)
+        assertEquals(4.0, clip.lengthBeats, 1e-6)
+        assertEquals(2, clip.notes.size)
+        assertEquals(60, clip.notes[0].pitch)
+        assertEquals(0.25, clip.notes[0].startBeat, 1e-6)
+        assertEquals(64, clip.notes[1].pitch)
+        assertEquals(1.5, clip.notes[1].startBeat, 1e-6)
+    }
+
+    @Test
+    fun mutuallyExclusiveClipsSplitAndTrimCleanly() {
+        val base = MidiClipModel(
+            id = "c1", name = "Long", colorHex = 0xFF879ED1,
+            startBeat = 0.0, lengthBeats = 16.0, loopLengthBeats = 16.0, looping = false,
+            notes = listOf(
+                MidiNoteModel(1, 60, 1.0, 1.0),
+                MidiNoteModel(2, 64, 6.0, 1.0),
+                MidiNoteModel(3, 67, 13.0, 1.0)
+            )
+        )
+        val overlay = MidiClipModel(
+            id = "c2", name = "Middle", colorHex = 0xFFC8929A,
+            startBeat = 4.0, lengthBeats = 4.0, loopLengthBeats = 4.0
+        )
+        val resolved = ClipArrangementOps.resolveNonOverlapping(listOf(base), listOf(overlay))
+        assertEquals(3, resolved.size)
+        assertEquals(0.0, resolved[0].startBeat, 1e-6)
+        assertEquals(4.0, resolved[0].lengthBeats, 1e-6)
+        assertEquals(4.0, resolved[1].startBeat, 1e-6)
+        assertEquals(4.0, resolved[1].lengthBeats, 1e-6)
+        assertEquals(8.0, resolved[2].startBeat, 1e-6)
+        assertEquals(8.0, resolved[2].lengthBeats, 1e-6)
+        // Right fragment note at abs 13.0 -> relative 5.0
+        assertEquals(1, resolved[2].notes.size)
+        assertEquals(5.0, resolved[2].notes[0].startBeat, 1e-6)
+    }
+
+    @Test
+    fun mergeClipsAndMagneticSnapWorkAccurately() {
+        val c1 = MidiClipModel("a", "A", 0xFF879ED1, startBeat = 0.0, lengthBeats = 4.0, loopLengthBeats = 4.0,
+            notes = listOf(MidiNoteModel(1, 60, 0.0, 1.0)))
+        val c2 = MidiClipModel("b", "B", 0xFF879ED1, startBeat = 8.0, lengthBeats = 4.0, loopLengthBeats = 4.0,
+            notes = listOf(MidiNoteModel(2, 67, 1.0, 1.0)))
+        val merged = ClipArrangementOps.mergeClips(listOf(c1, c2), "m1", "Merged")
+        assertNotNull(merged)
+        assertEquals(0.0, merged!!.startBeat, 1e-6)
+        assertEquals(12.0, merged.lengthBeats, 1e-6)
+        assertEquals(2, merged.notes.size)
+        assertEquals(9.0, merged.notes[1].startBeat, 1e-6)
+
+        // Magnetic snap: free mode returns raw beat unchanged
+        assertEquals(1.37, ClipArrangementOps.magneticSnap(1.37, 0.0, true, 1.0f), 1e-6)
+        // Strict snap (1.0) snaps to nearest 1.0 beat
+        assertEquals(1.0, ClipArrangementOps.magneticSnap(1.37, 1.0, true, 1.0f), 1e-6)
+        // Low sensitivity (0.3 -> radius 0.15) keeps 1.37 free, snaps 1.08 to 1.0
+        assertEquals(1.37, ClipArrangementOps.magneticSnap(1.37, 1.0, true, 0.3f), 1e-6)
+        assertEquals(1.0, ClipArrangementOps.magneticSnap(1.08, 1.0, true, 0.3f), 1e-6)
+    }
+
+    @Test
+    fun midiFileExporterAndFoldersRoundtripCleanly() {
+        val project = DemoProjectFactory.createStarterSession().copy(workTimeSeconds = 1234L, editCount = 42)
+        val decoded = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(project))
+        assertEquals(1234L, decoded.workTimeSeconds)
+        assertEquals(42, decoded.editCount)
+
+        val midBytes = MidiFileExporter.encodeProjectToMidi(project)
+        assertTrue(midBytes.size > 32)
+        assertEquals('M'.code.toByte(), midBytes[0])
+        assertEquals('T'.code.toByte(), midBytes[1])
+        assertEquals('h'.code.toByte(), midBytes[2])
+        assertEquals('d'.code.toByte(), midBytes[3])
+
+        val folders = listOf(ProjectFolder("f1", "EDM", 0xFF879ED1), ProjectFolder("f2", "Ambient", 0xFF88A89B))
+        val assigns = mapOf("Demo.irides" to "f1")
+        val (dFolders, dAssigns) = ProjectSerializer.decodeFolders(ProjectSerializer.encodeFolders(folders, assigns))
+        assertEquals(2, dFolders.size)
+        assertEquals("EDM", dFolders[0].name)
+        assertEquals("f1", dAssigns["Demo.irides"])
+
+        val settings = DawSettingsModel(
+            animationSpeed = AnimationSpeed.OFF,
+            uiScale = 1.15f,
+            pianoSustainMode = PianoSustainMode.TOGGLE,
+            clipDoubleTapAction = ClipDoubleTapAction.CONTEXT_MENU,
+            layout = WorkspaceLayoutConfig(pianoHeightDp = 480f, pianoDualRow = true)
+        )
+        val decodedSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(AnimationSpeed.OFF, decodedSettings.animationSpeed)
+        assertEquals(1.15f, decodedSettings.uiScale, 1e-4f)
+        assertEquals(PianoSustainMode.TOGGLE, decodedSettings.pianoSustainMode)
+        assertEquals(ClipDoubleTapAction.CONTEXT_MENU, decodedSettings.clipDoubleTapAction)
+        assertEquals(480f, decodedSettings.layout.pianoHeightDp, 1e-4f)
+        assertTrue(decodedSettings.layout.pianoDualRow)
+
+        assertTrue(ScaleType.MAJOR.containsPitch(60, 0))   // C4 in C Major
+        assertFalse(ScaleType.MAJOR.containsPitch(61, 0))  // C#4 not in C Major
+        assertTrue(ScaleType.MINOR.containsPitch(63, 0))   // D#4/Eb4 in C Minor
+    }
+
+    @Test
+    fun globalTimeSigAndScaleCascadeOnlyToMatchingClipsAndOverdubPreservesNotes() {
+        val clipDefault = MidiClipModel(
+            id = "c1", name = "Default", colorHex = 0xFF879ED1,
+            startBeat = 0.0, lengthBeats = 4.0,
+            timeSigNumerator = 4, timeSigDenominator = 4,
+            scaleEnabled = false, scaleRoot = 0, scaleType = ScaleType.MAJOR,
+            envelopes = listOf(ClipEnvelopeLane(EnvelopeParamType.FILTER_CUTOFF, listOf(EnvelopePoint(0.0, 0.2f), EnvelopePoint(4.0, 0.9f)))),
+            notes = listOf(MidiNoteModel(1, 60, 0.0, 1.0))
+        )
+        val clipCustom = MidiClipModel(
+            id = "c2", name = "Custom", colorHex = 0xFF88A89B,
+            startBeat = 4.0, lengthBeats = 3.0,
+            timeSigNumerator = 3, timeSigDenominator = 4,
+            scaleEnabled = true, scaleRoot = 9, scaleType = ScaleType.MINOR,
+            notes = listOf(MidiNoteModel(2, 64, 0.0, 1.0))
+        )
+        val proj = DawProjectModel(
+            name = "SyncTest",
+            timeSigNumerator = 4,
+            timeSigDenominator = 4,
+            scaleEnabled = false,
+            scaleRoot = 0,
+            scaleType = ScaleType.MAJOR,
+            tracks = listOf(TrackModel(0, "T1", 0xFF879ED1, clips = listOf(clipDefault, clipCustom)))
+        )
+
+        // Global Time Signature change: 4/4 -> 6/8 cascades to clipDefault ONLY, leaves clipCustom at 3/4!
+        val afterTs = ClipArrangementOps.applyGlobalTimeSignature(proj, 6, 8)
+        assertEquals(6, afterTs.timeSigNumerator)
+        assertEquals(8, afterTs.timeSigDenominator)
+        assertEquals(6, afterTs.tracks[0].clips[0].timeSigNumerator)
+        assertEquals(8, afterTs.tracks[0].clips[0].timeSigDenominator)
+        assertEquals(3, afterTs.tracks[0].clips[1].timeSigNumerator)
+        assertEquals(4, afterTs.tracks[0].clips[1].timeSigDenominator)
+
+        // Global Scale change: cascades to clipDefault ONLY, leaves clipCustom at A Minor!
+        val afterScale = ClipArrangementOps.applyGlobalScale(afterTs, true, 2, ScaleType.DORIAN)
+        assertTrue(afterScale.tracks[0].clips[0].scaleEnabled)
+        assertEquals(2, afterScale.tracks[0].clips[0].scaleRoot)
+        assertEquals(ScaleType.DORIAN, afterScale.tracks[0].clips[0].scaleType)
+        assertEquals(9, afterScale.tracks[0].clips[1].scaleRoot)
+        assertEquals(ScaleType.MINOR, afterScale.tracks[0].clips[1].scaleType)
+
+        // Overdub merges new recorded note into clipDefault WITHOUT erasing original pitch 60
+        val rec = MidiClipModel(
+            id = "rec", name = "Rec", colorHex = 0xFF879ED1,
+            startBeat = 1.0, lengthBeats = 2.0,
+            notes = listOf(MidiNoteModel(99, 67, 0.5, 1.0))
+        )
+        val (overdubbed, _) = ClipArrangementOps.overdubMergeClip(listOf(clipDefault), rec)
+        assertEquals(1, overdubbed.size)
+        assertEquals(2, overdubbed[0].notes.size)
+        assertTrue(overdubbed[0].notes.any { it.pitch == 60 })
+        assertTrue(overdubbed[0].notes.any { it.pitch == 67 })
+
+        // Envelope & Global TimeSig/Scale survive JSON roundtrip
+        val rt = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(afterScale))
+        assertEquals(6, rt.timeSigNumerator)
+        assertEquals(8, rt.timeSigDenominator)
+        assertEquals(ScaleType.DORIAN, rt.scaleType)
+        assertEquals(1, rt.tracks[0].clips[0].envelopes.size)
+        assertEquals(2, rt.tracks[0].clips[0].envelopes[0].points.size)
+    }
+
+    @Test
+    fun historyTimelineLimitJumpAndTrackGroupsRoundtrip() {
+        val base = DemoProjectFactory.createStarterSession()
+        val history = ProjectHistory(base, maxSteps = 8)
+        for (i in 1..12) {
+            history.commit(base.copy(bpm = 120.0 + i), label = "Step $i")
+        }
+        // Max 8 undo steps + 1 base = 9 entries
+        assertEquals(9, history.entries().size)
+        assertEquals(8, history.currentIndex)
+        assertEquals("Step 12", history.entries().last().label)
+
+        val jumped = history.jumpTo(3)
+        assertNotNull(jumped)
+        assertEquals(3, history.currentIndex)
+        assertEquals(history.entries()[3].snapshot.bpm, jumped!!.bpm, 1e-6)
+
+        history.setMaxSteps(16)
+        assertEquals(16, history.maxSteps)
+
+        val grp = DemoProjectFactory.createNewGroupTrack(0, "Synth Bus", 0xFFCBB590).copy(
+            devices = listOf(
+                DemoProjectFactory.createBuiltinFxDevice(0, DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID),
+                DemoProjectFactory.createBuiltinFxDevice(1, DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID)
+            )
+        )
+        val audio = DemoProjectFactory.createNewAudioTrack(1, "Vocal Audio", 0xFF88A89B).copy(
+            groupId = grp.trackUid
+        )
+        val proj = DawProjectModel(name = "GroupFxTest", tracks = listOf(grp, audio))
+        val rt = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        assertEquals(TrackType.GROUP, rt.tracks[0].trackType)
+        assertEquals(2, rt.tracks[0].devices.size)
+        assertEquals(DeviceBackend.BUILTIN_FX, rt.tracks[0].devices[0].backend)
+        assertEquals(TrackType.AUDIO, rt.tracks[1].trackType)
+        assertEquals(grp.trackUid, rt.tracks[1].groupId)
+
+        val settings = DawSettingsModel(
+            maxUndoSteps = 128,
+            resourceGroups = listOf("Favorites", "Leads"),
+            resourceGroupAssignments = mapOf("synth_preset_0" to "Favorites")
+        )
+        val rtSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(128, rtSettings.maxUndoSteps)
+        assertEquals(listOf("Favorites", "Leads"), rtSettings.resourceGroups)
+        assertEquals("Favorites", rtSettings.resourceGroupAssignments["synth_preset_0"])
+    }
+
+    @Test
+    fun batchTrackReorderDeviceBypassScaleSnapAndWaveformSettingsRoundtrip() {
+        val t0 = DemoProjectFactory.createNewWavetableTrack(0, "T0", 0xFF88A89B)
+        val t1 = DemoProjectFactory.createNewAudioTrack(1, "T1", 0xFFCBB590)
+        val t2 = DemoProjectFactory.createNewWavetableTrack(2, "T2", 0xFFC8929A)
+        val t3 = DemoProjectFactory.createNewAudioTrack(3, "T3", 0xFF8CA6DB)
+
+        val reordered = ClipArrangementOps.reorderTracksBatch(listOf(t0, t1, t2, t3), setOf(0, 2), targetIndex = 3)
+        assertEquals(listOf("T1", "T0", "T2", "T3"), reordered.map { it.name })
+        assertEquals(listOf(0, 1, 2, 3), reordered.map { it.index })
+
+        // Scale auto-snap: C Major (C, D, E, F, G, A, B) -> C# (61) snaps to C (60), F# (66) snaps to F (65)
+        assertEquals(60, ScaleType.MAJOR.snapToNearestInScale(60, 0))
+        assertEquals(60, ScaleType.MAJOR.snapToNearestInScale(61, 0))
+        assertEquals(65, ScaleType.MAJOR.snapToNearestInScale(66, 0))
+
+        // Device bypass serialization
+        val bypassedFilter = DemoProjectFactory.createBuiltinFxDevice(1, DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID)
+            .copy(bypassed = true)
+        val proj = DawProjectModel(name = "BypassTest", tracks = listOf(t0.copy(devices = t0.devices + bypassedFilter)))
+        val decodedProj = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        assertEquals(true, decodedProj.tracks[0].devices.last().bypassed)
+
+        // Waveform style & detail serialization
+        val settings = DawSettingsModel(
+            waveformStyle = WaveformStyle.HOLLOW_LINE,
+            waveformDetail = WaveformDetail.ULTRA
+        )
+        val decodedSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(WaveformStyle.HOLLOW_LINE, decodedSettings.waveformStyle)
+        assertEquals(WaveformDetail.ULTRA, decodedSettings.waveformDetail)
+    }
+
+    @Test
+    fun fourFingerGestureIoRoutingAndNewInstrumentsFxRoundtrip() {
+        val piano = DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 2)
+        val drums = DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, 1)
+        val orch = DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_ORCHESTRA_PLUGIN_ID, 3)
+        val eq3 = DemoProjectFactory.createBuiltinFxDevice(1, DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID)
+        val comp = DemoProjectFactory.createBuiltinFxDevice(2, DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID)
+        val chorus = DemoProjectFactory.createBuiltinFxDevice(3, DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID)
+        val drive = DemoProjectFactory.createBuiltinFxDevice(4, DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID)
+
+        assertEquals(DeviceBackend.BUILTIN_INSTRUMENT, piano.backend)
+        assertEquals(DeviceBackend.BUILTIN_INSTRUMENT, drums.backend)
+        assertEquals(DeviceBackend.BUILTIN_INSTRUMENT, orch.backend)
+
+        val trk = DemoProjectFactory.createNewWavetableTrack(0, "OrchBus", 0xFF88A89B)
+            .copy(devices = listOf(piano, eq3, comp, chorus, drive))
+        val proj = DawProjectModel(name = "InstFxSuite", tracks = listOf(trk))
+        val decodedProj = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        assertEquals(5, decodedProj.tracks[0].devices.size)
+        assertEquals(DeviceBackend.BUILTIN_INSTRUMENT, decodedProj.tracks[0].devices[0].backend)
+        assertEquals(DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID, decodedProj.tracks[0].devices[1].pluginId)
+        assertEquals(DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID, decodedProj.tracks[0].devices[4].pluginId)
+
+        val settings = DawSettingsModel(
+            fourFingerSwipeAction = GestureAction.TOGGLE_RECORD,
+            audioOutputDeviceId = 42,
+            audioInputDeviceId = 19,
+            audioInputChannelMode = AudioInputChannelMode.STEREO,
+            midiInputDeviceId = 7,
+            midiInputChannel = 3
+        )
+        val rt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(GestureAction.TOGGLE_RECORD, rt.fourFingerSwipeAction)
+        assertEquals(42, rt.audioOutputDeviceId)
+        assertEquals(19, rt.audioInputDeviceId)
+        assertEquals(AudioInputChannelMode.STEREO, rt.audioInputChannelMode)
+        assertEquals(7, rt.midiInputDeviceId)
+        assertEquals(3, rt.midiInputChannel)
+    }
+
+    @Test
+    fun chordDetectionAndFunctionalHarmonyPrediction() {
+        // C major triad (C4, E4, G4)
+        val cMaj = ChordHarmonyEngine.detectChord(setOf(60, 64, 67))
+        assertNotNull(cMaj)
+        assertEquals("C", cMaj!!.symbol)
+        assertEquals(ChordQuality.MAJOR, cMaj.quality)
+
+        // A minor 7th (A3, C4, E4, G4)
+        val am7 = ChordHarmonyEngine.detectChord(setOf(57, 60, 64, 67))
+        assertNotNull(am7)
+        assertEquals("Am7", am7!!.symbol)
+        assertEquals(ChordQuality.MIN7, am7.quality)
+
+        // First inversion slash chord: C/E (E3, G3, C4)
+        val cOverE = ChordHarmonyEngine.detectChord(setOf(52, 55, 60))
+        assertNotNull(cOverE)
+        assertEquals("C/E", cOverE!!.symbol)
+
+        // Functional progression prediction in C major after C (I)
+        val nextAfterI = ChordHarmonyEngine.predictNextChords(
+            currentChord = cMaj,
+            scaleEnabled = true,
+            scaleRoot = 0,
+            scaleType = ScaleType.MAJOR
+        )
+        assertEquals(4, nextAfterI.size)
+        assertTrue(nextAfterI.any { it.symbol == "F" || it.symbol == "G" || it.symbol == "Am" })
+        assertTrue(nextAfterI.all { it.midiVoicing().size >= 3 })
+
+        // Active pitch extraction at playhead (including looped clip wrap-around)
+        val clip = MidiClipModel(
+            id = "c1",
+            name = "Chords",
+            colorHex = 0xFF8CA6DB,
+            startBeat = 4.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 4.0,
+            looping = true,
+            notes = listOf(
+                MidiNoteModel(pitch = 60, startBeat = 0.0, durationBeats = 2.0, velocity = 0.8f),
+                MidiNoteModel(pitch = 64, startBeat = 0.0, durationBeats = 2.0, velocity = 0.8f),
+                MidiNoteModel(pitch = 67, startBeat = 0.0, durationBeats = 2.0, velocity = 0.8f)
+            )
+        )
+        assertEquals(setOf(60, 64, 67), ChordHarmonyEngine.activePitchesInClipAtBeat(clip, 4.5).toSet())
+        assertEquals(setOf(60, 64, 67), ChordHarmonyEngine.activePitchesInClipAtBeat(clip, 8.5).toSet())
+        assertTrue(ChordHarmonyEngine.activePitchesInClipAtBeat(clip, 6.5).isEmpty())
+    }
+
+    @Test
+    fun flexSyncMetadataAndMarkersJsonRoundtrip() {
+        val audioClip = MidiClipModel(
+            id = "flex1",
+            name = "Breakbeat",
+            colorHex = 0xFF88A89B,
+            startBeat = 0.0,
+            lengthBeats = 8.0,
+            audioFilePath = "/tmp/break.wav",
+            audioDurationSec = 4.0,
+            flexEnabled = true,
+            flexMode = FlexSyncMode.TONAL_SMOOTH,
+            flexOriginalBpm = 112.0,
+            flexPitchSemitones = -3.0f,
+            flexMarkers = listOf(
+                FlexMarker(sourceSec = 1.0, targetBeat = 2.0),
+                FlexMarker(sourceSec = 2.1, targetBeat = 4.0)
+            )
+        )
+        val trk = DemoProjectFactory.createNewAudioTrack(0, "Drums", 0xFF88A89B)
+            .copy(clips = listOf(audioClip))
+        val proj = DawProjectModel(name = "FlexTest", bpm = 128.0, tracks = listOf(trk))
+        val decoded = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        val rtClip = decoded.tracks[0].clips[0]
+        assertTrue(rtClip.flexEnabled)
+        assertEquals(FlexSyncMode.TONAL_SMOOTH, rtClip.flexMode)
+        assertEquals(112.0, rtClip.flexOriginalBpm, 1e-6)
+        assertEquals(-3.0f, rtClip.flexPitchSemitones, 1e-4f)
+        assertEquals(2, rtClip.flexMarkers.size)
+        assertEquals(2.1, rtClip.flexMarkers[1].sourceSec, 1e-6)
+        assertEquals(4.0, rtClip.flexMarkers[1].targetBeat, 1e-6)
+    }
+
+    @Test
+    fun normalizeNotesToScaleSnapsOutOfScaleNotesCleanly() {
+        val n1 = MidiNoteModel(id = 1L, pitch = 60, startBeat = 0.0, durationBeats = 1.0, velocity = 0.8f) // C4 (in C major)
+        val n2 = MidiNoteModel(id = 2L, pitch = 61, startBeat = 1.0, durationBeats = 1.0, velocity = 0.8f) // C#4 -> C4 or D4
+        val n3 = MidiNoteModel(id = 3L, pitch = 66, startBeat = 2.0, durationBeats = 1.0, velocity = 0.8f) // F#4 -> F4 or G4
+        val allNorm = ClipArrangementOps.normalizeNotesToScale(
+            notes = listOf(n1, n2, n3),
+            scaleRoot = 0,
+            scaleType = ScaleType.MAJOR
+        )
+        assertTrue(allNorm.all { ScaleType.MAJOR.containsPitch(it.pitch, 0) })
+        assertEquals(60, allNorm[0].pitch)
+
+        // Selective normalize leaves unselected out-of-scale notes untouched
+        val selNorm = ClipArrangementOps.normalizeNotesToScale(
+            notes = listOf(n1, n2, n3),
+            scaleRoot = 0,
+            scaleType = ScaleType.MAJOR,
+            selectedIds = setOf(2L)
+        )
+        assertTrue(ScaleType.MAJOR.containsPitch(selNorm[1].pitch, 0))
+        assertEquals(66, selNorm[2].pitch)
+    }
+
+    @Test
+    fun aiConfigSettingsJsonRoundtrip() {
+        val ds = LlmProviderProfile(
+            id = "deepseek",
+            displayName = "DeepSeek",
+            protocol = LlmApiProtocol.OPENAI_COMPLETIONS,
+            baseUrl = "https://api.deepseek.com",
+            apiKey = "sk-deepseek-only",
+            models = listOf("deepseek-chat", "deepseek-reasoner")
+        )
+        val customRelay = LlmProviderProfile(
+            id = "custom-relay",
+            displayName = "My Relay",
+            protocol = LlmApiProtocol.ANTHROPIC_MESSAGES,
+            baseUrl = "https://relay.example.com",
+            apiKey = "sk-relay-separate",
+            models = listOf("claude-sonnet-4-20250514"),
+            isCustom = true
+        )
+        val cfg = AiApiConfig(
+            enabled = true,
+            activeProviderId = "custom-relay",
+            activeModelId = "claude-sonnet-4-20250514",
+            temperature = 0.65f,
+            providers = listOf(ds, customRelay)
+        )
+        val settings = DawSettingsModel(aiConfig = cfg)
+        val decoded = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(true, decoded.aiConfig.enabled)
+        assertEquals("custom-relay", decoded.aiConfig.activeProviderId)
+        assertEquals("claude-sonnet-4-20250514", decoded.aiConfig.activeModelId)
+        assertEquals(2, decoded.aiConfig.providers.size)
+        // Verify strict per-provider API key & URL isolation
+        assertEquals("sk-deepseek-only", decoded.aiConfig.providers[0].apiKey)
+        assertEquals("sk-relay-separate", decoded.aiConfig.providers[1].apiKey)
+        assertEquals(LlmApiProtocol.ANTHROPIC_MESSAGES, decoded.aiConfig.providers[1].protocol)
+        assertEquals(0.65f, decoded.aiConfig.temperature, 1e-3f)
+        assertTrue(decoded.aiConfig.isConfigured)
+    }
+
+    @Test
+    fun llmEndpointResolverNormalizesOfficialAndRelayUrls() {
+        // Bare DeepSeek domain -> /v1/chat/completions & /v1/models
+        assertEquals(
+            "https://api.deepseek.com/v1/chat/completions",
+            LlmEndpointResolver.resolveRequestUrl("https://api.deepseek.com", LlmApiProtocol.OPENAI_COMPLETIONS, "deepseek-chat")
+        )
+        assertEquals(
+            "https://api.deepseek.com/v1/models",
+            LlmEndpointResolver.resolveModelsListUrl("https://api.deepseek.com", LlmApiProtocol.OPENAI_COMPLETIONS)
+        )
+        // Bare relay domain without scheme -> auto https:// + /v1/chat/completions
+        assertEquals(
+            "https://relay.example.com/v1/chat/completions",
+            LlmEndpointResolver.resolveRequestUrl("relay.example.com/", LlmApiProtocol.OPENAI_COMPLETIONS, "gpt-4.1-mini")
+        )
+        // Already includes /v1 -> do not double-append /v1
+        assertEquals(
+            "https://relay.example.com/v1/chat/completions",
+            LlmEndpointResolver.resolveRequestUrl("https://relay.example.com/v1", LlmApiProtocol.OPENAI_COMPLETIONS, "gpt-4.1-mini")
+        )
+        // Exact URL override with '#'
+        assertEquals(
+            "https://custom.proxy/my-chat",
+            LlmEndpointResolver.resolveRequestUrl("https://custom.proxy/my-chat#", LlmApiProtocol.OPENAI_COMPLETIONS, "m1")
+        )
+        // Anthropic Messages & DeepSeek Anthropic endpoint
+        assertEquals(
+            "https://api.deepseek.com/anthropic/v1/messages",
+            LlmEndpointResolver.resolveRequestUrl("https://api.deepseek.com/anthropic", LlmApiProtocol.ANTHROPIC_MESSAGES, "deepseek-chat")
+        )
+        // Google Gemini Native
+        assertEquals(
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent",
+            LlmEndpointResolver.resolveRequestUrl("https://generativelanguage.googleapis.com/v1beta", LlmApiProtocol.GOOGLE_GEMINI, "gemini-2.5-flash")
+        )
+        // API key sanitization strips accidental newlines and duplicate Bearer prefix
+        val dirtyProv = LlmProviderProfile(
+            id = "test",
+            displayName = "Test",
+            baseUrl = "https://api.deepseek.com",
+            apiKey = "  Bearer sk-12345\r\n"
+        )
+        assertEquals("sk-12345", dirtyProv.cleanApiKey)
+    }
+
+    @Test
+    fun dawAiProtocolParsesThinkWrappedJsonAndExecutesAtomically() {
+        val rawLlm = """
+            <think>Let's craft a warm pad track and tune track 0 filter.</think>
+            ```json
+            {
+              "summary": "Add Lo-Fi Pad & Warm Synth",
+              "explanation": "Created a lush choir pad chord track and softened cutoff on track 0.",
+              "actions": [
+                {
+                  "type": "create_midi_track",
+                  "trackName": "AI Warm Pad",
+                  "instrument": "choir-pad",
+                  "clipName": "7th Chords",
+                  "startBeat": 0.0,
+                  "lengthBeats": 8.0,
+                  "notes": [
+                    {"p": 60, "s": 0.0, "d": 4.0, "v": 0.78},
+                    {"p": 64, "s": 0.0, "d": 4.0, "v": 0.75},
+                    {"p": 67, "s": 0.0, "d": 4.0, "v": 0.75},
+                    {"p": 71, "s": 0.0, "d": 4.0, "v": 0.72}
+                  ]
+                },
+                {
+                  "type": "set_device_params",
+                  "trackIndex": 0,
+                  "slot": 0,
+                  "params": [
+                    {"name": "Cutoff", "norm": 0.42}
+                  ]
+                },
+                {
+                  "type": "add_fx",
+                  "trackIndex": 0,
+                  "fx": "reverb"
+                },
+                {
+                  "type": "set_clip_automation",
+                  "trackIndex": 0,
+                  "param": "FILTER_CUTOFF",
+                  "points": [{"b": 0.0, "v": 0.25}, {"b": 8.0, "v": 0.85}]
+                }
+              ]
+            }
+            ```
+        """.trimIndent()
+
+        val plan = DawAiProtocol.parsePlanFromLlmText(rawLlm)
+        assertNotNull(plan)
+        assertEquals("Add Lo-Fi Pad & Warm Synth", plan!!.summary)
+        assertEquals(4, plan.actions.size)
+
+        val starter = DemoProjectFactory.createStarterSession()
+        val melodyCtx = DawAiContextBuilder.buildPromptContext(starter, 0, starter.tracks[0].clips.firstOrNull()?.id, 0.0, userPrompt = "写一段四小节旋律和鼓")
+        assertTrue(melodyCtx.contains("CTX:bpm="))
+        // Token optimization: non-sound-design prompts skip verbose synth parameter tables!
+        assertFalse(melodyCtx.contains("SEL_PARAMS"))
+        val synthCtx = DawAiContextBuilder.buildPromptContext(starter, 0, starter.tracks[0].clips.firstOrNull()?.id, 0.0, userPrompt = "把合成器音色调温暖一点")
+        assertTrue(synthCtx.contains("SEL_PARAMS"))
+
+        // Verify compact [p,s,d,v] tuple + loopLen parsing & execution
+        val loopJson = """{"summary":"4-Bar Drum Groove","explanation":"Compact loop","actions":[{"type":"create_midi_track","trackName":"Drums","instrument":"drum-kit","lengthBeats":16,"loopLen":4,"notes":[[36,0,0.5,0.95],[42,0.5,0.25,0.7],[38,1,0.5,0.9]]}]}"""
+        val loopPlan = DawAiProtocol.parsePlanFromLlmText(loopJson)
+        assertNotNull(loopPlan)
+        val loopApplied = DawAiCommandExecutor.applyPlan(starter, loopPlan!!, DawSettingsModel(), 0, null)
+        val drumClip = loopApplied.updatedProject.tracks.last().clips.first()
+        assertEquals(16.0, drumClip.lengthBeats, 1e-6)
+        assertEquals(4.0, drumClip.loopLengthBeats, 1e-6)
+        assertTrue(drumClip.looping)
+
+        // Verify pricing catalog estimates cost for Gemini Hydrogen & DeepSeek
+        val dsCost = LlmPricingCatalog.computeCostUsd("deepseek-chat", 1000, 1000)
+        assertNotNull(dsCost)
+        assertTrue(dsCost!! > 0.0)
+        val gemCost = LlmPricingCatalog.computeCostUsd("gemini-hydrogen", 1000, 1000)
+        assertNotNull(gemCost)
+        assertTrue(gemCost!! > dsCost)
+
+        // Verify full DAW edit/delete/clip-options/loop/meter/auto-naming execution
+        val fullCtrlJson = """
+            {
+              "summary": "Edit Notes, Meter & Loop",
+              "explanation": "Transposed track 0, tightened loop and meter.",
+              "projectName": "Midnight Breeze",
+              "actions": [
+                {"type":"modify_clip_notes","trackIndex":0,"transpose":2,"velocitySet":0.9},
+                {"type":"update_clip_options","trackIndex":0,"clipName":"Main Riff","loopLen":4,"looping":true},
+                {"type":"set_project_meta","bpm":116,"timeSigNumerator":3,"timeSigDenominator":4,"loopEnabled":true,"loopStartBeat":0,"loopEndBeat":12},
+                {"type":"delete_track","trackIndex":3}
+              ]
+            }
+        """.trimIndent()
+        val ctrlPlan = DawAiProtocol.parsePlanFromLlmText(fullCtrlJson)
+        assertNotNull(ctrlPlan)
+        assertEquals(4, ctrlPlan!!.actions.size)
+        val autoNameSettings = DawSettingsModel(aiConfig = AiApiConfig(autoNameProject = true))
+        val ctrlRes = DawAiCommandExecutor.applyPlan(starter, ctrlPlan, autoNameSettings, 0, starter.tracks[0].clips.first().id)
+        assertEquals("Midnight Breeze", ctrlRes.updatedProject.name)
+        assertEquals(116.0, ctrlRes.updatedProject.bpm, 1e-6)
+        assertEquals(3, ctrlRes.updatedProject.timeSigNumerator)
+        assertEquals(12.0, ctrlRes.updatedProject.loopEndBeat, 1e-6)
+        assertEquals(starter.tracks.size - 1, ctrlRes.updatedProject.tracks.size)
+        assertEquals("Main Riff", ctrlRes.updatedProject.tracks[0].clips.first().name)
+        assertEquals(0.9f, ctrlRes.updatedProject.tracks[0].clips.first().notes.first().velocity, 1e-3f)
+
+        val applied = DawAiCommandExecutor.applyPlan(
+            project = starter,
+            plan = plan,
+            settings = DawSettingsModel(),
+            selectedTrackIndex = 0,
+            selectedClipId = starter.tracks[0].clips.firstOrNull()?.id
+        )
+        assertEquals(starter.tracks.size + 1, applied.updatedProject.tracks.size)
+        assertTrue(applied.requiresFullReload)
+        val newTrack = applied.updatedProject.tracks.last()
+        assertEquals("AI Warm Pad", newTrack.name)
+        assertEquals(4, newTrack.clips.first().notes.size)
+        assertTrue(applied.updatedProject.tracks[0].devices.any { it.pluginId == DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID })
+        val cutoffEnv = applied.updatedProject.tracks[0].clips.first().envelopes.firstOrNull { it.param == EnvelopeParamType.FILTER_CUTOFF }
+        assertNotNull(cutoffEnv)
+        assertEquals(2, cutoffEnv!!.points.size)
+    }
+
+    @Test
+    fun midiFileImporterParsesExportedSmfAndPatchAuditionBuildsProbe() {
+        val starter = DemoProjectFactory.createStarterSession()
+        val smfBytes = MidiFileExporter.encodeProjectToMidi(starter)
+        val parsed = MidiFileImporter.parseSmf(smfBytes)
+        assertNotNull(parsed)
+        assertEquals(starter.bpm, parsed!!.bpm, 0.2)
+        assertTrue(parsed.tracks.isNotEmpty())
+        val compactCtx = parsed.toCompactAiContext("demo.mid")
+        assertTrue(compactCtx.contains("ATTACHED_MIDI(demo.mid)"))
+
+        // Track 0 is Sub Bass (Wavetable preset 2) -> gets 5-note low bass audition groove
+        val bassProbe = DawAiContextBuilder.buildInstrumentAuditionProject(starter.tracks[0])
+        assertEquals(1, bassProbe.tracks.size)
+        assertEquals(5, bassProbe.tracks[0].clips.first().notes.size)
+        // Track 1 is melodic/chord -> gets 10-note expressive arpeggio + chord showcase
+        val melodicProbe = DawAiContextBuilder.buildInstrumentAuditionProject(starter.tracks[1])
+        assertEquals(10, melodicProbe.tracks[0].clips.first().notes.size)
+
+        val drumTrack = DemoProjectFactory.createNewWavetableTrack(0, "Drums", 0xFF88A89B).copy(
+            devices = listOf(DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, 0))
+        )
+        val drumProbe = DawAiContextBuilder.buildInstrumentAuditionProject(drumTrack)
+        assertEquals(13, drumProbe.tracks[0].clips.first().notes.size)
+    }
+
+    @Test
+    fun newBuiltinInstrumentsAndLayoutPlayheadSettingsRoundtrip() {
+        val newPluginIds = listOf(
+            DemoProjectFactory.BUILTIN_GUITAR_PLUGIN_ID,
+            DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID,
+            DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID,
+            DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID
+        )
+        newPluginIds.forEach { pid ->
+            val dev = DemoProjectFactory.createBuiltinInstrumentDevice(0, pid, presetIndex = 2)
+            assertEquals(pid, dev.pluginId)
+            assertEquals(DeviceBackend.BUILTIN_INSTRUMENT, dev.backend)
+            assertEquals(6, dev.parameters.size)
+            assertEquals(2f, dev.parameters.first { it.id == 0 }.value, 1e-4f)
+            assertEquals(6, DemoProjectFactory.defaultParamsForPlugin(pid, 2).size)
+        }
+
+        // Verify AI protocol instrument mapping for all 4 new instruments via DawAiProtocol + DawAiCommandExecutor
+        val baseProj = DemoProjectFactory.createStarterSession()
+        val addJson = """
+            {
+              "summary": "Add 4 new instruments",
+              "actions": [
+                {"type":"create_midi_track","trackName":"Gtr","instrument":"guitar","presetIndex":1,"notes":[[60,0,1,0.8]]},
+                {"type":"create_midi_track","trackName":"EP","instrument":"keys","presetIndex":0,"notes":[[64,0,1,0.8]]},
+                {"type":"create_midi_track","trackName":"Guzheng","instrument":"world","presetIndex":0,"notes":[[67,0,1,0.8]]},
+                {"type":"create_midi_track","trackName":"808","instrument":"sub-808","presetIndex":2,"notes":[[36,0,2,0.9]]}
+              ]
+            }
+        """.trimIndent()
+        val addPlan = DawAiProtocol.parsePlanFromLlmText(addJson)
+        assertNotNull(addPlan)
+        val applied = DawAiCommandExecutor.applyPlan(
+            project = baseProj,
+            plan = addPlan!!,
+            settings = DawSettingsModel(),
+            selectedTrackIndex = 0,
+            selectedClipId = baseProj.tracks[0].clips.firstOrNull()?.id
+        )
+        val addedTracks = applied.updatedProject.tracks.takeLast(4)
+        assertEquals(DemoProjectFactory.BUILTIN_GUITAR_PLUGIN_ID, addedTracks[0].devices.first().pluginId)
+        assertEquals(DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID, addedTracks[1].devices.first().pluginId)
+        assertEquals(DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID, addedTracks[2].devices.first().pluginId)
+        assertEquals(DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID, addedTracks[3].devices.first().pluginId)
+
+        // Verify PlayheadFollowMode & WorkspaceLayoutConfig.showAiAssistant serialization roundtrip
+        val settings = DawSettingsModel(
+            playheadFollowMode = PlayheadFollowMode.SMOOTH_FOLLOW,
+            autoSaveEnabled = true,
+            autoSaveIntervalSec = 180,
+            layout = WorkspaceLayoutConfig(showResourceBrowser = false, showAiAssistant = true)
+        )
+        val decoded = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(PlayheadFollowMode.SMOOTH_FOLLOW, decoded.playheadFollowMode)
+        assertEquals(true, decoded.autoSaveEnabled)
+        assertEquals(180, decoded.autoSaveIntervalSec)
+        assertEquals(false, decoded.layout.showResourceBrowser)
+        assertEquals(true, decoded.layout.showAiAssistant)
+    }
+
+    @Test
+    fun projectBundlePersistsAiChatHistoryAndCompactUndoHistoryAndCacheDiscount() {
+        val starter = DemoProjectFactory.createStarterSession()
+        val hist = ProjectHistory(starter, maxSteps = 32)
+        val edited1 = starter.copy(bpm = 128.0)
+        hist.commit(edited1, label = "BPM 128")
+        val edited2 = edited1.copy(bpm = 132.0)
+        hist.commit(edited2, label = "BPM 132")
+        hist.undo() // cursor at index 1 (BPM 128)
+
+        val chatMsgs = listOf(
+            SavedAiChatMessage(
+                id = 101L,
+                isUser = true,
+                timestampMs = 1700000000000L,
+                text = "写一段带古筝的中国风副歌\n带引号 \"test\"",
+                attachmentLabels = listOf("melody.mid")
+            ),
+            SavedAiChatMessage(
+                id = 102L,
+                isUser = false,
+                timestampMs = 1700000005000L,
+                text = "已生成古筝副歌",
+                versions = listOf(
+                    SavedAiPlanVersion(
+                        id = 201L,
+                        timestampMs = 1700000005000L,
+                        providerName = "DeepSeek",
+                        modelId = "deepseek-chat",
+                        thinkingText = "五声音阶 C-D-E-G-A",
+                        rawText = "{\"summary\":\"Guzheng Chorus\",\"explanation\":\"Done\",\"actions\":[]}",
+                        usage = AiUsageStats(
+                            promptTokens = 1000,
+                            completionTokens = 200,
+                            cachedTokens = 800,
+                            totalTokens = 1200,
+                            costUsd = 0.000296,
+                            costCny = 0.002146
+                        ),
+                        isApplied = true
+                    )
+                ),
+                activeVersionIndex = 0
+            )
+        )
+
+        val bundle = ProjectBundle(
+            project = hist.current,
+            aiChatHistory = chatMsgs,
+            editHistory = hist.entries(),
+            editHistoryCursor = hist.currentIndex
+        )
+        val encoded = ProjectSerializer.encodeProjectBundle(bundle)
+        val decoded = ProjectSerializer.decodeProjectBundle(encoded)
+
+        assertEquals(128.0, decoded.project.bpm, 1e-6)
+        assertEquals(2, decoded.aiChatHistory.size)
+        assertEquals("写一段带古筝的中国风副歌\n带引号 \"test\"", decoded.aiChatHistory[0].text)
+        assertEquals(800, decoded.aiChatHistory[1].versions.first().usage.cachedTokens)
+        assertEquals(true, decoded.aiChatHistory[1].versions.first().isApplied)
+        assertEquals(3, decoded.editHistory.size)
+        assertEquals(1, decoded.editHistoryCursor)
+        assertEquals(132.0, decoded.editHistory[2].snapshot.bpm, 1e-6)
+
+        // Restore into ProjectHistory and verify Undo/Redo survive reload
+        val restoredHist = ProjectHistory(decoded.project)
+        restoredHist.restore(decoded.editHistory, decoded.editHistoryCursor, decoded.project)
+        assertTrue(restoredHist.canUndo)
+        assertTrue(restoredHist.canRedo)
+        assertEquals(132.0, restoredHist.redo()!!.bpm, 1e-6)
+
+        // Standalone AI sessions map roundtrip
+        val mapJson = ProjectSerializer.encodeAiSessionsMap(mapOf("123_Demo" to chatMsgs))
+        val mapDec = ProjectSerializer.decodeAiSessionsMap(mapJson)
+        assertEquals(2, mapDec["123_Demo"]?.size)
+
+        // Cache-discounted pricing must be strictly cheaper than uncached pricing
+        val fullCost = LlmPricingCatalog.computeCostUsd("deepseek-chat", 10000, 1000, cachedTokens = 0)!!
+        val cachedCost = LlmPricingCatalog.computeCostUsd("deepseek-chat", 10000, 1000, cachedTokens = 8000)!!
+        assertTrue(cachedCost < fullCost)
+    }
+
+    @Test
+    fun unifiedSynthCatalogAndRealSoundFontCatalogIntegrity() {
+        // 1. Unified Synth Preset Catalog: unique IDs, all 49 audited presets produce valid devices & match back
+        val synthPresets = SynthPresetCatalog.allPresets
+        assertTrue(synthPresets.size >= 45)
+        assertEquals(synthPresets.size, synthPresets.map { it.id }.toSet().size)
+        synthPresets.forEach { spec ->
+            val dev = SynthPresetCatalog.createDeviceForPreset(0, spec)
+            assertTrue(dev.isInstrument)
+            assertTrue(dev.parameters.isNotEmpty())
+            val matched = SynthPresetCatalog.findMatchingPreset(dev)
+            assertEquals(spec.enginePluginId, matched.enginePluginId)
+        }
+
+        // 2. Real SoundFont Catalog: unique IDs, valid GM/GS banks (0 or 128) & programs (0..127)
+        val sfPresets = SoundFontCatalog.allPresets
+        assertTrue(sfPresets.size >= 70)
+        assertEquals(sfPresets.size, sfPresets.map { it.id }.toSet().size)
+        assertTrue(SoundFontCatalog.featuredBrowserPresets.size >= 12)
+        sfPresets.forEach { sf ->
+            assertTrue(sf.bank == 0 || sf.bank == 128)
+            assertTrue(sf.program in 0..127)
+            val dev = DemoProjectFactory.createSoundFontDevice(0, sf.bank, sf.program)
+            assertEquals(DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID, dev.pluginId)
+            assertEquals(sf.id, SoundFontCatalog.findByBankProgram(sf.bank, sf.program).id)
+        }
+
+        // 3. AI Protocol resolves real SoundFont instruments (melodic + drum kit + arbitrary GM program)
+        val starter = DemoProjectFactory.createStarterSession()
+        val realJson = """
+            {
+              "summary": "Real Acoustic Trio",
+              "actions": [
+                {"type":"create_midi_track","trackName":"Grand","instrument":"real-piano","notes":[[60,0,2,0.85]]},
+                {"type":"create_midi_track","trackName":"Guitar","instrument":"real-guitar","notes":[[52,0,2,0.82]]},
+                {"type":"create_midi_track","trackName":"Kit","instrument":"real-drums","notes":[[36,0,0.5,0.95]]},
+                {"type":"create_midi_track","trackName":"Violin","instrument":"sf2:40","notes":[[69,0,2,0.88]]}
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(realJson)
+        assertNotNull(plan)
+        val applied = DawAiCommandExecutor.applyPlan(starter, plan!!, DawSettingsModel(), 0, null)
+        val added = applied.updatedProject.tracks.takeLast(4)
+        assertEquals(DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID, added[0].devices.first().pluginId)
+        assertEquals(0f, added[0].devices.first().parameters.first { it.id == 1 }.value, 1e-4f)
+        assertEquals(25f, added[1].devices.first().parameters.first { it.id == 1 }.value, 1e-4f)
+        assertEquals(128f, added[2].devices.first().parameters.first { it.id == 0 }.value, 1e-4f)
+        assertEquals(40f, added[3].devices.first().parameters.first { it.id == 1 }.value, 1e-4f)
+
+        // Audition probe for SoundFont Drum Kit uses drum groove (13 notes) & Bass uses bass groove (5 notes)
+        val drumProbe = DawAiContextBuilder.buildInstrumentAuditionProject(added[2])
+        assertEquals(13, drumProbe.tracks.first().clips.first().notes.size)
+        val realBassTrack = added[0].copy(devices = listOf(DemoProjectFactory.createSoundFontDevice(0, 0, 33)))
+        val bassProbe = DawAiContextBuilder.buildInstrumentAuditionProject(realBassTrack)
+        assertEquals(5, bassProbe.tracks.first().clips.first().notes.size)
+    }
+
+    @Test
+    fun splitClipAtBeatSplitsMidiNotesEnvelopesAndAudioOffsets() {
+        val midiClip = MidiClipModel(
+            id = "c_split",
+            name = "Lead",
+            colorHex = 0xFF8CA6DB,
+            startBeat = 4.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 8.0,
+            looping = false,
+            notes = listOf(
+                MidiNoteModel(1, 60, 0.5, 1.0), // fully left (4.5..5.5)
+                MidiNoteModel(2, 64, 3.0, 2.0), // crosses split at beat 8.0 (local 4.0)
+                MidiNoteModel(3, 67, 5.5, 1.0)  // fully right (9.5..10.5)
+            ),
+            envelopes = listOf(
+                ClipEnvelopeLane(
+                    EnvelopeParamType.CLIP_GAIN,
+                    listOf(EnvelopePoint(0.0, 0.2f), EnvelopePoint(8.0, 1.0f))
+                )
+            )
+        )
+        // Out of bounds -> null
+        assertEquals(null, ClipArrangementOps.splitClipAtBeat(midiClip, 4.0, 120.0))
+        assertEquals(null, ClipArrangementOps.splitClipAtBeat(midiClip, 12.0, 120.0))
+
+        // Split cleanly at song beat 8.0 (local beat 4.0)
+        val split = ClipArrangementOps.splitClipAtBeat(midiClip, 8.0, 120.0, rightId = "c_split_r")
+        assertNotNull(split)
+        val (left, right) = split!!
+        assertEquals(4.0, left.startBeat, 1e-6)
+        assertEquals(4.0, left.lengthBeats, 1e-6)
+        assertEquals(8.0, right.startBeat, 1e-6)
+        assertEquals(4.0, right.lengthBeats, 1e-6)
+        assertEquals("c_split_r", right.id)
+
+        // Crossing note 64 is split into left [3.0, 4.0] and right [0.0, 1.0]
+        assertEquals(2, left.notes.size)
+        assertEquals(1.0, left.notes.first { it.pitch == 64 }.durationBeats, 1e-6)
+        assertEquals(2, right.notes.size)
+        assertEquals(0.0, right.notes.first { it.pitch == 64 }.startBeat, 1e-6)
+        assertEquals(1.0, right.notes.first { it.pitch == 64 }.durationBeats, 1e-6)
+        assertEquals(1.5, right.notes.first { it.pitch == 67 }.startBeat, 1e-6)
+
+        // Audio clip split advances audioOffsetSec by leftLen * 60 / bpm
+        val audioClip = MidiClipModel(
+            id = "a_split",
+            name = "Vocal",
+            colorHex = 0xFFC8929A,
+            startBeat = 2.0,
+            lengthBeats = 8.0,
+            audioFilePath = "/tmp/v.wav",
+            audioDurationSec = 10.0,
+            audioOffsetSec = 1.0
+        )
+        val audioSplit = ClipArrangementOps.splitClipAtBeat(audioClip, 6.0, 120.0, rightId = "a_split_r")!!
+        assertEquals(4.0, audioSplit.first.lengthBeats, 1e-6)
+        assertEquals(1.0, audioSplit.first.audioOffsetSec, 1e-6)
+        assertEquals(6.0, audioSplit.second.startBeat, 1e-6)
+        assertEquals(4.0, audioSplit.second.lengthBeats, 1e-6)
+        assertEquals(3.0, audioSplit.second.audioOffsetSec, 1e-6)
+    }
+
+    @Test
+    fun sliceProjectRangeExtractsAndRebasesFragmentToBeatZero() {
+        val midiClip = MidiClipModel(
+            id = "m1",
+            name = "Mel",
+            colorHex = 0xFF8CA6DB,
+            startBeat = 4.0,
+            lengthBeats = 12.0,
+            loopLengthBeats = 12.0,
+            looping = false,
+            notes = listOf(
+                MidiNoteModel(1, 60, 1.0, 1.0), // song beat 5..6 (outside 8..16)
+                MidiNoteModel(2, 64, 5.0, 2.0), // song beat 9..11 (inside 8..16 -> rebased 1..3)
+                MidiNoteModel(3, 67, 11.0, 2.0) // song beat 15..17 (trimmed to 7..8)
+            )
+        )
+        val audioClip = MidiClipModel(
+            id = "a1",
+            name = "Stem",
+            colorHex = 0xFFC8929A,
+            startBeat = 0.0,
+            lengthBeats = 16.0,
+            audioFilePath = "/tmp/s.wav",
+            audioDurationSec = 20.0,
+            audioOffsetSec = 0.5
+        )
+        val proj = DawProjectModel(
+            name = "RangeTest",
+            bpm = 120.0,
+            totalBars = 8,
+            tracks = listOf(
+                TrackModel(0, "Synth", 0xFF8CA6DB, trackType = TrackType.MIDI, clips = listOf(midiClip)),
+                TrackModel(1, "Audio", 0xFFC8929A, trackType = TrackType.AUDIO, clips = listOf(audioClip))
+            )
+        )
+
+        val sliced = ClipArrangementOps.sliceProjectRange(proj, startBeat = 8.0, endBeat = 16.0)
+        assertEquals(2, sliced.totalBars)
+        val slicedMidi = sliced.tracks[0].clips.single()
+        assertEquals(0.0, slicedMidi.startBeat, 1e-6)
+        assertEquals(8.0, slicedMidi.lengthBeats, 1e-6)
+        assertEquals(2, slicedMidi.notes.size)
+        assertEquals(64, slicedMidi.notes[0].pitch)
+        assertEquals(1.0, slicedMidi.notes[0].startBeat, 1e-6)
+        assertEquals(2.0, slicedMidi.notes[0].durationBeats, 1e-6)
+        assertEquals(67, slicedMidi.notes[1].pitch)
+        assertEquals(7.0, slicedMidi.notes[1].startBeat, 1e-6)
+        assertEquals(1.0, slicedMidi.notes[1].durationBeats, 1e-6)
+
+        val slicedAudio = sliced.tracks[1].clips.single()
+        assertEquals(0.0, slicedAudio.startBeat, 1e-6)
+        assertEquals(8.0, slicedAudio.lengthBeats, 1e-6)
+        // 8 beats at 120 BPM = 4.0 seconds added to 0.5s offset
+        assertEquals(4.5, slicedAudio.audioOffsetSec, 1e-6)
+    }
+
+    @Test
+    fun playheadFollowGuardDetachesAfterManualScrollAndReattachesWhenPlayheadReturns() {
+        val guard = PlayheadFollowGuard(gracePeriodMs = 2000L)
+
+        // 1. Normal PAGE_TURN flips page when playhead hits right margin (vpW = 1000, margin = 80)
+        assertEquals(
+            null,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 500f, scrollX = 0f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 100L)
+        )
+        assertEquals(
+            850,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 930f, scrollX = 0f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 200L)
+        )
+
+        // 2. User manually scrolls away to scrollX = 2000 while playhead is at 950 -> NEVER pull back
+        guard.onUserScrollActive(nowMs = 1000L)
+        assertEquals(
+            null,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 950f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 1200L)
+        )
+
+        // 3. User finishes scrolling at t = 1500ms -> grace period runs until t = 3500ms -> NEVER pull back
+        guard.onUserScrollEnded(nowMs = 1500L)
+        assertEquals(
+            null,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 1100f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 3000L)
+        )
+        assertFalse(guard.isDetached)
+
+        // 4. Grace expires at t = 3600ms while playhead (1200) is STILL outside [2000, 3000] -> enters detached, NEVER pulls back
+        assertEquals(
+            null,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 1200f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 3600L)
+        )
+        assertTrue(guard.isDetached)
+
+        // Still off-screen later -> still does NOT pull back
+        assertEquals(
+            null,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 1950f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 6000L)
+        )
+        assertTrue(guard.isDetached)
+
+        // 5. Playhead enters visible viewport [2000, 3000] -> re-attaches without jumping!
+        assertEquals(
+            null,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 2050f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 6500L)
+        )
+        assertFalse(guard.isDetached)
+
+        // 6. Now when playhead crosses right margin of [2000, 3000], PAGE_TURN resumes normally!
+        assertEquals(
+            2860,
+            guard.computeTargetScrollPx(true, PlayheadFollowMode.PAGE_TURN, playheadX = 2940f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 8000L)
+        )
+
+        // 7. SMOOTH_FOLLOW: detached off-screen stays detached; re-entering from left walks to 35% anchor without yanking back
+        val smoothGuard = PlayheadFollowGuard(gracePeriodMs = 2000L)
+        smoothGuard.onUserScrollActive(nowMs = 1000L)
+        smoothGuard.onUserScrollEnded(nowMs = 1200L)
+        // Grace expires at 3500ms while playhead (500) is off-screen from [2000, 3000]
+        assertEquals(
+            null,
+            smoothGuard.computeTargetScrollPx(true, PlayheadFollowMode.SMOOTH_FOLLOW, playheadX = 500f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 3500L)
+        )
+        assertTrue(smoothGuard.isDetached)
+        // Playhead enters left edge at 2050 (< 2350 anchor) -> re-attaches but does NOT yank backward!
+        assertEquals(
+            null,
+            smoothGuard.computeTargetScrollPx(true, PlayheadFollowMode.SMOOTH_FOLLOW, playheadX = 2050f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 5000L)
+        )
+        assertFalse(smoothGuard.isDetached)
+        // Once playhead reaches past 35% anchor (2360 -> target 2010), SMOOTH_FOLLOW glides forward!
+        val smoothTarget = smoothGuard.computeTargetScrollPx(true, PlayheadFollowMode.SMOOTH_FOLLOW, playheadX = 2360f, scrollX = 2000f, viewportWidth = 1000f, maxScroll = 5000, nowMs = 5500L)
+        assertNotNull(smoothTarget)
+        assertEquals(2010, smoothTarget)
+    }
+
+    @Test
+    fun openUtauOtoParserPhonemizerAndClapLanSerializationWorkCleanly() {
+        // 1. OpenUtau character.txt & oto.ini parser
+        val charMeta = OpenUtauOtoParser.parseCharacterTxt("name=Sora Test\nauthor=Community\n")
+        assertEquals("Sora Test", charMeta["name"])
+        assertEquals("Community", charMeta["author"])
+
+        val otos = OpenUtauOtoParser.parseOtoIni(
+            """
+            # sample oto
+            _a.wav=a,12.5,80.0,-140.0,35.0,15.0
+            _ka.wav=a ka,20,75,-120,40,18
+            """.trimIndent(),
+            subDirPrefix = "CV"
+        )
+        assertEquals(2, otos.size)
+        assertEquals("CV/_a.wav", otos[0].wavRelativePath)
+        assertEquals("a", otos[0].alias)
+        assertEquals(12.5, otos[0].offsetMs, 1e-6)
+        assertEquals("a ka", otos[1].alias)
+
+        // 2. Multilingual G2P phonemizer (ZH Hanzi, JA Kana, EN)
+        val zh = OpenUtauPhonemizer.analyze("风")
+        assertEquals("feng", zh.normalizedAlias)
+        assertEquals(2, zh.consonantKind) // aspirated f
+        val ja = OpenUtauPhonemizer.analyze("さ")
+        assertEquals("sa", ja.normalizedAlias)
+        assertEquals(0, ja.vowelId)
+        assertEquals(1, ja.consonantKind) // sibilant s
+
+        // 3. AI protocol parses OpenUtau vocal track + 5th lyric element on notes
+        val starter = DemoProjectFactory.createStarterSession()
+        val vocalJson = """
+            {
+              "summary": "Vocal Hook",
+              "actions": [
+                {
+                  "type": "create_midi_track",
+                  "trackName": "Lead Vocal",
+                  "instrument": "vocal-female",
+                  "notes": [[64,0,1,0.85,"风"],[67,1,1,0.88,"吹"],[69,2,2,0.9,"过"]]
+                }
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(vocalJson)
+        assertNotNull(plan)
+        val applied = DawAiCommandExecutor.applyPlan(starter, plan!!, DawSettingsModel(), 0, null)
+        val vocalTrack = applied.updatedProject.tracks.last()
+        assertEquals(DeviceBackend.OPENUTAU_VOCAL, vocalTrack.devices.first().backend)
+        assertEquals("风", vocalTrack.clips.first().notes[0].lyric)
+        assertEquals("吹", vocalTrack.clips.first().notes[1].lyric)
+        assertEquals("过", vocalTrack.clips.first().notes[2].lyric)
+
+        // 4. ProjectSerializer roundtrips CLAP, LAN Bridge, OpenUtau devices + note lyrics + LAN settings
+        val clapDev = DeviceModel(
+            slotIndex = 0,
+            pluginId = "com.irideswave.clap.polyanalog",
+            sourcePath = "/data/local/libirides_clap_pack.so",
+            displayName = "Irides PolyAnalog (CLAP)",
+            isInstrument = true,
+            backend = DeviceBackend.LOCAL_CLAP_PLUGIN,
+            parameters = listOf(ParameterModel(2, "Cutoff", "Filter", 120f, 14000f, 2400f))
+        )
+        val lanFx = DeviceModel(
+            slotIndex = 1,
+            pluginId = "com.FabFilter.Pro-Q.4",
+            sourcePath = "192.168.1.10:24860",
+            displayName = "Pro-Q 4",
+            isInstrument = false,
+            backend = DeviceBackend.REMOTE_LAN_BRIDGE,
+            hasNativeGui = true,
+            parameters = listOf(ParameterModel(0, "Output Gain", "Output", -12f, 12f, 1.5f))
+        )
+        val proj = applied.updatedProject.copy(
+            tracks = applied.updatedProject.tracks + TrackModel(
+                index = applied.updatedProject.tracks.size,
+                name = "CLAP + PC",
+                colorHex = 0xFF7FA8B4,
+                devices = listOf(clapDev, lanFx)
+            )
+        )
+        val decoded = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        val rtVocal = decoded.tracks[decoded.tracks.size - 2]
+        assertEquals(DeviceBackend.OPENUTAU_VOCAL, rtVocal.devices.first().backend)
+        assertEquals("风", rtVocal.clips.first().notes[0].lyric)
+        val rtExt = decoded.tracks.last()
+        assertEquals(DeviceBackend.LOCAL_CLAP_PLUGIN, rtExt.devices[0].backend)
+        assertEquals("/data/local/libirides_clap_pack.so", rtExt.devices[0].sourcePath)
+        assertEquals(2400f, rtExt.devices[0].parameters.first().value, 1e-3f)
+        assertEquals(DeviceBackend.REMOTE_LAN_BRIDGE, rtExt.devices[1].backend)
+        assertEquals("192.168.1.10:24860", rtExt.devices[1].sourcePath)
+        assertTrue(rtExt.devices[1].hasNativeGui)
+
+        val st = DawSettingsModel(lanBridgeHost = "192.168.1.10", lanBridgePort = 24860)
+        val decodedSt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(st))
+        assertEquals("192.168.1.10", decodedSt.lanBridgeHost)
+        assertEquals(24860, decodedSt.lanBridgePort)
+    }
+
+    @Test
+    fun vocalDiphthongPhonemizerAndVocalEnvelopeLanesRoundTrip() {
+        // 1. Diphthongs, nasal codas, rounded front ü/yu, rhotic er, and consonant frequencies
+        val ai = OpenUtauPhonemizer.analyze("爱")
+        assertEquals(0, ai.vowelId)
+        assertEquals(2, ai.vowelEndId)
+
+        val yu = OpenUtauPhonemizer.analyze("雨")
+        assertEquals(6, yu.vowelId)
+
+        val er = OpenUtauPhonemizer.analyze("耳")
+        assertEquals(7, er.vowelId)
+
+        val shi = OpenUtauPhonemizer.analyze("诗")
+        assertEquals(1, shi.consonantKind) // sibilant
+        assertTrue(shi.consonantFreqHz in 2500f..4000f)
+
+        val si = OpenUtauPhonemizer.analyze("思")
+        assertEquals(1, si.consonantKind) // high sibilant
+        assertTrue(si.consonantFreqHz >= 5500f)
+
+        val pa = OpenUtauPhonemizer.analyze("怕")
+        assertEquals(5, pa.consonantKind) // unvoiced plosive
+
+        val ba = OpenUtauPhonemizer.analyze("吧")
+        assertEquals(6, ba.consonantKind) // voiced plosive
+
+        // 2. All 6 vocal expression EnvelopeParamTypes round-trip through ProjectSerializer
+        val vocalLanes = listOf(
+            ClipEnvelopeLane(EnvelopeParamType.VOCAL_BREATH, listOf(EnvelopePoint(0.0, 0.2f), EnvelopePoint(2.0, 0.8f))),
+            ClipEnvelopeLane(EnvelopeParamType.VOCAL_GENDER, listOf(EnvelopePoint(0.0, 0.35f), EnvelopePoint(2.0, 0.65f))),
+            ClipEnvelopeLane(EnvelopeParamType.VOCAL_TENSION, listOf(EnvelopePoint(0.0, 0.7f))),
+            ClipEnvelopeLane(EnvelopeParamType.VOCAL_VIBRATO, listOf(EnvelopePoint(1.0, 0.9f))),
+            ClipEnvelopeLane(EnvelopeParamType.VOCAL_VIB_RATE, listOf(EnvelopePoint(1.0, 0.6f))),
+            ClipEnvelopeLane(EnvelopeParamType.VOCAL_DYNAMICS, listOf(EnvelopePoint(0.0, 0.4f), EnvelopePoint(2.0, 0.95f)))
+        )
+        val base = DemoProjectFactory.createStarterSession()
+        val withVocalEnv = base.copy(
+            tracks = base.tracks.mapIndexed { idx, t ->
+                if (idx != 0) t else t.copy(
+                    devices = listOf(DemoProjectFactory.createOpenUtauVocalDevice(0)),
+                    clips = listOf(
+                        MidiClipModel(
+                            id = "v_env_clip",
+                            name = "Vocal Env",
+                            colorHex = 0xFFD492B4,
+                            startBeat = 0.0,
+                            lengthBeats = 4.0,
+                            loopLengthBeats = 4.0,
+                            notes = listOf(MidiNoteModel(1L, 64, 0.0, 2.0, 0.9f, lyric = "爱")),
+                            envelopes = vocalLanes
+                        )
+                    )
+                )
+            }
+        )
+        val rt = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(withVocalEnv))
+        val rtEnvs = rt.tracks[0].clips[0].envelopes.associateBy { it.param }
+        assertEquals(6, rtEnvs.size)
+        assertEquals(0.8f, rtEnvs[EnvelopeParamType.VOCAL_BREATH]!!.points[1].value, 1e-4f)
+        assertEquals(0.65f, rtEnvs[EnvelopeParamType.VOCAL_GENDER]!!.points[1].value, 1e-4f)
+        assertEquals(0.95f, rtEnvs[EnvelopeParamType.VOCAL_DYNAMICS]!!.points[1].value, 1e-4f)
+    }
+
+    @Test
+    fun twinkleStarLyricsPronounceCleanlyAndNoteIdsAreAlwaysUnique() {
+        val phrase = listOf("一", "闪", "一", "闪", "亮", "晶", "晶", "满", "天", "都", "是", "小", "星", "星")
+        val expectedAliases = listOf("yi", "shan", "yi", "shan", "liang", "jing", "jing", "man", "tian", "dou", "shi", "xiao", "xing", "xing")
+        phrase.forEachIndexed { i, ch ->
+            val ph = OpenUtauPhonemizer.analyze(ch)
+            assertEquals("Hanzi '$ch' should map to '${expectedAliases[i]}'", expectedAliases[i], ph.normalizedAlias)
+        }
+        val jing = OpenUtauPhonemizer.analyze("晶")
+        assertEquals(2, jing.vowelId)
+        assertEquals(5, jing.vowelEndId)
+        assertEquals(1, jing.consonantKind)
+
+        // Legacy 0L duplicate IDs are healed cleanly by MidiNoteIdGenerator.ensureUnique & ProjectSerializer
+        val legacyNotes = phrase.mapIndexed { idx, lyr ->
+            MidiNoteModel(id = 0L, pitch = 60 + (idx % 7), startBeat = idx.toDouble(), durationBeats = 1.0, lyric = lyr)
+        }
+        val healed = MidiNoteIdGenerator.ensureUnique(legacyNotes)
+        assertEquals(phrase.size, healed.map { it.id }.distinct().size)
+        assertTrue(healed.all { it.id > 0L })
+
+        // New default MidiNoteModel instances always get distinct positive IDs
+        val freshNotes = phrase.mapIndexed { idx, lyr ->
+            MidiNoteModel(pitch = 60, startBeat = idx.toDouble(), durationBeats = 1.0, lyric = lyr)
+        }
+        assertEquals(phrase.size, freshNotes.map { it.id }.distinct().size)
+    }
+
+    @Test
+    fun diffSingerYamlParsersAndMandarinG2pMatchOpenUtauSpec() {
+        val dsYaml = """
+            phonemes: phonemes.txt
+            languages: languages.json
+            acoustic: acoustic.onnx
+            vocoder: nsf_hifigan_44.1k_hop512_128bin_2024.02
+            hidden_size: 256
+            use_key_shift_embed: true
+            use_breathiness_embed: true
+            use_tension_embed: true
+            use_continuous_acceleration: true
+            use_variable_depth: true
+            max_depth: 0.7
+            sample_rate: 44100
+            hop_size: 512
+            num_mel_bins: 128
+            mel_base: e
+            augmentation_args:
+              random_pitch_shifting:
+                range: [-5.0, 5.0]
+            speakers:
+              - main_spk
+        """.trimIndent()
+        val cfg = DiffSingerYamlParser.parseDsConfig(dsYaml)
+        assertEquals("nsf_hifigan_44.1k_hop512_128bin_2024.02", cfg.vocoder)
+        assertTrue(cfg.useKeyShiftEmbed)
+        assertTrue(cfg.useBreathinessEmbed)
+        assertTrue(cfg.useTensionEmbed)
+        assertTrue(cfg.useContinuousAcceleration)
+        assertEquals(0.7, cfg.effectiveMaxDepth, 1e-4)
+        assertEquals("e", cfg.melBase)
+        assertEquals(listOf("main_spk"), cfg.speakers)
+
+        val vocYaml = """
+            name: nsf_hifigan_44.1k_hop512_128bin_2024.02
+            model: model.onnx
+            sample_rate: 44100
+            hop_size: 512
+            num_mel_bins: 128
+            mel_base: 10
+            pitch_controllable: false
+        """.trimIndent()
+        val vCfg = DiffSingerYamlParser.parseVocoderConfig(vocYaml)
+        assertEquals("model.onnx", vCfg.model)
+        assertEquals(128, vCfg.numMelBins)
+        assertEquals("10", vCfg.melBase)
+
+        // OpenCpop / OpenUtau Mandarin initial+final split for "一闪一闪亮晶晶 满天都是小星星"
+        val mockPhonemes = listOf(
+            "SP", "AP", "y", "i", "sh", "an", "l", "iang", "j", "ing",
+            "m", "t", "ian", "d", "ou", "ir", "x", "iao"
+        ).mapIndexed { idx, s -> s to idx }.toMap()
+
+        assertEquals(listOf("y", "i"), DiffSingerG2p.lyricToDiffSingerPhonemes("一", mockPhonemes))
+        assertEquals(listOf("sh", "an"), DiffSingerG2p.lyricToDiffSingerPhonemes("闪", mockPhonemes))
+        assertEquals(listOf("l", "iang"), DiffSingerG2p.lyricToDiffSingerPhonemes("亮", mockPhonemes))
+        assertEquals(listOf("j", "ing"), DiffSingerG2p.lyricToDiffSingerPhonemes("晶", mockPhonemes))
+        assertEquals(listOf("m", "an"), DiffSingerG2p.lyricToDiffSingerPhonemes("满", mockPhonemes))
+        assertEquals(listOf("t", "ian"), DiffSingerG2p.lyricToDiffSingerPhonemes("天", mockPhonemes))
+        assertEquals(listOf("d", "ou"), DiffSingerG2p.lyricToDiffSingerPhonemes("都", mockPhonemes))
+        assertEquals(listOf("sh", "ir"), DiffSingerG2p.lyricToDiffSingerPhonemes("是", mockPhonemes))
+        assertEquals(listOf("x", "iao"), DiffSingerG2p.lyricToDiffSingerPhonemes("小", mockPhonemes))
+        assertEquals(listOf("x", "ing"), DiffSingerG2p.lyricToDiffSingerPhonemes("星", mockPhonemes))
+
+        // Language-prefixed multilingual voicebank matching + flow-mapping dsdict-zh.yaml (Chiaki format)
+        val chiakiFlowDict = DiffSingerYamlParser.parseDsDict(
+            """
+            entries:
+            - {grapheme: jing, phonemes: [zh/j, zh/i, zh/ng]}
+            - {grapheme: liang, phonemes: [zh/l, zh/ia, zh/ng]}
+            - {grapheme: shan, phonemes: [zh/sh, zh/a, zh/N]}
+            - {grapheme: xing, phonemes: [zh/x, zh/i, zh/ng]}
+            symbols:
+            - {symbol: zh/i, type: vowel}
+            - {symbol: zh/ia, type: vowel}
+            - {symbol: zh/a, type: vowel}
+            - {symbol: zh/j, type: stop}
+            """.trimIndent()
+        )
+        assertTrue("zh/i" in chiakiFlowDict.vowels)
+        assertTrue("zh/j" !in chiakiFlowDict.vowels)
+        val chiakiTokens = mapOf(
+            "SP" to 2, "zh/j" to 454, "zh/i" to 103, "zh/ng" to 459,
+            "zh/l" to 456, "zh/ia" to 450, "zh/sh" to 464, "zh/a" to 130, "zh/N" to 440, "zh/x" to 471
+        )
+        val langDicts = mapOf("zh" to chiakiFlowDict)
+        assertEquals(
+            listOf("zh/j", "zh/i", "zh/ng"),
+            DiffSingerG2p.lyricToDiffSingerPhonemes("晶", chiakiTokens, dictsByLang = langDicts)
+        )
+        assertEquals(
+            listOf("zh/l", "zh/ia", "zh/ng"),
+            DiffSingerG2p.lyricToDiffSingerPhonemes("亮", chiakiTokens, dictsByLang = langDicts)
+        )
+        assertEquals(
+            listOf("zh/x", "zh/i", "zh/ng"),
+            DiffSingerG2p.lyricToDiffSingerPhonemes("星", chiakiTokens, dictsByLang = langDicts)
+        )
+
+        // Multi-line YAML range list parsing (Chiaki dsconfig.yaml)
+        val multiRangeCfg = DiffSingerYamlParser.parseDsConfig(
+            """
+            augmentation_args:
+              random_pitch_shifting:
+                range:
+                - -6.0
+                - 6.0
+            """.trimIndent()
+        )
+        assertEquals(-6f, multiRangeCfg.keyShiftMin, 1e-4f)
+        assertEquals(6f, multiRangeCfg.keyShiftMax, 1e-4f)
+
+        // Settings diffSingerSteps serialization round-trip
+        val st = DawSettingsModel(diffSingerSteps = 20)
+        val decodedSt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(st))
+        assertEquals(20, decodedSt.diffSingerSteps)
+    }
+
+    @Test
+    fun vocalPhraseSegmenterSplitsBySilenceGapHashesInvariantlyAndPrioritizesPlayhead() {
+        val fp = VocalSynthFingerprintParams(
+            voicebankId = "chiaki",
+            voicebankRootDir = "/vb/chiaki",
+            bpm = 120.0,
+            breath = 0.20f,
+            gender = 0.0f,
+            tension = 0.45f,
+            vibratoDepth = 0.30f,
+            vibratoRateHz = 5.4f,
+            diffSingerSteps = 10
+        )
+        // Two phrases separated by a 2.0-beat (1.0s @ 120 BPM) rest gap inside one clip
+        val phraseClip = MidiClipModel(
+            id = "vclip_1",
+            name = "Verse 1",
+            colorHex = 0xFF5A9BD5,
+            startBeat = 0.0,
+            lengthBeats = 12.0,
+            loopLengthBeats = 12.0,
+            looping = false,
+            clipGain = 1.0f,
+            notes = listOf(
+                MidiNoteModel(1, 60, 0.0, 1.0, 0.85f, lyric = "一"),
+                MidiNoteModel(2, 60, 1.0, 1.0, 0.85f, lyric = "闪"),
+                MidiNoteModel(3, 67, 2.0, 1.0, 0.85f, lyric = "亮"),
+                // 2.0 beat silence gap (1.0s >= 0.35s) -> splits into Segment 1!
+                MidiNoteModel(4, 69, 5.0, 1.0, 0.80f, lyric = "满"),
+                MidiNoteModel(5, 67, 6.0, 1.0, 0.80f, lyric = "天")
+            )
+        )
+
+        val segs = VocalPhraseSegmenter.segmentClips(listOf(phraseClip), bpm = 120.0, params = fp)
+        assertEquals(2, segs.size)
+        assertEquals(0.0, segs[0].startBeat, 1e-6)
+        assertEquals(3.0, segs[0].endBeat, 1e-6)
+        assertEquals(5.0, segs[1].startBeat, 1e-6)
+        assertEquals(7.0, segs[1].endBeat, 1e-6)
+
+        // Non-synth edits (clipGain, clip name/color, velocity, scale, CLIP_GAIN/PAN envelope, OR moving startBeat)
+        // MUST produce the EXACT same synthHash for both segments (zero re-render)!
+        val nonSynthEdited = phraseClip.copy(
+            name = "Renamed",
+            colorHex = 0xFF123456,
+            startBeat = 16.0,
+            clipGain = 1.75f,
+            scaleEnabled = true,
+            notes = phraseClip.notes.map { it.copy(velocity = 0.45f) },
+            envelopes = listOf(
+                ClipEnvelopeLane(EnvelopeParamType.CLIP_GAIN, listOf(EnvelopePoint(0.0, 0.3f), EnvelopePoint(6.0, 0.9f))),
+                ClipEnvelopeLane(EnvelopeParamType.PAN, listOf(EnvelopePoint(0.0, 0.2f), EnvelopePoint(6.0, 0.8f)))
+            )
+        )
+        val movedSegs = VocalPhraseSegmenter.segmentClips(listOf(nonSynthEdited), bpm = 120.0, params = fp)
+        assertEquals(2, movedSegs.size)
+        assertEquals(segs[0].synthHash, movedSegs[0].synthHash)
+        assertEquals(segs[1].synthHash, movedSegs[1].synthHash)
+        assertEquals(16.0, movedSegs[0].startBeat, 1e-6)
+        assertEquals(21.0, movedSegs[1].startBeat, 1e-6)
+
+        // Localized edit in Segment 2 ONLY invalidates Segment 2; Segment 1 hash stays identical!
+        val seg2Edited = phraseClip.copy(
+            notes = phraseClip.notes.map { if (it.id == 5L) it.copy(lyric = "星") else it }
+        )
+        val partialSegs = VocalPhraseSegmenter.segmentClips(listOf(seg2Edited), bpm = 120.0, params = fp)
+        assertEquals(segs[0].synthHash, partialSegs[0].synthHash)
+        assertTrue(segs[1].synthHash != partialSegs[1].synthHash)
+
+        // Playhead-priority ordering puts Segment 1 first when playing from beat 4.5
+        val prioritized = VocalPhraseSegmenter.orderByPlayheadPriority(segs, playheadBeat = 4.5, isPlaying = true)
+        assertEquals(segs[1].segmentKey, prioritized[0].segmentKey)
+        assertEquals(segs[0].segmentKey, prioritized[1].segmentKey)
+
+        // Duration-weighted clip progress (seg0=3 beats @ 100%, seg1=2 beats @ 50% -> 4.0 / 5.0 = 0.80)
+        val prog = VocalPhraseSegmenter.computeClipProgress(
+            segs,
+            mapOf(segs[0].segmentKey to 1.0f, segs[1].segmentKey to 0.5f)
+        )
+        assertEquals(0.80f, prog["vclip_1"] ?: -1f, 1e-4f)
+
+        // Huge pause-free clip (30 consecutive 1-beat notes = 15s @ 120 BPM) auto-splits via safety cap
+        val giantNotes = (0 until 30).map { i ->
+            MidiNoteModel((i + 1).toLong(), 60 + (i % 5), i.toDouble(), 1.0, 0.85f, lyric = "a")
+        }
+        val giantClip = MidiClipModel(
+            id = "giant",
+            name = "Giant",
+            colorHex = 0xFF5A9BD5,
+            startBeat = 0.0,
+            lengthBeats = 32.0,
+            loopLengthBeats = 32.0,
+            looping = false,
+            notes = giantNotes
+        )
+        val giantSegs = VocalPhraseSegmenter.segmentClips(listOf(giantClip), bpm = 120.0, params = fp)
+        assertTrue(giantSegs.size >= 2)
+    }
+
+    @Test
+    fun aiProtocolPromptsSegmentedVocalClipsAndExecutesAddClip() {
+        val sysPrompt = DawAiProtocol.buildSystemPrompt(AppLanguage.ZH_CN)
+        assertTrue(sysPrompt.contains("VOCAL CLIP SEGMENTATION"))
+        assertTrue(sysPrompt.contains("add_clip"))
+
+        val starter = DemoProjectFactory.createStarterSession()
+        val json = """
+            {
+              "summary": "分段主唱旋律",
+              "explanation": "按乐句拆分为主歌与副歌两个独立人声片段。",
+              "actions": [
+                {"type":"create_midi_track","trackName":"Lead Vocal","instrument":"vocal-female","clipName":"Verse 1","startBeat":0,"lengthBeats":8,"loopLen":8,"notes":[[64,0,2,0.85,"风"],[67,2,2,0.85,"吹"]]},
+                {"type":"add_clip","trackIndex":${starter.tracks.size},"clipName":"Chorus 1","startBeat":16,"lengthBeats":8,"loopLen":8,"notes":[[72,0,2,0.90,"星"],[74,2,2,0.90,"光"]]}
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(json)
+        assertNotNull(plan)
+        assertEquals(2, plan!!.actions.size)
+        assertTrue(plan.actions[1] is DawAiAction.AddMidiClip)
+
+        val res = DawAiCommandExecutor.applyPlan(starter, plan, DawSettingsModel(), 0, null)
+        val vocalTrack = res.updatedProject.tracks.last()
+        assertEquals("Lead Vocal", vocalTrack.name)
+        assertEquals(2, vocalTrack.clips.size)
+        assertEquals("Verse 1", vocalTrack.clips[0].name)
+        assertEquals(0.0, vocalTrack.clips[0].startBeat, 1e-6)
+        assertEquals("Chorus 1", vocalTrack.clips[1].name)
+        assertEquals(16.0, vocalTrack.clips[1].startBeat, 1e-6)
+        assertEquals("星", vocalTrack.clips[1].notes.first().lyric)
+        assertEquals(TrackType.VOCAL, vocalTrack.trackType)
+    }
+
+    @Test
+    fun chordGrooveGeneratorAiQuestionsSkillsAndVocalTrackMigrationWork() {
+        // 1. ChordGrooveGenerator determinism & non-empty note output
+        val chordNotes = ChordGrooveGenerator.generateChords(
+            chords = listOf("Fmaj7", "G7", "Em7", "Am7"),
+            beatsPerChord = 4.0,
+            texture = ChordTexture.POP_COMP,
+            octave = 4,
+            voiceLeading = true
+        )
+        assertTrue(chordNotes.size >= 36)
+        val bassNotes = ChordGrooveGenerator.generateBassline(
+            chords = listOf("Fmaj7", "G7", "Em7", "Am7"),
+            beatsPerChord = 4.0,
+            style = BassStyle.POP_SYNCOPATED
+        )
+        assertEquals(16, bassNotes.size)
+        val drumNotes = ChordGrooveGenerator.generateDrumPattern(
+            style = DrumGrooveStyle.POP,
+            bars = 4,
+            addFillOnLastBar = true
+        )
+        assertTrue(drumNotes.any { it.pitch == 36 } && drumNotes.any { it.pitch == 38 } && drumNotes.any { it.pitch == 42 })
+
+        // 2. AI protocol parsing for ask_user questions + low-token generators
+        val qJson = """
+            {
+              "summary": "确认编曲方向",
+              "explanation": "请先选择曲风与人声语种。",
+              "actions": [],
+              "questions": [
+                {"id":"style","question":"想要哪种风格？","multiSelect":false,"options":[{"label":"国风流行","desc":"五声和声"},{"label":"日系摇滚","desc":"王道4536"}]}
+              ]
+            }
+        """.trimIndent()
+        val qPlan = DawAiProtocol.parsePlanFromLlmText(qJson)
+        assertNotNull(qPlan)
+        assertEquals(1, qPlan!!.questions.size)
+        assertEquals(2, qPlan.questions[0].options.size)
+
+        val genJson = """
+            {
+              "summary": "生成王道伴奏",
+              "explanation": "使用低 Token 生成器生成钢琴、贝斯与鼓组。",
+              "actions": [
+                {"type":"generate_chords","createNewTrack":true,"trackName":"Piano","instrument":"real-piano","chords":["Fmaj7","G7","Em7","Am7"],"beatsPerChord":4,"texture":"pop_comp"},
+                {"type":"generate_bassline","createNewTrack":true,"trackName":"Bass","instrument":"real-bass","chords":["Fmaj7","G7","Em7","Am7"],"beatsPerChord":4,"style":"pop_syncopated"},
+                {"type":"generate_drum_pattern","createNewTrack":true,"trackName":"Drums","style":"pop","bars":4,"addFill":true}
+              ]
+            }
+        """.trimIndent()
+        val genPlan = DawAiProtocol.parsePlanFromLlmText(genJson)
+        assertNotNull(genPlan)
+        assertEquals(3, genPlan!!.actions.size)
+        val starter = DemoProjectFactory.createStarterSession()
+        val applied = DawAiCommandExecutor.applyPlan(starter, genPlan, DawSettingsModel(), 0, null)
+        assertEquals(starter.tracks.size + 3, applied.updatedProject.tracks.size)
+        assertTrue(applied.updatedProject.tracks.last().clips.first().notes.size >= 20)
+
+        // 3. Full Hanzi pronunciation fix (including user-reported 苟/且/铁/撕/霓 + external ICU resolver hook)
+        assertEquals("gou", OpenUtauPhonemizer.analyze("苟").normalizedAlias)
+        assertEquals("qie", OpenUtauPhonemizer.analyze("且").normalizedAlias)
+        assertEquals("tie", OpenUtauPhonemizer.analyze("铁").normalizedAlias)
+        assertEquals("si", OpenUtauPhonemizer.analyze("撕").normalizedAlias)
+        assertEquals("ni", OpenUtauPhonemizer.analyze("霓").normalizedAlias)
+        val prevResolver = OpenUtauPhonemizer.externalHanziPinyinResolver
+        try {
+            OpenUtauPhonemizer.externalHanziPinyinResolver = { ch -> if (ch == '饕') "tao" else null }
+            assertEquals("tao", OpenUtauPhonemizer.analyze("饕").normalizedAlias)
+        } finally {
+            OpenUtauPhonemizer.externalHanziPinyinResolver = prevResolver
+        }
+
+        // 4. Legacy project migration: MIDI track with OPENUTAU_VOCAL auto-migrates to TrackType.VOCAL
+        val legacyVocalTrack = DemoProjectFactory.createNewWavetableTrack(0, "Legacy Vocal", 0xFF879ED1).copy(
+            trackType = TrackType.MIDI,
+            devices = listOf(DemoProjectFactory.createOpenUtauVocalDevice(0))
+        )
+        val encodedProj = ProjectSerializer.encodeProject(starter.copy(tracks = listOf(legacyVocalTrack)))
+        val decodedProj = ProjectSerializer.decodeProject(encodedProj)
+        assertEquals(TrackType.VOCAL, decodedProj.tracks.first().trackType)
+
+        // 5. Settings round-trip for new fields & custom AI Skills
+        val customSkill = AiSkillModel(
+            id = "custom_rock",
+            nameZh = "我的摇滚",
+            nameEn = "My Rock",
+            summaryZh = "失真吉他+双踩",
+            summaryEn = "Heavy guitar + double kick",
+            prompt = "Write punchy rock arrangements.",
+            isBuiltIn = false
+        )
+        val st = DawSettingsModel(
+            clipNotePreviewColorMode = ClipNotePreviewColorMode.WHITE,
+            pianoRollShowVocalWaveform = false,
+            remoteVocalServerEnabled = true,
+            remoteVocalServerHost = "100.64.0.12",
+            remoteVocalServerPort = 24860,
+            audioToVocalExtractExpression = true,
+            audioToVocalAutoLyrics = true,
+            aiGeneratorToolsEnabled = false,
+            aiSkills = DefaultAiSkills.presets + customSkill,
+            enabledAiSkillIds = setOf("skill_cpop_vocal", "custom_rock")
+        )
+        val rt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(st))
+        assertEquals(ClipNotePreviewColorMode.WHITE, rt.clipNotePreviewColorMode)
+        assertFalse(rt.pianoRollShowVocalWaveform)
+        assertTrue(rt.remoteVocalServerEnabled)
+        assertEquals("100.64.0.12", rt.remoteVocalServerHost)
+        assertTrue(rt.audioToVocalAutoLyrics)
+        assertFalse(rt.aiGeneratorToolsEnabled)
+        assertTrue(rt.aiSkills.any { it.id == "custom_rock" && !it.isBuiltIn })
+        assertTrue("custom_rock" in rt.enabledAiSkillIds)
+    }
+
+    @Test
+    fun themeMonetFreeTrackHeightCollapsedHeaderAndSnapshotMetaRoundtrip() {
+        val settings = DawSettingsModel(
+            surfaceSkin = SurfaceSkin.MONET_DARK,
+            useDynamicMonetColor = true,
+            customAccentColorHex = 0xFF7B9EB8L,
+            glassOpacity = 0.72f,
+            cornerRadiusScale = 1.25f,
+            surfaceContrast = 1.15f,
+            trackHeightMode = TrackHeightMode.MICRO,
+            trackHeightDp = 24f,
+            maxProjectSnapshots = 42,
+            layout = WorkspaceLayoutConfig(trackHeaderCollapsed = true, trackHeaderWidthDp = 210f)
+        )
+        val decoded = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(SurfaceSkin.MONET_DARK, decoded.surfaceSkin)
+        assertTrue(decoded.useDynamicMonetColor)
+        assertEquals(0xFF7B9EB8L, decoded.customAccentColorHex)
+        assertEquals(0.72f, decoded.glassOpacity, 1e-4f)
+        assertEquals(1.25f, decoded.cornerRadiusScale, 1e-4f)
+        assertEquals(1.15f, decoded.surfaceContrast, 1e-4f)
+        assertEquals(TrackHeightMode.MICRO, decoded.trackHeightMode)
+        assertEquals(24f, decoded.trackHeightDp, 1e-4f)
+        assertEquals(42, decoded.maxProjectSnapshots)
+        assertTrue(decoded.layout.trackHeaderCollapsed)
+
+        // Legacy settings without trackHeightDp fall back to trackHeightMode.rowDp
+        val legacyEncoded = ProjectSerializer.encodeSettings(
+            DawSettingsModel(trackHeightMode = TrackHeightMode.COMPACT, trackHeightDp = 56f)
+        ).replace(Regex("\"trackHeightDp\"\\s*:\\s*[0-9.]+,?"), "")
+        val legacyDecoded = ProjectSerializer.decodeSettings(legacyEncoded)
+        assertEquals(TrackHeightMode.COMPACT.rowDp.toFloat(), legacyDecoded.trackHeightDp, 1e-4f)
+
+        // Git-style ProjectSnapshotMeta serialization round-trip
+        val metas = listOf(
+            ProjectSnapshotMeta(
+                id = "snap_1710000001_abcd1234",
+                label = "主歌编曲初版",
+                timestampMs = 1710000001000L,
+                bpm = 124.5,
+                trackCount = 8,
+                clipCount = 19,
+                noteCount = 412,
+                isAuto = false
+            ),
+            ProjectSnapshotMeta(
+                id = "snap_1710000002_ef567890",
+                label = "恢复前自动备份",
+                timestampMs = 1710000002000L,
+                bpm = 124.5,
+                trackCount = 9,
+                clipCount = 21,
+                noteCount = 450,
+                isAuto = true
+            )
+        )
+        val decodedMetas = ProjectSerializer.decodeSnapshotMetas(ProjectSerializer.encodeSnapshotMetas(metas))
+        assertEquals(metas, decodedMetas)
+    }
+
+    @Test
+    fun dev4PluginNotesDoubleTapAndRemoteVocalAiResolution() {
+        // 1. Default track sends are 100% dry (0f) and default remote vocal port is 24861
+        val defSettings = DawSettingsModel()
+        assertEquals(24861, defSettings.remoteVocalServerPort)
+        assertTrue(defSettings.audioToVocalSplitClips)
+        assertEquals(0f, DemoProjectFactory.createNewAudioTrack(0, "Audio", 0xFF879ED1).sendReverb, 1e-5f)
+        assertEquals(0f, DemoProjectFactory.createNewVocalTrack(1, "Vocal", 0xFF879ED1).sendDelay, 1e-5f)
+
+        // 2. Settings round-trip for trackDoubleTapAction, pluginDoubleTapAction, pluginNotes, audioToVocalSplitClips
+        val custom = DawSettingsModel(
+            trackDoubleTapAction = ClipDoubleTapAction.CONTEXT_MENU,
+            pluginDoubleTapAction = ClipDoubleTapAction.CONTEXT_MENU,
+            audioToVocalSplitClips = false,
+            pluginNotes = mapOf(
+                PluginNoteKeys.forVoicebank("remote_pc_chiaki") to "清亮甜美多语种女声，副歌很通透",
+                PluginNoteKeys.forLan("vst3:isp2") to "氛围空间感钢琴，适合主歌铺底",
+                PluginNoteKeys.forBuiltin(DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID) to "大厅混响，尾音自然"
+            )
+        )
+        val decoded = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(custom))
+        assertEquals(ClipDoubleTapAction.CONTEXT_MENU, decoded.trackDoubleTapAction)
+        assertEquals(ClipDoubleTapAction.CONTEXT_MENU, decoded.pluginDoubleTapAction)
+        assertFalse(decoded.audioToVocalSplitClips)
+        assertEquals("清亮甜美多语种女声，副歌很通透", decoded.pluginNotes[PluginNoteKeys.forVoicebank("remote_pc_chiaki")])
+        assertEquals("氛围空间感钢琴，适合主歌铺底", decoded.pluginNotes[PluginNoteKeys.forLan("vst3:isp2")])
+
+        // 3. AI system prompt exposes PC DiffSinger voicebanks, external plugins & user remarks
+        val pcChiaki = OpenUtauVoicebank(
+            id = "remote_pc_chiaki",
+            name = "Chiaki",
+            author = "PC StudioLink (DmlExecutionProvider)",
+            rootDir = "",
+            backend = VocalBackendKind.OPENUTAU_DIFFSINGER,
+            isBundled = false
+        )
+        val pcPiano = DiscoveredLanPlugin(
+            pluginId = "vst3:isp2",
+            displayName = "Infinite Space Piano 2",
+            vendor = "ZAK Sound",
+            isInstrument = true,
+            hasGui = true,
+            formatLabel = "VST3",
+            serverHost = "127.0.0.1",
+            serverPort = 24860
+        )
+        val pcEq = DiscoveredLanPlugin(
+            pluginId = "com.FabFilter.Pro-Q.4",
+            displayName = "Pro-Q 4",
+            vendor = "FabFilter",
+            isInstrument = false,
+            hasGui = true,
+            formatLabel = "CLAP",
+            serverHost = "127.0.0.1",
+            serverPort = 24860
+        )
+        val prompt = DawAiProtocol.buildSystemPrompt(
+            language = AppLanguage.ZH_CN,
+            installedVoicebanks = listOf(pcChiaki) + OpenUtauBuiltinVoicebanks.bundled,
+            discoveredLanPlugins = listOf(pcPiano, pcEq),
+            pluginNotes = custom.pluginNotes,
+            preferredVocalVoicebankId = pcChiaki.id
+        )
+        assertTrue(prompt.contains("vocal:remote_pc_chiaki"))
+        assertTrue(prompt.contains("清亮甜美多语种女声"))
+        assertTrue(prompt.contains("lan:vst3:isp2"))
+        assertTrue(prompt.contains("氛围空间感钢琴"))
+        assertTrue(prompt.contains("lan:com.FabFilter.Pro-Q.4"))
+
+        // 4. AI executor instantiates PC DiffSinger voicebank + external PC instrument + external PC FX
+        val planJson = """
+            {
+              "summary": "创建 Chiaki 翻唱轨与 PC 钢琴",
+              "explanation": "供个人翻唱试听使用。",
+              "actions": [
+                {"type":"create_midi_track","trackName":"Chiaki主唱","instrument":"vocal:remote_pc_chiaki","clipName":"主歌1","startBeat":0,"lengthBeats":8,"notes":[[64,0,2,0.85,"红"],[67,2,2,0.85,"豆"]]},
+                {"type":"create_midi_track","trackName":"空间钢琴","instrument":"lan:vst3:isp2","clipName":"伴奏","startBeat":0,"lengthBeats":8,"notes":[[60,0,4,0.75]]},
+                {"type":"add_fx","trackIndex":0,"fx":"lan:com.FabFilter.Pro-Q.4"}
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(planJson)
+        assertNotNull(plan)
+        val starter = DemoProjectFactory.createStarterSession()
+        val res = DawAiCommandExecutor.applyPlan(
+            project = starter,
+            plan = plan!!,
+            settings = custom,
+            selectedTrackIndex = 0,
+            selectedClipId = null,
+            installedVoicebanks = listOf(pcChiaki) + OpenUtauBuiltinVoicebanks.bundled,
+            discoveredLanPlugins = listOf(pcPiano, pcEq),
+            preferredVocalVoicebankId = pcChiaki.id
+        )
+        val vocalTrack = res.updatedProject.tracks.first { it.name == "Chiaki主唱" }
+        assertEquals(TrackType.VOCAL, vocalTrack.trackType)
+        assertEquals("remote_pc_chiaki", vocalTrack.devices.first().packageName)
+        val pcPianoTrack = res.updatedProject.tracks.first { it.name == "空间钢琴" }
+        assertEquals(DeviceBackend.REMOTE_LAN_BRIDGE, pcPianoTrack.devices.first().backend)
+        assertEquals("vst3:isp2", pcPianoTrack.devices.first().pluginId)
+        assertTrue(res.updatedProject.tracks[0].devices.any {
+            it.backend == DeviceBackend.REMOTE_LAN_BRIDGE && it.pluginId == "com.FabFilter.Pro-Q.4"
+        })
+    }
+
+    @Test
+    fun dev5DefaultLoopMidiLyricsSettingsAndCpuTelemetry() {
+        val defaults = DawSettingsModel()
+        assertTrue(defaults.newClipLoopByDefault)
+        assertTrue(defaults.showLyricsOnMidiClips)
+
+        val toggled = defaults.copy(newClipLoopByDefault = false, showLyricsOnMidiClips = false)
+        val roundTripped = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(toggled))
+        assertFalse(roundTripped.newClipLoopByDefault)
+        assertFalse(roundTripped.showLyricsOnMidiClips)
+
+        // Verify AI clip creation honors newClipLoopByDefault = false
+        val planJson = """
+            {
+              "summary": "Non-looping clip test",
+              "actions": [
+                {"type":"create_midi_track","trackName":"Lead","instrument":"builtin-piano","clipName":"Verse","startBeat":0,"lengthBeats":8,"notes":[[60,0,2,0.8]]}
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(planJson)
+        assertNotNull(plan)
+        val starter = DemoProjectFactory.createStarterSession()
+        val applied = DawAiCommandExecutor.applyPlan(
+            project = starter,
+            plan = plan!!,
+            settings = toggled,
+            selectedTrackIndex = 0,
+            selectedClipId = null
+        )
+        val leadTrack = applied.updatedProject.tracks.first { it.name == "Lead" }
+        assertFalse(leadTrack.clips.first().looping)
+
+        // Verify TransportTelemetry exposes cpuLoadPercent
+        val tel = TransportTelemetry(cpuLoadPercent = 27.5f)
+        assertEquals(27.5f, tel.cpuLoadPercent, 1e-4f)
+    }
+
+    @Test
+    fun dev6ExpandedScalesAndAutoPauseSetting() {
+        // 23 scales with ordered intervals for silky degree-wise animation
+        assertEquals(23, ScaleType.entries.size)
+        val sevenNoteModes = listOf(
+            ScaleType.MAJOR, ScaleType.MINOR, ScaleType.DORIAN, ScaleType.PHRYGIAN,
+            ScaleType.LYDIAN, ScaleType.MIXOLYDIAN, ScaleType.LOCRIAN,
+            ScaleType.HARMONIC_MINOR, ScaleType.MELODIC_MINOR, ScaleType.HARMONIC_MAJOR,
+            ScaleType.PHRYGIAN_DOMINANT, ScaleType.DOUBLE_HARMONIC
+        )
+        assertTrue(sevenNoteModes.all { it.noteCount == 7 && it.orderedIntervals.first() == 0 })
+
+        val fiveNoteModes = listOf(
+            ScaleType.PENTATONIC_MAJOR, ScaleType.PENTATONIC_MINOR,
+            ScaleType.PENTATONIC_SHANG, ScaleType.PENTATONIC_JUE, ScaleType.PENTATONIC_ZHI,
+            ScaleType.HIRAJOSHI, ScaleType.IN_SEN
+        )
+        assertTrue(fiveNoteModes.all { it.noteCount == 5 && it.orderedIntervals.first() == 0 })
+
+        // Verify autoPauseAfterLastClip defaults to false and persists cleanly
+        val def = DawSettingsModel()
+        assertFalse(def.autoPauseAfterLastClip)
+        val enabled = ProjectSerializer.decodeSettings(
+            ProjectSerializer.encodeSettings(def.copy(autoPauseAfterLastClip = true))
+        )
+        assertTrue(enabled.autoPauseAfterLastClip)
+    }
+
+    @Test
+    fun dev7AiLiveContextSurgicalToolsAndPhilosophy() {
+        // 1. Live workspace state + auto musical/technical diagnostics in DawAiContextBuilder
+        val diagNotes = listOf(
+            MidiNoteModel(1, 60, 0.0, 1.0, 0.80f), // C4 (in C Major)
+            MidiNoteModel(2, 61, 1.0, 1.0, 0.80f), // C#4 (out of scale)
+            MidiNoteModel(3, 64, 2.0, 1.0, 0.80f), // E4
+            MidiNoteModel(4, 66, 3.0, 1.0, 0.80f), // F#4 (out of scale)
+            MidiNoteModel(5, 67, 4.0, 1.0, 0.80f), // G4
+            MidiNoteModel(6, 72, 5.0, 1.0, 0.80f)  // C5
+        )
+        val vocalClip = MidiClipModel(
+            id = "c_vox",
+            name = "Verse Vox",
+            colorHex = 0xFF879ED1,
+            startBeat = 0.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 8.0,
+            looping = true,
+            clipGain = 1.0f,
+            scaleEnabled = true,
+            scaleRoot = 0,
+            scaleType = ScaleType.MAJOR,
+            notes = diagNotes
+        )
+        val audioClip = MidiClipModel(
+            id = "c_aud",
+            name = "Guitar Stem",
+            colorHex = 0xFF88A89B,
+            startBeat = 0.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 8.0,
+            looping = false,
+            clipGain = 2.0f,
+            audioFilePath = "guitar_stem.wav",
+            audioOffsetSec = 1.25,
+            audioDurationSec = 6.5,
+            flexEnabled = true,
+            flexOriginalBpm = 124.0,
+            flexPitchSemitones = -2.0f,
+            flexMarkers = listOf(FlexMarker(1.0, 2.0), FlexMarker(2.0, 4.0))
+        )
+        val diagProject = DawProjectModel(
+            name = "DiagSession",
+            bpm = 120.0,
+            timeSigNumerator = 4,
+            timeSigDenominator = 4,
+            scaleEnabled = true,
+            scaleRoot = 0,
+            scaleType = ScaleType.MAJOR,
+            loopEnabled = true,
+            loopStartBeat = 0.0,
+            loopEndBeat = 16.0,
+            metronomeEnabled = true,
+            masterVolume = 0.92f,
+            tracks = listOf(
+                TrackModel(0, "Vocal Lead", 0xFF879ED1, trackType = TrackType.VOCAL, volume = 1.25f, clips = listOf(vocalClip)),
+                TrackModel(1, "Empty Pad", 0xFFC8929A, trackType = TrackType.MIDI, clips = emptyList()),
+                TrackModel(2, "Guitar Audio", 0xFF88A89B, trackType = TrackType.AUDIO, clips = listOf(audioClip))
+            )
+        )
+        val liveState = DawAiLiveWorkspaceState(
+            isPlaying = true,
+            cpuLoadPercent = 34.8f,
+            checkedTrackIndices = setOf(0, 2),
+            checkedClipKeys = setOf(0 to "c_vox", 2 to "c_aud"),
+            activeBottomTab = "PIANO_ROLL",
+            showBottomDock = true,
+            showKeyboardDock = true,
+            defaultGridSnap = "1/16",
+            clipGridSnap = "1/4",
+            noteSnapEnabled = true,
+            clipSnapEnabled = true,
+            newClipLoopByDefault = false,
+            autoPauseAfterLastClip = true,
+            remoteBridgeHost = "192.168.1.20",
+            remoteVocalEnabled = true,
+            remotePluginCount = 5,
+            preferredVocalVoicebankId = "remote_pc_chiaki"
+        )
+        val ctx = DawAiContextBuilder.buildPromptContext(
+            project = diagProject,
+            selectedTrackIndex = 0,
+            selectedClipId = "c_vox",
+            playheadBeat = 9.0,
+            userPrompt = "帮我诊断一下这段旋律和混音",
+            liveState = liveState
+        )
+        assertTrue(ctx.contains("LIVE:play=ON bar=3.2 metro=ON masterVol=0.92 cpu=34% loop=ON"))
+        assertTrue(ctx.contains("dock=OPEN tab=PIANO_ROLL piano=ON"))
+        assertTrue(ctx.contains("checkedTracks=[0,2]"))
+        assertTrue(ctx.contains("checkedClips=[0:c_vox,2:c_aud]"))
+        assertTrue(ctx.contains("pcBridge=192.168.1.20(5 plugins)"))
+        assertTrue(ctx.contains("pcVocal=ON"))
+        assertTrue(ctx.contains("SEL_CLIP(c_vox,len=8,gain=0.0dB,looping=ON,scale=C_MAJOR)"))
+        assertTrue(ctx.contains("DIAG:"))
+        assertTrue(ctx.contains("outOfScale=2/6"))
+        assertTrue(ctx.contains("flatVelocity=true"))
+        assertTrue(ctx.contains("pitchRange=C4..C5"))
+        assertTrue(ctx.contains("headroomWarn="))
+        assertTrue(ctx.contains("emptyTracks=1"))
+
+        val audioCtx = DawAiContextBuilder.buildPromptContext(
+            project = diagProject,
+            selectedTrackIndex = 2,
+            selectedClipId = "c_aud",
+            playheadBeat = 0.0,
+            liveState = liveState
+        )
+        assertTrue(audioCtx.contains("SEL_AUDIO_CLIP(c_aud,dur=6.50s,off=1.25s,gain=+6.0dB,flex=ON,origBpm=124.0,pitch=-2.0st,markers=2)"))
+
+        // 2. Human-first artistic autonomy philosophy & surgical tools in system prompt
+        val sysPrompt = DawAiProtocol.buildSystemPrompt(AppLanguage.EN)
+        assertTrue(sysPrompt.contains("Human Creator First"))
+        assertTrue(sysPrompt.contains("NOT the author or master"))
+        assertTrue(sysPrompt.contains("Respect Creative Agency"))
+        assertTrue(sysPrompt.contains("duplicate_clip"))
+        assertTrue(sysPrompt.contains("split_clip"))
+        assertTrue(sysPrompt.contains("seek_playhead"))
+        assertTrue(sysPrompt.contains("humanizeVelocity"))
+        assertTrue(sysPrompt.contains("setLyrics"))
+        assertTrue(sysPrompt.contains("clipGainDb"))
+
+        // 3. Parse & execute surgical tools: modify_clip_notes, update_clip_options, duplicate_clip, split_clip, seek_playhead
+        val baseClip = MidiClipModel(
+            id = "clip_main",
+            name = "Phrase A",
+            colorHex = 0xFF879ED1,
+            startBeat = 0.0,
+            lengthBeats = 4.0,
+            loopLengthBeats = 4.0,
+            looping = true,
+            notes = listOf(
+                MidiNoteModel(101, 60, 0.0, 0.5, 0.80f),
+                MidiNoteModel(102, 62, 1.0, 0.5, 0.80f),
+                MidiNoteModel(103, 64, 2.0, 0.5, 0.80f),
+                MidiNoteModel(104, 67, 3.0, 0.5, 0.80f)
+            )
+        )
+        val editProject = DawProjectModel(
+            name = "SurgicalTest",
+            bpm = 120.0,
+            tracks = listOf(
+                TrackModel(0, "Lead", 0xFF879ED1, trackType = TrackType.VOCAL, clips = listOf(baseClip))
+            )
+        )
+        val surgicalJson = """
+            {
+              "summary": "Surgical polish & arrangement",
+              "explanation": "Expanded phrase timing with subtle velocity/timing humanization, legato phrasing, and updated lyrics; also boosted gain, duplicated twice, split the first phrase, and positioned playhead for review.",
+              "actions": [
+                {
+                  "type": "modify_clip_notes",
+                  "trackIndex": 0,
+                  "clipId": "clip_main",
+                  "humanizeVelocity": 0.18,
+                  "humanizeTimingBeats": 0.02,
+                  "legato": true,
+                  "timeScaleFactor": 2.0,
+                  "setLyrics": ["风", "吹", "过", "山"],
+                  "lyricsStartIndex": 0
+                },
+                {
+                  "type": "update_clip_options",
+                  "trackIndex": 0,
+                  "clipId": "clip_main",
+                  "clipGainDb": 6.0,
+                  "muted": true
+                },
+                {
+                  "type": "duplicate_clip",
+                  "trackIndex": 0,
+                  "clipId": "clip_main",
+                  "count": 2
+                },
+                {
+                  "type": "split_clip",
+                  "trackIndex": 0,
+                  "clipId": "clip_main",
+                  "splitBeat": 4.0
+                },
+                {
+                  "type": "set_project_meta",
+                  "metronomeEnabled": true
+                },
+                {
+                  "type": "seek_playhead",
+                  "beat": 12.5
+                }
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(surgicalJson)
+        assertNotNull(plan)
+        assertEquals(6, plan!!.actions.size)
+        assertTrue(plan.actions[2] is DawAiAction.DuplicateClip)
+        assertTrue(plan.actions[3] is DawAiAction.SplitClip)
+        assertTrue(plan.actions[5] is DawAiAction.SeekPlayhead)
+
+        // First verify modify_clip_notes alone for exact auto-expansion, legato, humanize & lyrics
+        val modOnlyRes = DawAiCommandExecutor.applyPlan(
+            project = editProject,
+            plan = plan.copy(actions = listOf(plan.actions[0])),
+            settings = DawSettingsModel(),
+            selectedTrackIndex = 0,
+            selectedClipId = "clip_main"
+        )
+        val modClip = modOnlyRes.updatedProject.tracks[0].clips.first()
+        assertEquals(8.0, modClip.lengthBeats, 1e-6)
+        assertEquals(8.0, modClip.loopLengthBeats, 1e-6)
+        assertEquals(listOf("风", "吹", "过", "山"), modClip.notes.map { it.lyric })
+        val vels = modClip.notes.map { it.velocity }
+        assertTrue((vels.maxOf { it } - vels.minOf { it }) > 0.02f)
+        // Legato connects each note cleanly to the next onset and the last note to clip end (8.0)
+        for (i in 0 until modClip.notes.lastIndex) {
+            val curEnd = modClip.notes[i].startBeat + modClip.notes[i].durationBeats
+            assertEquals(modClip.notes[i + 1].startBeat, curEnd, 1e-4)
+        }
+        assertEquals(8.0, modClip.notes.last().startBeat + modClip.notes.last().durationBeats, 1e-4)
+        assertTrue(modClip.notes.all { it.startBeat >= 0.0 })
+
+        // Now execute full multi-action plan
+        val fullRes = DawAiCommandExecutor.applyPlan(
+            project = editProject,
+            plan = plan,
+            settings = DawSettingsModel(),
+            selectedTrackIndex = 0,
+            selectedClipId = "clip_main"
+        )
+        val clips = fullRes.updatedProject.tracks[0].clips
+        // Original 8-beat clip duplicated x2 (0..8, 8..16, 16..24), then clip_main split at 4.0 -> 4 clips total!
+        assertEquals(4, clips.size)
+        assertEquals(0.0, clips[0].startBeat, 1e-6)
+        assertEquals(4.0, clips[0].lengthBeats, 1e-6)
+        assertEquals(4.0, clips[1].startBeat, 1e-6)
+        assertEquals(4.0, clips[1].lengthBeats, 1e-6)
+        assertEquals(8.0, clips[2].startBeat, 1e-6)
+        assertEquals(8.0, clips[2].lengthBeats, 1e-6)
+        assertEquals(16.0, clips[3].startBeat, 1e-6)
+        assertEquals(8.0, clips[3].lengthBeats, 1e-6)
+        // clipGainDb = +6.0 dB (~1.995x) & muted = true preserved across clones & split
+        assertEquals(1.995f, clips[0].clipGain, 0.01f)
+        assertTrue(clips[0].muted)
+        assertTrue(clips[2].muted)
+        // Playhead seek & metronome meta
+        assertTrue(fullRes.updatedProject.metronomeEnabled)
+        assertNotNull(fullRes.newPlayheadBeat)
+        assertEquals(12.5, fullRes.newPlayheadBeat!!, 1e-6)
+    }
+}

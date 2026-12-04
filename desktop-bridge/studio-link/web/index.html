@@ -1,0 +1,336 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>IridesStudioLink — IridesWave PC Companion</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="ambient-bg" aria-hidden="true">
+    <div class="orb orb-1"></div>
+    <div class="orb orb-2"></div>
+    <div class="orb orb-3"></div>
+  </div>
+
+  <div class="app-shell">
+    <!-- Floating Liquid-Glass Top Bar -->
+    <header class="topbar glass-card">
+      <div class="brand">
+        <div class="brand-mark" aria-hidden="true">
+          <img
+            src="/logo.png"
+            alt="IridesStudioLink"
+            class="brand-logo-img"
+            onerror="this.classList.add('hidden'); this.nextElementSibling.classList.remove('hidden');"
+          />
+          <svg class="brand-logo-fallback hidden" viewBox="0 0 36 36" width="26" height="26">
+            <path d="M4 22 C9 9, 14 29, 19 14 C24 5, 28 26, 32 16" stroke="currentColor" stroke-width="3.2" stroke-linecap="round" fill="none"/>
+          </svg>
+        </div>
+        <div class="brand-text">
+          <div class="brand-title-row">
+            <h1>IridesStudioLink</h1>
+            <span class="ver-pill" id="versionPill">v0.4.3</span>
+          </div>
+          <p class="brand-sub" data-i18n="subtitle">IridesWave DAW 电脑端统一算力中心 · CLAP / VST3 + 云端 DiffSinger</p>
+        </div>
+      </div>
+
+      <div class="topbar-meta">
+        <div class="status-chip" id="bridgeStatusChip">
+          <span class="dot"></span>
+          <span id="bridgeStatusLabel">--</span>
+        </div>
+        <div class="meta-pill" id="hostPill">--</div>
+        <div class="meta-pill accent-amber hidden" id="gpuPill">GPU</div>
+
+        <button class="icon-btn" id="rescanBtn" title="Rescan All">
+          <span class="btn-icon">↻</span>
+          <span data-i18n="rescan">重新扫描</span>
+        </button>
+        <button class="icon-btn compact" id="langToggleBtn" title="Switch Language">EN</button>
+        <button class="icon-btn compact" id="themeToggleBtn" title="Toggle Dark/Light Theme">☀</button>
+        <button class="icon-btn danger" id="quitServiceBtn" title="Quit IridesStudioLink">
+          <span class="btn-icon">⏻</span>
+          <span data-i18n="quitService">退出服务</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Dashboard Grid -->
+    <main class="dashboard-grid">
+      <!-- Left Column: Independent Service Switches + Network Addresses -->
+      <section class="col-left">
+        <!-- Service Control Card -->
+        <div class="glass-card panel">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="servicesTitle">核心服务开关</h2>
+              <p class="panel-desc" data-i18n="servicesDesc">各模块独立启停，配置实时持久化至 studio_link_config.json</p>
+            </div>
+            <button class="pill-btn subtle" id="restartBridgeBtn" data-i18n="restartBridge">重启桥接</button>
+          </div>
+
+          <div class="toggle-list">
+            <div class="toggle-row primary-row">
+              <div class="toggle-info">
+                <div class="toggle-title">
+                  <span data-i18n="svcPluginBridge">云端插件桥接 (CLAP + VST3)</span>
+                  <span class="badge sage" id="bridgePortBadge">:24860</span>
+                </div>
+                <div class="toggle-sub" id="bridgeSubText" data-i18n="svcPluginBridgeDesc">通过 TCP 实时流式托管电脑原生乐器与效果器</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="togglePluginBridge" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="toggle-subgrid">
+              <div class="toggle-row compact-row">
+                <div class="toggle-info">
+                  <div class="toggle-title">
+                    <span data-i18n="svcClap">CLAP 宿主</span>
+                    <span class="badge sky" id="clapCountBadge">0</span>
+                  </div>
+                  <div class="toggle-sub">CLAP v1.2 C ABI</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="toggleClap" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+
+              <div class="toggle-row compact-row">
+                <div class="toggle-info">
+                  <div class="toggle-title">
+                    <span data-i18n="svcVst3">VST3 宿主</span>
+                    <span class="badge amber" id="vst3CountBadge">0</span>
+                  </div>
+                  <div class="toggle-sub">Steinberg VST3 COM</div>
+                </div>
+                <label class="switch">
+                  <input type="checkbox" id="toggleVst3" />
+                  <span class="slider"></span>
+                </label>
+              </div>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <div class="toggle-title">
+                  <span data-i18n="svcVocal">云端 DiffSinger AI 歌声渲染</span>
+                  <span class="badge blue" id="vocalProviderBadge">--</span>
+                </div>
+                <div class="toggle-sub" data-i18n="svcVocalDesc">利用电脑显卡 / CPU 加速 OpenUtau DiffSinger ONNX 渲染并返回 PCM</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleVocalRender" />
+                <span class="slider"></span>
+              </label>
+            </div>
+
+            <div class="toggle-row">
+              <div class="toggle-info">
+                <div class="toggle-title">
+                  <span data-i18n="svcUdp">局域网 UDP 自动发现</span>
+                  <span class="badge neutral" id="udpPortBadge">UDP :24861</span>
+                </div>
+                <div class="toggle-sub" data-i18n="svcUdpDesc">允许平板一键扫描同一 Wi-Fi 下的本机电脑</div>
+              </div>
+              <label class="switch">
+                <input type="checkbox" id="toggleUdp" />
+                <span class="slider"></span>
+              </label>
+            </div>
+          </div>
+
+          <!-- Device & Port Controls -->
+          <div class="inline-controls">
+            <div class="field">
+              <label for="devicePrefSelect" data-i18n="computeDevice">AI 推理算力设备</label>
+              <select id="devicePrefSelect" class="glass-input">
+                <option value="auto" data-i18n="devAuto">自动优先 (CUDA → DirectML → CPU)</option>
+                <option value="cuda">NVIDIA CUDA (GPU)</option>
+                <option value="dml">DirectML (GPU)</option>
+                <option value="cpu">CPU Only</option>
+              </select>
+            </div>
+            <div class="field small-field">
+              <label for="bridgePortInput" data-i18n="bridgePortLabel">插件端口</label>
+              <input type="number" id="bridgePortInput" class="glass-input" min="1024" max="65534" value="24860" />
+            </div>
+            <div class="field small-field">
+              <label data-i18n="controlPortLabel">控制/AI端口</label>
+              <input type="text" id="controlPortDisplay" class="glass-input" readonly value="24861" />
+            </div>
+          </div>
+        </div>
+
+        <!-- Network Addresses Card -->
+        <div class="glass-card panel">
+          <div class="panel-header">
+            <div>
+              <h2 data-i18n="networkTitle">连接地址 (局域网 / 虚拟局域网 / USB-C)</h2>
+              <p class="panel-desc" data-i18n="networkDesc">在平板 IridesWave → 设置 → 电脑算力连接 中输入以下任意地址</p>
+            </div>
+          </div>
+
+          <!-- USB-C Wired Direct Connect Card -->
+          <div class="usb-direct-card" id="usbDirectCard">
+            <div class="usb-card-top">
+              <div class="usb-card-title-wrap">
+                <div class="usb-card-title">
+                  <span data-i18n="usbCardTitle">USB-C 有线直连</span>
+                  <span class="usb-status-pill" id="usbStatusPill">
+                    <span class="dot"></span>
+                    <span id="usbStatusText" data-i18n="usbStatusIdle">未建立</span>
+                  </span>
+                </div>
+                <div class="usb-card-desc" id="usbDeviceMeta" data-i18n="usbCardDesc">超低延迟有线通道（&lt; 1ms），无视 Wi-Fi 抖动，推荐实时演奏 VST3 / CLAP</div>
+              </div>
+              <button class="pill-btn primary usb-connect-btn" id="usbConnectBtn" data-i18n="usbConnectBtn">一键建立 USB-C 直连</button>
+            </div>
+            <div class="usb-tip-row">
+              <span class="usb-tip-label" data-i18n="usbAndroidTipPrefix">平板端连接地址：</span>
+              <code id="usbAndroidAddr">127.0.0.1:24860</code>
+              <button class="pill-btn subtle" id="copyUsbAddrBtn" data-i18n="copy">复制</button>
+            </div>
+          </div>
+
+          <div id="ipList" class="ip-list"></div>
+
+          <div class="adb-helper">
+            <div class="adb-label" data-i18n="usbTip">手动 ADB 转发命令（备用）：</div>
+            <div class="adb-cmd-row">
+              <code id="adbCmdText">adb reverse tcp:24860 tcp:24860 &amp;&amp; adb reverse tcp:24861 tcp:24861</code>
+              <button class="pill-btn subtle" id="copyAdbBtn" data-i18n="copy">复制</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right Column: Tabbed Browsers (Plugins / DiffSinger / Logs) -->
+      <section class="col-right">
+        <div class="glass-card panel browser-panel">
+          <div class="tabs-bar">
+            <div class="tabs-group" role="tablist">
+              <button class="tab-btn active" data-tab="plugins">
+                <span data-i18n="tabPlugins">插件库 (CLAP + VST3)</span>
+                <span class="tab-count" id="tabPluginCount">0</span>
+              </button>
+              <button class="tab-btn" data-tab="vocals">
+                <span data-i18n="tabVocals">DiffSinger 声库与声码器</span>
+                <span class="tab-count" id="tabVocalCount">0</span>
+              </button>
+              <button class="tab-btn" data-tab="logs">
+                <span data-i18n="tabLogs">实时活动与渲染日志</span>
+                <span class="tab-count" id="tabLogCount">0</span>
+              </button>
+            </div>
+            <span class="scan-stamp" id="lastScanLabel"></span>
+          </div>
+
+          <!-- TAB 1: Plugins Browser -->
+          <div class="tab-pane active" id="pane-plugins">
+            <div class="filter-toolbar">
+              <div class="filter-pills">
+                <button class="filter-pill active" data-pfilter="ALL" data-i18n="filterAll">全部</button>
+                <button class="filter-pill" data-pfilter="CLAP">CLAP</button>
+                <button class="filter-pill" data-pfilter="VST3">VST3</button>
+                <button class="filter-pill" data-pfilter="INST" data-i18n="filterInst">乐器</button>
+                <button class="filter-pill" data-pfilter="FX" data-i18n="filterFx">效果器</button>
+              </div>
+              <input type="search" id="pluginSearchInput" class="glass-input search-input" data-i18n-placeholder="searchPlugins" placeholder="搜索插件名称或厂商…" />
+            </div>
+
+            <div class="item-list" id="pluginList"></div>
+
+            <details class="folder-drawer">
+              <summary data-i18n="customPluginDirs">自定义额外 CLAP / VST3 扫描目录</summary>
+              <div class="folder-grid">
+                <div class="field">
+                  <label for="extraClapDirs" data-i18n="extraClapLabel">额外 CLAP 目录（每行一个路径）</label>
+                  <textarea id="extraClapDirs" class="glass-input" rows="2" placeholder="D:\AudioPlugins\CLAP"></textarea>
+                </div>
+                <div class="field">
+                  <label for="extraVst3Dirs" data-i18n="extraVst3Label">额外 VST3 目录（每行一个路径）</label>
+                  <textarea id="extraVst3Dirs" class="glass-input" rows="2" placeholder="D:\AudioPlugins\VST3"></textarea>
+                </div>
+              </div>
+              <div class="drawer-actions">
+                <button class="pill-btn primary" id="savePluginDirsBtn" data-i18n="saveAndRescan">保存并重新扫描</button>
+              </div>
+            </details>
+          </div>
+
+          <!-- TAB 2: DiffSinger Voicebanks & Vocoders -->
+          <div class="tab-pane" id="pane-vocals">
+            <div class="onnx-notice hidden" id="onnxNotice">
+              <div class="notice-text">
+                <strong data-i18n="onnxMissingTitle">未检测到 Python ONNX Runtime / NumPy</strong>
+                <span data-i18n="onnxMissingDesc">安装后即可启用电脑 GPU / CPU 云端 DiffSinger 渲染（RTX 显卡推荐安装 onnxruntime-gpu）：</span>
+              </div>
+              <div class="adb-cmd-row">
+                <code id="pipInstallCmd">pip install onnxruntime-gpu numpy pyyaml</code>
+                <button class="pill-btn subtle" id="copyPipBtn" data-i18n="copy">复制</button>
+              </div>
+            </div>
+
+            <div class="folder-grid vocal-dirs-bar">
+              <div class="field">
+                <label for="voicebanksDirInput" data-i18n="voicebanksDirLabel">DiffSinger 声库目录（支持 OpenUtau Singers 目录）</label>
+                <input type="text" id="voicebanksDirInput" class="glass-input" />
+              </div>
+              <div class="field">
+                <label for="vocodersDirInput" data-i18n="vocodersDirLabel">神经声码器目录 (NSF-HiFiGAN / .onnx)</label>
+                <input type="text" id="vocodersDirInput" class="glass-input" />
+              </div>
+              <div class="vocal-save-wrap">
+                <button class="pill-btn primary" id="saveVocalDirsBtn" data-i18n="saveAndRescan">保存并扫描</button>
+              </div>
+            </div>
+
+            <div class="split-sections">
+              <div>
+                <h3 class="sub-heading">
+                  <span data-i18n="voicebanksHeading">已发现声库</span>
+                  <span class="badge blue" id="vbCountBadge">0</span>
+                </h3>
+                <div class="item-list compact-list" id="voicebankList"></div>
+              </div>
+              <div>
+                <h3 class="sub-heading">
+                  <span data-i18n="vocodersHeading">已发现神经声码器</span>
+                  <span class="badge sage" id="vocCountBadge">0</span>
+                </h3>
+                <div class="item-list compact-list" id="vocoderList"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- TAB 3: Live Logs -->
+          <div class="tab-pane" id="pane-logs">
+            <div class="log-toolbar">
+              <span class="panel-desc" data-i18n="logHint">实时记录桥接连接、插件扫描与云端 AI 歌声渲染状态</span>
+              <button class="pill-btn subtle" id="clearLogsBtn" data-i18n="clearLogs">清空日志</button>
+            </div>
+            <div class="log-console" id="logConsole"></div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="footer-bar">
+      <span>IridesWave DAW Companion · ReveriePaint Morandi Liquid-Glass</span>
+      <span>CLAP v1.2 (MIT) · VST3 COM ABI · OpenUtau DiffSinger ONNX</span>
+    </footer>
+  </div>
+
+  <div class="toast" id="toast" role="status" aria-live="polite"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

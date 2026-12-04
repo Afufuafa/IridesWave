@@ -1,0 +1,69 @@
+[versions]
+# Android toolchain (AGP 9.1.0 + Gradle 9.2.1 + SDK 37, verified for AAP v0.12.2)
+agp = "9.1.0"
+android-compileSdk = "37"
+android-minSdk = "29"
+android-targetSdk = "37"
+build-tools = "36.0.0"
+ndk = "27.2.12479018"
+cmake = "3.22.1"
+
+# Kotlin & Coroutines
+kotlin = "2.1.20"
+coroutines = "1.10.1"
+
+# AndroidX & Compose
+core-ktx = "1.15.0"
+lifecycle = "2.8.7"
+activity-compose = "1.10.1"
+compose-bom = "2025.02.00"
+
+# Audio & AAP v0.12.2 Ecosystem (Maven Central verified)
+aap-core = "0.12.2"
+oboe = "1.11.0"
+libcxx-provider = "29.0.14206865"
+jump3r = "1.0.5"
+
+# Networking (LLM BYOK multi-protocol client)
+okhttp = "4.12.0"
+
+# Neural Vocal Inference (OpenUtau DiffSinger ONNX Runtime, MIT License)
+onnxruntime = "1.32.0"
+
+# Testing
+junit = "4.13.2"
+
+[libraries]
+coroutines-core = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-core", version.ref = "coroutines" }
+coroutines-android = { module = "org.jetbrains.kotlinx:kotlinx-coroutines-android", version.ref = "coroutines" }
+
+androidx-core-ktx = { module = "androidx.core:core-ktx", version.ref = "core-ktx" }
+androidx-lifecycle-runtime-ktx = { module = "androidx.lifecycle:lifecycle-runtime-ktx", version.ref = "lifecycle" }
+androidx-activity-compose = { module = "androidx.activity:activity-compose", version.ref = "activity-compose" }
+
+compose-bom = { module = "androidx.compose:compose-bom", version.ref = "compose-bom" }
+compose-ui = { module = "androidx.compose.ui:ui" }
+compose-ui-graphics = { module = "androidx.compose.ui:ui-graphics" }
+compose-ui-tooling-preview = { module = "androidx.compose.ui:ui-tooling-preview" }
+compose-foundation = { module = "androidx.compose.foundation:foundation" }
+compose-material3 = { module = "androidx.compose.material3:material3" }
+compose-material-icons = { module = "androidx.compose.material:material-icons-extended" }
+
+# Audio Native Prefab AARs
+aap-core = { module = "org.androidaudioplugin:androidaudioplugin", version.ref = "aap-core" }
+aap-ui-compose = { module = "org.androidaudioplugin:androidaudioplugin-ui-compose", version.ref = "aap-core" }
+oboe = { module = "com.google.oboe:oboe", version.ref = "oboe" }
+libcxx-provider = { module = "dev.atsushieno:libcxx-provider", version.ref = "libcxx-provider" }
+jump3r = { module = "de.sciss:jump3r", version.ref = "jump3r" }
+
+okhttp = { module = "com.squareup.okhttp3:okhttp", version.ref = "okhttp" }
+onnxruntime-android = { module = "com.microsoft.onnxruntime:onnxruntime-android", version.ref = "onnxruntime" }
+
+junit = { module = "junit:junit", version.ref = "junit" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+android-library = { id = "com.android.library", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
+kotlin-jvm = { id = "org.jetbrains.kotlin.jvm", version.ref = "kotlin" }
+compose-compiler = { id = "org.jetbrains.kotlin.plugin.compose", version.ref = "kotlin" }

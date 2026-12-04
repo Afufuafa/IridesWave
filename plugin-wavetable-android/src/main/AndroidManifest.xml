@@ -1,0 +1,16 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <application>
+        <!-- Standard AAP v0.12.2 AudioPluginService exporting IridesWave Synth to ANY Android AAP Host -->
+        <service
+            android:name="org.androidaudioplugin.AudioPluginService"
+            android:label="IridesWave Synth AAP"
+            android:exported="true">
+            <intent-filter>
+                <action android:name="org.androidaudioplugin.AudioPluginService.V4" />
+            </intent-filter>
+            <meta-data
+                android:name="org.androidaudioplugin.AudioPluginService.V4#Plugins"
+                android:resource="@xml/aap_metadata" />
+        </service>
+    </application>
+</manifest>

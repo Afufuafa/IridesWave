@@ -1,0 +1,49 @@
+<?xml version="1.0" encoding="utf-8"?>
+<plugins xmlns="urn://androidaudioplugin.org/core"
+         xmlns:pp="urn://androidaudioplugin.org/extensions/parameters">
+    <plugin
+        name="IridesWave Synth"
+        category="Instrument"
+        developer="IridesWave Audio"
+        unique-id="urn:irideswave:instrument:wavetable"
+        library="libirides_wavetable_aap.so">
+        <extensions>
+            <extension uri="urn://androidaudioplugin.org/extensions/parameters/v4" />
+            <extension uri="urn://androidaudioplugin.org/extensions/state/v4" />
+            <extension uri="urn://androidaudioplugin.org/extensions/midi2/v4" />
+            <extension uri="urn://androidaudioplugin.org/extensions/buses/v4" />
+        </extensions>
+        <ports>
+            <port index="0" name="Audio Out L" direction="output" content="audio" />
+            <port index="1" name="Audio Out R" direction="output" content="audio" />
+            <port index="2" name="MIDI 2.0 In" direction="input" content="midi2" />
+            <port index="3" name="MIDI 2.0 Out" direction="output" content="midi2" />
+        </ports>
+        <pp:parameters>
+            <pp:parameter id="0"  name="OSC1 Table"    path="/OSC1"   default="0.0"  minimum="0.0"   maximum="4.0" />
+            <pp:parameter id="1"  name="OSC1 Morph"    path="/OSC1"   default="0.45" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="2"  name="OSC1 Unison"   path="/OSC1"   default="3.0"  minimum="1.0"   maximum="7.0" />
+            <pp:parameter id="3"  name="OSC1 Detune"   path="/OSC1"   default="0.22" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="4"  name="OSC1 Level"    path="/OSC1"   default="0.85" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="5"  name="OSC2 Table"    path="/OSC2"   default="1.0"  minimum="0.0"   maximum="4.0" />
+            <pp:parameter id="6"  name="OSC2 Morph"    path="/OSC2"   default="0.30" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="7"  name="OSC2 Semi"     path="/OSC2"   default="0.0"  minimum="-24.0" maximum="24.0" />
+            <pp:parameter id="8"  name="OSC2 Level"    path="/OSC2"   default="0.35" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="9"  name="Sub Level"     path="/OSC"    default="0.25" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="10" name="Filter Mode"   path="/Filter" default="0.0"  minimum="0.0"   maximum="2.0" />
+            <pp:parameter id="11" name="Cutoff"        path="/Filter" default="0.68" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="12" name="Resonance"     path="/Filter" default="0.22" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="13" name="Env -> Cutoff" path="/Filter" default="0.35" minimum="-1.0"  maximum="1.0" />
+            <pp:parameter id="14" name="Amp Attack"    path="/Env1"   default="0.04" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="15" name="Amp Decay"     path="/Env1"   default="0.32" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="16" name="Amp Sustain"   path="/Env1"   default="0.72" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="17" name="Amp Release"   path="/Env1"   default="0.25" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="22" name="LFO Rate"      path="/LFO1"   default="0.25" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="23" name="LFO -> Morph"  path="/LFO1"   default="0.18" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="24" name="LFO -> Cutoff" path="/LFO1"   default="0.08" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="25" name="Chorus Mix"    path="/FX"     default="0.22" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="26" name="Master"        path="/Global" default="0.78" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="27" name="Preset"        path="/Global" default="0.0"  minimum="0.0"   maximum="4.0" />
+        </pp:parameters>
+    </plugin>
+</plugins>

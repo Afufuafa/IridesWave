@@ -1,0 +1,8 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <!-- Required on Android 11+ (API 30+) to discover installed AAP v0.12.2 plugins -->
+    <queries>
+        <intent>
+            <action android:name="org.androidaudioplugin.AudioPluginService.V4" />
+        </intent>
+    </queries>
+</manifest>

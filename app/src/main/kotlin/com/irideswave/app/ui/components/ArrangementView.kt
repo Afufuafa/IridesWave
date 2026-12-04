@@ -1,0 +1,3839 @@
+package com.irideswave.app.ui.components
+
+import android.graphics.Paint
+import android.graphics.Typeface
+import android.os.SystemClock
+import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.MergeType
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.model.*
+import kotlinx.coroutines.delay
+import kotlin.math.abs
+import kotlin.math.ceil
+import kotlin.math.floor
+import kotlin.math.max
+import kotlin.math.round
+import kotlin.math.roundToInt
+
+val STUDIO_COLOR_SWATCHES = TrackColorPalette.MORANDI.swatches
+
+private data class DragClipEntry(
+    val sourceTrackIndex: Int,
+    val sourceTrackType: TrackType,
+    val clip: MidiClipModel
+)
+
+private data class DraggingClipsState(
+    val anchorTrackIndex: Int,
+    val anchorClipId: String,
+    val entries: List<DragClipEntry>,
+    val deltaX: Float,
+    val deltaY: Float,
+    val totalDragDist: Float,
+    val deltaBeats: Double,
+    val deltaTracks: Int
+)
+
+private enum class LoopDragMode {
+    NONE,
+    LEFT_EDGE,
+    RIGHT_EDGE,
+    MOVE_BODY
+}
+
+/**
+ * ReveriePaint-styled Infinite-Timeline Desktop Arrangement View:
+ *  - Circular dot multi-select checkbox perfectly inline-aligned with Track Name!
+ *  - Instant 0ms clip selection on touch-down (zero double-tap timeout lag!)
+ *  - Rock-solid Left & Right Clip Edge Resizing (eager gesture capture locks horizontalScroll!)
+ *  - Resource Browser Drop Target highlight per track row!
+ *  - Excel-like auto-expanding infinite bars, mutually exclusive clips, track reorder, multi-clip sync drag.
+ */
+@Composable
+fun ArrangementView(
+    project: DawProjectModel,
+    playheadBeat: Double,
+    playheadBeatProvider: () -> Double = { playheadBeat },
+    isPlaying: Boolean = false,
+    playheadFollowMode: PlayheadFollowMode = PlayheadFollowMode.PAGE_TURN,
+    trackMeters: List<TrackPeakStereo>,
+    recordingPreviews: List<ActiveRecordingPreview> = emptyList(),
+    vocalClipRenderProgress: Map<Pair<Int, String>, Float> = emptyMap(),
+    trackHeightMode: TrackHeightMode,
+    trackHeightDp: Float = trackHeightMode.rowDp.toFloat(),
+    layout: WorkspaceLayoutConfig,
+    clipGridSnap: ClipGridSnap,
+    clipSnapEnabled: Boolean,
+    snapSensitivity: Float,
+    clipDoubleTapAction: ClipDoubleTapAction,
+    trackDoubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
+    waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
+    waveformDetail: WaveformDetail = WaveformDetail.HIGH,
+    selectedTrackIndex: Int,
+    selectedClipId: String?,
+    checkedTrackIndices: Set<Int>,
+    checkedClipKeys: Set<Pair<Int, String>>,
+    resourceDropTrackIndex: Int?,
+    resourceHeaderInsertTrackIndex: Int? = null,
+    isDropEmptyCreateTrack: Boolean = false,
+    externalDragRootPos: Offset? = null,
+    onHeaderRightXInRoot: (Float) -> Unit = {},
+    onTrackRowBoundsInRoot: (trackIndex: Int, bounds: Rect) -> Unit,
+    onToggleTrackChecked: (Int) -> Unit,
+    onToggleClipChecked: (Int, String) -> Unit,
+    onClearSelections: () -> Unit,
+    onChangeClipGridSnap: (ClipGridSnap) -> Unit,
+    onToggleClipSnap: (Boolean) -> Unit,
+    onResizeTrackHeaderDp: (Float) -> Unit,
+    onToggleTrackHeaderCollapsed: () -> Unit = {},
+    onChangeTrackHeightDp: (Float) -> Unit = {},
+    onSelectTrack: (Int) -> Unit,
+    onSelectClip: (trackIndex: Int, clipId: String) -> Unit,
+    onOpenPianoRoll: (trackIndex: Int, clipId: String) -> Unit,
+    onCreateClipAt: (trackIndex: Int, startBeat: Double) -> Unit,
+    onDuplicateClips: (Set<Pair<Int, String>>) -> Unit,
+    onSplitClipsAtPlayhead: (Set<Pair<Int, String>>) -> Unit = {},
+    onDeleteClips: (Set<Pair<Int, String>>) -> Unit,
+    onToggleClipsMuted: (Set<Pair<Int, String>>) -> Unit,
+    onMergeClips: (Set<Pair<Int, String>>) -> Unit,
+    onConvertAudioClipsToMidi: (Set<Pair<Int, String>>) -> Unit = {},
+    onRenderMidiClipsToAudio: (Set<Pair<Int, String>>) -> Unit = {},
+    clipNotePreviewColorMode: ClipNotePreviewColorMode = ClipNotePreviewColorMode.FOLLOW_CLIP,
+    onConvertMidiClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
+    onConvertAudioClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
+    onExportVocalClipsToMidi: (Set<Pair<Int, String>>) -> Unit = {},
+    onExportVocalClipsToAudio: (Set<Pair<Int, String>>) -> Unit = {},
+    onChangeClipsColor: (Set<Pair<Int, String>>, Long) -> Unit,
+    onRequestRenameClip: (trackIndex: Int, clipId: String) -> Unit,
+    onChangeClipLength: (trackIndex: Int, clipId: String, newLengthBeats: Double) -> Unit,
+    onResizeClipBounds: (trackIndex: Int, clipId: String, newStartBeat: Double, newLengthBeats: Double, commit: Boolean) -> Unit,
+    onMoveClipsBatch: (keys: Set<Pair<Int, String>>, deltaBeats: Double, deltaTracks: Int) -> Unit,
+    onReorderTrack: (fromIndex: Int, toIndex: Int) -> Unit,
+    onReorderTracksBatch: (movingIndices: Set<Int>, targetIndex: Int) -> Unit = { _, _ -> },
+    onAssignTrackGroup: (trackIndex: Int, groupUid: String?) -> Unit,
+    onAssignTracksGroupBatch: (trackIndices: Set<Int>, groupUid: String?) -> Unit = { _, _ -> },
+    onToggleGroupCollapsed: (trackIndex: Int) -> Unit,
+    onLoopDragStart: () -> Unit,
+    onLoopRangeChange: (startBeat: Double, endBeat: Double) -> Unit,
+    onAddTrack: (TrackType) -> Unit,
+    onImportAudioToTrack: (trackIndex: Int) -> Unit,
+    onDuplicateTrack: (Int) -> Unit,
+    onDeleteTrack: (Int) -> Unit,
+    onDeleteTracksBatch: (Set<Int>) -> Unit = {},
+    onRequestRenameTrack: (Int) -> Unit,
+    onChangeTrackColor: (Int, Long) -> Unit,
+    onChangeTracksColorBatch: (Set<Int>, Long) -> Unit = { _, _ -> },
+    onExportTrack: (Int) -> Unit,
+    onExportTracksBatch: (Set<Int>) -> Unit = {},
+    onToggleMuteTracksBatch: (Set<Int>) -> Unit = {},
+    onResetTrackMixer: (Int) -> Unit,
+    onSeekBeat: (Double) -> Unit,
+    onMixerDragStart: () -> Unit,
+    onTrackVolumeChange: (Int, Float) -> Unit,
+    onTrackPanChange: (Int, Float) -> Unit,
+    onToggleMute: (Int) -> Unit,
+    onToggleSolo: (Int) -> Unit,
+    onToggleArm: (Int) -> Unit,
+    showLyricsOnMidiClips: Boolean = true,
+    hasClipClipboard: Boolean = false,
+    onCutClips: (Set<Pair<Int, String>>) -> Unit = {},
+    onCopyClips: (Set<Pair<Int, String>>) -> Unit = {},
+    onPasteClipsAt: (trackIndex: Int, beat: Double) -> Unit = { _, _ -> },
+    modifier: Modifier = Modifier
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val density = LocalDensity.current
+    val view = LocalView.current
+    val verticalScroll = rememberScrollState()
+    val horizontalScroll = rememberScrollState()
+    var timelineViewportWidthPx by remember { mutableIntStateOf(0) }
+
+    var beatWidthDp by remember { mutableFloatStateOf(40f) }
+
+    val beatsPerBar = project.beatsPerBar
+    val beatStep = (4.0 / project.timeSigDenominator.coerceIn(2, 16)).coerceAtLeast(0.25)
+
+    val contentMaxBeat = remember(project.tracks, project.loopEndBeat, playheadBeat) {
+        val clipEnd = project.tracks.flatMap { it.clips }.maxOfOrNull { it.endBeat } ?: 0.0
+        maxOf(clipEnd, project.loopEndBeat, playheadBeat)
+    }
+    var extraBars by remember { mutableIntStateOf(16) }
+    val minBarsFromContent = ceil(contentMaxBeat / beatsPerBar).toInt() + 12
+    val visibleBars = max(extraBars, max(project.totalBars, minBarsFromContent)).coerceAtLeast(24)
+
+    LaunchedEffect(horizontalScroll.value, horizontalScroll.maxValue, visibleBars) {
+        if (horizontalScroll.maxValue > 0 && horizontalScroll.value >= horizontalScroll.maxValue - 260) {
+            extraBars = visibleBars + 16
+        }
+    }
+
+    val totalBeats = visibleBars * beatsPerBar
+    val timelineWidthDp = (totalBeats * beatWidthDp).dp
+    val rulerHeight = 32.dp
+    val clampedTrackHeightDp = trackHeightDp.coerceIn(24f, 150f)
+    val rowHeight = clampedTrackHeightDp.dp
+    val isMicroRow = clampedTrackHeightDp <= 38f
+    val isHeaderCollapsed = layout.trackHeaderCollapsed
+    val beatPx = with(density) { beatWidthDp.dp.toPx() }
+    val rowPx = with(density) { rowHeight.toPx() }
+
+    val selectedTrack = project.tracks.getOrNull(selectedTrackIndex)
+    val selectedClip = selectedTrack?.clips?.firstOrNull { it.id == selectedClipId }
+    val checkedClipEntries = remember(project.tracks, checkedClipKeys) {
+        checkedClipKeys.mapNotNull { (ti, cid) ->
+            val t = project.tracks.getOrNull(ti)
+            val c = t?.clips?.firstOrNull { it.id == cid }
+            if (t != null && c != null) t to c else null
+        }
+    }
+    val hasCheckedAudioClips = checkedClipEntries.any { (t, c) -> t.isAudioTrack || c.isAudioClip }
+    val hasCheckedMidiClips = checkedClipEntries.any { (t, c) -> t.isMidiTrack && !c.isAudioClip }
+    val hasCheckedVocalClips = checkedClipEntries.any { (t, c) -> t.isVocalTrack && !c.isAudioClip }
+    val hasCheckedNoteClips = hasCheckedMidiClips || hasCheckedVocalClips
+
+    val groupTracks = remember(project.tracks) { project.tracks.filter { it.isGroupTrack } }
+    val groupByUid = remember(groupTracks) { groupTracks.associateBy { it.trackUid } }
+    val collapsedGroupUids = remember(groupTracks) {
+        groupTracks.filter { it.groupCollapsed }.map { it.trackUid }.toSet()
+    }
+    val visibleTracks = remember(project.tracks, collapsedGroupUids) {
+        project.tracks.filter { t ->
+            t.isGroupTrack || t.groupId == null || t.groupId !in collapsedGroupUids
+        }
+    }
+    val memberCountByGroupUid = remember(project.tracks) {
+        project.tracks.filter { !it.isGroupTrack && it.groupId != null }.groupingBy { it.groupId!! }.eachCount()
+    }
+    val memberTracksByGroupUid = remember(project.tracks) {
+        project.tracks.filter { !it.isGroupTrack && it.groupId != null }.groupBy { it.groupId!! }
+    }
+    var addTrackMenuOpen by remember { mutableStateOf(false) }
+
+    var draggingClips by remember { mutableStateOf<DraggingClipsState?>(null) }
+    var isResizingClip by remember { mutableStateOf(false) }
+    var contextMenuClipKey by remember { mutableStateOf<Pair<Int, String>?>(null) }
+
+    var draggingTrackFrom by remember { mutableStateOf<Int?>(null) }
+    var draggingTrackOffsetY by remember { mutableFloatStateOf(0f) }
+    var draggingTrackTarget by remember { mutableStateOf<Int?>(null) }
+    var tracksViewportBounds by remember { mutableStateOf<Rect?>(null) }
+    val latestExternalDragPos by rememberUpdatedState(externalDragRootPos)
+    val latestProject by rememberUpdatedState(project)
+    val latestVisibleTracks by rememberUpdatedState(visibleTracks)
+
+    // Smooth 60Hz Edge Auto-Scroll whenever dragging Tracks, Clips, or Resource Browser items near viewport edges!
+    LaunchedEffect(draggingTrackFrom, draggingClips != null, externalDragRootPos != null) {
+        val edgePx = with(density) { 46.dp.toPx() }
+        val maxSpeedPx = with(density) { 14.dp.toPx() }
+        while (draggingTrackFrom != null || draggingClips != null || latestExternalDragPos != null) {
+            val vp = tracksViewportBounds
+            if (vp != null && vp.height > 40f) {
+                var vDelta = 0f
+                val ext = latestExternalDragPos
+                if (ext != null && ext.x >= vp.left) {
+                    if (ext.y < vp.top + edgePx) {
+                        val t = ((vp.top + edgePx - ext.y) / edgePx).coerceIn(0f, 1.5f)
+                        vDelta = -maxSpeedPx * t
+                    } else if (ext.y > vp.bottom - edgePx) {
+                        val t = ((ext.y - (vp.bottom - edgePx)) / edgePx).coerceIn(0f, 1.5f)
+                        vDelta = maxSpeedPx * t
+                    }
+                } else if (draggingTrackFrom != null) {
+                    val vis = latestVisibleTracks
+                    val fromVis = vis.indexOfFirst { it.index == draggingTrackFrom }
+                    if (fromVis >= 0) {
+                        val itemCenterY = fromVis * rowPx + rowPx * 0.5f + draggingTrackOffsetY - verticalScroll.value
+                        if (itemCenterY < edgePx) {
+                            vDelta = -maxSpeedPx * ((edgePx - itemCenterY) / edgePx).coerceIn(0.2f, 1.5f)
+                        } else if (itemCenterY > vp.height - edgePx) {
+                            vDelta = maxSpeedPx * ((itemCenterY - (vp.height - edgePx)) / edgePx).coerceIn(0.2f, 1.5f)
+                        }
+                    }
+                } else if (draggingClips != null) {
+                    val cur = draggingClips!!
+                    val vis = latestVisibleTracks
+                    val srcVis = vis.indexOfFirst { it.index == cur.anchorTrackIndex }.coerceAtLeast(0)
+                    val clipCenterY = srcVis * rowPx + rowPx * 0.5f + cur.deltaY - verticalScroll.value
+                    if (clipCenterY < edgePx) {
+                        vDelta = -maxSpeedPx * ((edgePx - clipCenterY) / edgePx).coerceIn(0.2f, 1.5f)
+                    } else if (clipCenterY > vp.height - edgePx) {
+                        vDelta = maxSpeedPx * ((clipCenterY - (vp.height - edgePx)) / edgePx).coerceIn(0.2f, 1.5f)
+                    }
+                }
+
+                if (abs(vDelta) >= 1f) {
+                    val before = verticalScroll.value
+                    val nextScroll = (before + vDelta.roundToInt()).coerceIn(0, verticalScroll.maxValue)
+                    val actualDelta = (nextScroll - before).toFloat()
+                    if (actualDelta != 0f) {
+                        verticalScroll.scrollTo(nextScroll)
+                        if (draggingTrackFrom != null) {
+                            draggingTrackOffsetY += actualDelta
+                            val vis = latestVisibleTracks
+                            val fromVis = vis.indexOfFirst { it.index == draggingTrackFrom }
+                            if (fromVis >= 0) {
+                                val dstVis = (fromVis + (draggingTrackOffsetY / rowPx).roundToInt())
+                                    .coerceIn(0, (vis.size - 1).coerceAtLeast(0))
+                                draggingTrackTarget = vis[dstVis].index
+                            }
+                        }
+                        draggingClips?.let { cur ->
+                            val ndy = cur.deltaY + actualDelta
+                            val rawDeltaTracks = (ndy / rowPx).roundToInt()
+                            val minTrack = cur.entries.minOf { it.sourceTrackIndex }
+                            val maxTrack = cur.entries.maxOf { it.sourceTrackIndex }
+                            val maxTrackIdx = (latestProject.tracks.size - 1).coerceAtLeast(0)
+                            draggingClips = cur.copy(
+                                deltaY = ndy,
+                                deltaTracks = rawDeltaTracks.coerceIn(-minTrack, maxTrackIdx - maxTrack)
+                            )
+                        }
+                    }
+                }
+            }
+            delay(16L)
+        }
+    }
+
+    val latestCheckedTracks by rememberUpdatedState(checkedTrackIndices)
+    val latestCheckedClips by rememberUpdatedState(checkedClipKeys)
+    val latestClipGrid by rememberUpdatedState(clipGridSnap)
+    val latestClipSnapOn by rememberUpdatedState(clipSnapEnabled)
+    val latestSnapSens by rememberUpdatedState(snapSensitivity)
+    val latestMoveBatchCb by rememberUpdatedState(onMoveClipsBatch)
+    val latestReorderTrackCb by rememberUpdatedState(onReorderTrack)
+    val latestReorderTracksBatchCb by rememberUpdatedState(onReorderTracksBatch)
+    val latestAssignGroupCb by rememberUpdatedState(onAssignTrackGroup)
+    val latestAssignGroupBatchCb by rememberUpdatedState(onAssignTracksGroupBatch)
+
+    fun snapClipBeat(rawBeat: Double): Double {
+        return ClipArrangementOps.magneticSnap(
+            rawBeat = rawBeat,
+            gridBeats = latestClipGrid.beats,
+            snapEnabled = latestClipSnapOn,
+            sensitivity = latestSnapSens,
+            minBeat = 0.0
+        )
+    }
+
+    val containerShape = RoundedCornerShape(18.dp)
+
+    BoxWithConstraints(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(containerShape)
+            .background(p.bgPanel)
+            .glassBorder(containerShape)
+    ) {
+        val isCompactPortrait = maxWidth < 580.dp
+        val maxHeaderForScreen = if (isCompactPortrait) (maxWidth.value * 0.43f).coerceAtLeast(116f) else 420f
+        val expandedHeaderWidth = layout.trackHeaderWidthDp.coerceIn(116f, maxHeaderForScreen.coerceAtLeast(116f)).dp
+        val headerWidth by animateDpAsState(
+            targetValue = if (isHeaderCollapsed) 40.dp else expandedHeaderWidth,
+            animationSpec = tween(durationMillis = 220),
+            label = "TrackHeaderWidth"
+        )
+
+        Column(modifier = Modifier.fillMaxSize()) {
+        // ================= SLEEK SUB-TOOLBAR (34dp, SCROLLABLE ON PHONES!) =================
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .background(p.bgPanel)
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Text(
+                text = project.name,
+                color = p.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.widthIn(max = 120.dp)
+            )
+
+            if (checkedClipKeys.size >= 2) {
+                Row(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(p.accentPrimary.copy(alpha = 0.16f))
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Text(
+                        text = s.menuSelectedCount(checkedClipKeys.size),
+                        color = p.accentPrimary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    if (hasCheckedNoteClips) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onMergeClips(checkedClipKeys) }) { _ ->
+                            Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = s.menuMergeClips, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                    if (hasCheckedMidiClips) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onRenderMidiClipsToAudio(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.GraphicEq, contentDescription = s.menuMidiToAudio, tint = p.accentPlay, modifier = Modifier.size(12.dp))
+                        }
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertMidiClipsToVocal(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuMidiToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    if (hasCheckedVocalClips) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportVocalClipsToAudio(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.GraphicEq, contentDescription = s.menuVocalToAudio, tint = p.accentPlay, modifier = Modifier.size(12.dp))
+                        }
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportVocalClipsToMidi(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.MusicNote, contentDescription = s.menuVocalToMidi, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    if (hasCheckedAudioClips) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToMidi(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.MusicNote, contentDescription = s.menuAudioToMidi, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
+                        }
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToVocal(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuAudioToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = p.textPrimary, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCopyClips(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = p.textPrimary, modifier = Modifier.size(12.dp))
+                    }
+                    if (hasClipClipboard) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onPasteClipsAt(selectedTrackIndex, playheadBeatProvider()) }) { _ ->
+                            Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onSplitClipsAtPlayhead(checkedClipKeys) }) { _ ->
+                        SplitClipIcon(tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleClipsMuted(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.DoNotDisturbOn, contentDescription = s.menuDeactivateClip, tint = p.accentAmber, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteClips(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 18.dp, height = 18.dp, cornerRadius = 6.dp, onClick = onClearSelections) { fg ->
+                        Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
+                    }
+                }
+            } else if (selectedTrack != null && selectedClip != null) {
+                Row(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(12.dp))
+                        .background(p.bgSurface)
+                        .padding(horizontal = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(Color(selectedClip.colorHex)))
+                    Text(
+                        text = selectedClip.name,
+                        color = p.textPrimary,
+                        fontSize = 10.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 90.dp)
+                    )
+                    if (!selectedClip.isAudioClip) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onOpenPianoRoll(selectedTrack.index, selectedClip.id) }) { _ ->
+                            Icon(Icons.Default.EditNote, contentDescription = s.menuOpenPianoRoll, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                        }
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
+                        Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = fg, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCopyClips(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
+                        Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = fg, modifier = Modifier.size(12.dp))
+                    }
+                    if (hasClipClipboard) {
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onPasteClipsAt(selectedTrack.index, playheadBeatProvider()) }) { _ ->
+                            Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onSplitClipsAtPlayhead(setOf(selectedTrack.index to selectedClip.id)) }) { _ ->
+                        SplitClipIcon(tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleClipsMuted(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
+                        Icon(
+                            if (selectedClip.muted) Icons.Default.VisibilityOff else Icons.Default.DoNotDisturbOn,
+                            contentDescription = s.menuDeactivateClip,
+                            tint = if (selectedClip.muted) p.accentAmber else fg,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteClips(setOf(selectedTrack.index to selectedClip.id)) }) { _ ->
+                        Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(12.dp))
+                    }
+                }
+            }
+
+            Spacer(Modifier.width(8.dp))
+
+            // Clip Snap Magnet Toggle + Grid Selector (1B, 1/4, 1/8, 1/16, 1/32, ∞ Free)
+            Row(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.bgSurface)
+                    .padding(2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                IconToolButton(
+                    active = clipSnapEnabled && clipGridSnap != ClipGridSnap.FREE,
+                    activeColor = p.accentAmber,
+                    width = 22.dp,
+                    height = 20.dp,
+                    cornerRadius = 10.dp,
+                    onClick = { onToggleClipSnap(!clipSnapEnabled) }
+                ) { fg ->
+                    Icon(Icons.Default.GridOn, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
+                }
+                ClipGridSnap.entries.forEach { snap ->
+                    val active = clipGridSnap == snap
+                    Box(
+                        modifier = Modifier
+                            .height(20.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(
+                                when {
+                                    active && snap == ClipGridSnap.FREE -> p.accentPrimary
+                                    active && clipSnapEnabled -> p.accentAmber
+                                    active -> p.bgElevated
+                                    else -> Color.Transparent
+                                }
+                            )
+                            .clickable {
+                                onChangeClipGridSnap(snap)
+                                if (snap != ClipGridSnap.FREE && !clipSnapEnabled) onToggleClipSnap(true)
+                            }
+                            .padding(horizontal = 5.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = snap.label,
+                            color = when {
+                                active && (snap == ClipGridSnap.FREE || clipSnapEnabled) -> p.onAccent
+                                active -> p.textPrimary
+                                else -> p.textSecondary
+                            },
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+            }
+
+            if (selectedTrack != null && !selectedTrack.isGroupTrack) {
+                ElevatedIconToolButton(
+                    width = 24.dp,
+                    height = 24.dp,
+                    onClick = {
+                        if (selectedTrack.isAudioTrack) {
+                            onImportAudioToTrack(selectedTrack.index)
+                        } else {
+                            val nextStart = (selectedTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0)
+                            onCreateClipAt(selectedTrack.index, nextStart)
+                        }
+                    }
+                ) { _ ->
+                    Icon(
+                        if (selectedTrack.isAudioTrack) Icons.Default.AudioFile else Icons.Default.LibraryAdd,
+                        contentDescription = s.menuAddClip,
+                        tint = p.accentPlay,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
+            }
+
+            // Timeline Zoom Slider
+            Row(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.bgSurface)
+                    .padding(horizontal = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(Icons.Default.ZoomOut, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(11.dp))
+                StudioHorizontalSlider(
+                    value = beatWidthDp,
+                    valueRange = 18f..88f,
+                    accentColor = p.accentPrimary,
+                    onValueChange = { beatWidthDp = it },
+                    trackHeight = 4.dp,
+                    modifier = Modifier.width(64.dp)
+                )
+                Icon(Icons.Default.ZoomIn, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(11.dp))
+            }
+
+            // Track Row Height Quick Slider (24dp single-strip overview .. 150dp detailed)
+            Row(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(RoundedCornerShape(12.dp))
+                    .background(p.bgSurface)
+                    .padding(horizontal = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    Icons.Default.UnfoldLess,
+                    contentDescription = s.settingsTrackHeight,
+                    tint = if (isMicroRow) p.accentPrimary else p.textMuted,
+                    modifier = Modifier
+                        .size(13.dp)
+                        .clip(CircleShape)
+                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp - 16f).coerceIn(24f, 150f)) }
+                )
+                StudioHorizontalSlider(
+                    value = clampedTrackHeightDp,
+                    valueRange = 24f..150f,
+                    accentColor = p.accentSecondary,
+                    onValueChange = { onChangeTrackHeightDp(it.coerceIn(24f, 150f)) },
+                    trackHeight = 4.dp,
+                    modifier = Modifier.width(52.dp)
+                )
+                Icon(
+                    Icons.Default.UnfoldMore,
+                    contentDescription = s.settingsTrackHeight,
+                    tint = p.textMuted,
+                    modifier = Modifier
+                        .size(13.dp)
+                        .clip(CircleShape)
+                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp + 16f).coerceIn(24f, 150f)) }
+                )
+            }
+        }
+
+        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+
+        // Main Resizable Split: [Left Track Headers] | [Splitter] | [Right Timeline]
+        Row(modifier = Modifier.fillMaxSize()) {
+            // ================= LEFT COLUMN: PINNED REORDERABLE TRACK HEADERS =================
+            Column(
+                modifier = Modifier
+                    .width(headerWidth)
+                    .fillMaxHeight()
+                    .background(p.bgPanel)
+                    .onGloballyPositioned { coords ->
+                        onHeaderRightXInRoot(coords.boundsInRoot().right)
+                    }
+            ) {
+                // Opposite-End Header Corner:
+                //  - Expanded: [Collapse Rail (<<)] <--- [Track/Bar Count] ---> [Add Track (+)]
+                //  - Collapsed: [Expand Rail (>>)] centered alone (Add Track hidden!)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(rulerHeight)
+                        .background(p.bgCanvasAlt)
+                        .padding(horizontal = if (isHeaderCollapsed) 2.dp else 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = if (isHeaderCollapsed) Arrangement.Center else Arrangement.SpaceBetween
+                ) {
+                    if (isHeaderCollapsed) {
+                        val miniShape = RoundedCornerShape(6.dp)
+                        Box(
+                            modifier = Modifier
+                                .size(width = 24.dp, height = 24.dp)
+                                .clip(miniShape)
+                                .background(p.accentPrimary.copy(alpha = 0.16f))
+                                .border(0.75.dp, p.accentPrimary.copy(alpha = 0.45f), miniShape)
+                                .clickable { onToggleTrackHeaderCollapsed() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                Icons.Default.KeyboardDoubleArrowRight,
+                                contentDescription = "Expand track headers",
+                                tint = p.accentPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+                    } else {
+                        ElevatedIconToolButton(
+                            width = 24.dp,
+                            height = 22.dp,
+                            onClick = { onToggleTrackHeaderCollapsed() }
+                        ) { fg ->
+                            Icon(
+                                Icons.Default.KeyboardDoubleArrowLeft,
+                                contentDescription = "Collapse track headers",
+                                tint = fg,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        }
+
+                        if (headerWidth >= 112.dp) {
+                            Box(
+                                modifier = Modifier.weight(1f).padding(horizontal = 4.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = "${project.tracks.size} · ${visibleBars}B",
+                                    color = p.textMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Clip
+                                )
+                            }
+                        }
+
+                        Box {
+                            ElevatedIconToolButton(width = 24.dp, height = 22.dp, onClick = { addTrackMenuOpen = true }) { _ ->
+                                Icon(
+                                    Icons.Default.Add,
+                                    contentDescription = s.newMidiTrack,
+                                    tint = p.accentPrimary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                            StudioDropdownMenu(
+                                expanded = addTrackMenuOpen,
+                                onDismissRequest = { addTrackMenuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text(s.newMidiTrack, color = p.textPrimary, fontSize = 12.sp) },
+                                    leadingIcon = { Icon(Icons.Default.Piano, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                                    onClick = { addTrackMenuOpen = false; onAddTrack(TrackType.MIDI) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(s.newAudioTrack, color = p.textPrimary, fontSize = 12.sp) },
+                                    leadingIcon = { Icon(Icons.Default.GraphicEq, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                                    onClick = { addTrackMenuOpen = false; onAddTrack(TrackType.AUDIO) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(s.newVocalTrack, color = p.textPrimary, fontSize = 12.sp) },
+                                    leadingIcon = { Icon(Icons.Default.RecordVoiceOver, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                                    onClick = { addTrackMenuOpen = false; onAddTrack(TrackType.VOCAL) }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(s.newGroupTrack, color = p.textPrimary, fontSize = 12.sp) },
+                                    leadingIcon = { Icon(Icons.Default.FolderCopy, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                                    onClick = { addTrackMenuOpen = false; onAddTrack(TrackType.GROUP) }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .onGloballyPositioned { coords ->
+                            tracksViewportBounds = coords.boundsInRoot()
+                        }
+                        .verticalScroll(verticalScroll, enabled = draggingClips == null && draggingTrackFrom == null)
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        val draggingBatchSet: Set<Int> = draggingTrackFrom?.let { fromIdx ->
+                            if (fromIdx in checkedTrackIndices && checkedTrackIndices.size > 1) checkedTrackIndices
+                            else setOf(fromIdx)
+                        } ?: emptySet()
+                        visibleTracks.forEachIndexed { visIdx, track ->
+                            val isBeingReordered = track.index in draggingBatchSet
+                            val draggedTrackObj = draggingTrackFrom?.let { idx -> project.tracks.getOrNull(idx) }
+                            val isGroupDropHover = draggingTrackTarget == track.index &&
+                                draggingTrackFrom != null &&
+                                track.index !in draggingBatchSet &&
+                                draggedTrackObj != null &&
+                                !draggedTrackObj.isGroupTrack &&
+                                track.isGroupTrack
+                            val isReorderDropLine = draggingTrackTarget == track.index &&
+                                draggingTrackFrom != null &&
+                                track.index !in draggingBatchSet &&
+                                !isGroupDropHover
+                            val parentGroup = track.groupId?.let { groupByUid[it] }
+                            val isMultiTrackMenuMode = (track.index in checkedTrackIndices) && checkedTrackIndices.size > 1
+
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .onGloballyPositioned { coords ->
+                                        onTrackRowBoundsInRoot(track.index, coords.boundsInRoot())
+                                    }
+                            ) {
+                                TrackHeaderRow(
+                                    track = track,
+                                    parentGroupColor = parentGroup?.colorHex?.let { Color(it) },
+                                    groupMemberCount = if (track.isGroupTrack) (memberCountByGroupUid[track.trackUid] ?: 0) else 0,
+                                    availableGroups = groupTracks,
+                                    meter = trackMeters.getOrElse(track.index) { TrackPeakStereo() },
+                                    isSelected = track.index == selectedTrackIndex,
+                                    isChecked = track.index in checkedTrackIndices,
+                                    multiSelectCount = if (isMultiTrackMenuMode) checkedTrackIndices.size else 1,
+                                    isDropTarget = isGroupDropHover || (resourceDropTrackIndex == track.index) || (draggingClips?.let { dc ->
+                                        !track.isGroupTrack && dc.entries.any { e ->
+                                            val compatible = (e.sourceTrackType == track.trackType)
+                                            val sv = visibleTracks.indexOfFirst { it.index == e.sourceTrackIndex }
+                                            compatible && sv >= 0 && (sv + dc.deltaTracks).coerceIn(0, visibleTracks.lastIndex) == visIdx
+                                        }
+                                    } ?: false),
+                                    isDraggingReorder = isBeingReordered,
+                                    dragOffsetY = if (isBeingReordered) draggingTrackOffsetY else 0f,
+                                    rowHeight = rowHeight,
+                                    isCollapsed = isHeaderCollapsed,
+                                    showPan = layout.showMixerPanSliders,
+                                    showMeters = layout.showStereoMeters,
+                                    canDelete = if (isMultiTrackMenuMode) checkedTrackIndices.size < project.tracks.size else project.tracks.size > 1,
+                                    onSelect = { onSelectTrack(track.index) },
+                                    onToggleChecked = { onToggleTrackChecked(track.index) },
+                                    onToggleGroupCollapsed = { onToggleGroupCollapsed(track.index) },
+                                    onAssignGroup = { grpUid ->
+                                        if (isMultiTrackMenuMode) onAssignTracksGroupBatch(checkedTrackIndices, grpUid)
+                                        else onAssignTrackGroup(track.index, grpUid)
+                                    },
+                                    onReorderDragStart = {
+                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        draggingTrackFrom = track.index
+                                        draggingTrackTarget = track.index
+                                        draggingTrackOffsetY = 0f
+                                    },
+                                    onReorderDragDelta = { dy ->
+                                        val from = draggingTrackFrom ?: return@TrackHeaderRow
+                                        draggingTrackOffsetY += dy
+                                        val vis = latestVisibleTracks
+                                        val fromVis = vis.indexOfFirst { it.index == from }
+                                        if (fromVis >= 0) {
+                                            val deltaSlots = (draggingTrackOffsetY / rowPx).roundToInt()
+                                            val dstVis = (fromVis + deltaSlots).coerceIn(0, (vis.size - 1).coerceAtLeast(0))
+                                            draggingTrackTarget = vis[dstVis].index
+                                        }
+                                    },
+                                    onReorderDragEnd = {
+                                        val from = draggingTrackFrom
+                                        val to = draggingTrackTarget
+                                        draggingTrackFrom = null
+                                        draggingTrackTarget = null
+                                        draggingTrackOffsetY = 0f
+                                        if (from != null && to != null && from != to) {
+                                            val checked = latestCheckedTracks
+                                            val batchMoving = (from in checked && checked.size > 1)
+                                            val dstTrk = latestProject.tracks.getOrNull(to)
+                                            if (batchMoving) {
+                                                if (dstTrk != null && dstTrk.isGroupTrack && to !in checked) {
+                                                    latestAssignGroupBatchCb(checked, dstTrk.trackUid)
+                                                } else if (to !in checked) {
+                                                    latestReorderTracksBatchCb(checked, to)
+                                                }
+                                            } else {
+                                                val srcTrk = latestProject.tracks.getOrNull(from)
+                                                if (srcTrk != null && !srcTrk.isGroupTrack && dstTrk != null && dstTrk.isGroupTrack) {
+                                                    latestAssignGroupCb(from, dstTrk.trackUid)
+                                                } else {
+                                                    latestReorderTrackCb(from, to)
+                                                }
+                                            }
+                                        }
+                                    },
+                                    onMixerDragStart = onMixerDragStart,
+                                    doubleTapAction = trackDoubleTapAction,
+                                    onVolumeChange = { onTrackVolumeChange(track.index, it) },
+                                    onPanChange = { onTrackPanChange(track.index, it) },
+                                    onToggleMute = { onToggleMute(track.index) },
+                                    onToggleSolo = { onToggleSolo(track.index) },
+                                    onToggleArm = { onToggleArm(track.index) },
+                                    onToggleMuteBatch = { onToggleMuteTracksBatch(checkedTrackIndices) },
+                                    onRename = { onRequestRenameTrack(track.index) },
+                                    onColorChange = { c ->
+                                        if (isMultiTrackMenuMode) onChangeTracksColorBatch(checkedTrackIndices, c)
+                                        else onChangeTrackColor(track.index, c)
+                                    },
+                                    onDuplicate = { onDuplicateTrack(track.index) },
+                                    onAddClipAtPlayhead = {
+                                        if (track.isAudioTrack) {
+                                            onImportAudioToTrack(track.index)
+                                        } else {
+                                            val snappedBar = floor(playheadBeat / 4.0) * 4.0
+                                            onCreateClipAt(track.index, snappedBar.coerceAtLeast(0.0))
+                                        }
+                                    },
+                                    onExportTrack = {
+                                        if (isMultiTrackMenuMode) onExportTracksBatch(checkedTrackIndices)
+                                        else onExportTrack(track.index)
+                                    },
+                                    onResetMixer = { onResetTrackMixer(track.index) },
+                                    onDelete = {
+                                        if (isMultiTrackMenuMode) onDeleteTracksBatch(checkedTrackIndices)
+                                        else onDeleteTrack(track.index)
+                                    }
+                                )
+
+                                if (isReorderDropLine) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(
+                                                if ((draggingTrackFrom ?: 0) < track.index) Alignment.BottomCenter
+                                                else Alignment.TopCenter
+                                            )
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 8.dp)
+                                            .height(3.dp)
+                                            .clip(CircleShape)
+                                            .background(p.accentPrimary)
+                                    )
+                                }
+                                if (resourceHeaderInsertTrackIndex == track.index) {
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 6.dp)
+                                            .height(3.dp)
+                                            .clip(CircleShape)
+                                            .background(p.accentPlay)
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomCenter)
+                                            .padding(bottom = 4.dp)
+                                            .clip(RoundedCornerShape(8.dp))
+                                            .background(p.accentPlay.copy(alpha = 0.94f))
+                                            .padding(horizontal = 7.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = s.dropCreateAudioTrackHint,
+                                            color = Color.White,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        if (isDropEmptyCreateTrack) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(horizontal = if (isHeaderCollapsed) 3.dp else 6.dp, vertical = 6.dp)
+                                    .height(if (isMicroRow) 30.dp else 48.dp)
+                                    .clip(RoundedCornerShape(if (isHeaderCollapsed) 8.dp else 12.dp))
+                                    .background(p.accentPlay.copy(alpha = 0.18f))
+                                    .border(1.4.dp, p.accentPlay, RoundedCornerShape(if (isHeaderCollapsed) 8.dp else 12.dp)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (isHeaderCollapsed) {
+                                    Icon(Icons.Default.Add, contentDescription = s.dropCreateNewTrackHint, tint = p.accentPlay, modifier = Modifier.size(16.dp))
+                                } else {
+                                    Text(
+                                        text = s.dropCreateNewTrackHint,
+                                        color = p.accentPlay,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(modifier = Modifier.height(24.dp))
+                    }
+                }
+            }
+
+            if (!isHeaderCollapsed) {
+                VerticalResizeSplitter(
+                    onDragDeltaPx = { deltaPx ->
+                        val deltaDp = with(density) { deltaPx.toDp().value }
+                        onResizeTrackHeaderDp((layout.trackHeaderWidthDp + deltaDp).coerceIn(140f, 420f))
+                    }
+                )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .width(0.8.dp)
+                        .fillMaxHeight()
+                        .background(p.borderHairline)
+                )
+            }
+
+            // ================= RIGHT COLUMN: INFINITE ARRANGEMENT TIMELINE =================
+            val playheadFollowGuard = remember { PlayheadFollowGuard(gracePeriodMs = 2000L) }
+            var isProgrammaticTimelineScroll by remember { mutableStateOf(false) }
+            var isTimelinePointerDragging by remember { mutableStateOf(false) }
+            var isTimelineFlingOrScroll by remember { mutableStateOf(false) }
+
+            LaunchedEffect(horizontalScroll.interactionSource) {
+                horizontalScroll.interactionSource.interactions.collect { interaction ->
+                    when (interaction) {
+                        is DragInteraction.Start -> isTimelinePointerDragging = true
+                        is DragInteraction.Stop, is DragInteraction.Cancel -> isTimelinePointerDragging = false
+                    }
+                }
+            }
+
+            LaunchedEffect(horizontalScroll) {
+                snapshotFlow { horizontalScroll.isScrollInProgress }.collect { inProgress ->
+                    if (!isProgrammaticTimelineScroll) {
+                        isTimelineFlingOrScroll = inProgress
+                    }
+                }
+            }
+
+            val isUserTimelineInteracting = isTimelinePointerDragging || isTimelineFlingOrScroll || draggingClips != null || isResizingClip
+            var hadTimelineUserInteraction by remember { mutableStateOf(false) }
+            LaunchedEffect(isUserTimelineInteracting) {
+                val now = SystemClock.uptimeMillis()
+                if (isUserTimelineInteracting) {
+                    hadTimelineUserInteraction = true
+                    playheadFollowGuard.onUserScrollActive(now)
+                } else if (hadTimelineUserInteraction) {
+                    playheadFollowGuard.onUserScrollEnded(now)
+                }
+            }
+
+            LaunchedEffect(isPlaying) {
+                if (!isPlaying) playheadFollowGuard.onPlaybackStopped()
+            }
+
+            val latestPlayheadProvider by rememberUpdatedState(playheadBeatProvider)
+            LaunchedEffect(isPlaying, playheadFollowMode, beatPx, timelineViewportWidthPx) {
+                if (!isPlaying || playheadFollowMode == PlayheadFollowMode.OFF) return@LaunchedEffect
+                while (true) {
+                    withFrameNanos {
+                        val beatNow = latestPlayheadProvider()
+                        val target = playheadFollowGuard.computeTargetScrollPx(
+                            isPlaying = true,
+                            mode = playheadFollowMode,
+                            playheadX = (beatNow * beatPx).toFloat(),
+                            scrollX = horizontalScroll.value.toFloat(),
+                            viewportWidth = timelineViewportWidthPx.toFloat(),
+                            maxScroll = horizontalScroll.maxValue,
+                            nowMs = SystemClock.uptimeMillis()
+                        )
+                        if (target != null && target != horizontalScroll.value) {
+                            isProgrammaticTimelineScroll = true
+                            try {
+                                horizontalScroll.dispatchRawDelta((target - horizontalScroll.value).toFloat())
+                            } finally {
+                                isProgrammaticTimelineScroll = false
+                            }
+                        }
+                    }
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(p.bgCanvas)
+                    .onSizeChanged { timelineViewportWidthPx = it.width }
+                    .horizontalScroll(horizontalScroll, enabled = draggingClips == null && !isResizingClip)
+            ) {
+                Column(modifier = Modifier.width(timelineWidthDp).fillMaxHeight()) {
+                    TimelineRuler(
+                        totalBars = visibleBars,
+                        songTotalBeats = ClipArrangementOps.computeProjectLengthBeats(project),
+                        beatsPerBar = beatsPerBar,
+                        beatStep = beatStep,
+                        beatWidthDp = beatWidthDp,
+                        loopEnabled = project.loopEnabled,
+                        loopStartBeat = project.loopStartBeat,
+                        loopEndBeat = project.loopEndBeat,
+                        playheadBeatProvider = playheadBeatProvider,
+                        rulerHeight = rulerHeight,
+                        onSeekBeat = onSeekBeat,
+                        onLoopDragStart = onLoopDragStart,
+                        onLoopRangeChange = onLoopRangeChange
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .width(timelineWidthDp)
+                            .verticalScroll(verticalScroll, enabled = draggingClips == null && draggingTrackFrom == null && !isResizingClip)
+                    ) {
+                        Column(modifier = Modifier.width(timelineWidthDp)) {
+                            visibleTracks.forEach { track ->
+                                TrackTimelineLane(
+                                    track = track,
+                                    groupMemberClips = if (track.isGroupTrack) {
+                                        memberTracksByGroupUid[track.trackUid].orEmpty().flatMap { it.clips }
+                                    } else emptyList(),
+                                    totalBars = visibleBars,
+                                    bpm = project.bpm,
+                                    beatsPerBar = beatsPerBar,
+                                    beatStep = beatStep,
+                                    beatWidthDp = beatWidthDp,
+                                    beatPx = beatPx,
+                                    rowHeight = rowHeight,
+                                    isTrackSelected = track.index == selectedTrackIndex,
+                                    isResourceDropLane = resourceDropTrackIndex == track.index,
+                                    selectedClipId = selectedClipId,
+                                    checkedClipKeys = checkedClipKeys,
+                                    clipDoubleTapAction = clipDoubleTapAction,
+                                    waveformStyle = waveformStyle,
+                                    waveformDetail = waveformDetail,
+                                    clipNotePreviewColorMode = clipNotePreviewColorMode,
+                                    showLyricsOnMidiClips = showLyricsOnMidiClips,
+                                    hasClipClipboard = hasClipClipboard,
+                                    playheadBeatProvider = playheadBeatProvider,
+                                    draggingClips = draggingClips,
+                                    contextMenuClipId = contextMenuClipKey?.takeIf { it.first == track.index }?.second,
+                                    onDismissContextMenu = { contextMenuClipKey = null },
+                                    onOpenContextMenu = { clipId -> contextMenuClipKey = track.index to clipId },
+                                    recordingPreview = recordingPreviews.firstOrNull { it.trackIndex == track.index },
+                                    vocalClipRenderProgress = vocalClipRenderProgress,
+                                    onSelectClip = { clipId -> onSelectClip(track.index, clipId) },
+                                    onToggleClipChecked = { clipId -> onToggleClipChecked(track.index, clipId) },
+                                    onOpenPianoRoll = { clipId -> onOpenPianoRoll(track.index, clipId) },
+                                    onDoubleTapEmptyAtBeat = { beat ->
+                                        when {
+                                            track.isGroupTrack -> Unit
+                                            track.isAudioTrack -> onImportAudioToTrack(track.index)
+                                            track.acceptsNoteClips -> onCreateClipAt(track.index, beat)
+                                            else -> Unit
+                                        }
+                                    },
+                                    onRenameClip = { clipId -> onRequestRenameClip(track.index, clipId) },
+                                    onColorClips = { keys, col -> onChangeClipsColor(keys, col) },
+                                    onCutClips = onCutClips,
+                                    onCopyClips = onCopyClips,
+                                    onPasteClipsAt = { beat -> onPasteClipsAt(track.index, beat) },
+                                    onDuplicateClips = onDuplicateClips,
+                                    onSplitClipsAtPlayhead = onSplitClipsAtPlayhead,
+                                    onToggleClipsMuted = onToggleClipsMuted,
+                                    onMergeClips = onMergeClips,
+                                    onConvertAudioClipsToMidi = onConvertAudioClipsToMidi,
+                                    onRenderMidiClipsToAudio = onRenderMidiClipsToAudio,
+                                    onConvertMidiClipsToVocal = onConvertMidiClipsToVocal,
+                                    onConvertAudioClipsToVocal = onConvertAudioClipsToVocal,
+                                    onExportVocalClipsToMidi = onExportVocalClipsToMidi,
+                                    onExportVocalClipsToAudio = onExportVocalClipsToAudio,
+                                    hasSelectedAudioClips = hasCheckedAudioClips,
+                                    hasSelectedMidiClips = hasCheckedMidiClips,
+                                    hasSelectedVocalClips = hasCheckedVocalClips,
+                                    onResizeClip = { clipId, len -> onChangeClipLength(track.index, clipId, len) },
+                                    onResizeActiveChanged = { resizing -> isResizingClip = resizing },
+                                    onResizeClipBounds = { clipId, newStart, newLen, commit ->
+                                        if (newStart + newLen > (visibleBars - 4) * 4.0) {
+                                            extraBars = ceil((newStart + newLen) / 4.0).toInt() + 12
+                                        }
+                                        onResizeClipBounds(track.index, clipId, newStart, newLen, commit)
+                                    },
+                                    onDeleteClips = onDeleteClips,
+                                    snapBeat = ::snapClipBeat,
+                                    onClipLongPressDragStart = { clip ->
+                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        onSelectClip(track.index, clip.id)
+                                        val thisKey = track.index to clip.id
+                                        val activeKeys = if (thisKey in latestCheckedClips && latestCheckedClips.size > 1) {
+                                            latestCheckedClips
+                                        } else {
+                                            setOf(thisKey)
+                                        }
+                                        val entries = activeKeys.mapNotNull { (ti, cid) ->
+                                            val srcTrk = latestProject.tracks.getOrNull(ti)
+                                            val c = srcTrk?.clips?.firstOrNull { it.id == cid }
+                                            if (srcTrk != null && c != null) DragClipEntry(ti, srcTrk.trackType, c) else null
+                                        }
+                                        draggingClips = DraggingClipsState(
+                                            anchorTrackIndex = track.index,
+                                            anchorClipId = clip.id,
+                                            entries = entries,
+                                            deltaX = 0f,
+                                            deltaY = 0f,
+                                            totalDragDist = 0f,
+                                            deltaBeats = 0.0,
+                                            deltaTracks = 0
+                                        )
+                                    },
+                                    onClipLongPressDragDelta = { dx, dy ->
+                                        draggingClips?.let { cur ->
+                                            val ndx = cur.deltaX + dx
+                                            val ndy = cur.deltaY + dy
+                                            val rawDeltaBeats = (ndx / beatPx).toDouble()
+                                            val anchorClip = cur.entries.firstOrNull {
+                                                it.sourceTrackIndex == cur.anchorTrackIndex && it.clip.id == cur.anchorClipId
+                                            }?.clip ?: cur.entries.first().clip
+                                            val minStartAcrossGroup = cur.entries.minOf { it.clip.startBeat }
+                                            val snappedAnchorStart = snapClipBeat((anchorClip.startBeat + rawDeltaBeats).coerceAtLeast(0.0))
+                                            val clampedDeltaBeats = (snappedAnchorStart - anchorClip.startBeat)
+                                                .coerceAtLeast(-minStartAcrossGroup)
+
+                                            val rawDeltaTracks = (ndy / rowPx).roundToInt()
+                                            val minTrack = cur.entries.minOf { it.sourceTrackIndex }
+                                            val maxTrack = cur.entries.maxOf { it.sourceTrackIndex }
+                                            val maxTrackIdx = (latestProject.tracks.size - 1).coerceAtLeast(0)
+                                            val clampedDeltaTracks = rawDeltaTracks.coerceIn(-minTrack, maxTrackIdx - maxTrack)
+
+                                            val maxEnd = cur.entries.maxOf { it.clip.endBeat + clampedDeltaBeats }
+                                            if (maxEnd > (visibleBars - 4) * 4.0) {
+                                                extraBars = ceil(maxEnd / 4.0).toInt() + 12
+                                            }
+
+                                            draggingClips = cur.copy(
+                                                deltaX = ndx,
+                                                deltaY = ndy,
+                                                totalDragDist = cur.totalDragDist + abs(dx) + abs(dy),
+                                                deltaBeats = clampedDeltaBeats,
+                                                deltaTracks = clampedDeltaTracks
+                                            )
+                                        }
+                                    },
+                                    onClipLongPressDragEnd = {
+                                        val cur = draggingClips
+                                        draggingClips = null
+                                        if (cur != null) {
+                                            if (cur.totalDragDist > 14f) {
+                                                val keys = cur.entries.map { it.sourceTrackIndex to it.clip.id }.toSet()
+                                                latestMoveBatchCb(keys, cur.deltaBeats, cur.deltaTracks)
+                                            } else {
+                                                contextMenuClipKey = cur.anchorTrackIndex to cur.anchorClipId
+                                            }
+                                        }
+                                    },
+                                    onClipLongPressDragCancel = {
+                                        draggingClips = null
+                                    }
+                                )
+                            }
+                            if (isDropEmptyCreateTrack) {
+                                Box(
+                                    modifier = Modifier
+                                        .width(timelineWidthDp)
+                                        .padding(vertical = 6.dp, horizontal = 8.dp)
+                                        .height(48.dp)
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .background(p.accentPlay.copy(alpha = 0.12f))
+                                        .border(1.2.dp, p.accentPlay.copy(alpha = 0.85f), RoundedCornerShape(12.dp)),
+                                    contentAlignment = Alignment.CenterStart
+                                ) {
+                                    Text(
+                                        text = s.dropCreateNewTrackHint,
+                                        color = p.accentPlay,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        modifier = Modifier.padding(start = 14.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(24.dp))
+                        }
+
+                        // Synchronized Drop Slot Ghosts + Lifted Floating Clips Overlay
+                        draggingClips?.let { drag ->
+                            val dragClipVertPad = if (isMicroRow) 2.dp else 5.dp
+                            val dragClipH = (rowHeight - dragClipVertPad * 2).coerceAtLeast(18.dp)
+                            val shape = RoundedCornerShape(if (isMicroRow) 6.dp else 10.dp)
+                            for (entry in drag.entries) {
+                                val clip = entry.clip
+                                val clipColor = Color(clip.colorHex)
+                                val clipW = (clip.lengthBeats * beatWidthDp).coerceAtLeast(32.0).dp
+                                val srcVisIdx = visibleTracks.indexOfFirst { it.index == entry.sourceTrackIndex }.coerceAtLeast(0)
+
+                                if (drag.totalDragDist > 14f) {
+                                    val targetBeat = (clip.startBeat + drag.deltaBeats).coerceAtLeast(0.0)
+                                    val targetVisIdx = (srcVisIdx + drag.deltaTracks)
+                                        .coerceIn(0, (visibleTracks.size - 1).coerceAtLeast(0))
+                                    val dstTrack = visibleTracks.getOrNull(targetVisIdx)
+                                    val dropCompatible = dstTrack != null && !dstTrack.isGroupTrack && dstTrack.trackType == entry.sourceTrackType
+                                    Box(
+                                        modifier = Modifier
+                                            .offset(
+                                                x = (targetBeat * beatWidthDp).dp,
+                                                y = (targetVisIdx * clampedTrackHeightDp).dp + dragClipVertPad
+                                            )
+                                            .width(clipW)
+                                            .height(dragClipH)
+                                            .clip(shape)
+                                            .background(if (dropCompatible) clipColor.copy(alpha = 0.16f) else p.accentArm.copy(alpha = 0.14f))
+                                            .border(1.5.dp, if (dropCompatible) p.accentPrimary.copy(alpha = 0.85f) else p.accentArm.copy(alpha = 0.78f), shape)
+                                    )
+                                }
+
+                                val floatX = ((clip.startBeat * beatPx).toFloat() + drag.deltaX).coerceAtLeast(0f)
+                                val floatY = (srcVisIdx * rowPx + drag.deltaY + with(density) { dragClipVertPad.toPx() })
+                                Column(
+                                    modifier = Modifier
+                                        .offset { IntOffset(floatX.roundToInt(), floatY.roundToInt()) }
+                                        .graphicsLayer {
+                                            scaleX = 1.04f
+                                            scaleY = 1.04f
+                                            alpha = 0.94f
+                                        }
+                                        .width(clipW)
+                                        .height(dragClipH)
+                                        .shadow(20.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
+                                        .clip(shape)
+                                        .background(clipColor.copy(alpha = if (isMicroRow) 0.88f else 0.36f))
+                                        .border(1.5.dp, Color.White.copy(alpha = 0.92f), shape)
+                                ) {
+                                    if (isMicroRow) {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .background(clipColor.copy(alpha = 0.95f))
+                                                .padding(horizontal = 6.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            Text(
+                                                text = clip.name,
+                                                color = Color(0xFF101218),
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    } else {
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(18.dp)
+                                                .background(clipColor.copy(alpha = 0.95f))
+                                                .padding(horizontal = 7.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            Text(
+                                                text = clip.name,
+                                                color = Color(0xFF101218),
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        ClipContentPreviewCanvas(
+                                            clip = clip,
+                                            bpm = project.bpm,
+                                            waveformStyle = waveformStyle,
+                                            waveformDetail = waveformDetail,
+                                            clipNotePreviewColorMode = clipNotePreviewColorMode,
+                                            showLyrics = entry.sourceTrackType == TrackType.VOCAL || showLyricsOnMidiClips,
+                                            modifier = Modifier.fillMaxSize().padding(3.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        // Full-height Crisp Playhead Overlay (Draw-phase vsync read -> 120fps zero-recomposition!)
+                        Canvas(modifier = Modifier.matchParentSize()) {
+                            val x = (playheadBeatProvider() * beatPx).toFloat().coerceIn(0f, size.width)
+                            val lineCol = if (recordingPreviews.isNotEmpty()) p.accentArm else p.playheadLine
+                            drawLine(
+                                color = lineCol.copy(alpha = 0.22f),
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = 4.dp.toPx()
+                            )
+                            drawLine(
+                                color = lineCol,
+                                start = Offset(x, 0f),
+                                end = Offset(x, size.height),
+                                strokeWidth = 1.6.dp.toPx()
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+
+        // Unified Morandi Floating Clip Cut/Copy/Paste Batch Bar (only when clips are checked!)
+        if (checkedClipKeys.isNotEmpty()) {
+            val barShape = RoundedCornerShape(18.dp)
+            Row(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = 10.dp)
+                    .shadow(8.dp, barShape)
+                    .clip(barShape)
+                    .background(p.bgElevated.copy(alpha = 0.96f))
+                    .glassBorder(barShape)
+                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = s.menuSelectedCount(checkedClipKeys.size),
+                    color = p.accentPrimary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 4.dp)
+                )
+                Box(modifier = Modifier.width(1.dp).height(14.dp).background(p.borderHairline))
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(p.bgSurface)
+                        .clickable { onCutClips(checkedClipKeys) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = p.textPrimary, modifier = Modifier.size(13.dp))
+                    Text(s.menuCut, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                }
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(p.bgSurface)
+                        .clickable { onCopyClips(checkedClipKeys) }
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = p.textPrimary, modifier = Modifier.size(13.dp))
+                    Text(s.menuCopy, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                }
+                if (hasClipClipboard) {
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(11.dp))
+                            .background(p.accentPrimary.copy(alpha = 0.18f))
+                            .clickable { onPasteClipsAt(selectedTrackIndex, playheadBeatProvider()) }
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                        Text(s.menuPaste, color = p.accentPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+                IconToolButton(width = 24.dp, height = 22.dp, cornerRadius = 8.dp, onClick = { onDeleteClips(checkedClipKeys) }) { _ ->
+                    Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                }
+                IconToolButton(width = 22.dp, height = 22.dp, cornerRadius = 8.dp, onClick = onClearSelections) { fg ->
+                    Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackHeaderRow(
+    track: TrackModel,
+    parentGroupColor: Color?,
+    groupMemberCount: Int,
+    availableGroups: List<TrackModel>,
+    meter: TrackPeakStereo,
+    isSelected: Boolean,
+    isChecked: Boolean,
+    multiSelectCount: Int = 1,
+    isDropTarget: Boolean,
+    isDraggingReorder: Boolean,
+    dragOffsetY: Float,
+    rowHeight: Dp,
+    isCollapsed: Boolean = false,
+    showPan: Boolean,
+    showMeters: Boolean,
+    canDelete: Boolean,
+    onSelect: () -> Unit,
+    onToggleChecked: () -> Unit,
+    onToggleGroupCollapsed: () -> Unit,
+    onAssignGroup: (String?) -> Unit,
+    onReorderDragStart: () -> Unit,
+    onReorderDragDelta: (Float) -> Unit,
+    onReorderDragEnd: () -> Unit,
+    onMixerDragStart: () -> Unit,
+    doubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
+    onVolumeChange: (Float) -> Unit,
+    onPanChange: (Float) -> Unit,
+    onToggleMute: () -> Unit,
+    onToggleSolo: () -> Unit,
+    onToggleArm: () -> Unit,
+    onToggleMuteBatch: () -> Unit = {},
+    onRename: () -> Unit,
+    onColorChange: (Long) -> Unit,
+    onDuplicate: () -> Unit,
+    onAddClipAtPlayhead: () -> Unit,
+    onExportTrack: () -> Unit,
+    onResetMixer: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val trackColor = Color(track.colorHex)
+    var menuExpanded by remember { mutableStateOf(false) }
+
+    val startReorderCb by rememberUpdatedState(onReorderDragStart)
+    val deltaReorderCb by rememberUpdatedState(onReorderDragDelta)
+    val endReorderCb by rememberUpdatedState(onReorderDragEnd)
+    val selectCb by rememberUpdatedState(onSelect)
+    val toggleCheckedCb by rememberUpdatedState(onToggleChecked)
+    val latestDblAction by rememberUpdatedState(doubleTapAction)
+    var lastTapMs by remember(track.index) { mutableLongStateOf(0L) }
+
+    val isMicroRow = rowHeight <= 38.dp
+    val isCompactRow = rowHeight > 38.dp && rowHeight <= 66.dp
+    val cardCorner = when {
+        isMicroRow -> 6.dp
+        isCollapsed -> 9.dp
+        isCompactRow -> 10.dp
+        else -> 12.dp
+    }
+    val cardVertPad = when {
+        isMicroRow -> 1.5.dp
+        isCompactRow -> 2.dp
+        else -> 3.dp
+    }
+
+    Box(
+        modifier = Modifier
+            .graphicsLayer {
+                translationY = if (isDraggingReorder) dragOffsetY else 0f
+                scaleX = if (isDraggingReorder) 1.02f else 1f
+                scaleY = if (isDraggingReorder) 1.02f else 1f
+                alpha = if (isDraggingReorder) 0.92f else 1f
+            }
+    ) {
+        // Left vertical group connector bar for child tracks inside a Track Group
+        if (parentGroupColor != null) {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.CenterStart)
+                    .padding(start = if (isCollapsed) 1.5.dp else 7.dp)
+                    .width(if (isCollapsed) 2.dp else 2.5.dp)
+                    .height((rowHeight - 2.dp).coerceAtLeast(16.dp))
+                    .clip(CircleShape)
+                    .background(parentGroupColor.copy(alpha = 0.65f))
+            )
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(rowHeight)
+                .padding(
+                    start = when {
+                        isCollapsed && parentGroupColor != null -> 5.dp
+                        isCollapsed -> 3.dp
+                        parentGroupColor != null -> 15.dp
+                        else -> 6.dp
+                    },
+                    end = if (isCollapsed) 3.dp else 6.dp,
+                    top = cardVertPad,
+                    bottom = cardVertPad
+                )
+                .clip(RoundedCornerShape(cardCorner))
+                .background(
+                    when {
+                        isDraggingReorder -> p.bgElevated
+                        isDropTarget -> p.accentPrimary.copy(alpha = 0.24f)
+                        isChecked -> p.accentPrimary.copy(alpha = 0.14f)
+                        track.isGroupTrack -> trackColor.copy(alpha = if (isSelected) 0.22f else 0.14f)
+                        isSelected -> trackColor.copy(alpha = if (p.isLight) 0.14f else 0.13f)
+                        else -> p.bgCanvas.copy(alpha = if (p.isLight) 0.7f else 0.55f)
+                    }
+                )
+                .border(
+                    width = when {
+                        isDraggingReorder || isDropTarget -> 1.5.dp
+                        isChecked -> 1.dp
+                        track.isGroupTrack || isSelected -> 0.9.dp
+                        else -> 0.dp
+                    },
+                    color = when {
+                        isDraggingReorder || isDropTarget || isChecked -> p.accentPrimary
+                        track.isGroupTrack -> trackColor.copy(alpha = if (isSelected) 0.80f else 0.45f)
+                        isSelected -> trackColor.copy(alpha = 0.55f)
+                        else -> Color.Transparent
+                    },
+                    shape = RoundedCornerShape(cardCorner)
+                )
+                // Tap selects; Right-click opens menu; Long-press in place opens menu; Long-press + drag reorders or drops into Group!
+                .pointerInput(track.index) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                            if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
+                                event.changes.forEach { it.consume() }
+                                selectCb()
+                                menuExpanded = true
+                            }
+                        }
+                    }
+                }
+                .pointerInput(track.index) {
+                    detectTapGestures(onTap = {
+                        val now = System.currentTimeMillis()
+                        if (now - lastTapMs < 320L) {
+                            lastTapMs = 0L
+                            when (latestDblAction) {
+                                ClipDoubleTapAction.TOGGLE_SELECT -> toggleCheckedCb()
+                                ClipDoubleTapAction.CONTEXT_MENU,
+                                ClipDoubleTapAction.OPEN_PIANO_ROLL -> {
+                                    selectCb()
+                                    menuExpanded = true
+                                }
+                            }
+                        } else {
+                            lastTapMs = now
+                            selectCb()
+                        }
+                    })
+                }
+                .pointerInput(track.index) {
+                    var totalDist = 0f
+                    var dragStarted = false
+                    detectDragGesturesAfterLongPress(
+                        onDragStart = {
+                            totalDist = 0f
+                            dragStarted = false
+                        },
+                        onDrag = { change, dragAmount ->
+                            change.consume()
+                            totalDist += abs(dragAmount.x) + abs(dragAmount.y)
+                            if (!dragStarted && totalDist > 12f) {
+                                dragStarted = true
+                                startReorderCb()
+                            }
+                            if (dragStarted) deltaReorderCb(dragAmount.y)
+                        },
+                        onDragEnd = {
+                            if (dragStarted) {
+                                endReorderCb()
+                            } else {
+                                selectCb()
+                                menuExpanded = true
+                            }
+                        },
+                        onDragCancel = {
+                            if (dragStarted) endReorderCb()
+                        }
+                    )
+                }
+        ) {
+            // Left Vertical Reorder Color Pill Handle
+            Box(
+                modifier = Modifier
+                    .width(if (isCollapsed) 8.dp else if (isMicroRow) 10.dp else 14.dp)
+                    .fillMaxHeight()
+                    .pointerInput(track.index) {
+                        detectVerticalDragGestures(
+                            onDragStart = { startReorderCb() },
+                            onVerticalDrag = { change, dragAmount ->
+                                change.consume()
+                                deltaReorderCb(dragAmount)
+                            },
+                            onDragEnd = { endReorderCb() },
+                            onDragCancel = { endReorderCb() }
+                        )
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                Box(
+                    modifier = Modifier
+                        .width(4.dp)
+                        .fillMaxHeight(if (isMicroRow) 0.78f else 0.76f)
+                        .clip(CircleShape)
+                        .background(if (isSelected || track.isGroupTrack) trackColor else trackColor.copy(alpha = 0.65f))
+                )
+            }
+
+            if (isCollapsed) {
+                // Ultra-clean 40dp collapsed track rail card: type icon + track # + Mute/Solo/Arm status dots
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(end = 2.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val typeIcon = when {
+                        track.isGroupTrack -> Icons.Default.FolderCopy
+                        track.isAudioTrack -> Icons.Default.GraphicEq
+                        track.isVocalTrack -> Icons.Default.RecordVoiceOver
+                        else -> Icons.Default.Piano
+                    }
+                    val typeTint = when {
+                        track.isGroupTrack -> trackColor
+                        track.isAudioTrack -> p.accentSecondary
+                        track.isVocalTrack -> p.accentPrimary
+                        isSelected -> trackColor
+                        else -> p.textSecondary
+                    }
+                    if (rowHeight >= 46.dp) {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = typeIcon,
+                                contentDescription = track.name,
+                                tint = typeTint,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "${track.index + 1}",
+                                color = if (isSelected) p.textPrimary else p.textSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                            if (track.muted || track.solo || (track.armed && !track.isGroupTrack)) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    if (track.muted) {
+                                        Box(modifier = Modifier.size(4.5.dp).clip(CircleShape).background(p.accentAmber))
+                                    }
+                                    if (track.solo) {
+                                        Box(modifier = Modifier.size(4.5.dp).clip(CircleShape).background(p.accentSolo))
+                                    }
+                                    if (track.armed && !track.isGroupTrack) {
+                                        Box(modifier = Modifier.size(4.5.dp).clip(CircleShape).background(p.accentArm))
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        Icon(
+                            imageVector = typeIcon,
+                            contentDescription = track.name,
+                            tint = typeTint,
+                            modifier = Modifier.size(if (isMicroRow) 11.dp else 12.dp)
+                        )
+                        if (track.muted || track.solo || (track.armed && !track.isGroupTrack)) {
+                            Row(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(top = 2.dp, end = 1.dp),
+                                horizontalArrangement = Arrangement.spacedBy(1.5.dp)
+                            ) {
+                                if (track.muted) {
+                                    Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(p.accentAmber))
+                                }
+                                if (track.solo) {
+                                    Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(p.accentSolo))
+                                }
+                                if (track.armed && !track.isGroupTrack) {
+                                    Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(p.accentArm))
+                                }
+                            }
+                        }
+                    }
+                }
+            } else if (isMicroRow) {
+                // Single-strip multi-track overview (24dp..38dp): ZERO vertical overflow, ZERO clipping!
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(end = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    if (track.isGroupTrack) {
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .clip(CircleShape)
+                                .background(trackColor.copy(alpha = 0.25f))
+                                .clickable { onToggleGroupCollapsed() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
+                                contentDescription = null,
+                                tint = trackColor,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
+
+                    val microIcon = when {
+                        track.isGroupTrack -> Icons.Default.FolderCopy
+                        track.isAudioTrack -> Icons.Default.GraphicEq
+                        track.isVocalTrack -> Icons.Default.RecordVoiceOver
+                        else -> Icons.Default.Piano
+                    }
+                    val microIconTint = when {
+                        track.isGroupTrack -> trackColor
+                        track.isAudioTrack -> p.accentSecondary
+                        track.isVocalTrack -> p.accentPrimary
+                        else -> p.textSecondary
+                    }
+                    Icon(
+                        imageVector = microIcon,
+                        contentDescription = null,
+                        tint = microIconTint,
+                        modifier = Modifier.size(11.dp)
+                    )
+
+                    Text(
+                        text = if (track.isGroupTrack && groupMemberCount > 0) "${track.name} ($groupMemberCount)" else track.name,
+                        color = p.textPrimary,
+                        fontSize = 10.sp,
+                        fontWeight = if (isSelected || track.isGroupTrack) FontWeight.SemiBold else FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        MicroTogglePill(
+                            text = "M",
+                            active = track.muted,
+                            activeColor = p.accentAmber,
+                            activeTextColor = p.onAccent,
+                            onClick = onToggleMute
+                        )
+                        MicroTogglePill(
+                            text = "S",
+                            active = track.solo,
+                            activeColor = p.accentSolo,
+                            activeTextColor = p.onAccent,
+                            onClick = onToggleSolo
+                        )
+                    }
+
+                    if (showMeters) {
+                        MiniHorizontalStereoMeter(
+                            peakL = if (track.muted) 0f else meter.left,
+                            peakR = if (track.muted) 0f else meter.right,
+                            modifier = Modifier.width(20.dp).height(6.dp)
+                        )
+                    }
+                }
+            } else if (isCompactRow) {
+                // Sleek 2-row compact header (39dp..66dp): Name + M/S/Arm on Row 1, Slim Volume Bar on Row 2
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(end = 5.dp, top = 3.dp, bottom = 3.dp),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        if (track.isGroupTrack) {
+                            Box(
+                                modifier = Modifier
+                                    .size(15.dp)
+                                    .clip(CircleShape)
+                                    .background(trackColor.copy(alpha = 0.25f))
+                                    .clickable { onToggleGroupCollapsed() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    tint = trackColor,
+                                    modifier = Modifier.size(12.dp)
+                                )
+                            }
+                        } else {
+                            StudioCheckBadge(
+                                checked = isChecked,
+                                accentColor = p.accentPrimary,
+                                size = 12.dp,
+                                onToggle = onToggleChecked
+                            )
+                        }
+
+                        if (track.isGroupTrack) {
+                            Icon(Icons.Default.FolderCopy, contentDescription = null, tint = trackColor, modifier = Modifier.size(11.dp))
+                        } else if (track.isAudioTrack) {
+                            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(11.dp))
+                        } else if (track.isVocalTrack) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = p.accentPrimary, modifier = Modifier.size(11.dp))
+                        } else {
+                            Icon(Icons.Default.Piano, contentDescription = null, tint = trackColor, modifier = Modifier.size(11.dp))
+                        }
+
+                        Text(
+                            text = if (track.isGroupTrack && groupMemberCount > 0) "${track.name} ($groupMemberCount)" else track.name,
+                            color = p.textPrimary,
+                            fontSize = 10.5.sp,
+                            fontWeight = if (isSelected || track.isGroupTrack) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            StudioToggle("M", track.muted, p.accentAmber, p.onAccent, width = 19.dp, height = 17.dp, onClick = onToggleMute)
+                            StudioToggle("S", track.solo, p.accentSolo, p.onAccent, width = 19.dp, height = 17.dp, onClick = onToggleSolo)
+                            if (!track.isGroupTrack) {
+                                StudioToggle("●", track.armed, p.accentArm, Color.White, width = 19.dp, height = 17.dp, onClick = onToggleArm)
+                            }
+                        }
+                    }
+
+                    CompactVolumeBar(
+                        volume = track.volume,
+                        accentColor = trackColor,
+                        barHeight = if (rowHeight < 50.dp) 9.dp else 13.dp,
+                        onDragStart = onMixerDragStart,
+                        onVolumeChange = onVolumeChange,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                if (showMeters) {
+                    Box(modifier = Modifier.fillMaxHeight().padding(top = 4.dp, bottom = 4.dp, end = 5.dp)) {
+                        VerticalStereoMeter(
+                            peakL = if (track.muted) 0f else meter.left,
+                            peakR = if (track.muted) 0f else meter.right
+                        )
+                    }
+                }
+            } else {
+                // Full desktop-class mixer header (> 66dp)
+                val innerVertPad = if (rowHeight < 78.dp) 5.dp else 7.dp
+                Column(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight()
+                        .padding(end = 6.dp, top = innerVertPad, bottom = innerVertPad),
+                    verticalArrangement = Arrangement.SpaceBetween
+                ) {
+                    // Top Row: Group Chevron OR CheckBadge + Type Icon + Track Name + M/S/●
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        if (track.isGroupTrack) {
+                            Box(
+                                modifier = Modifier
+                                    .size(18.dp)
+                                    .clip(CircleShape)
+                                    .background(trackColor.copy(alpha = 0.25f))
+                                    .clickable { onToggleGroupCollapsed() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    tint = trackColor,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        } else {
+                            StudioCheckBadge(
+                                checked = isChecked,
+                                accentColor = p.accentPrimary,
+                                size = 14.dp,
+                                onToggle = onToggleChecked
+                            )
+                        }
+
+                        if (track.isGroupTrack) {
+                            Icon(Icons.Default.FolderCopy, contentDescription = null, tint = trackColor, modifier = Modifier.size(12.dp))
+                        } else if (track.isAudioTrack) {
+                            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
+                        } else if (track.isVocalTrack) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                        } else {
+                            Icon(Icons.Default.Piano, contentDescription = null, tint = trackColor, modifier = Modifier.size(12.dp))
+                        }
+
+                        Text(
+                            text = if (track.isGroupTrack && groupMemberCount > 0) "${track.name} ($groupMemberCount)" else track.name,
+                            color = p.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (isSelected || track.isGroupTrack) FontWeight.SemiBold else FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+
+                        Row(horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                            StudioToggle("M", track.muted, p.accentAmber, p.onAccent, onClick = onToggleMute)
+                            StudioToggle("S", track.solo, p.accentSolo, p.onAccent, onClick = onToggleSolo)
+                            if (!track.isGroupTrack) {
+                                StudioToggle("●", track.armed, p.accentArm, Color.White, onClick = onToggleArm)
+                            }
+                        }
+                    }
+
+                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                        StudioLevelSlider(
+                            volume = track.volume,
+                            accentColor = trackColor,
+                            onDragStart = onMixerDragStart,
+                            onVolumeChange = onVolumeChange,
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        if (showPan && rowHeight >= 76.dp) {
+                            StudioPanSlider(
+                                pan = track.pan,
+                                accentColor = p.accentPrimary,
+                                onDragStart = onMixerDragStart,
+                                onPanChange = onPanChange,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
+                }
+
+                if (showMeters) {
+                    Box(modifier = Modifier.fillMaxHeight().padding(top = innerVertPad, bottom = innerVertPad, end = 6.dp)) {
+                        VerticalStereoMeter(
+                            peakL = if (track.muted) 0f else meter.left,
+                            peakR = if (track.muted) 0f else meter.right
+                        )
+                    }
+                }
+            }
+        }
+
+        StudioDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = { menuExpanded = false }
+        ) {
+            if (multiSelectCount > 1) {
+                // Dedicated Multi-Selected Tracks Secondary Menu: Mix & Export, Batch Mute, Group, Color, Batch Delete!
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(p.accentPrimary.copy(alpha = 0.14f))
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.CheckBox, contentDescription = null, tint = p.accentPrimary, modifier = Modifier.size(14.dp))
+                    Text(
+                        text = s.menuSelectedCount(multiSelectCount),
+                        color = p.accentPrimary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text(s.menuMixExportTracks, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.IosShare, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                    onClick = { menuExpanded = false; onExportTrack() }
+                )
+                DropdownMenuItem(
+                    text = { Text(s.menuBatchMuteTracks, color = p.textPrimary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.VolumeOff, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                    onClick = { menuExpanded = false; onToggleMuteBatch() }
+                )
+                if (availableGroups.isNotEmpty() || track.groupId != null) {
+                    HorizontalDivider(color = p.borderHairline)
+                    DropdownMenuItem(
+                        text = { Text(s.menuRemoveFromGroup, color = p.accentAmber, fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Default.FolderOff, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                        onClick = { menuExpanded = false; onAssignGroup(null) }
+                    )
+                    availableGroups.forEach { grp ->
+                        DropdownMenuItem(
+                            text = { Text("${s.menuAssignGroup}: ${grp.name}", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.FolderCopy, null, tint = Color(grp.colorHex), modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onAssignGroup(grp.trackUid) }
+                        )
+                    }
+                }
+                HorizontalDivider(color = p.borderHairline)
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    STUDIO_COLOR_SWATCHES.forEach { col ->
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(Color(col))
+                                .clickable { menuExpanded = false; onColorChange(col) }
+                        )
+                    }
+                }
+                if (canDelete) {
+                    HorizontalDivider(color = p.borderHairline)
+                    DropdownMenuItem(
+                        text = { Text("${s.menuDeleteSelectedTracks} ($multiSelectCount)", color = p.accentArm, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                        leadingIcon = { Icon(Icons.Default.DeleteSweep, null, tint = p.accentArm, modifier = Modifier.size(16.dp)) },
+                        onClick = { menuExpanded = false; onDelete() }
+                    )
+                }
+            } else {
+                DropdownMenuItem(
+                    text = { Text(s.menuRename, color = p.textPrimary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = { menuExpanded = false; onRename() }
+                )
+                if (!track.isGroupTrack) {
+                    DropdownMenuItem(
+                        text = { Text(if (track.isAudioTrack) s.fileImportAudio else s.menuAddClip, color = p.textPrimary, fontSize = 12.sp) },
+                        leadingIcon = {
+                            Icon(
+                                if (track.isAudioTrack) Icons.Default.AudioFile else Icons.Default.LibraryAdd,
+                                null,
+                                tint = p.accentPlay,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        onClick = { menuExpanded = false; onAddClipAtPlayhead() }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text(s.menuDuplicate, color = p.textPrimary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = { menuExpanded = false; onDuplicate() }
+                )
+                if (!track.isGroupTrack && (track.groupId != null || availableGroups.isNotEmpty())) {
+                    HorizontalDivider(color = p.borderHairline)
+                    if (track.groupId != null) {
+                        DropdownMenuItem(
+                            text = { Text(s.menuRemoveFromGroup, color = p.accentAmber, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.FolderOff, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onAssignGroup(null) }
+                        )
+                    }
+                    availableGroups.filter { it.trackUid != track.groupId }.forEach { grp ->
+                        DropdownMenuItem(
+                            text = { Text("${s.menuAssignGroup}: ${grp.name}", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.FolderCopy, null, tint = Color(grp.colorHex), modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onAssignGroup(grp.trackUid) }
+                        )
+                    }
+                }
+                if (!track.isGroupTrack) {
+                    DropdownMenuItem(
+                        text = { Text(s.menuExportTrack, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                        leadingIcon = { Icon(Icons.Default.IosShare, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                        onClick = { menuExpanded = false; onExportTrack() }
+                    )
+                }
+                DropdownMenuItem(
+                    text = { Text(s.menuResetMixer, color = p.textPrimary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.RestartAlt, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = { menuExpanded = false; onResetMixer() }
+                )
+                HorizontalDivider(color = p.borderHairline)
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    STUDIO_COLOR_SWATCHES.forEach { col ->
+                        Box(
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clip(CircleShape)
+                                .background(Color(col))
+                                .border(
+                                    width = if (col == track.colorHex) 1.8.dp else 0.dp,
+                                    color = if (col == track.colorHex) p.textPrimary else Color.Transparent,
+                                    shape = CircleShape
+                                )
+                                .clickable { menuExpanded = false; onColorChange(col) }
+                        )
+                    }
+                }
+                if (canDelete) {
+                    HorizontalDivider(color = p.borderHairline)
+                    DropdownMenuItem(
+                        text = { Text(s.menuDelete, color = p.accentArm, fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                        leadingIcon = { Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(16.dp)) },
+                        onClick = { menuExpanded = false; onDelete() }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun MicroTogglePill(
+    text: String,
+    active: Boolean,
+    activeColor: Color,
+    activeTextColor: Color,
+    onClick: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(5.dp)
+    Box(
+        modifier = Modifier
+            .size(width = 17.dp, height = 16.dp)
+            .clip(shape)
+            .background(if (active) activeColor else p.bgSurface.copy(alpha = 0.85f))
+            .clickable { onClick() },
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = if (active) activeTextColor else p.textSecondary,
+            fontSize = 8.sp,
+            lineHeight = 9.sp,
+            fontWeight = FontWeight.Bold,
+            maxLines = 1
+        )
+    }
+}
+
+@Composable
+private fun MiniHorizontalStereoMeter(
+    peakL: Float,
+    peakR: Float,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    Canvas(modifier = modifier) {
+        if (size.width <= 2f || size.height <= 2f) return@Canvas
+        val gap = 1.2.dp.toPx()
+        val chH = ((size.height - gap) / 2f).coerceAtLeast(1.5f)
+        val radius = CornerRadius(chH * 0.5f)
+
+        fun drawBar(y: Float, peak: Float) {
+            val level = peak.coerceIn(0f, 1f)
+            drawRoundRect(
+                color = p.textMuted.copy(alpha = 0.16f),
+                topLeft = Offset(0f, y),
+                size = Size(size.width, chH),
+                cornerRadius = radius
+            )
+            if (level > 0.01f) {
+                val fillCol = when {
+                    level >= 0.90f -> p.accentArm
+                    level >= 0.72f -> p.accentAmber
+                    else -> p.accentPlay
+                }
+                drawRoundRect(
+                    color = fillCol,
+                    topLeft = Offset(0f, y),
+                    size = Size((size.width * level).coerceAtLeast(chH), chH),
+                    cornerRadius = radius
+                )
+            }
+        }
+        drawBar(0f, peakL)
+        drawBar(chH + gap, peakR)
+    }
+}
+
+@Composable
+private fun CompactVolumeBar(
+    volume: Float,
+    accentColor: Color,
+    barHeight: Dp,
+    onDragStart: () -> Unit,
+    onVolumeChange: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val maxVol = 1.25f
+    val startCb by rememberUpdatedState(onDragStart)
+    val volCb by rememberUpdatedState(onVolumeChange)
+    val shape = RoundedCornerShape(barHeight / 2)
+
+    Box(
+        modifier = modifier
+            .height(barHeight)
+            .clip(shape)
+            .background(p.bgSurface.copy(alpha = 0.85f))
+            .pointerInput(Unit) {
+                detectTapGestures(
+                    onDoubleTap = { startCb(); volCb(1.0f) },
+                    onTap = { offset ->
+                        startCb()
+                        val ratio = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        volCb(ratio * maxVol)
+                    }
+                )
+            }
+            .pointerInput(Unit) {
+                detectHorizontalDragGestures(
+                    onDragStart = { startCb() },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val ratio = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        volCb(ratio * maxVol)
+                    }
+                )
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.width <= 1f || size.height <= 1f) return@Canvas
+            val volFrac = (volume / maxVol).coerceIn(0f, 1f)
+            val unityX = (1.0f / maxVol) * size.width
+            val r = CornerRadius(size.height * 0.5f)
+            drawLine(
+                color = p.textMuted.copy(alpha = 0.30f),
+                start = Offset(unityX, 1.dp.toPx()),
+                end = Offset(unityX, (size.height - 1.dp.toPx()).coerceAtLeast(1.dp.toPx())),
+                strokeWidth = 1.dp.toPx()
+            )
+            if (volFrac > 0.005f) {
+                drawRoundRect(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(accentColor.copy(alpha = 0.28f), accentColor.copy(alpha = 0.68f))
+                    ),
+                    size = Size(size.width * volFrac, size.height),
+                    cornerRadius = r
+                )
+            }
+            val padX = minOf(2.dp.toPx(), size.width * 0.45f)
+            val handleX = (size.width * volFrac).coerceIn(padX, (size.width - padX).coerceAtLeast(padX))
+            drawRoundRect(
+                color = if (p.isLight) Color.White else Color(0xFFF5F5F7),
+                topLeft = Offset(handleX - 1.dp.toPx(), 1.5.dp.toPx()),
+                size = Size(2.dp.toPx(), (size.height - 3.dp.toPx()).coerceAtLeast(2.dp.toPx())),
+                cornerRadius = CornerRadius(1.dp.toPx())
+            )
+        }
+    }
+}
+
+@Composable
+private fun TimelineRuler(
+    totalBars: Int,
+    songTotalBeats: Double,
+    beatsPerBar: Double,
+    beatStep: Double,
+    beatWidthDp: Float,
+    loopEnabled: Boolean,
+    loopStartBeat: Double,
+    loopEndBeat: Double,
+    playheadBeatProvider: () -> Double,
+    rulerHeight: Dp,
+    onSeekBeat: (Double) -> Unit,
+    onLoopDragStart: () -> Unit,
+    onLoopRangeChange: (Double, Double) -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val view = LocalView.current
+    val density = LocalDensity.current
+    val beatPx = with(density) { beatWidthDp.dp.toPx() }
+    val totalBeats = totalBars * beatsPerBar
+
+    val latestLoopStart by rememberUpdatedState(loopStartBeat)
+    val latestLoopEnd by rememberUpdatedState(loopEndBeat)
+    val latestSeekCb by rememberUpdatedState(onSeekBeat)
+    val latestLoopStartCb by rememberUpdatedState(onLoopDragStart)
+    val latestLoopChangeCb by rememberUpdatedState(onLoopRangeChange)
+    val latestBeatsPerBar by rememberUpdatedState(beatsPerBar)
+
+    var longPressMenuBar by remember { mutableStateOf<Int?>(null) }
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(rulerHeight)
+            .background(p.bgCanvasAlt)
+            .pointerInput(beatPx, totalBars, beatsPerBar) {
+                detectTapGestures(
+                    onTap = { offset ->
+                        val rawBeat = (offset.x / beatPx).toDouble()
+                        val snapped = (floor(rawBeat * 2.0) / 2.0).coerceAtLeast(0.0)
+                        latestSeekCb(snapped)
+                    },
+                    onLongPress = { offset ->
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        val rawBeat = (offset.x / beatPx).toDouble().coerceAtLeast(0.0)
+                        val barIdx = floor(rawBeat / latestBeatsPerBar).toInt().coerceIn(0, (totalBars - 1).coerceAtLeast(0))
+                        longPressMenuBar = barIdx
+                    }
+                )
+            }
+            .pointerInput(beatPx, totalBars) {
+                var dragMode = LoopDragMode.NONE
+                var grabOffsetBeats = 0.0
+                var initialLoopLen = 4.0
+
+                detectHorizontalDragGestures(
+                    onDragStart = { startOffset ->
+                        val startX = (latestLoopStart * beatPx).toFloat()
+                        val endX = (latestLoopEnd * beatPx).toFloat()
+                        val handleSlop = 18.dp.toPx()
+
+                        dragMode = when {
+                            abs(startOffset.x - startX) <= handleSlop -> LoopDragMode.LEFT_EDGE
+                            abs(startOffset.x - endX) <= handleSlop -> LoopDragMode.RIGHT_EDGE
+                            startOffset.x in startX..endX && startOffset.y <= size.height * 0.65f -> LoopDragMode.MOVE_BODY
+                            else -> LoopDragMode.NONE
+                        }
+
+                        if (dragMode != LoopDragMode.NONE) {
+                            latestLoopStartCb()
+                            grabOffsetBeats = (startOffset.x / beatPx).toDouble() - latestLoopStart
+                            initialLoopLen = (latestLoopEnd - latestLoopStart).coerceAtLeast(1.0)
+                        } else {
+                            val b = (startOffset.x / beatPx).toDouble().coerceAtLeast(0.0)
+                            latestSeekCb(b)
+                        }
+                    },
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val beatAtPointer = (change.position.x / beatPx).toDouble()
+                        when (dragMode) {
+                            LoopDragMode.LEFT_EDGE -> {
+                                val snapped = round(beatAtPointer).coerceIn(0.0, (latestLoopEnd - 1.0).coerceAtLeast(0.0))
+                                if (abs(snapped - latestLoopStart) >= 0.01) {
+                                    latestLoopChangeCb(snapped, latestLoopEnd)
+                                }
+                            }
+                            LoopDragMode.RIGHT_EDGE -> {
+                                val snapped = round(beatAtPointer).coerceIn(latestLoopStart + 1.0, totalBeats)
+                                if (abs(snapped - latestLoopEnd) >= 0.01) {
+                                    latestLoopChangeCb(latestLoopStart, snapped)
+                                }
+                            }
+                            LoopDragMode.MOVE_BODY -> {
+                                val newStart = round(beatAtPointer - grabOffsetBeats).coerceAtLeast(0.0)
+                                val newEnd = newStart + initialLoopLen
+                                if (abs(newStart - latestLoopStart) >= 0.01) {
+                                    latestLoopChangeCb(newStart, newEnd)
+                                }
+                            }
+                            LoopDragMode.NONE -> {
+                                latestSeekCb(beatAtPointer.coerceAtLeast(0.0))
+                            }
+                        }
+                    },
+                    onDragEnd = { dragMode = LoopDragMode.NONE },
+                    onDragCancel = { dragMode = LoopDragMode.NONE }
+                )
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            if (size.width <= 2f || size.height <= 2f) return@Canvas
+            val loopX1 = (loopStartBeat * beatPx).toFloat().coerceIn(0f, (size.width - 2f).coerceAtLeast(0f))
+            val minX2 = (loopX1 + 8f).coerceAtMost(size.width)
+            val loopX2 = (loopEndBeat * beatPx).toFloat().coerceIn(minX2, size.width)
+            val braceColor = if (loopEnabled) p.accentAmber else p.textMuted.copy(alpha = 0.45f)
+            val braceH = 11.dp.toPx()
+
+            drawRoundRect(
+                color = braceColor.copy(alpha = if (loopEnabled) 0.28f else 0.14f),
+                topLeft = Offset(loopX1, 2.dp.toPx()),
+                size = Size(loopX2 - loopX1, braceH),
+                cornerRadius = CornerRadius(5.dp.toPx())
+            )
+            drawRoundRect(
+                color = braceColor,
+                topLeft = Offset(loopX1, 2.dp.toPx()),
+                size = Size(loopX2 - loopX1, 3.dp.toPx()),
+                cornerRadius = CornerRadius(1.5.dp.toPx())
+            )
+            val handleW = 5.dp.toPx()
+            drawRoundRect(
+                color = braceColor,
+                topLeft = Offset(loopX1, 2.dp.toPx()),
+                size = Size(handleW, braceH),
+                cornerRadius = CornerRadius(2.5.dp.toPx())
+            )
+            drawRoundRect(
+                color = braceColor,
+                topLeft = Offset((loopX2 - handleW).coerceAtLeast(loopX1), 2.dp.toPx()),
+                size = Size(handleW, braceH),
+                cornerRadius = CornerRadius(2.5.dp.toPx())
+            )
+
+            val totalSteps = ceil(totalBeats / beatStep).toInt()
+            for (st in 0..totalSteps) {
+                val beat = st * beatStep
+                val x = (beat * beatPx).toFloat()
+                val modBar = beat % beatsPerBar
+                val isBar = modBar < 1e-3 || abs(modBar - beatsPerBar) < 1e-3
+                drawLine(
+                    color = if (isBar) p.gridBarLine else p.gridBeatLine,
+                    start = Offset(x, if (isBar) 14.dp.toPx() else size.height * 0.72f),
+                    end = Offset(x, size.height),
+                    strokeWidth = if (isBar) 1.dp.toPx() else 0.6.dp.toPx()
+                )
+            }
+
+            val px = (playheadBeatProvider() * beatPx).toFloat().coerceIn(0f, size.width)
+            drawCircle(color = p.playheadLine, radius = 3.5.dp.toPx(), center = Offset(px, size.height - 4.dp.toPx()))
+        }
+
+        for (bar in 0 until totalBars) {
+            Text(
+                text = "${bar + 1}",
+                color = p.textSecondary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.offset(x = (bar * beatsPerBar * beatWidthDp + 4.0).dp, y = 14.dp)
+            )
+        }
+
+        // Long-Press Loop / Export Selection Context Menu anchored right at the pressed bar!
+        longPressMenuBar?.let { barIdx ->
+            val barNum = barIdx + 1
+            val barStartBeat = barIdx * beatsPerBar
+            val barEndBeat = (barIdx + 1) * beatsPerBar
+            Box(
+                modifier = Modifier.offset(x = (barStartBeat * beatWidthDp).dp, y = rulerHeight)
+            ) {
+                StudioDropdownMenu(
+                    expanded = true,
+                    onDismissRequest = { longPressMenuBar = null }
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                s.rulerSetRangeStart(barNum),
+                                color = p.accentAmber,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.FirstPage, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            longPressMenuBar = null
+                            onLoopDragStart()
+                            val newStart = barStartBeat
+                            val newEnd = if (loopEndBeat <= newStart + 0.5) (newStart + beatsPerBar * 4.0) else loopEndBeat
+                            onLoopRangeChange(newStart, newEnd)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                s.rulerSetRangeEnd(barNum),
+                                color = p.accentPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.LastPage, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            longPressMenuBar = null
+                            onLoopDragStart()
+                            val newEnd = barEndBeat
+                            val newStart = if (loopStartBeat >= newEnd - 0.5) (newEnd - beatsPerBar * 4.0).coerceAtLeast(0.0) else loopStartBeat
+                            onLoopRangeChange(newStart, newEnd)
+                        }
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                s.rulerSelect4Bars(barNum, barNum + 3),
+                                color = p.textPrimary,
+                                fontSize = 12.sp
+                            )
+                        },
+                        leadingIcon = { Icon(Icons.Default.LinearScale, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            longPressMenuBar = null
+                            onLoopDragStart()
+                            onLoopRangeChange(barStartBeat, barStartBeat + beatsPerBar * 4.0)
+                        }
+                    )
+                    HorizontalDivider(color = p.borderHairline)
+                    DropdownMenuItem(
+                        text = { Text(s.rulerSelectFullSong, color = p.textSecondary, fontSize = 12.sp) },
+                        leadingIcon = { Icon(Icons.Default.SelectAll, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                        onClick = {
+                            longPressMenuBar = null
+                            onLoopDragStart()
+                            onLoopRangeChange(0.0, songTotalBeats.coerceAtLeast(beatsPerBar))
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackTimelineLane(
+    track: TrackModel,
+    groupMemberClips: List<MidiClipModel>,
+    totalBars: Int,
+    bpm: Double = 120.0,
+    beatsPerBar: Double,
+    beatStep: Double,
+    beatWidthDp: Float,
+    beatPx: Float,
+    rowHeight: Dp,
+    isTrackSelected: Boolean,
+    isResourceDropLane: Boolean,
+    selectedClipId: String?,
+    checkedClipKeys: Set<Pair<Int, String>>,
+    clipDoubleTapAction: ClipDoubleTapAction,
+    waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
+    waveformDetail: WaveformDetail = WaveformDetail.HIGH,
+    clipNotePreviewColorMode: ClipNotePreviewColorMode = ClipNotePreviewColorMode.FOLLOW_CLIP,
+    showLyricsOnMidiClips: Boolean = true,
+    hasClipClipboard: Boolean = false,
+    playheadBeatProvider: () -> Double = { 0.0 },
+    draggingClips: DraggingClipsState?,
+    contextMenuClipId: String?,
+    onDismissContextMenu: () -> Unit,
+    onOpenContextMenu: (String) -> Unit,
+    recordingPreview: ActiveRecordingPreview?,
+    vocalClipRenderProgress: Map<Pair<Int, String>, Float> = emptyMap(),
+    onSelectClip: (String) -> Unit,
+    onToggleClipChecked: (String) -> Unit,
+    onOpenPianoRoll: (String) -> Unit,
+    onDoubleTapEmptyAtBeat: (Double) -> Unit,
+    onRenameClip: (String) -> Unit,
+    onColorClips: (Set<Pair<Int, String>>, Long) -> Unit,
+    onCutClips: (Set<Pair<Int, String>>) -> Unit = {},
+    onCopyClips: (Set<Pair<Int, String>>) -> Unit = {},
+    onPasteClipsAt: (Double) -> Unit = {},
+    onDuplicateClips: (Set<Pair<Int, String>>) -> Unit,
+    onSplitClipsAtPlayhead: (Set<Pair<Int, String>>) -> Unit,
+    onToggleClipsMuted: (Set<Pair<Int, String>>) -> Unit,
+    onMergeClips: (Set<Pair<Int, String>>) -> Unit,
+    onConvertAudioClipsToMidi: (Set<Pair<Int, String>>) -> Unit,
+    onRenderMidiClipsToAudio: (Set<Pair<Int, String>>) -> Unit,
+    onConvertMidiClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
+    onConvertAudioClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
+    onExportVocalClipsToMidi: (Set<Pair<Int, String>>) -> Unit = {},
+    onExportVocalClipsToAudio: (Set<Pair<Int, String>>) -> Unit = {},
+    hasSelectedAudioClips: Boolean,
+    hasSelectedMidiClips: Boolean,
+    hasSelectedVocalClips: Boolean = false,
+    onResizeClip: (String, Double) -> Unit,
+    onResizeActiveChanged: (Boolean) -> Unit,
+    onResizeClipBounds: (String, Double, Double, Boolean) -> Unit,
+    onDeleteClips: (Set<Pair<Int, String>>) -> Unit,
+    snapBeat: (Double) -> Double,
+    onClipLongPressDragStart: (MidiClipModel) -> Unit,
+    onClipLongPressDragDelta: (Float, Float) -> Unit,
+    onClipLongPressDragEnd: () -> Unit,
+    onClipLongPressDragCancel: () -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val latestClips by rememberUpdatedState(track.clips)
+    val latestHasClipboard by rememberUpdatedState(hasClipClipboard)
+    val latestSnapBeat by rememberUpdatedState(snapBeat)
+    var emptyMenuBeat by remember { mutableStateOf<Double?>(null) }
+    var emptyMenuOffsetPx by remember { mutableStateOf(Offset.Zero) }
+    val isDropLane = isResourceDropLane ||
+        (!track.isGroupTrack && draggingClips?.entries?.any {
+            (it.sourceTrackType == track.trackType) &&
+                (it.sourceTrackIndex + draggingClips.deltaTracks) == track.index
+        } == true)
+
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(rowHeight)
+            .background(
+                when {
+                    isDropLane -> p.accentPrimary.copy(alpha = 0.12f)
+                    isTrackSelected -> p.bgCanvasAlt
+                    else -> p.bgCanvas
+                }
+            )
+            .pointerInput(track.index, beatPx) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                        if (ev.type == PointerEventType.Press && ev.buttons.isSecondaryPressed) {
+                            val pos = ev.changes.firstOrNull { !it.isConsumed }?.position ?: continue
+                            val rawBeat = (pos.x / beatPx).toDouble().coerceAtLeast(0.0)
+                            val hitExisting = latestClips.any { rawBeat >= it.startBeat && rawBeat <= it.endBeat }
+                            if (!track.isGroupTrack && latestHasClipboard && !hitExisting) {
+                                ev.changes.forEach { it.consume() }
+                                emptyMenuOffsetPx = pos
+                                emptyMenuBeat = latestSnapBeat(rawBeat)
+                            }
+                        }
+                    }
+                }
+            }
+            .pointerInput(track.index, beatPx) {
+                detectTapGestures(
+                    onDoubleTap = { offset ->
+                        val rawBeat = (offset.x / beatPx).toDouble().coerceAtLeast(0.0)
+                        // NEVER create a new clip when double-tapping over an existing clip!
+                        val hitExisting = latestClips.any { rawBeat >= it.startBeat && rawBeat <= it.endBeat }
+                        if (!hitExisting) {
+                            onDoubleTapEmptyAtBeat(latestSnapBeat(rawBeat))
+                        }
+                    },
+                    onLongPress = { offset ->
+                        if (!track.isGroupTrack && latestHasClipboard) {
+                            val rawBeat = (offset.x / beatPx).toDouble().coerceAtLeast(0.0)
+                            val hitExisting = latestClips.any { rawBeat >= it.startBeat && rawBeat <= it.endBeat }
+                            if (!hitExisting) {
+                                emptyMenuOffsetPx = offset
+                                emptyMenuBeat = latestSnapBeat(rawBeat)
+                            }
+                        }
+                    }
+                )
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            val totalBeats = totalBars * beatsPerBar
+            val totalSteps = ceil(totalBeats / beatStep).toInt()
+            for (st in 0..totalSteps) {
+                val beat = st * beatStep
+                val x = (beat * beatPx).toFloat()
+                val modBar = beat % beatsPerBar
+                val isBar = modBar < 1e-3 || abs(modBar - beatsPerBar) < 1e-3
+                drawLine(
+                    color = if (isBar) p.gridBarLine.copy(alpha = 0.65f) else p.gridBeatLine.copy(alpha = 0.45f),
+                    start = Offset(x, 0f),
+                    end = Offset(x, size.height),
+                    strokeWidth = if (isBar) 0.9.dp.toPx() else 0.5.dp.toPx()
+                )
+            }
+            drawLine(
+                color = p.borderHairline,
+                start = Offset(0f, size.height - 0.5f),
+                end = Offset(size.width, size.height - 0.5f),
+                strokeWidth = 0.6.dp.toPx()
+            )
+            if (track.isGroupTrack && groupMemberClips.isNotEmpty()) {
+                val grpColor = Color(track.colorHex)
+                val isMicroLane = rowHeight <= 38.dp
+                val vertInset = if (isMicroLane) 3.dp.toPx() else 10.dp.toPx()
+                val barTop = vertInset.coerceAtMost((size.height * 0.25f).coerceAtLeast(1f))
+                val barH = (size.height - barTop * 2f).coerceAtLeast(6.dp.toPx())
+                val cornerR = if (isMicroLane) 3.5.dp.toPx() else 5.dp.toPx()
+                for (mc in groupMemberClips) {
+                    val mx1 = (mc.startBeat * beatPx).toFloat().coerceIn(0f, size.width)
+                    val mw = (mc.lengthBeats * beatPx).toFloat().coerceAtLeast(4.dp.toPx())
+                    drawRoundRect(
+                        color = grpColor.copy(alpha = if (isMicroLane) 0.34f else 0.22f),
+                        topLeft = Offset(mx1, barTop),
+                        size = Size(mw.coerceAtMost((size.width - mx1).coerceAtLeast(0f)), barH),
+                        cornerRadius = CornerRadius(cornerR)
+                    )
+                }
+            }
+        }
+
+        // Committed Clips
+        track.clips.forEach { clip ->
+            val thisKey = track.index to clip.id
+            val isChecked = thisKey in checkedClipKeys
+            val isBeingDragged = draggingClips?.entries?.any {
+                it.sourceTrackIndex == track.index && it.clip.id == clip.id
+            } == true
+            val menuTargetKeys = if (isChecked && checkedClipKeys.size > 1) checkedClipKeys else setOf(thisKey)
+
+            ArrangementClipBox(
+                clip = clip,
+                bpm = bpm,
+                beatWidthDp = beatWidthDp,
+                beatPx = beatPx,
+                rowHeight = rowHeight,
+                waveformStyle = waveformStyle,
+                waveformDetail = waveformDetail,
+                clipNotePreviewColorMode = clipNotePreviewColorMode,
+                isVocalTrack = track.isVocalTrack,
+                showLyricsOnMidiClips = showLyricsOnMidiClips,
+                hasClipClipboard = hasClipClipboard,
+                vocalRenderProgress = vocalClipRenderProgress[thisKey],
+                isSelected = (clip.id == selectedClipId),
+                isChecked = isChecked,
+                isBeingDragged = isBeingDragged,
+                multiSelectCount = menuTargetKeys.size,
+                menuExpanded = (contextMenuClipId == clip.id),
+                onDismissMenu = onDismissContextMenu,
+                onOpenMenu = { onOpenContextMenu(clip.id) },
+                onTap = { onSelectClip(clip.id) },
+                onToggleChecked = { onToggleClipChecked(clip.id) },
+                onOpenEditor = { onOpenPianoRoll(clip.id) },
+                onDoubleTap = {
+                    when (clipDoubleTapAction) {
+                        ClipDoubleTapAction.TOGGLE_SELECT -> onToggleClipChecked(clip.id)
+                        ClipDoubleTapAction.CONTEXT_MENU -> onOpenContextMenu(clip.id)
+                        ClipDoubleTapAction.OPEN_PIANO_ROLL -> onOpenPianoRoll(clip.id)
+                    }
+                },
+                onRename = { onRenameClip(clip.id) },
+                onColorChange = { col -> onColorClips(menuTargetKeys, col) },
+                onCut = { onCutClips(menuTargetKeys) },
+                onCopy = { onCopyClips(menuTargetKeys) },
+                onPasteAtPlayhead = { onPasteClipsAt(playheadBeatProvider()) },
+                onDuplicate = { onDuplicateClips(menuTargetKeys) },
+                onSplitAtPlayhead = { onSplitClipsAtPlayhead(menuTargetKeys) },
+                onToggleMuted = { onToggleClipsMuted(menuTargetKeys) },
+                onMerge = { onMergeClips(menuTargetKeys) },
+                canConvertAudioToMidi = if (menuTargetKeys.size > 1) hasSelectedAudioClips else (track.isAudioTrack || clip.isAudioClip),
+                canRenderMidiToAudio = if (menuTargetKeys.size > 1) hasSelectedMidiClips else (track.isMidiTrack && !clip.isAudioClip),
+                canConvertMidiToVocal = if (menuTargetKeys.size > 1) hasSelectedMidiClips else (track.isMidiTrack && !clip.isAudioClip),
+                canConvertAudioToVocal = if (menuTargetKeys.size > 1) hasSelectedAudioClips else (track.isAudioTrack || clip.isAudioClip),
+                canExportVocalToAudio = if (menuTargetKeys.size > 1) hasSelectedVocalClips else (track.isVocalTrack && !clip.isAudioClip),
+                canExportVocalToMidi = if (menuTargetKeys.size > 1) hasSelectedVocalClips else (track.isVocalTrack && !clip.isAudioClip),
+                onConvertAudioToMidi = { onConvertAudioClipsToMidi(menuTargetKeys) },
+                onRenderMidiToAudio = { onRenderMidiClipsToAudio(menuTargetKeys) },
+                onConvertMidiToVocal = { onConvertMidiClipsToVocal(menuTargetKeys) },
+                onConvertAudioToVocal = { onConvertAudioClipsToVocal(menuTargetKeys) },
+                onExportVocalToAudio = { onExportVocalClipsToAudio(menuTargetKeys) },
+                onExportVocalToMidi = { onExportVocalClipsToMidi(menuTargetKeys) },
+                onResizeLength = { len -> onResizeClip(clip.id, len) },
+                onResizeActiveChanged = onResizeActiveChanged,
+                onResizeBounds = { newStart, newLen, commit ->
+                    onResizeClipBounds(clip.id, newStart, newLen, commit)
+                },
+                onDelete = { onDeleteClips(menuTargetKeys) },
+                snapBeat = snapBeat,
+                onLongPressDragStart = { onClipLongPressDragStart(clip) },
+                onLongPressDragDelta = onClipLongPressDragDelta,
+                onLongPressDragEnd = onClipLongPressDragEnd,
+                onLongPressDragCancel = onClipLongPressDragCancel
+            )
+        }
+
+        // Live MIDI Recording Preview Clip
+        if (recordingPreview != null) {
+            val isMicroRec = rowHeight <= 38.dp
+            val recVertPad = if (isMicroRec) 2.dp else 5.dp
+            val recHeight = (rowHeight - recVertPad * 2).coerceAtLeast(18.dp)
+            val xDp = (recordingPreview.startBeat * beatWidthDp).dp
+            val lenBeats = (recordingPreview.currentEndBeat - recordingPreview.startBeat).coerceAtLeast(1.0)
+            val wDp = (lenBeats * beatWidthDp).dp
+            val shape = RoundedCornerShape(if (isMicroRec) 6.dp else 10.dp)
+
+            if (isMicroRec) {
+                Box(
+                    modifier = Modifier
+                        .offset(x = xDp, y = recVertPad)
+                        .width(wDp)
+                        .height(recHeight)
+                        .clip(shape)
+                        .background(p.accentArm.copy(alpha = 0.86f))
+                        .border(1.2.dp, p.accentArm, shape)
+                        .padding(horizontal = 6.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Text(
+                        text = "● REC",
+                        color = Color.White,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Clip
+                    )
+                }
+            } else {
+                Column(
+                    modifier = Modifier
+                        .offset(x = xDp, y = recVertPad)
+                        .width(wDp)
+                        .height(recHeight)
+                        .clip(shape)
+                        .background(p.accentArm.copy(alpha = 0.24f))
+                        .border(1.5.dp, p.accentArm, shape)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(18.dp)
+                            .background(p.accentArm.copy(alpha = 0.90f))
+                            .padding(horizontal = 7.dp),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        Text("● REC", color = Color.White, fontFamily = FontFamily.Monospace, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                    }
+                    Canvas(modifier = Modifier.fillMaxSize().padding(3.dp)) {
+                        if (size.width <= 4f || size.height <= 4f) return@Canvas
+                        if (recordingPreview.isAudioRecording) {
+                            val peaks = recordingPreview.waveformPeaks
+                            if (peaks.isEmpty()) return@Canvas
+                            val midY = size.height * 0.5f
+                            val stepX = size.width / peaks.size.coerceAtLeast(1).toFloat()
+                            val barW = (stepX * 0.72f).coerceIn(1.5.dp.toPx(), 6.dp.toPx())
+                            for (i in peaks.indices) {
+                                val amp = peaks[i].coerceIn(0.05f, 1f)
+                                val halfH = amp * (size.height * 0.45f)
+                                val x = i * stepX
+                                drawRoundRect(
+                                    color = Color.White.copy(alpha = 0.90f),
+                                    topLeft = Offset(x, midY - halfH),
+                                    size = Size(barW, (halfH * 2f).coerceAtLeast(2.dp.toPx())),
+                                    cornerRadius = CornerRadius(1.dp.toPx())
+                                )
+                            }
+                            return@Canvas
+                        }
+                        if (recordingPreview.notes.isEmpty()) return@Canvas
+                        val minP = (recordingPreview.notes.minOf { it.pitch } - 2).coerceAtLeast(0)
+                        val maxP = (recordingPreview.notes.maxOf { it.pitch } + 2).coerceAtMost(127)
+                        val span = (maxP - minP).coerceAtLeast(12).toFloat()
+                        val minNoteW = 3.dp.toPx().coerceAtMost(size.width)
+                        val maxX1 = (size.width - minNoteW).coerceAtLeast(0f)
+                        val maxY = (size.height - 3.dp.toPx()).coerceAtLeast(0f)
+                        for (n in recordingPreview.notes) {
+                            val x1 = ((n.startBeat / lenBeats) * size.width).toFloat().coerceIn(0f, maxX1)
+                            val rawX2 = (((n.startBeat + n.durationBeats) / lenBeats) * size.width).toFloat()
+                            val w = (rawX2 - x1).coerceAtLeast(minNoteW).coerceAtMost((size.width - x1).coerceAtLeast(minNoteW))
+                            val y = ((1f - (n.pitch - minP) / span) * maxY).coerceIn(0f, maxY)
+                            drawRoundRect(
+                                color = Color.White,
+                                topLeft = Offset(x1, y),
+                                size = Size(w, 2.8.dp.toPx()),
+                                cornerRadius = CornerRadius(1.5.dp.toPx())
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        // Empty Timeline Lane Long-Press / Right-Click Paste Menu
+        if (emptyMenuBeat != null && hasClipClipboard) {
+            val tappedBeat = emptyMenuBeat!!
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(emptyMenuOffsetPx.x.roundToInt(), emptyMenuOffsetPx.y.roundToInt()) }
+                    .size(1.dp)
+            ) {
+                StudioDropdownMenu(
+                    expanded = true,
+                    onDismissRequest = { emptyMenuBeat = null }
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                s.menuPasteHere,
+                                color = p.accentPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(
+                                Icons.Default.ContentPaste,
+                                null,
+                                tint = p.accentPrimary,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        },
+                        onClick = {
+                            emptyMenuBeat = null
+                            onPasteClipsAt(tappedBeat)
+                        }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArrangementClipBox(
+    clip: MidiClipModel,
+    bpm: Double = 120.0,
+    beatWidthDp: Float,
+    beatPx: Float,
+    rowHeight: Dp,
+    waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
+    waveformDetail: WaveformDetail = WaveformDetail.HIGH,
+    clipNotePreviewColorMode: ClipNotePreviewColorMode = ClipNotePreviewColorMode.FOLLOW_CLIP,
+    isVocalTrack: Boolean = false,
+    showLyricsOnMidiClips: Boolean = true,
+    hasClipClipboard: Boolean = false,
+    vocalRenderProgress: Float? = null,
+    isSelected: Boolean,
+    isChecked: Boolean,
+    isBeingDragged: Boolean,
+    multiSelectCount: Int,
+    menuExpanded: Boolean,
+    onDismissMenu: () -> Unit,
+    onOpenMenu: () -> Unit,
+    onTap: () -> Unit,
+    onToggleChecked: () -> Unit,
+    onOpenEditor: () -> Unit,
+    onDoubleTap: () -> Unit,
+    onRename: () -> Unit,
+    onColorChange: (Long) -> Unit,
+    onCut: () -> Unit = {},
+    onCopy: () -> Unit = {},
+    onPasteAtPlayhead: () -> Unit = {},
+    onDuplicate: () -> Unit,
+    onSplitAtPlayhead: () -> Unit,
+    onToggleMuted: () -> Unit,
+    onMerge: () -> Unit,
+    canConvertAudioToMidi: Boolean = false,
+    canRenderMidiToAudio: Boolean = false,
+    canConvertMidiToVocal: Boolean = false,
+    canConvertAudioToVocal: Boolean = false,
+    canExportVocalToAudio: Boolean = false,
+    canExportVocalToMidi: Boolean = false,
+    onConvertAudioToMidi: () -> Unit = {},
+    onRenderMidiToAudio: () -> Unit = {},
+    onConvertMidiToVocal: () -> Unit = {},
+    onConvertAudioToVocal: () -> Unit = {},
+    onExportVocalToAudio: () -> Unit = {},
+    onExportVocalToMidi: () -> Unit = {},
+    onResizeLength: (Double) -> Unit,
+    onResizeActiveChanged: (Boolean) -> Unit,
+    onResizeBounds: (newStartBeat: Double, newLengthBeats: Double, commit: Boolean) -> Unit,
+    onDelete: () -> Unit,
+    snapBeat: (Double) -> Double,
+    onLongPressDragStart: () -> Unit,
+    onLongPressDragDelta: (Float, Float) -> Unit,
+    onLongPressDragEnd: () -> Unit,
+    onLongPressDragCancel: () -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val rawClipColor = if (clip.muted) p.textMuted else Color(clip.colorHex)
+    // Visual gain linkage (-24 dB .. +12 dB): color saturation/brightness and opacity dynamically follow clipGain!
+    val clipGainDb = (20.0 * kotlin.math.log10(clip.clipGain.toDouble().coerceAtLeast(0.05))).toFloat().coerceIn(-24f, 12f)
+    val gainNorm = ((clipGainDb + 24f) / 36f).coerceIn(0f, 1f) // 0.0 at -24dB, 0.667 at 0dB, 1.0 at +12dB
+    val clipColor = if (clip.muted) {
+        rawClipColor
+    } else if (clipGainDb < -0.1f) {
+        val coolMix = ((-clipGainDb) / 24f).coerceIn(0f, 1f) * 0.48f
+        Color(
+            red = rawClipColor.red + (0.48f - rawClipColor.red) * coolMix,
+            green = rawClipColor.green + (0.51f - rawClipColor.green) * coolMix,
+            blue = rawClipColor.blue + (0.56f - rawClipColor.blue) * coolMix,
+            alpha = 1f
+        )
+    } else if (clipGainDb > 0.1f) {
+        val warmBoost = (clipGainDb / 12f).coerceIn(0f, 1f) * 0.30f
+        Color(
+            red = (rawClipColor.red + (1.00f - rawClipColor.red) * warmBoost).coerceIn(0f, 1f),
+            green = (rawClipColor.green + (0.94f - rawClipColor.green) * warmBoost).coerceIn(0f, 1f),
+            blue = (rawClipColor.blue + (0.86f - rawClipColor.blue) * warmBoost).coerceIn(0f, 1f),
+            alpha = 1f
+        )
+    } else {
+        rawClipColor
+    }
+    val gainOpacityFactor = if (clip.muted) 1f else (0.36f + gainNorm * 0.96f).coerceIn(0.36f, 1.38f)
+    val gainHeaderAlphaBoost = if (clip.muted) 1f else (0.52f + gainNorm * 0.72f).coerceIn(0.52f, 1.24f)
+    val isMicroRow = rowHeight <= 38.dp
+    val clipVertPad = if (isMicroRow) 2.dp else 5.dp
+    val clipHeight = (rowHeight - clipVertPad * 2).coerceAtLeast(18.dp)
+    val shape = RoundedCornerShape(if (isMicroRow) 6.dp else 10.dp)
+    val xDp = (clip.startBeat * beatWidthDp).dp
+    val wDp = (clip.lengthBeats * beatWidthDp).coerceAtLeast(42.0).dp
+
+    val latestClip by rememberUpdatedState(clip)
+    val latestResizeBounds by rememberUpdatedState(onResizeBounds)
+    val latestResizeActive by rememberUpdatedState(onResizeActiveChanged)
+    val latestTap by rememberUpdatedState(onTap)
+    val latestDblTap by rememberUpdatedState(onDoubleTap)
+    val latestOpenMenu by rememberUpdatedState(onOpenMenu)
+    val latestDragStart by rememberUpdatedState(onLongPressDragStart)
+    val latestDragDelta by rememberUpdatedState(onLongPressDragDelta)
+    val latestDragEnd by rememberUpdatedState(onLongPressDragEnd)
+    val latestDragCancel by rememberUpdatedState(onLongPressDragCancel)
+    val latestSnap by rememberUpdatedState(snapBeat)
+
+    var lastTapMs by remember(clip.id) { mutableLongStateOf(0L) }
+
+    val isVocalRendering = vocalRenderProgress != null && vocalRenderProgress < 0.999f && !clip.muted && !clip.isAudioClip
+    val smoothVocalProgress by animateFloatAsState(
+        targetValue = (vocalRenderProgress ?: 1f).coerceIn(0f, 1f),
+        animationSpec = tween(durationMillis = 180),
+        label = "VocalClipProgress"
+    )
+    val unrenderedGrayTop = Color(0xFF7A808E).copy(alpha = if (p.isLight) 0.28f else 0.34f)
+    val unrenderedGrayBottom = Color(0xFF5C6270).copy(alpha = if (p.isLight) 0.22f else 0.26f)
+
+    Box(
+        modifier = Modifier
+            .offset(x = xDp, y = clipVertPad)
+            .alpha(
+                when {
+                    isBeingDragged -> 0.22f
+                    clip.muted -> 0.45f
+                    else -> 1f
+                }
+            )
+    ) {
+        Box(
+            modifier = Modifier
+                .width(wDp)
+                .height(clipHeight)
+                .clip(shape)
+                .background(
+                    when {
+                        isVocalRendering -> Brush.verticalGradient(
+                            colors = listOf(unrenderedGrayTop, unrenderedGrayBottom)
+                        )
+                        isMicroRow && isChecked -> Brush.verticalGradient(
+                            colors = listOf(
+                                p.accentPrimary.copy(alpha = 0.88f),
+                                p.accentPrimary.copy(alpha = 0.72f)
+                            )
+                        )
+                        isMicroRow -> Brush.verticalGradient(
+                            colors = listOf(
+                                clipColor.copy(alpha = ((if (isSelected) 0.94f else 0.80f) * gainHeaderAlphaBoost).coerceIn(0.32f, 0.99f)),
+                                clipColor.copy(alpha = ((if (isSelected) 0.80f else 0.66f) * gainHeaderAlphaBoost).coerceIn(0.24f, 0.94f))
+                            )
+                        )
+                        isChecked -> Brush.verticalGradient(
+                            colors = listOf(
+                                p.accentPrimary.copy(alpha = if (p.isLight) 0.40f else 0.44f),
+                                p.accentPrimary.copy(alpha = if (p.isLight) 0.22f else 0.26f)
+                            )
+                        )
+                        else -> Brush.verticalGradient(
+                            colors = listOf(
+                                clipColor.copy(alpha = ((if (isSelected) 0.34f else 0.22f) * gainOpacityFactor).coerceIn(0.08f, 0.56f)),
+                                clipColor.copy(alpha = ((if (isSelected) 0.20f else 0.12f) * gainOpacityFactor).coerceIn(0.04f, 0.38f))
+                            )
+                        )
+                    }
+                )
+                .border(
+                    width = when {
+                        isChecked -> 1.8.dp
+                        isSelected -> 1.4.dp
+                        else -> 0.75.dp
+                    },
+                    color = when {
+                        isChecked -> p.accentPrimary
+                        isVocalRendering -> clipColor.copy(alpha = 0.65f)
+                        isSelected -> if (p.isLight) p.textPrimary.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.90f)
+                        else -> clipColor.copy(alpha = (0.65f * gainHeaderAlphaBoost).coerceIn(0.28f, 0.95f))
+                    },
+                    shape = shape
+                )
+        ) {
+            // Vocaloid-style bottom-to-top colored render progress fill:
+            // Unfilled upper region stays muted gray; rendered lower region fills in vibrant clip color!
+            if (isVocalRendering && smoothVocalProgress > 0.005f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .fillMaxHeight(smoothVocalProgress)
+                        .background(
+                            Brush.verticalGradient(
+                                colors = if (isMicroRow) {
+                                    listOf(
+                                        clipColor.copy(alpha = if (isSelected) 0.92f else 0.84f),
+                                        clipColor.copy(alpha = if (isSelected) 0.78f else 0.70f)
+                                    )
+                                } else {
+                                    listOf(
+                                        clipColor.copy(alpha = if (isSelected) 0.50f else 0.40f),
+                                        clipColor.copy(alpha = if (isSelected) 0.32f else 0.24f)
+                                    )
+                                }
+                            )
+                        )
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .fillMaxWidth()
+                            .height(1.5.dp)
+                            .background(clipColor.copy(alpha = 0.95f))
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    // Long-press lifts clip for cross-time & cross-track drag (or opens menu if released in place).
+                    // Placed BEFORE the Main-pass tap detector so tap runs first on release (bottom-up in Main pass)
+                    // and cancels long-press/parent TrackTimelineLane on crisp taps!
+                    .pointerInput(clip.id) {
+                        detectDragGesturesAfterLongPress(
+                            onDragStart = { latestDragStart() },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                latestDragDelta(dragAmount.x, dragAmount.y)
+                            },
+                            onDragEnd = { latestDragEnd() },
+                            onDragCancel = { latestDragCancel() }
+                        )
+                    }
+                    // Scroll-Safe Zero-Delay Clip Tap & Double-Tap on Main pass:
+                    //  - Right-click opens menu immediately.
+                    //  - Touch scroll/drag over a clip NEVER selects it (tracks touch slop without consuming moves).
+                    //  - Child StudioCheckBadge consumes release first in Main pass -> ignored cleanly here.
+                    //  - Clean tap consumes UP in Main pass BEFORE TrackTimelineLane sees it, selecting in 0ms
+                    //    and triggering double-tap action on 2nd tap within 340ms!
+                    .pointerInput(clip.id) {
+                        val slopPx = 12.dp.toPx()
+                        val maxTapMs = (viewConfiguration.longPressTimeoutMillis - 20L).coerceIn(280L, 420L)
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            val downPos = down.position
+                            val downTime = System.currentTimeMillis()
+
+                            if (currentEvent.buttons.isSecondaryPressed) {
+                                down.consume()
+                                latestTap()
+                                latestOpenMenu()
+                                return@awaitEachGesture
+                            }
+
+                            var movedBeyondSlop = false
+
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val ch = event.changes.firstOrNull { it.id == down.id } ?: break
+                                if ((ch.position - downPos).getDistance() > slopPx) {
+                                    movedBeyondSlop = true
+                                }
+                                if (!ch.pressed) {
+                                    val elapsed = System.currentTimeMillis() - downTime
+                                    if (!movedBeyondSlop && !ch.isConsumed && elapsed < maxTapMs) {
+                                        ch.consume()
+                                        val now = System.currentTimeMillis()
+                                        latestTap()
+                                        if (now - lastTapMs in 1L..340L) {
+                                            lastTapMs = 0L
+                                            latestDblTap()
+                                        } else {
+                                            lastTapMs = now
+                                        }
+                                    }
+                                    break
+                                }
+                            }
+                        }
+                    }
+            ) {
+                if (isMicroRow) {
+                    // Single crisp colored strip (24dp..38dp multi-track overview):
+                    // Full height = merged pill with clip name, muted/audio/vocal icon, Vocaloid % badge (no preview canvas!)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        val headerFg = Color(0xFF101218)
+                        if (isChecked || wDp >= 56.dp) {
+                            StudioCheckBadge(
+                                checked = isChecked,
+                                accentColor = p.accentPrimary,
+                                size = 11.dp,
+                                onToggle = onToggleChecked
+                            )
+                        }
+                        if (clip.muted) {
+                            Icon(Icons.Default.DoNotDisturbOn, contentDescription = null, tint = headerFg, modifier = Modifier.size(10.dp))
+                        } else if (clip.isAudioClip) {
+                            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = headerFg, modifier = Modifier.size(10.dp))
+                        } else if (isVocalTrack) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = headerFg, modifier = Modifier.size(10.dp))
+                        }
+                        Text(
+                            text = clip.name,
+                            color = headerFg,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (isVocalRendering) {
+                            Spacer(Modifier.weight(1f))
+                            val pct = (smoothVocalProgress * 100f).toInt().coerceIn(0, 99)
+                            Text(
+                                text = "$pct%",
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0xFF1A1E28).copy(alpha = 0.72f))
+                                    .padding(horizontal = 3.5.dp, vertical = 0.5.dp)
+                            )
+                        }
+                    }
+                } else {
+                    // Keep Clip Color Header Bar ALWAYS in clip's own color (gray-tinted with % pill while DiffSinger renders!)
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(19.dp)
+                            .background(
+                                if (isVocalRendering) Color(0xFF7B818F).copy(alpha = 0.85f)
+                                else clipColor.copy(alpha = ((if (isSelected || isChecked) 0.94f else 0.78f) * gainHeaderAlphaBoost).coerceIn(0.38f, 1.0f))
+                            )
+                            .padding(horizontal = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        val headerFg = Color(0xFF101218)
+                        StudioCheckBadge(
+                            checked = isChecked,
+                            accentColor = p.accentPrimary,
+                            size = 13.dp,
+                            onToggle = onToggleChecked
+                        )
+                        if (clip.muted) {
+                            Icon(Icons.Default.DoNotDisturbOn, contentDescription = null, tint = headerFg, modifier = Modifier.size(11.dp))
+                        } else if (clip.isAudioClip) {
+                            Icon(Icons.Default.GraphicEq, contentDescription = null, tint = headerFg, modifier = Modifier.size(11.dp))
+                        } else if (isVocalTrack) {
+                            Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = headerFg, modifier = Modifier.size(11.dp))
+                        }
+                        Text(
+                            text = clip.name,
+                            color = headerFg,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (isVocalRendering) {
+                            Spacer(Modifier.weight(1f))
+                            val pct = (smoothVocalProgress * 100f).toInt().coerceIn(0, 99)
+                            Text(
+                                text = "$pct%",
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(Color(0xFF1A1E28).copy(alpha = 0.72f))
+                                    .padding(horizontal = 4.dp, vertical = 0.5.dp)
+                            )
+                        } else if (!clip.muted && kotlin.math.abs(clipGainDb) >= 0.45f) {
+                            Spacer(Modifier.weight(1f))
+                            val gainTag = if (clipGainDb > 0f) "+%.0fdB".format(clipGainDb) else "%.0fdB".format(clipGainDb)
+                            Text(
+                                text = gainTag,
+                                color = headerFg.copy(alpha = 0.82f),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1
+                            )
+                        }
+                    }
+
+                    ClipContentPreviewCanvas(
+                        clip = clip,
+                        bpm = bpm,
+                        waveformStyle = waveformStyle,
+                        waveformDetail = waveformDetail,
+                        clipNotePreviewColorMode = clipNotePreviewColorMode,
+                        showLyrics = isVocalTrack || showLyricsOnMidiClips,
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 3.dp)
+                    )
+                }
+            }
+
+            val handleHeight = if (isMicroRow) clipHeight else (clipHeight - 19.dp).coerceAtLeast(14.dp)
+            val handlePillH = if (isMicroRow) {
+                (clipHeight - 6.dp).coerceIn(8.dp, 14.dp)
+            } else {
+                val maxPill = (handleHeight - 6.dp).coerceAtLeast(8.dp)
+                (if (isSelected) 24.dp else 14.dp).coerceAtMost(maxPill)
+            }
+
+            // LEFT EDGE TRIM HANDLE (eager capture + locks horizontalScroll so it ALWAYS drags smoothly!)
+            Box(
+                modifier = Modifier
+                    .align(if (isMicroRow) Alignment.CenterStart else Alignment.BottomStart)
+                    .width(if (isMicroRow) 10.dp else 20.dp)
+                    .height(handleHeight)
+                    .pointerInput(clip.id, beatPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            latestTap()
+                            latestResizeActive(true)
+                            var accumPx = 0f
+                            val origStart = latestClip.startBeat
+                            val origEnd = latestClip.endBeat
+                            var started = false
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!ch.pressed) break
+                                    val dx = ch.positionChange().x
+                                    if (abs(dx) > 0.1f) {
+                                        ch.consume()
+                                        if (!started) {
+                                            started = true
+                                            latestResizeBounds(origStart, latestClip.lengthBeats, true)
+                                        }
+                                        accumPx += dx
+                                        val rawStart = (origStart + (accumPx / beatPx).toDouble()).coerceIn(0.0, (origEnd - 0.25).coerceAtLeast(0.0))
+                                        val newStart = latestSnap(rawStart).coerceIn(0.0, (origEnd - 0.25).coerceAtLeast(0.0))
+                                        val newLen = (origEnd - newStart).coerceAtLeast(0.25)
+                                        latestResizeBounds(newStart, newLen, false)
+                                    }
+                                }
+                            } finally {
+                                latestResizeActive(false)
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.CenterStart
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(start = if (isMicroRow) 2.dp else 3.dp)
+                        .width(if (isMicroRow) 2.5.dp else 3.5.dp)
+                        .height(handlePillH)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = if (isSelected) 0.85f else 0.30f))
+                )
+            }
+
+            // RIGHT EDGE RESIZE HANDLE (eager capture + locks horizontalScroll so it ALWAYS drags smoothly!)
+            Box(
+                modifier = Modifier
+                    .align(if (isMicroRow) Alignment.CenterEnd else Alignment.BottomEnd)
+                    .width(if (isMicroRow) 10.dp else 22.dp)
+                    .height(handleHeight)
+                    .pointerInput(clip.id, beatPx) {
+                        awaitEachGesture {
+                            val down = awaitFirstDown(requireUnconsumed = false)
+                            down.consume()
+                            latestTap()
+                            latestResizeActive(true)
+                            var accumPx = 0f
+                            val origStart = latestClip.startBeat
+                            val origLen = latestClip.lengthBeats
+                            var started = false
+                            try {
+                                while (true) {
+                                    val ev = awaitPointerEvent()
+                                    val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
+                                    if (!ch.pressed) break
+                                    val dx = ch.positionChange().x
+                                    if (abs(dx) > 0.1f) {
+                                        ch.consume()
+                                        if (!started) {
+                                            started = true
+                                            latestResizeBounds(origStart, origLen, true)
+                                        }
+                                        accumPx += dx
+                                        val rawEnd = (origStart + origLen + (accumPx / beatPx).toDouble()).coerceAtLeast(origStart + 0.25)
+                                        val snappedEnd = latestSnap(rawEnd).coerceAtLeast(origStart + 0.25)
+                                        val newLen = (snappedEnd - origStart).coerceAtLeast(0.25)
+                                        latestResizeBounds(origStart, newLen, false)
+                                    }
+                                }
+                            } finally {
+                                latestResizeActive(false)
+                            }
+                        }
+                    },
+                contentAlignment = Alignment.CenterEnd
+            ) {
+                Box(
+                    modifier = Modifier
+                        .padding(end = if (isMicroRow) 2.dp else 3.dp)
+                        .width(if (isMicroRow) 2.5.dp else 3.5.dp)
+                        .height(handlePillH)
+                        .clip(CircleShape)
+                        .background(Color.White.copy(alpha = if (isSelected) 0.88f else 0.35f))
+                )
+            }
+        }
+
+        StudioDropdownMenu(
+            expanded = menuExpanded,
+            onDismissRequest = onDismissMenu
+        ) {
+            if (multiSelectCount > 1) {
+                Text(
+                    text = s.menuSelectedCount(multiSelectCount),
+                    color = p.accentPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp)
+                )
+                HorizontalDivider(color = p.borderHairline)
+                DropdownMenuItem(
+                    text = { Text(s.menuMergeClips, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.AutoMirrored.Filled.MergeType, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onMerge() }
+                )
+            } else {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            if (clip.isAudioClip) s.menuEditAudioClip else s.menuOpenPianoRoll,
+                            color = p.accentPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    leadingIcon = {
+                        Icon(
+                            if (clip.isAudioClip) Icons.Default.GraphicEq else Icons.Default.EditNote,
+                            null,
+                            tint = p.accentPrimary,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    },
+                    onClick = { onDismissMenu(); onOpenEditor() }
+                )
+                DropdownMenuItem(
+                    text = { Text(s.menuRename, color = p.textPrimary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onRename() }
+                )
+            }
+
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        s.menuSplitClipAtPlayhead,
+                        color = p.accentPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                leadingIcon = {
+                    SplitClipIcon(
+                        tint = p.accentPrimary,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                onClick = { onDismissMenu(); onSplitAtPlayhead() }
+            )
+
+            DropdownMenuItem(
+                text = {
+                    Text(
+                        if (clip.muted) s.menuActivateClip else s.menuDeactivateClip,
+                        color = p.accentAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                },
+                leadingIcon = {
+                    Icon(
+                        if (clip.muted) Icons.Default.CheckCircleOutline else Icons.Default.DoNotDisturbOn,
+                        null,
+                        tint = p.accentAmber,
+                        modifier = Modifier.size(16.dp)
+                    )
+                },
+                onClick = { onDismissMenu(); onToggleMuted() }
+            )
+
+            DropdownMenuItem(
+                text = { Text(s.menuCut, color = p.textPrimary, fontSize = 12.sp) },
+                leadingIcon = { Icon(Icons.Default.ContentCut, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                onClick = { onDismissMenu(); onCut() }
+            )
+
+            DropdownMenuItem(
+                text = { Text(s.menuCopy, color = p.textPrimary, fontSize = 12.sp) },
+                leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                onClick = { onDismissMenu(); onCopy() }
+            )
+
+            if (hasClipClipboard) {
+                DropdownMenuItem(
+                    text = { Text(s.menuPaste, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                    leadingIcon = { Icon(Icons.Default.ContentPaste, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onPasteAtPlayhead() }
+                )
+            }
+
+            DropdownMenuItem(
+                text = { Text(s.menuDuplicate, color = p.textPrimary, fontSize = 12.sp) },
+                leadingIcon = { Icon(Icons.Default.LibraryAdd, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                onClick = { onDismissMenu(); onDuplicate() }
+            )
+
+            if (canConvertAudioToMidi) {
+                DropdownMenuItem(
+                    text = { Text(s.menuAudioToMidi, color = p.accentSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.MusicNote, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onConvertAudioToMidi() }
+                )
+            }
+            if (canConvertAudioToVocal) {
+                DropdownMenuItem(
+                    text = { Text(s.menuAudioToVocal, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.RecordVoiceOver, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onConvertAudioToVocal() }
+                )
+            }
+            if (canRenderMidiToAudio) {
+                DropdownMenuItem(
+                    text = { Text(s.menuMidiToAudio, color = p.accentPlay, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.GraphicEq, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onRenderMidiToAudio() }
+                )
+            }
+            if (canConvertMidiToVocal) {
+                DropdownMenuItem(
+                    text = { Text(s.menuMidiToVocal, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.RecordVoiceOver, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onConvertMidiToVocal() }
+                )
+            }
+            if (canExportVocalToAudio) {
+                DropdownMenuItem(
+                    text = { Text(s.menuVocalToAudio, color = p.accentPlay, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.GraphicEq, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onExportVocalToAudio() }
+                )
+            }
+            if (canExportVocalToMidi) {
+                DropdownMenuItem(
+                    text = { Text(s.menuVocalToMidi, color = p.accentSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.MusicNote, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onExportVocalToMidi() }
+                )
+            }
+
+            if (multiSelectCount == 1) {
+                HorizontalDivider(color = p.borderHairline)
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(s.menuClipLength, color = p.textMuted, fontSize = 10.sp)
+                    listOf(1, 2, 4, 8).forEach { bars ->
+                        val beats = bars * 4.0
+                        val active = abs(clip.lengthBeats - beats) < 0.1
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (active) p.accentPrimary else p.bgSurface)
+                                .clickable { onDismissMenu(); onResizeLength(beats) }
+                                .padding(horizontal = 7.dp, vertical = 3.dp)
+                        ) {
+                            Text("${bars}B", color = if (active) p.onAccent else p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                        }
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                STUDIO_COLOR_SWATCHES.forEach { col ->
+                    Box(
+                        modifier = Modifier
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(Color(col))
+                            .border(
+                                width = if (col == clip.colorHex) 1.8.dp else 0.dp,
+                                color = if (col == clip.colorHex) p.textPrimary else Color.Transparent,
+                                shape = CircleShape
+                            )
+                            .clickable { onDismissMenu(); onColorChange(col) }
+                    )
+                }
+            }
+            HorizontalDivider(color = p.borderHairline)
+            DropdownMenuItem(
+                text = { Text(s.menuDelete, color = p.accentArm, fontSize = 12.sp, fontWeight = FontWeight.Medium) },
+                leadingIcon = { Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(16.dp)) },
+                onClick = { onDismissMenu(); onDelete() }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ClipContentPreviewCanvas(
+    clip: MidiClipModel,
+    bpm: Double = 120.0,
+    waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
+    waveformDetail: WaveformDetail = WaveformDetail.HIGH,
+    clipNotePreviewColorMode: ClipNotePreviewColorMode = ClipNotePreviewColorMode.FOLLOW_CLIP,
+    showLyrics: Boolean = false,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val density = LocalDensity.current
+    val clipColor = if (clip.muted) p.textMuted else Color(clip.colorHex)
+    val lyricTextSizePx = with(density) { 9.5.sp.toPx() }
+    val lyricHaloPaint = remember(lyricTextSizePx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = lyricTextSizePx
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            style = Paint.Style.STROKE
+            strokeWidth = lyricTextSizePx * 0.24f
+            strokeJoin = Paint.Join.ROUND
+            color = android.graphics.Color.argb(185, 16, 18, 26)
+        }
+    }
+    val lyricFillPaint = remember(lyricTextSizePx) {
+        Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textSize = lyricTextSizePx
+            typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+            style = Paint.Style.FILL
+            color = android.graphics.Color.argb(245, 255, 255, 255)
+        }
+    }
+
+    Canvas(modifier = modifier) {
+        if (clip.lengthBeats <= 0.0) return@Canvas
+        val dividerCol = if (p.isLight) Color(0xFF1F2229).copy(alpha = 0.78f) else Color.White.copy(alpha = 0.88f)
+        val noteBaseCol = when (clipNotePreviewColorMode) {
+            ClipNotePreviewColorMode.WHITE -> Color.White.copy(alpha = 0.88f)
+            ClipNotePreviewColorMode.FOLLOW_CLIP -> {
+                if (clip.muted) {
+                    p.textMuted.copy(alpha = 0.72f)
+                } else {
+                    lerp(clipColor, Color.White, if (p.isLight) 0.08f else 0.24f).copy(alpha = 0.92f)
+                }
+            }
+        }
+
+        if (clip.isAudioClip && clip.waveformPeaks.isNotEmpty() && size.width > 4f && size.height > 4f) {
+            val totalDurSec = clip.audioDurationSec.coerceAtLeast(0.01)
+            val startFrac = (clip.audioOffsetSec / totalDurSec).coerceIn(0.0, 0.99)
+            drawStudioWaveform(
+                peaks = clip.waveformPeaks,
+                startFrac = startFrac,
+                endFrac = 1.0,
+                clipColor = clipColor,
+                accentPrimary = p.accentPrimary,
+                accentSecondary = p.accentSecondary,
+                isLight = p.isLight,
+                gainVisual = clip.clipGain.coerceIn(0.15f, 2.0f),
+                style = waveformStyle,
+                detail = waveformDetail,
+                flexEnabled = clip.flexEnabled,
+                bpm = bpm,
+                flexOriginalBpm = clip.flexOriginalBpm,
+                audioOffsetSec = clip.audioOffsetSec,
+                audioDurationSec = clip.audioDurationSec,
+                clipLengthBeats = clip.lengthBeats,
+                flexMarkers = clip.flexMarkers
+            )
+            return@Canvas
+        }
+
+        if (clip.notes.isEmpty()) return@Canvas
+        val minPitch = (clip.notes.minOf { it.pitch } - 2).coerceAtLeast(0)
+        val maxPitch = (clip.notes.maxOf { it.pitch } + 2).coerceAtMost(127)
+        val pitchSpan = (maxPitch - minPitch).coerceAtLeast(12).toFloat()
+        val loopLen = clip.loopLengthBeats.coerceAtLeast(0.5)
+        val cycles = if (clip.looping) ceil(clip.lengthBeats / loopLen).toInt() else 1
+        val sortedNotes = if (showLyrics) clip.notes.sortedBy { it.startBeat } else clip.notes
+
+        var lastLabelRightPx = -100f
+        val lyricGapPx = 3.dp.toPx()
+        val noteH = 2.6.dp.toPx()
+        val fm = lyricFillPaint.fontMetrics
+        val minBaselineY = (-fm.ascent + 1.dp.toPx()).coerceAtMost(size.height - 1.dp.toPx())
+        val maxBaselineY = (size.height - fm.descent - 1.dp.toPx()).coerceAtLeast(minBaselineY)
+
+        for (c in 0 until cycles) {
+            val origin = c * loopLen
+            if (origin > 0.0 && origin < clip.lengthBeats) {
+                val lx = ((origin / clip.lengthBeats) * size.width).toFloat()
+                drawLine(dividerCol.copy(alpha = 0.22f), Offset(lx, 0f), Offset(lx, size.height), strokeWidth = 1f)
+            }
+            for (n in sortedNotes) {
+                val absStart = origin + n.startBeat
+                if (absStart >= clip.lengthBeats) continue
+                val absEnd = (absStart + n.durationBeats).coerceAtMost(clip.lengthBeats)
+                val x1 = ((absStart / clip.lengthBeats) * size.width).toFloat()
+                val x2 = ((absEnd / clip.lengthBeats) * size.width).toFloat()
+                val yNorm = 1f - ((n.pitch - minPitch) / pitchSpan)
+                val y = yNorm * (size.height - 3.dp.toPx())
+                val noteAlpha = (noteBaseCol.alpha * (0.42f + n.velocity * 0.58f)).coerceIn(0.35f, 0.98f)
+                drawRoundRect(
+                    color = noteBaseCol.copy(alpha = noteAlpha),
+                    topLeft = Offset(x1, y),
+                    size = Size((x2 - x1).coerceAtLeast(2.dp.toPx()), noteH),
+                    cornerRadius = CornerRadius(1.5.dp.toPx())
+                )
+
+                if (showLyrics && size.height >= 16.dp.toPx()) {
+                    val lyr = n.lyric.trim()
+                    if (lyr.isNotEmpty()) {
+                        val labelX = x1 + 1.5.dp.toPx()
+                        val textW = lyricFillPaint.measureText(lyr)
+                        if (labelX >= lastLabelRightPx + lyricGapPx && labelX + textW <= size.width + 2.dp.toPx()) {
+                            val preferAbove = y - 2.dp.toPx()
+                            val baselineY = if (preferAbove >= minBaselineY) {
+                                preferAbove.coerceIn(minBaselineY, maxBaselineY)
+                            } else {
+                                (y + noteH - fm.ascent + 1.dp.toPx()).coerceIn(minBaselineY, maxBaselineY)
+                            }
+                            val nc = drawContext.canvas.nativeCanvas
+                            nc.drawText(lyr, labelX, baselineY, lyricHaloPaint)
+                            nc.drawText(lyr, labelX, baselineY, lyricFillPaint)
+                            lastLabelRightPx = labelX + textW
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

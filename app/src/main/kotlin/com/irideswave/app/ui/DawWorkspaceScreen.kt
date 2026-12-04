@@ -1,0 +1,6446 @@
+package com.irideswave.app.ui
+
+import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.net.Uri
+import android.os.Bundle
+import android.provider.OpenableColumns
+import android.speech.RecognitionListener
+import android.speech.RecognizerIntent
+import android.speech.SpeechRecognizer
+import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerId
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
+import com.irideswave.app.storage.DiagnosticLogger
+import com.irideswave.app.storage.ProjectPreviewPlayer
+import com.irideswave.app.storage.ProjectStorage
+import com.irideswave.app.ui.components.*
+import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.i18n.stringsFor
+import com.irideswave.app.ui.theme.IridesStudioTheme
+import com.irideswave.app.ui.theme.LocalAnimationSpeed
+import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.engine.AudioDeviceCatalog
+import com.irideswave.engine.AudioExportFormat
+import com.irideswave.engine.AudioFileImporter
+import com.irideswave.engine.AudioMicRecorder
+import com.irideswave.engine.AiChatTurn
+import com.irideswave.engine.AiRequestResult
+import com.irideswave.engine.CountInSoundPlayer
+import com.irideswave.engine.DawAiApiClient
+import com.irideswave.engine.HardwareMidiManager
+import com.irideswave.engine.IridesAudioEngine
+import com.irideswave.model.*
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import java.io.File
+import kotlin.math.roundToInt
+
+private enum class AppScreen {
+    HOME,
+    STUDIO
+}
+
+private enum class BottomDetailTab {
+    DEVICE_CHAIN,
+    PIANO_ROLL
+}
+
+private sealed class RenameTarget {
+    data class Track(val trackIndex: Int, val currentName: String) : RenameTarget()
+    data class Clip(val trackIndex: Int, val clipId: String, val currentName: String) : RenameTarget()
+}
+
+private data class PendingExportRequest(
+    val targetProject: DawProjectModel,
+    val format: ExportFormat,
+    val displayBaseName: String
+)
+
+private fun ExportFormat.toAudioFormatOrNull(): AudioExportFormat? = when (this) {
+    ExportFormat.AUDIO_WAV -> AudioExportFormat.WAV
+    ExportFormat.AUDIO_MP3 -> AudioExportFormat.MP3
+    ExportFormat.AUDIO_M4A -> AudioExportFormat.M4A
+    ExportFormat.AUDIO_FLAC -> AudioExportFormat.FLAC
+    else -> null
+}
+
+private fun isolateTracksForExport(project: DawProjectModel, selectedTracks: List<TrackModel>): DawProjectModel {
+    if (selectedTracks.isEmpty()) return project
+    val groupByUid = project.tracks.filter { it.isGroupTrack }.associateBy { it.trackUid }
+    // Expand any selected Group track to include its child tracks; keep parent group buses for accurate mix/FX!
+    val selectedUids = selectedTracks.map { it.trackUid }.toMutableSet()
+    val selectedGroupUids = selectedTracks.filter { it.isGroupTrack }.map { it.trackUid }.toSet()
+    project.tracks.forEach { t ->
+        if (!t.isGroupTrack && t.groupId in selectedGroupUids) {
+            selectedUids.add(t.trackUid)
+        }
+    }
+    val neededParentGroupUids = project.tracks
+        .filter { it.trackUid in selectedUids && it.groupId != null }
+        .mapNotNull { it.groupId }
+        .filter { it in groupByUid }
+        .toSet()
+    val keptTracks = project.tracks
+        .filter { it.trackUid in selectedUids || it.trackUid in neededParentGroupUids }
+        .mapIndexed { idx, t ->
+            t.copy(index = idx, muted = false, solo = false)
+        }
+    val label = if (selectedTracks.size == 1) selectedTracks.first().name else "${selectedTracks.size}TracksMix"
+    return project.copy(
+        name = "${project.name} - $label",
+        tracks = keptTracks
+    )
+}
+
+@Composable
+fun DawWorkspaceScreen(
+    engine: IridesAudioEngine,
+    midiManager: HardwareMidiManager,
+    previewPlayer: ProjectPreviewPlayer,
+    storage: ProjectStorage,
+    initialProject: DawProjectModel,
+    initialSettings: DawSettingsModel
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val telemetry by engine.telemetry.collectAsState()
+    val audioStats by engine.audioStats.collectAsState()
+    val discoveredAap by engine.discoveredAapPlugins.collectAsState()
+    val discoveredClap by engine.discoveredClapPlugins.collectAsState()
+    val discoveredLanServers by engine.discoveredLanServers.collectAsState()
+    val connectedLanServer by engine.connectedLanServer.collectAsState()
+    val discoveredLanPlugins by engine.discoveredLanPlugins.collectAsState()
+    val vocalVoicebanks by engine.vocalVoicebanks.collectAsState()
+    val installedVocoders by engine.installedVocoders.collectAsState()
+    val vocalBusyMessage by engine.vocalBusyMessage.collectAsState()
+    val vocalClipRenderProgress by engine.vocalClipRenderProgress.collectAsState()
+    val vocalClipWaveforms by engine.vocalClipWaveforms.collectAsState()
+    val vocalDownloadProgress by engine.vocalDownloadProgress.collectAsState()
+    val vocalMissingVocoder by engine.vocalMissingVocoder.collectAsState()
+    var showDiffSingerHub by remember { mutableStateOf(false) }
+    var showChordGeneratorDialog by remember { mutableStateOf(false) }
+    var isSavingProject by remember { mutableStateOf(false) }
+    var vocalCacheVersion by remember { mutableIntStateOf(0) }
+    var remoteVocalServerStatus by remember { mutableStateOf<String?>(null) }
+    var mountingVoicebankLabel by remember { mutableStateOf<String?>(null) }
+    var audioImportBusyMessage by remember { mutableStateOf<String?>(null) }
+    var lanBridgeBusy by remember { mutableStateOf(false) }
+    val connectedMidiDevices by midiManager.connectedDevices.collectAsState()
+    val lastMidiActivityMs by midiManager.lastMidiActivityMs.collectAsState()
+    val previewPlayingFile by previewPlayer.playingFileName.collectAsState()
+    val previewProgress by previewPlayer.progress.collectAsState()
+    val previewPositionMs by previewPlayer.positionMs.collectAsState()
+    val previewDurationMs by previewPlayer.durationMs.collectAsState()
+
+    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
+    var settings by remember { mutableStateOf(initialSettings) }
+    val history = remember { ProjectHistory(initialProject, initialSettings.maxUndoSteps) }
+    val projectState = remember { mutableStateOf(initialProject) }
+    var project by projectState
+    var lastSavedProject by remember { mutableStateOf(initialProject) }
+    var historyRev by remember { mutableIntStateOf(0) }
+
+    val smoothPlayheadState = rememberSmoothPlayheadState(
+        telemetryBeat = telemetry.beatPosition,
+        bpm = telemetry.bpm,
+        isPlaying = telemetry.playing,
+        loopEnabled = project.loopEnabled,
+        loopStartBeat = project.loopStartBeat,
+        loopEndBeat = project.loopEndBeat
+    )
+
+    // Work Time Creative Log counter (ticks while in Studio without falsely flagging unsaved edits)
+    var sessionWorkSeconds by remember { mutableLongStateOf(0L) }
+
+    var selectedTrackIndex by remember {
+        mutableIntStateOf(3.coerceAtMost((initialProject.tracks.size - 1).coerceAtLeast(0)))
+    }
+    var selectedClipId by remember {
+        mutableStateOf<String?>(initialProject.tracks.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id)
+    }
+
+    var checkedTrackIndices by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var checkedClipKeys by remember { mutableStateOf<Set<Pair<Int, String>>>(emptySet()) }
+
+    var activeBottomTab by remember { mutableStateOf(BottomDetailTab.DEVICE_CHAIN) }
+    var showFilePopover by remember { mutableStateOf(false) }
+    var showHistoryPopover by remember { mutableStateOf(false) }
+    val showAiCopilot = settings.layout.showAiAssistant
+    var assistantPanelWidthDp by remember { mutableFloatStateOf(336f) }
+    var currentProjectSessionKey by remember { mutableStateOf("${initialProject.createdAtMs}_${initialProject.name}") }
+
+    fun toSavedAiMessages(list: List<AiCopilotMessage>): List<SavedAiChatMessage> = list.map { m ->
+        SavedAiChatMessage(
+            id = m.id,
+            isUser = m.isUser,
+            timestampMs = m.timestampMs,
+            text = m.text,
+            audioAttachedSec = m.audioAttachedSec,
+            attachmentLabels = m.attachmentLabels,
+            activeVersionIndex = m.activeVersionIndex,
+            versions = m.versions.map { v ->
+                SavedAiPlanVersion(
+                    id = v.id,
+                    timestampMs = v.timestampMs,
+                    providerName = v.providerName,
+                    modelId = v.modelId,
+                    thinkingText = v.thinkingText,
+                    rawText = v.rawText,
+                    error = v.error,
+                    usage = v.usage,
+                    isApplied = v.isApplied
+                )
+            }
+        )
+    }
+
+    fun fromSavedAiMessages(list: List<SavedAiChatMessage>): List<AiCopilotMessage> = list.map { m ->
+        AiCopilotMessage(
+            id = if (m.id != 0L) m.id else System.nanoTime(),
+            isUser = m.isUser,
+            timestampMs = m.timestampMs,
+            text = m.text,
+            audioAttachedSec = m.audioAttachedSec,
+            attachmentLabels = m.attachmentLabels,
+            activeVersionIndex = m.activeVersionIndex,
+            versions = m.versions.map { v ->
+                val parsedPlan = if (v.error == null && v.rawText.isNotBlank()) {
+                    DawAiProtocol.parsePlanFromLlmText(v.rawText)
+                } else null
+                IridesPlanVersion(
+                    id = if (v.id != 0L) v.id else System.nanoTime(),
+                    timestampMs = v.timestampMs,
+                    providerName = v.providerName,
+                    modelId = v.modelId,
+                    thinkingText = v.thinkingText,
+                    rawText = v.rawText,
+                    plan = parsedPlan,
+                    error = v.error,
+                    usage = v.usage,
+                    isApplied = v.isApplied
+                )
+            }
+        )
+    }
+
+    val aiMessagesByProject = remember {
+        mutableStateMapOf<String, List<AiCopilotMessage>>().apply {
+            storage.loadAiSessions().forEach { (k, savedList) ->
+                put(k, fromSavedAiMessages(savedList))
+            }
+        }
+    }
+    val lastSentCtxHashBySession = remember { mutableStateMapOf<String, Int>() }
+    fun persistAiSessionsAsync() {
+        val snapshot = aiMessagesByProject.entries.associate { (k, v) -> k to toSavedAiMessages(v) }
+        scope.launch(Dispatchers.IO) {
+            storage.saveAiSessions(snapshot)
+        }
+    }
+    fun setSessionAiMessages(sessionKey: String, messages: List<AiCopilotMessage>) {
+        if (messages.isEmpty()) {
+            aiMessagesByProject.remove(sessionKey)
+            lastSentCtxHashBySession.remove(sessionKey)
+        } else {
+            aiMessagesByProject[sessionKey] = messages
+        }
+        persistAiSessionsAsync()
+    }
+    val aiMessages = aiMessagesByProject[currentProjectSessionKey].orEmpty()
+    fun updateCurrentAiMessages(transform: (List<AiCopilotMessage>) -> List<AiCopilotMessage>) {
+        setSessionAiMessages(currentProjectSessionKey, transform(aiMessagesByProject[currentProjectSessionKey].orEmpty()))
+    }
+    var aiStreaming by remember { mutableStateOf<IridesStreamingState?>(null) }
+    var aiActiveJob by remember { mutableStateOf<Job?>(null) }
+    var aiPendingAttachments by remember { mutableStateOf<List<AiMediaAttachment>>(emptyList()) }
+    var aiAttachmentBusy by remember { mutableStateOf(false) }
+    var aiIsDictating by remember { mutableStateOf(false) }
+    var aiIsHumRecording by remember { mutableStateOf(false) }
+    var aiHumRecordSeconds by remember { mutableIntStateOf(0) }
+    var aiDictatedTextEvent by remember { mutableStateOf<Pair<Long, String>?>(null) }
+    var pendingAiVoiceAction by remember { mutableStateOf<String?>(null) } // "dictate" or "hum"
+    val aiHumRecorder = remember { AudioMicRecorder() }
+    var aiHumDestFile by remember { mutableStateOf<File?>(null) }
+    var aiSpeechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
+    var aiBalanceByProvider by remember { mutableStateOf<Map<String, ProviderBalanceInfo>>(emptyMap()) }
+    var aiBalanceLoading by remember { mutableStateOf(false) }
+    var aiSelectedVocalVoicebankId by remember { mutableStateOf<String?>(null) }
+    var clipClipboard by remember { mutableStateOf<List<Pair<Int, MidiClipModel>>>(emptyList()) }
+    var noteClipboard by remember { mutableStateOf<List<MidiNoteModel>>(emptyList()) }
+    var showSettingsDialog by remember { mutableStateOf(false) }
+    var settingsInitialCategory by remember { mutableStateOf(SettingsCategory.GENERAL) }
+    var showExitUnsavedDialog by remember { mutableStateOf(false) }
+    var isUnsavedNewProject by remember { mutableStateOf(false) }
+    var unsavedDraftFileName by remember { mutableStateOf<String?>(null) }
+    var exportingTracks by remember { mutableStateOf<List<TrackModel>>(emptyList()) }
+    var homeExportMeta by remember { mutableStateOf<SavedProjectMeta?>(null) }
+    var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
+    var pendingSafExport by remember { mutableStateOf<PendingExportRequest?>(null) }
+    var pendingAudioImportTrackIdx by remember { mutableStateOf<Int?>(null) }
+
+    // Dedicated lightweight sample preview player for Resource Browser audio & instrument auditioning
+    val samplePreviewPlayer = remember { ProjectPreviewPlayer() }
+    val previewPlayingSamplePath by samplePreviewPlayer.playingFileName.collectAsState()
+    var activePreviewInstrumentId by remember { mutableStateOf<String?>(null) }
+    var previewLoadingInstrumentId by remember { mutableStateOf<String?>(null) }
+    val previewPlayingInstrumentId = remember(previewPlayingSamplePath, activePreviewInstrumentId) {
+        val id = activePreviewInstrumentId
+        if (id != null && previewPlayingSamplePath == storage.instrumentPreviewFileFor(id).absolutePath) id else null
+    }
+    DisposableEffect(samplePreviewPlayer) {
+        onDispose { samplePreviewPlayer.close() }
+    }
+
+    var savedProjects by remember { mutableStateOf(storage.listProjects()) }
+    var projectFolders by remember { mutableStateOf(storage.listFolders()) }
+    var importedAudioFiles by remember { mutableStateOf(storage.listImportedAudioFiles()) }
+    var projectSnapshots by remember { mutableStateOf<List<ProjectSnapshotMeta>>(emptyList()) }
+    var previewLoadingFile by remember { mutableStateOf<String?>(null) }
+    var homePreviewJob by remember { mutableStateOf<Job?>(null) }
+    var homePreviewRequestSeq by remember { mutableLongStateOf(0L) }
+    var statusBanner by remember { mutableStateOf<String?>(null) }
+    var infoBarHint by remember { mutableStateOf<String?>(null) }
+
+    // Resource Browser Drag-and-Drop onto Track / Header / Bottom Device Rack state
+    var draggingResource by remember { mutableStateOf<ResourceItem?>(null) }
+    var resourceDragRootPos by remember { mutableStateOf(Offset.Zero) }
+    val trackRowBounds = remember { mutableStateMapOf<Int, Rect>() }
+    var trackHeaderRightX by remember { mutableFloatStateOf(0f) }
+    var resourceDropTrackIdx by remember { mutableStateOf<Int?>(null) }
+    var resourceHeaderInsertTrackIdx by remember { mutableStateOf<Int?>(null) }
+    var arrangementBounds by remember { mutableStateOf<Rect?>(null) }
+    var isDroppingOnEmptyArrangement by remember { mutableStateOf(false) }
+    var deviceRackBounds by remember { mutableStateOf<Rect?>(null) }
+    var pianoSheetBounds by remember { mutableStateOf<Rect?>(null) }
+    var isDroppingOnDeviceRack by remember { mutableStateOf(false) }
+    var isApplyingAudioEdit by remember { mutableStateOf(false) }
+    var convertingLabel by remember { mutableStateOf<String?>(null) }
+
+    // Audio Input & Output Device Lists (refreshable on demand & when opening Settings)
+    var audioOutputDevices by remember { mutableStateOf(AudioDeviceCatalog.listOutputDevices(context)) }
+    var audioInputDevices by remember { mutableStateOf(AudioDeviceCatalog.listInputDevices(context)) }
+
+    // Real-time Simultaneous MIDI + Microphone Audio Recording, Count-In Metronome & External Hardware MIDI Live Notes
+    val recorder = remember { MidiRecorder() }
+    val micRecorder = remember { AudioMicRecorder() }
+    var isRecording by remember { mutableStateOf(false) }
+    var isAudioRecording by remember { mutableStateOf(false) }
+    var isMidiRecording by remember { mutableStateOf(false) }
+    var audioRecStartBeat by remember { mutableDoubleStateOf(0.0) }
+    var countInRemaining by remember { mutableIntStateOf(0) }
+    var countInJob by remember { mutableStateOf<Job?>(null) }
+    var recordingAudioTrackIndex by remember { mutableStateOf<Int?>(null) }
+    var recordingMidiTrackIndex by remember { mutableStateOf<Int?>(null) }
+    var recordingPreviews by remember { mutableStateOf<List<ActiveRecordingPreview>>(emptyList()) }
+    var externalPressedNotes by remember { mutableStateOf<Set<Int>>(emptySet()) }
+
+    LaunchedEffect(settings.countInSoundType) {
+        engine.setMetronomeSoundType(settings.countInSoundType)
+    }
+
+    LaunchedEffect(settings.audioOutputDeviceId) {
+        engine.setOutputDeviceId(settings.audioOutputDeviceId)
+    }
+
+    LaunchedEffect(settings.midiInputDeviceId, settings.midiInputChannel) {
+        midiManager.filterDeviceId = settings.midiInputDeviceId
+        midiManager.filterChannel = settings.midiInputChannel
+    }
+
+    val strings = remember(settings.language) { stringsFor(settings.language) }
+    val isDirty = remember(project, lastSavedProject) { project != lastSavedProject }
+
+    val projectWithLiveWorkTime = remember(project, sessionWorkSeconds) {
+        project.copy(workTimeSeconds = project.workTimeSeconds + sessionWorkSeconds)
+    }
+
+    val safeTrackIdx = selectedTrackIndex.coerceIn(0, (project.tracks.size - 1).coerceAtLeast(0))
+    val selectedTrack = project.tracks.getOrNull(safeTrackIdx)
+    val selectedClip = selectedTrack?.clips?.firstOrNull { it.id == selectedClipId }
+        ?: selectedTrack?.clips?.firstOrNull()
+    val selectedInstrument = selectedTrack?.devices?.firstOrNull()
+    val tableIdx = selectedInstrument?.parameters?.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
+    val morphVal = selectedInstrument?.parameters?.firstOrNull { it.id == 1 }?.value ?: 0.5f
+
+    val inputTrackIdx = remember(project.tracks, safeTrackIdx) {
+        project.tracks.firstOrNull { it.armed && it.acceptsNoteClips }?.index
+            ?: project.tracks.getOrNull(safeTrackIdx)?.takeIf { it.acceptsNoteClips }?.index
+            ?: project.tracks.firstOrNull { it.acceptsNoteClips }?.index
+            ?: safeTrackIdx
+    }
+
+    val latestInputTrackIdx by rememberUpdatedState(inputTrackIdx)
+    val latestTelemetry by rememberUpdatedState(telemetry)
+    val latestCurrentScreen by rememberUpdatedState(currentScreen)
+    val latestProject by projectState
+    val latestProjectWithLog by rememberUpdatedState(projectWithLiveWorkTime)
+
+    fun cancelHomePreview() {
+        homePreviewRequestSeq++
+        homePreviewJob?.cancel()
+        homePreviewJob = null
+        previewLoadingFile = null
+        previewPlayer.stop()
+    }
+
+    // Work Time Ticker (tracks active editing time in Studio for Creative Log)
+    LaunchedEffect(currentScreen) {
+        if (currentScreen != AppScreen.HOME) {
+            cancelHomePreview()
+        }
+        while (currentScreen == AppScreen.STUDIO) {
+            delay(1000L)
+            sessionWorkSeconds += 1L
+        }
+    }
+
+    LaunchedEffect(currentProjectSessionKey, currentScreen) {
+        if (currentScreen == AppScreen.STUDIO) {
+            val key = currentProjectSessionKey
+            val list = withContext(Dispatchers.IO) { storage.listSnapshots(key) }
+            if (currentProjectSessionKey == key) {
+                projectSnapshots = list
+            }
+        }
+    }
+
+    // Optional Auto-Pause when global Loop is OFF and playback reaches the end of the last clip
+    var prevPlayheadForAutoPause by remember { mutableDoubleStateOf(-1.0) }
+    LaunchedEffect(
+        telemetry.playing,
+        telemetry.beatPosition,
+        project.loopEnabled,
+        settings.autoPauseAfterLastClip,
+        isRecording
+    ) {
+        val beatNow = telemetry.beatPosition
+        if (!telemetry.playing || project.loopEnabled || !settings.autoPauseAfterLastClip || isRecording) {
+            prevPlayheadForAutoPause = beatNow
+            return@LaunchedEffect
+        }
+        val lastClipEnd = project.tracks
+            .asSequence()
+            .filter { !it.isGroupTrack }
+            .flatMap { it.clips.asSequence() }
+            .maxOfOrNull { it.endBeat } ?: 0.0
+        val prev = prevPlayheadForAutoPause
+        prevPlayheadForAutoPause = beatNow
+        if (lastClipEnd > 0.0 && prev >= 0.0 && prev < lastClipEnd - 1e-4 && beatNow >= lastClipEnd - 1e-3) {
+            engine.stop()
+            engine.seekToBeat(lastClipEnd)
+        }
+    }
+
+    LaunchedEffect(
+        settings.remoteVocalServerEnabled,
+        settings.remoteVocalServerHost,
+        settings.remoteVocalServerPort
+    ) {
+        engine.setRemoteVocalServer(
+            enabled = settings.remoteVocalServerEnabled,
+            host = settings.remoteVocalServerHost,
+            port = settings.remoteVocalServerPort
+        )
+    }
+
+    fun updateSettings(next: DawSettingsModel) {
+        if (next.maxUndoSteps != settings.maxUndoSteps) {
+            history.setMaxSteps(next.maxUndoSteps)
+            historyRev++
+        }
+        settings = next
+        storage.saveSettings(next)
+    }
+
+    fun commitProject(next: DawProjectModel, fullEngineReload: Boolean = false, label: String = "Edit") {
+        val bumped = next.copy(editCount = next.editCount + 1)
+        project = history.commit(bumped, label)
+        historyRev++
+        if (fullEngineReload) {
+            engine.loadProject(project)
+        }
+    }
+
+    fun previewProject(next: DawProjectModel) {
+        project = history.replaceCurrentWithoutHistory(next)
+    }
+
+    fun pushDragCheckpoint(label: String = "Adjust") {
+        history.pushCheckpoint(label)
+        historyRev++
+    }
+
+    fun addBuiltinFxToTrack(targetTrackIdx: Int, pluginId: String) {
+        val curProj = latestProject
+        val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
+        val hasInstrument = track.devices.any { it.isInstrument }
+        val usedSlots = track.devices.map { it.slotIndex }.toSet()
+        val firstFreeSlot = (if (hasInstrument || track.isMidiTrack) 1 else 0).let { start ->
+            (start..7).firstOrNull { it !in usedSlots }
+        } ?: return
+        val fxDevice = DemoProjectFactory.createBuiltinFxDevice(firstFreeSlot, pluginId)
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else t.copy(
+                    devices = (t.devices + fxDevice).sortedBy { it.slotIndex }
+                )
+            }
+        )
+        // Lock-free in-place device chain update: NEVER calls clearTracks() or re-uploads heavy audio PCM!
+        commitProject(updated, fullEngineReload = false, label = "+ ${fxDevice.displayName}")
+        engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+        statusBanner = strings.resourceAppliedToast(fxDevice.displayName, track.name)
+    }
+
+    fun removeDeviceFromTrack(targetTrackIdx: Int, slotIdx: Int) {
+        val curProj = latestProject
+        val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
+        val removed = track.devices.firstOrNull { it.slotIndex == slotIdx } ?: return
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else t.copy(
+                    devices = t.devices.filterNot { it.slotIndex == slotIdx }
+                )
+            }
+        )
+        commitProject(updated, fullEngineReload = false, label = "- ${removed.displayName}")
+        engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+    }
+
+    fun removeDevicesBatchFromTrack(targetTrackIdx: Int, slotIndices: Set<Int>) {
+        if (slotIndices.isEmpty()) return
+        val curProj = latestProject
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else t.copy(
+                    devices = t.devices.filterNot {
+                        it.slotIndex in slotIndices && !(it.isInstrument && it.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP)
+                    }
+                )
+            }
+        )
+        commitProject(updated, fullEngineReload = false, label = "- ${slotIndices.size} FX")
+        engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+    }
+
+    fun setDevicesBypassedOnTrack(targetTrackIdx: Int, slotIndices: Set<Int>, bypassed: Boolean) {
+        if (slotIndices.isEmpty()) return
+        val curProj = latestProject
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else t.copy(
+                    devices = t.devices.map { d ->
+                        if (d.slotIndex in slotIndices) d.copy(bypassed = bypassed) else d
+                    }
+                )
+            }
+        )
+        commitProject(updated, fullEngineReload = false, label = if (bypassed) strings.deviceBypass else strings.deviceActive)
+        slotIndices.forEach { slot ->
+            engine.setDeviceBypassWithGroups(updated, targetTrackIdx, slot, bypassed)
+        }
+    }
+
+    fun toggleDeviceBypassOnTrack(targetTrackIdx: Int, slotIdx: Int) {
+        val curProj = latestProject
+        val dev = curProj.tracks.getOrNull(targetTrackIdx)?.devices?.firstOrNull { it.slotIndex == slotIdx } ?: return
+        setDevicesBypassedOnTrack(targetTrackIdx, setOf(slotIdx), !dev.bypassed)
+    }
+
+    fun reorderFxOnTrack(targetTrackIdx: Int, fromFxIndex: Int, toFxIndex: Int) {
+        val curProj = latestProject
+        val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
+        val inst = track.devices.firstOrNull { it.isInstrument }
+        val fxList = track.devices.filterNot { it.isInstrument }.sortedBy { it.slotIndex }.toMutableList()
+        if (fromFxIndex !in fxList.indices || toFxIndex !in fxList.indices || fromFxIndex == toFxIndex) return
+        val moved = fxList.removeAt(fromFxIndex)
+        fxList.add(toFxIndex, moved)
+
+        val baseSlot = if (inst != null || track.isMidiTrack) 1 else 0
+        val reindexedFx = fxList.mapIndexed { i, d -> d.copy(slotIndex = (baseSlot + i).coerceAtMost(7)) }
+        val finalDevices = buildList {
+            if (inst != null) add(inst.copy(slotIndex = 0))
+            addAll(reindexedFx)
+        }
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else t.copy(devices = finalDevices)
+            }
+        )
+        commitProject(updated, fullEngineReload = false, label = "Reorder FX")
+        engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+    }
+
+    fun insertNewAudioTrackWithSample(item: ResourceItem, insertAfterTrackIdx: Int) {
+        val path = item.audioFilePath ?: return
+        val curProj = latestProject
+        if (curProj.tracks.size >= 16) return
+        val insertPos = (insertAfterTrackIdx + 1).coerceIn(0, curProj.tracks.size)
+        val color = TrackColorResolver.resolveNewTrackColor(
+            settings = settings,
+            existingTrackColors = curProj.tracks.map { it.colorHex }
+        )
+        scope.launch {
+            val decoded = withContext(Dispatchers.IO) { engine.getOrDecodeAudio(path) } ?: return@launch
+            val projNow = latestProject
+            val pos = insertPos.coerceIn(0, projNow.tracks.size)
+            val durBeats = (decoded.durationSec * projNow.bpm / 60.0).coerceAtLeast(1.0)
+            val clipId = "audio_${pos}_${System.currentTimeMillis()}"
+            val audioClip = MidiClipModel(
+                id = clipId,
+                name = item.name.take(24),
+                colorHex = color,
+                startBeat = 0.0,
+                lengthBeats = durBeats,
+                loopLengthBeats = durBeats,
+                looping = false,
+                muted = false,
+                audioFilePath = path,
+                audioOffsetSec = 0.0,
+                audioDurationSec = decoded.durationSec,
+                waveformPeaks = decoded.waveformPeaks,
+                notes = emptyList()
+            )
+            val newTrack = DemoProjectFactory.createNewAudioTrack(
+                index = pos,
+                name = item.name.take(20),
+                colorHex = color
+            ).copy(clips = listOf(audioClip))
+            val nextList = projNow.tracks.toMutableList().apply { add(pos, newTrack) }
+                .mapIndexed { idx, t -> t.copy(index = idx) }
+            val updated = projNow.copy(tracks = nextList)
+            commitProject(updated, fullEngineReload = true, label = "+ ${newTrack.name}")
+            selectedTrackIndex = pos
+            selectedClipId = clipId
+            statusBanner = strings.resourceAppliedToast(item.name, newTrack.name)
+        }
+    }
+
+    fun convertAudioClipsToMidiTrack(keys: Set<Pair<Int, String>>) {
+        val curProj = latestProject
+        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        val audioEntries = keys.mapNotNull { (ti, cid) ->
+            curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid && it.isAudioClip }?.let { ti to it }
+        }.sortedBy { it.second.startBeat }
+        if (audioEntries.isEmpty()) return
+
+        convertingLabel = strings.convertingAudioToMidi
+        scope.launch {
+            try {
+                val convertedClips = mutableListOf<MidiClipModel>()
+                val color = TrackColorResolver.resolveNewTrackColor(
+                    settings = settings,
+                    existingTrackColors = curProj.tracks.map { it.colorHex }
+                )
+                for ((idx, pair) in audioEntries.withIndex()) {
+                    val srcClip = pair.second
+                    val notes = engine.analyzeAudioClipToMidi(srcClip, curProj.bpm)
+                    val newId = "a2m_${idx}_${System.currentTimeMillis()}"
+                    convertedClips.add(
+                        MidiClipModel(
+                            id = newId,
+                            name = "${srcClip.name.take(18)} MIDI",
+                            colorHex = color,
+                            startBeat = srcClip.startBeat,
+                            lengthBeats = srcClip.lengthBeats,
+                            loopLengthBeats = srcClip.lengthBeats,
+                            looping = false,
+                            muted = false,
+                            timeSigNumerator = srcClip.timeSigNumerator,
+                            timeSigDenominator = srcClip.timeSigDenominator,
+                            scaleEnabled = curProj.scaleEnabled,
+                            scaleRoot = curProj.scaleRoot,
+                            scaleType = curProj.scaleType,
+                            notes = notes
+                        )
+                    )
+                }
+                val projNow = latestProject
+                val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, projNow.tracks.size)
+                val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(14)} MIDI" else "Audio→MIDI"
+                val newTrack = DemoProjectFactory.createNewWavetableTrack(
+                    index = insertPos,
+                    name = baseName,
+                    colorHex = color
+                ).copy(
+                    devices = listOf(DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 0)),
+                    clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), convertedClips)
+                )
+                val nextList = projNow.tracks.toMutableList().apply { add(insertPos, newTrack) }
+                    .mapIndexed { i, t -> t.copy(index = i) }
+                commitProject(projNow.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
+                selectedTrackIndex = insertPos
+                selectedClipId = convertedClips.firstOrNull()?.id
+                checkedClipKeys = emptySet()
+                statusBanner = strings.audioToMidiDoneToast(convertedClips.size)
+            } finally {
+                convertingLabel = null
+            }
+        }
+    }
+
+    fun convertMidiClipsToVocalTrack(keys: Set<Pair<Int, String>>) {
+        val curProj = latestProject
+        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        val midiEntries = keys.mapNotNull { (ti, cid) ->
+            val trk = curProj.tracks.getOrNull(ti) ?: return@mapNotNull null
+            val clip = trk.clips.firstOrNull { it.id == cid && !it.isAudioClip } ?: return@mapNotNull null
+            ti to clip
+        }.sortedBy { it.second.startBeat }
+        if (midiEntries.isEmpty()) return
+
+        val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
+        val vocalClips = midiEntries.mapIndexed { idx, (_, srcClip) ->
+            srcClip.copy(
+                id = "m2v_${idx}_${System.currentTimeMillis()}",
+                name = "${srcClip.name.take(18)} Vocal",
+                colorHex = color,
+                notes = MidiNoteIdGenerator.ensureUnique(
+                    srcClip.notes.map { n -> n.copy(lyric = n.lyric.ifBlank { "a" }) }
+                )
+            )
+        }
+        val insertPos = (midiEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
+        val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
+            ?: vocalVoicebanks.firstOrNull()
+            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+        val baseName = if (midiEntries.size == 1) "${midiEntries.first().second.name.take(12)} 歌声" else "Vocal ${curProj.tracks.count { it.isVocalTrack } + 1}"
+        val newTrack = DemoProjectFactory.createNewVocalTrack(
+            index = insertPos,
+            name = baseName,
+            colorHex = color,
+            voicebank = defaultVb
+        ).copy(clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), vocalClips))
+        val nextList = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+            .mapIndexed { i, t -> t.copy(index = i) }
+        commitProject(curProj.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
+        selectedTrackIndex = insertPos
+        selectedClipId = vocalClips.firstOrNull()?.id
+        checkedClipKeys = emptySet()
+        statusBanner = if (settings.language == AppLanguage.ZH_CN) "已导出 ${vocalClips.size} 个片段到新歌声轨" else "Exported ${vocalClips.size} clip(s) to new Vocal track"
+    }
+
+    fun exportVocalClipsToMidiTrack(keys: Set<Pair<Int, String>>) {
+        val curProj = latestProject
+        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        val vocalEntries = keys.mapNotNull { (ti, cid) ->
+            val trk = curProj.tracks.getOrNull(ti) ?: return@mapNotNull null
+            val clip = trk.clips.firstOrNull { it.id == cid && !it.isAudioClip } ?: return@mapNotNull null
+            ti to clip
+        }.sortedBy { it.second.startBeat }
+        if (vocalEntries.isEmpty()) return
+
+        val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
+        val midiClips = vocalEntries.mapIndexed { idx, (_, srcClip) ->
+            srcClip.copy(
+                id = "v2m_${idx}_${System.currentTimeMillis()}",
+                name = "${srcClip.name.take(18)} MIDI",
+                colorHex = color,
+                envelopes = srcClip.envelopes.filterNot {
+                    it.param in setOf(
+                        EnvelopeParamType.VOCAL_BREATH,
+                        EnvelopeParamType.VOCAL_GENDER,
+                        EnvelopeParamType.VOCAL_TENSION,
+                        EnvelopeParamType.VOCAL_VIBRATO,
+                        EnvelopeParamType.VOCAL_VIB_RATE,
+                        EnvelopeParamType.VOCAL_DYNAMICS
+                    )
+                },
+                notes = MidiNoteIdGenerator.ensureUnique(srcClip.notes.map { it.copy(lyric = "") })
+            )
+        }
+        val insertPos = (vocalEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
+        val baseName = if (vocalEntries.size == 1) "${vocalEntries.first().second.name.take(14)} MIDI" else "Vocal→MIDI"
+        val newTrack = DemoProjectFactory.createNewWavetableTrack(
+            index = insertPos,
+            name = baseName,
+            colorHex = color
+        ).copy(
+            devices = listOf(DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 0)),
+            clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), midiClips)
+        )
+        val nextList = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+            .mapIndexed { i, t -> t.copy(index = i) }
+        commitProject(curProj.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
+        selectedTrackIndex = insertPos
+        selectedClipId = midiClips.firstOrNull()?.id
+        checkedClipKeys = emptySet()
+        statusBanner = if (settings.language == AppLanguage.ZH_CN) "已导出 ${midiClips.size} 个歌声片段到新 MIDI 轨" else "Exported ${midiClips.size} vocal clip(s) to new MIDI track"
+    }
+
+    fun convertAudioClipsToVocalTrack(keys: Set<Pair<Int, String>>) {
+        val curProj = latestProject
+        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        val audioEntries = keys.mapNotNull { (ti, cid) ->
+            curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid && it.isAudioClip }?.let { ti to it }
+        }.sortedBy { it.second.startBeat }
+        if (audioEntries.isEmpty()) return
+
+        convertingLabel = if (settings.language == AppLanguage.ZH_CN) "正在提取人声音高与演唱参数…" else "Extracting vocal pitch & expression…"
+        scope.launch {
+            try {
+                val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
+                val convertedClips = mutableListOf<MidiClipModel>()
+                for ((idx, pair) in audioEntries.withIndex()) {
+                    val srcClip = pair.second
+                    val analysis = engine.analyzeAudioClipToVocal(
+                        clip = srcClip,
+                        bpm = curProj.bpm,
+                        extractExpression = settings.audioToVocalExtractExpression
+                    )
+                    var finalNotes = analysis.notes
+                    // Optional AI multimodal vocal lyric transcription with phrase-windowed exact timestamps!
+                    if (settings.audioToVocalAutoLyrics && settings.aiConfig.isConfigured && finalNotes.isNotEmpty() && !srcClip.audioFilePath.isNullOrBlank()) {
+                        val wavFile = File(srcClip.audioFilePath!!)
+                        if (wavFile.exists()) {
+                            val effBpm = if (srcClip.flexEnabled) srcClip.flexOriginalBpm.coerceIn(40.0, 240.0) else curProj.bpm.coerceIn(40.0, 240.0)
+                            val secPerBeat = 60.0 / effBpm
+                            val sortedForAsr = finalNotes.sortedBy { it.startBeat }
+
+                            // Partition notes into <= 14s phrase windows aligned to natural pauses (no 20s truncation!)
+                            val asrWindows = mutableListOf<List<Int>>()
+                            var curWin = mutableListOf<Int>()
+                            var winStartSec = sortedForAsr.first().startBeat * secPerBeat
+                            var prevEndSec = winStartSec
+                            for (ni in sortedForAsr.indices) {
+                                val nStartSec = sortedForAsr[ni].startBeat * secPerBeat
+                                val nEndSec = (sortedForAsr[ni].startBeat + sortedForAsr[ni].durationBeats) * secPerBeat
+                                if (curWin.isEmpty()) {
+                                    curWin.add(ni)
+                                    winStartSec = nStartSec
+                                    prevEndSec = nEndSec
+                                } else {
+                                    val spanSec = nEndSec - winStartSec
+                                    val gapSec = nStartSec - prevEndSec
+                                    if (spanSec > 14.0 || curWin.size >= 40 || (spanSec > 8.0 && gapSec >= 0.45)) {
+                                        asrWindows.add(curWin)
+                                        curWin = mutableListOf(ni)
+                                        winStartSec = nStartSec
+                                        prevEndSec = nEndSec
+                                    } else {
+                                        curWin.add(ni)
+                                        prevEndSec = maxOf(prevEndSec, nEndSec)
+                                    }
+                                }
+                            }
+                            if (curWin.isNotEmpty()) asrWindows.add(curWin)
+
+                            val transcribedLyrics = arrayOfNulls<String>(sortedForAsr.size)
+                            val dropNoiseIndices = mutableSetOf<Int>()
+                            var lastAsrDiag: String? = null
+                            for ((wIdx, indices) in asrWindows.withIndex()) {
+                                convertingLabel = if (settings.language == AppLanguage.ZH_CN) {
+                                    "正在用 AI 识别歌词 (${wIdx + 1}/${asrWindows.size})…"
+                                } else {
+                                    "Transcribing lyrics with AI (${wIdx + 1}/${asrWindows.size})…"
+                                }
+                                val firstNoteSec = sortedForAsr[indices.first()].startBeat * secPerBeat
+                                val lastNoteEndSec = indices.maxOf { (sortedForAsr[it].startBeat + sortedForAsr[it].durationBeats) * secPerBeat }
+                                val slicePadHead = 0.20
+                                val sliceStartRel = (firstNoteSec - slicePadHead).coerceAtLeast(0.0)
+                                val sliceStartInFile = (srcClip.audioOffsetSec + sliceStartRel).coerceAtLeast(0.0)
+                                val sliceDurSec = (lastNoteEndSec - sliceStartRel + 0.35).coerceIn(1.5, 18.0)
+
+                                val encoded = DawAiApiClient.encodeAudioSliceToMono16kWavBase64(
+                                    file = wavFile,
+                                    startSec = sliceStartInFile,
+                                    maxSeconds = sliceDurSec
+                                )
+                                if (encoded != null) {
+                                    val timings = indices.mapIndexed { localIdx, origIdx ->
+                                        val n = sortedForAsr[origIdx]
+                                        com.irideswave.engine.VocalNoteTimingHint(
+                                            index = localIdx,
+                                            startSec = (n.startBeat * secPerBeat - sliceStartRel).coerceAtLeast(0.0),
+                                            durationSec = (n.durationBeats * secPerBeat).coerceAtLeast(0.05),
+                                            midiPitch = n.pitch
+                                        )
+                                    }
+                                    val res = DawAiApiClient.transcribeVocalLyrics(
+                                        config = settings.aiConfig,
+                                        audioBase64Wav = encoded.first,
+                                        noteCount = indices.size,
+                                        language = settings.language,
+                                        noteTimings = timings
+                                    )
+                                    if (!res.diagnosticNote.isNullOrBlank()) {
+                                        lastAsrDiag = res.diagnosticNote
+                                    }
+                                    val syms = res.lyrics
+                                    if (!syms.isNullOrEmpty()) {
+                                        indices.forEachIndexed { localIdx, origIdx ->
+                                            val token = syms.getOrNull(localIdx)?.trim()
+                                            if (token != null) {
+                                                if (token.isEmpty()) {
+                                                    dropNoiseIndices.add(origIdx)
+                                                } else {
+                                                    transcribedLyrics[origIdx] = token
+                                                }
+                                            }
+                                        }
+                                    } else if (!lastAsrDiag.isNullOrBlank()) {
+                                        // Provider cannot accept audio -> stop retrying remaining windows
+                                        break
+                                    }
+                                }
+                            }
+
+                            val kept = sortedForAsr.mapIndexedNotNull { origIdx, n ->
+                                if (origIdx in dropNoiseIndices && dropNoiseIndices.size < sortedForAsr.size) {
+                                    null
+                                } else {
+                                    val lyr = transcribedLyrics[origIdx]?.ifBlank { "a" } ?: n.lyric.ifBlank { "a" }
+                                    n.copy(lyric = lyr)
+                                }
+                            }
+                            if (kept.isNotEmpty()) {
+                                finalNotes = kept
+                            }
+                            if (!lastAsrDiag.isNullOrBlank() && transcribedLyrics.all { it == null }) {
+                                statusBanner = lastAsrDiag
+                            }
+                        }
+                    }
+                    finalNotes = MidiNoteIdGenerator.ensureUnique(
+                        finalNotes.map { n -> n.copy(lyric = n.lyric.ifBlank { "a" }) }
+                    ).sortedBy { it.startBeat }
+
+                    if (settings.audioToVocalSplitClips && finalNotes.size > 1) {
+                        val gapThresholdBeats = maxOf(0.75, 0.35 * curProj.bpm / 60.0)
+                        val maxPhraseBeats = 16.0
+                        val groups = mutableListOf<MutableList<MidiNoteModel>>()
+                        var currentGroup = mutableListOf<MidiNoteModel>()
+                        var groupStart = finalNotes.first().startBeat
+                        var groupEnd = finalNotes.first().startBeat + finalNotes.first().durationBeats
+                        for (n in finalNotes) {
+                            val noteEnd = n.startBeat + n.durationBeats
+                            if (currentGroup.isEmpty()) {
+                                currentGroup.add(n)
+                                groupStart = n.startBeat
+                                groupEnd = noteEnd
+                            } else {
+                                val gap = n.startBeat - groupEnd
+                                val spanIfAdded = maxOf(groupEnd, noteEnd) - groupStart
+                                if (gap >= gapThresholdBeats || (spanIfAdded > maxPhraseBeats && gap >= 0.18)) {
+                                    groups.add(currentGroup)
+                                    currentGroup = mutableListOf(n)
+                                    groupStart = n.startBeat
+                                    groupEnd = noteEnd
+                                } else {
+                                    currentGroup.add(n)
+                                    groupEnd = maxOf(groupEnd, noteEnd)
+                                }
+                            }
+                        }
+                        if (currentGroup.isNotEmpty()) groups.add(currentGroup)
+
+                        var prevClipEndRel = 0.0
+                        groups.forEachIndexed { pIdx, grp ->
+                            val rawStart = (grp.first().startBeat - 0.125).coerceAtLeast(prevClipEndRel)
+                            val segStart = (kotlin.math.floor(rawStart * 4.0) / 4.0).coerceAtLeast(prevClipEndRel)
+                            val nextGrpStart = groups.getOrNull(pIdx + 1)?.first()?.startBeat ?: srcClip.lengthBeats
+                            val rawEnd = (grp.maxOf { it.startBeat + it.durationBeats } + 0.25)
+                                .coerceAtMost(nextGrpStart.coerceAtMost(srcClip.lengthBeats))
+                                .coerceAtLeast(segStart + 0.5)
+                            val segLen = (rawEnd - segStart).coerceAtLeast(0.5)
+                            prevClipEndRel = segStart + segLen
+
+                            val shiftedNotes = MidiNoteIdGenerator.ensureUnique(
+                                grp.map { n ->
+                                    n.copy(startBeat = (n.startBeat - segStart).coerceAtLeast(0.0))
+                                }
+                            )
+                            val slicedEnvelopes = analysis.envelopes.mapNotNull { lane ->
+                                val pts = lane.points.mapNotNull { pt ->
+                                    if (pt.beat in segStart..(segStart + segLen)) {
+                                        pt.copy(beat = (pt.beat - segStart).coerceIn(0.0, segLen))
+                                    } else null
+                                }
+                                if (pts.isEmpty()) null else lane.copy(points = pts)
+                            }
+                            val clipSuffix = if (groups.size > 1) " #${pIdx + 1}" else " Vocal"
+                            convertedClips.add(
+                                MidiClipModel(
+                                    id = "a2v_${idx}_${pIdx}_${System.currentTimeMillis()}",
+                                    name = "${srcClip.name.take(14)}$clipSuffix",
+                                    colorHex = color,
+                                    startBeat = srcClip.startBeat + segStart,
+                                    lengthBeats = segLen,
+                                    loopLengthBeats = segLen,
+                                    looping = false,
+                                    muted = false,
+                                    timeSigNumerator = srcClip.timeSigNumerator,
+                                    timeSigDenominator = srcClip.timeSigDenominator,
+                                    scaleEnabled = curProj.scaleEnabled,
+                                    scaleRoot = curProj.scaleRoot,
+                                    scaleType = curProj.scaleType,
+                                    envelopes = slicedEnvelopes,
+                                    notes = shiftedNotes
+                                )
+                            )
+                        }
+                    } else {
+                        val newId = "a2v_${idx}_${System.currentTimeMillis()}"
+                        convertedClips.add(
+                            MidiClipModel(
+                                id = newId,
+                                name = "${srcClip.name.take(16)} Vocal",
+                                colorHex = color,
+                                startBeat = srcClip.startBeat,
+                                lengthBeats = srcClip.lengthBeats,
+                                loopLengthBeats = srcClip.lengthBeats,
+                                looping = false,
+                                muted = false,
+                                timeSigNumerator = srcClip.timeSigNumerator,
+                                timeSigDenominator = srcClip.timeSigDenominator,
+                                scaleEnabled = curProj.scaleEnabled,
+                                scaleRoot = curProj.scaleRoot,
+                                scaleType = curProj.scaleType,
+                                envelopes = analysis.envelopes,
+                                notes = finalNotes
+                            )
+                        )
+                    }
+                }
+                val projNow = latestProject
+                val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, projNow.tracks.size)
+                val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
+                    ?: vocalVoicebanks.firstOrNull()
+                    ?: OpenUtauBuiltinVoicebanks.bundled.first()
+                val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(12)} 歌声" else "Audio→歌声"
+                val newTrack = DemoProjectFactory.createNewVocalTrack(
+                    index = insertPos,
+                    name = baseName,
+                    colorHex = color,
+                    voicebank = defaultVb
+                ).copy(clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), convertedClips))
+                val nextList = projNow.tracks.toMutableList().apply { add(insertPos, newTrack) }
+                    .mapIndexed { i, t -> t.copy(index = i) }
+                commitProject(projNow.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
+                selectedTrackIndex = insertPos
+                selectedClipId = convertedClips.firstOrNull()?.id
+                checkedClipKeys = emptySet()
+                statusBanner = if (settings.language == AppLanguage.ZH_CN) {
+                    "已转换 ${convertedClips.size} 个音频片段到新歌声轨"
+                } else {
+                    "Converted ${convertedClips.size} audio clip(s) to new Vocal track"
+                }
+            } finally {
+                convertingLabel = null
+            }
+        }
+    }
+
+    fun renderMidiClipsToAudioTrack(keys: Set<Pair<Int, String>>) {
+        val curProj = latestProject
+        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        val midiEntries = keys.mapNotNull { (ti, cid) ->
+            val trk = curProj.tracks.getOrNull(ti) ?: return@mapNotNull null
+            val clip = trk.clips.firstOrNull { it.id == cid && !it.isAudioClip } ?: return@mapNotNull null
+            Triple(ti, trk, clip)
+        }.sortedBy { it.third.startBeat }
+        if (midiEntries.isEmpty()) return
+
+        convertingLabel = strings.renderingMidiToAudio
+        scope.launch {
+            try {
+                val color = TrackColorResolver.resolveNewTrackColor(
+                    settings = settings,
+                    existingTrackColors = curProj.tracks.map { it.colorHex }
+                )
+                val renderedClips = mutableListOf<MidiClipModel>()
+                val outDir = File(context.filesDir, "bounced_clips").apply { mkdirs() }
+                for ((idx, triple) in midiEntries.withIndex()) {
+                    val (_, srcTrack, srcClip) = triple
+                    val wavFile = File(outDir, "m2a_${idx}_${System.currentTimeMillis()}.wav")
+                    val ok = engine.renderMidiClipToWav(curProj, srcTrack, srcClip, wavFile)
+                    if (!ok || !wavFile.exists()) continue
+                    val decoded = withContext(Dispatchers.IO) { engine.getOrDecodeAudio(wavFile.absolutePath) } ?: continue
+                    val newId = "m2a_${idx}_${System.currentTimeMillis()}"
+                    renderedClips.add(
+                        MidiClipModel(
+                            id = newId,
+                            name = "${srcClip.name.take(18)} WAV",
+                            colorHex = color,
+                            startBeat = srcClip.startBeat,
+                            lengthBeats = srcClip.lengthBeats,
+                            loopLengthBeats = srcClip.lengthBeats,
+                            looping = false,
+                            muted = false,
+                            audioFilePath = wavFile.absolutePath,
+                            audioOffsetSec = 0.0,
+                            audioDurationSec = decoded.durationSec,
+                            waveformPeaks = decoded.waveformPeaks,
+                            flexEnabled = true,
+                            flexOriginalBpm = curProj.bpm,
+                            notes = emptyList()
+                        )
+                    )
+                }
+                if (renderedClips.isEmpty()) return@launch
+                val projNow = latestProject
+                val insertPos = (midiEntries.maxOf { it.first } + 1).coerceIn(0, projNow.tracks.size)
+                val baseName = if (midiEntries.size == 1) "${midiEntries.first().third.name.take(14)} Audio" else "MIDI→Audio"
+                val newTrack = DemoProjectFactory.createNewAudioTrack(
+                    index = insertPos,
+                    name = baseName,
+                    colorHex = color
+                ).copy(
+                    clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), renderedClips)
+                )
+                val nextList = projNow.tracks.toMutableList().apply { add(insertPos, newTrack) }
+                    .mapIndexed { i, t -> t.copy(index = i) }
+                commitProject(projNow.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
+                selectedTrackIndex = insertPos
+                selectedClipId = renderedClips.firstOrNull()?.id
+                checkedClipKeys = emptySet()
+                statusBanner = strings.midiToAudioDoneToast(renderedClips.size)
+            } finally {
+                convertingLabel = null
+            }
+        }
+    }
+
+    fun togglePreviewAudioFile(file: File) {
+        if (previewPlayingSamplePath == file.absolutePath) {
+            samplePreviewPlayer.stop()
+        } else if (file.exists()) {
+            activePreviewInstrumentId = null
+            samplePreviewPlayer.playFile(file.absolutePath, file)
+        }
+    }
+
+    fun togglePreviewDeviceKey(cacheKey: String, dev: DeviceModel, label: String, accentHex: Long) {
+        val cacheFile = storage.instrumentPreviewFileFor(cacheKey)
+        if (previewPlayingSamplePath == cacheFile.absolutePath) {
+            samplePreviewPlayer.stop()
+            return
+        }
+        if (previewLoadingInstrumentId != null) return
+        activePreviewInstrumentId = cacheKey
+        if (cacheFile.exists() && cacheFile.length() > 44L) {
+            samplePreviewPlayer.playFile(cacheFile.absolutePath, cacheFile)
+            return
+        }
+        previewLoadingInstrumentId = cacheKey
+        scope.launch {
+            try {
+                val probeTrack = TrackModel(
+                    index = 0,
+                    name = label,
+                    colorHex = accentHex,
+                    trackType = TrackType.MIDI,
+                    devices = listOf(dev)
+                )
+                val probeProj = DawAiContextBuilder.buildInstrumentAuditionProject(probeTrack)
+                val ok = withContext(Dispatchers.IO) {
+                    engine.renderProjectToWav(probeProj, cacheFile, maxBeatsCap = 8.0)
+                }
+                if (ok && cacheFile.exists() && cacheFile.length() > 44L) {
+                    samplePreviewPlayer.playFile(cacheFile.absolutePath, cacheFile)
+                }
+            } finally {
+                previewLoadingInstrumentId = null
+            }
+        }
+    }
+
+    fun togglePreviewInstrument(item: ResourceItem) {
+        val synthSpec = item.synthPresetId?.let { pid -> SynthPresetCatalog.allPresets.firstOrNull { it.id == pid } }
+        val dev = when {
+            item.vocalVoicebank != null -> DemoProjectFactory.createOpenUtauVocalDevice(0, item.vocalVoicebank!!)
+            synthSpec != null -> SynthPresetCatalog.createDeviceForPreset(0, synthSpec)
+            item.builtinInstrumentId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID -> {
+                DemoProjectFactory.createSoundFontDevice(
+                    slotIndex = 0,
+                    bank = item.soundFontBank ?: 0,
+                    program = item.soundFontProgram ?: 0,
+                    displayName = item.name
+                )
+            }
+            else -> {
+                val pluginId = item.builtinInstrumentId ?: DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID
+                DemoProjectFactory.createBuiltinInstrumentDevice(0, pluginId, item.synthPresetIndex ?: 0)
+            }
+        }
+        togglePreviewDeviceKey(item.id, dev, item.name, item.accentHex)
+    }
+
+    fun togglePreviewSynthPreset(spec: SynthPresetSpec) {
+        val dev = SynthPresetCatalog.createDeviceForPreset(0, spec)
+        togglePreviewDeviceKey("synth_${spec.id}", dev, spec.displayName(settings.language), spec.accentHex)
+    }
+
+    fun togglePreviewSoundFontPreset(spec: SoundFontPresetSpec) {
+        val dev = DemoProjectFactory.createSoundFontDevice(0, spec.bank, spec.program, spec.enName)
+        togglePreviewDeviceKey("sf2_${spec.id}", dev, spec.displayName(settings.language), spec.accentHex)
+    }
+
+    fun applySynthPresetOnTrack(targetTrackIdx: Int, spec: SynthPresetSpec) {
+        val curProj = latestProject
+        val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
+        if (!track.isMidiTrack) return
+        val newInst = SynthPresetCatalog.createDeviceForPreset(0, spec)
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else {
+                    val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                    t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                }
+            }
+        )
+        commitProject(updated, fullEngineReload = false, label = spec.displayName(settings.language))
+        engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+    }
+
+    fun applySoundFontPresetOnTrack(targetTrackIdx: Int, spec: SoundFontPresetSpec) {
+        val curProj = latestProject
+        val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
+        if (!track.isMidiTrack) return
+        val existingSf = track.devices.firstOrNull {
+            it.isInstrument && it.pluginId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID
+        }
+        val newInst = if (existingSf != null) {
+            existingSf.copy(
+                displayName = spec.enName,
+                parameters = existingSf.parameters.map { pm ->
+                    when (pm.id) {
+                        0 -> pm.copy(value = spec.bank.toFloat())
+                        1 -> pm.copy(value = spec.program.toFloat())
+                        else -> pm
+                    }
+                }
+            )
+        } else {
+            DemoProjectFactory.createSoundFontDevice(0, spec.bank, spec.program, spec.enName)
+        }
+        val updated = curProj.copy(
+            tracks = curProj.tracks.map { t ->
+                if (t.index != targetTrackIdx) t else {
+                    val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                    t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                }
+            }
+        )
+        commitProject(updated, fullEngineReload = false, label = spec.displayName(settings.language))
+        if (existingSf != null) {
+            engine.setDeviceParameterWithGroups(updated, targetTrackIdx, existingSf.slotIndex, 0, spec.bank.toFloat())
+            engine.setDeviceParameterWithGroups(updated, targetTrackIdx, existingSf.slotIndex, 1, spec.program.toFloat())
+        } else {
+            engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+        }
+    }
+
+    fun canDropCreateNewTrack(item: ResourceItem?): Boolean {
+        if (item == null) return false
+        return !item.audioFilePath.isNullOrBlank() ||
+            item.builtinInstrumentId != null ||
+            item.synthPresetIndex != null ||
+            item.synthPresetId != null ||
+            item.vocalVoicebank != null ||
+            item.clapPlugin?.isInstrument == true ||
+            item.lanPlugin?.isInstrument == true ||
+            item.aapPlugin?.isInstrument == true
+    }
+
+    fun renameImportedAudioFile(file: File, newBaseName: String) {
+        val oldPath = file.absolutePath
+        val oldItemId = "audio_${file.name}"
+        if (previewPlayingSamplePath == oldPath) samplePreviewPlayer.stop()
+        val renamed = storage.renameImportedAudio(file, newBaseName) ?: return
+        val newPath = renamed.absolutePath
+        val newItemId = "audio_${renamed.name}"
+        engine.renameCachedAudio(oldPath, newPath)
+        importedAudioFiles = storage.listImportedAudioFiles()
+
+        // Keep resource group assignment attached to the renamed file
+        if (settings.resourceGroupAssignments.containsKey(oldItemId)) {
+            val nextMap = settings.resourceGroupAssignments.toMutableMap()
+            val grp = nextMap.remove(oldItemId)
+            if (grp != null) nextMap[newItemId] = grp
+            updateSettings(settings.copy(resourceGroupAssignments = nextMap))
+        }
+
+        // Remap any existing audio clips in the current project referencing the old path
+        val curProj = latestProject
+        val anyMatch = curProj.tracks.any { t -> t.clips.any { it.audioFilePath == oldPath } }
+        if (anyMatch) {
+            val updated = curProj.copy(
+                tracks = curProj.tracks.map { t ->
+                    t.copy(
+                        clips = t.clips.map { c ->
+                            if (c.audioFilePath == oldPath) c.copy(audioFilePath = newPath, name = renamed.nameWithoutExtension.take(24))
+                            else c
+                        }
+                    )
+                }
+            )
+            commitProject(updated, fullEngineReload = false, label = renamed.nameWithoutExtension)
+        }
+    }
+
+    fun deleteImportedAudioFiles(files: List<File>) {
+        if (files.isEmpty()) return
+        val paths = files.map { it.absolutePath }.toSet()
+        if (previewPlayingSamplePath in paths) samplePreviewPlayer.stop()
+        files.forEach { f ->
+            storage.deleteImportedAudio(f)
+            engine.removeCachedAudio(f.absolutePath)
+        }
+        importedAudioFiles = storage.listImportedAudioFiles()
+    }
+
+    fun hitTrackAtRootPos(rootPos: Offset): Int? {
+        val collapsed = latestProject.tracks
+            .filter { it.isGroupTrack && it.groupCollapsed }
+            .map { it.trackUid }
+            .toSet()
+        return trackRowBounds.entries.firstOrNull { (idx, r) ->
+            val t = latestProject.tracks.getOrNull(idx)
+            val isVisible = t != null && (t.isGroupTrack || t.groupId == null || t.groupId !in collapsed)
+            isVisible && rootPos.x >= r.left && rootPos.y in r.top..r.bottom
+        }?.key
+    }
+
+    fun syncTrackClipsAndVocal(nextProject: DawProjectModel, trackIdx: Int, vocalDebounceMs: Long = 380L) {
+        val trk = nextProject.tracks.getOrNull(trackIdx) ?: return
+        engine.syncTrackClips(trackIdx, trk.clips)
+        if (trk.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL }) {
+            engine.syncVocalTrackLyrics(nextProject, trackIdx, debounceMs = vocalDebounceMs)
+        }
+    }
+
+    fun updateTrackClips(trackIdx: Int, newClips: List<MidiClipModel>, recordHistory: Boolean = true, vocalDebounceMs: Long = 380L) {
+        val cur = latestProject
+        val next = cur.copy(
+            tracks = cur.tracks.map { t ->
+                if (t.index == trackIdx) t.copy(clips = newClips) else t
+            }
+        )
+        if (recordHistory) commitProject(next) else previewProject(next)
+        if (newClips.any { it.isAudioClip }) {
+            scope.launch { engine.syncAudioClipMetaOrReload(trackIdx, newClips) }
+        } else {
+            syncTrackClipsAndVocal(next, trackIdx, vocalDebounceMs = vocalDebounceMs)
+        }
+    }
+
+    fun renderPreviewInBackground(targetProject: DawProjectModel, projectFileName: String) {
+        scope.launch {
+            val outWav = storage.previewFileFor(projectFileName)
+            engine.renderProjectToWav(targetProject, outWav, maxBeatsCap = 64.0)
+            savedProjects = storage.listProjects()
+        }
+    }
+
+    fun saveCurrentProject(customName: String? = null, silentAutoSave: Boolean = false): SavedProjectMeta {
+        val oldKey = currentProjectSessionKey
+        val stamped = project.copy(
+            workTimeSeconds = project.workTimeSeconds + sessionWorkSeconds
+        )
+        sessionWorkSeconds = 0L
+        val currentChat = toSavedAiMessages(aiMessagesByProject[oldKey].orEmpty())
+        val bundle = ProjectBundle(
+            project = stamped,
+            aiChatHistory = currentChat,
+            editHistory = history.entries(),
+            editHistoryCursor = history.currentIndex
+        )
+        val meta = storage.saveProjectBundle(bundle, customName)
+        val renamed = stamped.copy(
+            name = meta.projectName,
+            createdAtMs = if (stamped.createdAtMs > 0L) stamped.createdAtMs else System.currentTimeMillis()
+        )
+        val newKey = "${renamed.createdAtMs}_${renamed.name}"
+        if (newKey != oldKey) {
+            val existingMsgs = aiMessagesByProject.remove(oldKey)
+            if (!existingMsgs.isNullOrEmpty()) {
+                aiMessagesByProject[newKey] = existingMsgs
+                persistAiSessionsAsync()
+            }
+            currentProjectSessionKey = newKey
+        }
+        project = history.replaceCurrentWithoutHistory(renamed)
+        lastSavedProject = renamed
+        if (silentAutoSave) {
+            if (isUnsavedNewProject) {
+                unsavedDraftFileName = meta.fileName
+            }
+        } else {
+            isUnsavedNewProject = false
+            unsavedDraftFileName = null
+            renderPreviewInBackground(renamed, meta.fileName)
+        }
+        savedProjects = storage.listProjects()
+        return meta
+    }
+
+    // Periodic Auto-Save in Studio (with spinning save indicator in TransportBar!)
+    LaunchedEffect(currentScreen, settings.autoSaveEnabled, settings.autoSaveIntervalSec) {
+        if (currentScreen != AppScreen.STUDIO || !settings.autoSaveEnabled) return@LaunchedEffect
+        val intervalMs = settings.autoSaveIntervalSec.coerceIn(15, 1800) * 1000L
+        while (true) {
+            delay(intervalMs)
+            if (isDirty && !isRecording && countInRemaining == 0 && exportingTracks.isEmpty() && !isSavingProject) {
+                isSavingProject = true
+                try {
+                    saveCurrentProject(silentAutoSave = true)
+                    delay(420L)
+                    val ts = java.text.SimpleDateFormat("HH:mm", java.util.Locale.getDefault()).format(java.util.Date())
+                    infoBarHint = strings.autoSavedHint(ts)
+                } finally {
+                    isSavingProject = false
+                }
+            }
+        }
+    }
+
+    fun triggerManualSave() {
+        if (isSavingProject) return
+        scope.launch {
+            isSavingProject = true
+            try {
+                val meta = saveCurrentProject(silentAutoSave = false)
+                delay(360L)
+                statusBanner = strings.fileSavedToast(meta.projectName)
+            } finally {
+                isSavingProject = false
+            }
+        }
+    }
+
+    fun appendNewTrackForItem(
+        isAudio: Boolean,
+        name: String,
+        presetIndex: Int = 0,
+        initialInstrument: DeviceModel? = null,
+        isVocal: Boolean = false
+    ): Int? {
+        val curProj = latestProject
+        if (curProj.tracks.size >= 16) return null
+        val nextIdx = curProj.tracks.size
+        val color = TrackColorResolver.resolveNewTrackColor(
+            settings = settings,
+            existingTrackColors = curProj.tracks.map { it.colorHex }
+        )
+        val newTrack = when {
+            isAudio -> DemoProjectFactory.createNewAudioTrack(
+                index = nextIdx,
+                name = name.take(20),
+                colorHex = color
+            )
+            isVocal || initialInstrument?.backend == DeviceBackend.OPENUTAU_VOCAL -> {
+                val base = DemoProjectFactory.createNewVocalTrack(
+                    index = nextIdx,
+                    name = name.take(20),
+                    colorHex = color
+                )
+                if (initialInstrument != null) {
+                    base.copy(devices = listOf(initialInstrument.copy(slotIndex = 0)))
+                } else base
+            }
+            else -> {
+                val base = DemoProjectFactory.createNewWavetableTrack(
+                    index = nextIdx,
+                    name = name.take(20),
+                    colorHex = color,
+                    presetIndex = presetIndex
+                )
+                if (initialInstrument != null) {
+                    val fx = base.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                    base.copy(devices = (listOf(initialInstrument.copy(slotIndex = 0)) + fx).sortedBy { it.slotIndex })
+                } else base
+            }
+        }
+        commitProject(curProj.copy(tracks = curProj.tracks + newTrack), fullEngineReload = true, label = "+ ${newTrack.name}")
+        selectedTrackIndex = nextIdx
+        selectedClipId = null
+        return nextIdx
+    }
+
+    // Apply a Resource Browser item (Synth preset / FX / AAP Plugin / Audio Sample) onto any target track
+    fun applyResourceToTrack(item: ResourceItem, targetTrackIdx: Int) {
+        val curProj = latestProject
+        val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
+        selectedTrackIndex = targetTrackIdx
+
+        val synthSpec = item.synthPresetId?.let { pid -> SynthPresetCatalog.allPresets.firstOrNull { it.id == pid } }
+        when {
+            synthSpec != null -> {
+                val newInst = SynthPresetCatalog.createDeviceForPreset(0, synthSpec)
+                if (!track.isMidiTrack) {
+                    val newIdx = appendNewTrackForItem(isAudio = false, name = item.name) ?: return
+                    val projNow = latestProject
+                    val updated = projNow.copy(
+                        tracks = projNow.tracks.map { t ->
+                            if (t.index != newIdx) t else {
+                                val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                            }
+                        }
+                    )
+                    commitProject(updated, fullEngineReload = false, label = "+ ${item.name}")
+                    engine.syncTrackDevicesInPlace(updated, newIdx)
+                    statusBanner = strings.resourceAppliedToast(item.name, item.name.take(20))
+                    return
+                }
+                val updated = curProj.copy(
+                    tracks = curProj.tracks.map { t ->
+                        if (t.index != targetTrackIdx) t else {
+                            val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                            t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                        }
+                    }
+                )
+                commitProject(updated, fullEngineReload = false, label = item.name)
+                engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+                statusBanner = strings.resourceAppliedToast(item.name, track.name)
+            }
+
+            item.synthPresetIndex != null -> {
+                if (!track.isMidiTrack) {
+                    val newIdx = appendNewTrackForItem(isAudio = false, name = item.name, presetIndex = item.synthPresetIndex!!)
+                    if (newIdx != null) {
+                        statusBanner = strings.resourceAppliedToast(item.name, item.name.take(20))
+                    }
+                    return
+                }
+                val preset = item.synthPresetIndex!!
+                val newInst = DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, preset)
+                val updated = curProj.copy(
+                    tracks = curProj.tracks.map { t ->
+                        if (t.index != targetTrackIdx) t else {
+                            val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                            t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                        }
+                    }
+                )
+                commitProject(updated, fullEngineReload = false, label = item.name)
+                engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+                statusBanner = strings.resourceAppliedToast(item.name, track.name)
+            }
+
+            item.builtinInstrumentId != null -> {
+                val instId = item.builtinInstrumentId!!
+                val newInst = if (instId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID) {
+                    DemoProjectFactory.createSoundFontDevice(
+                        slotIndex = 0,
+                        bank = item.soundFontBank ?: 0,
+                        program = item.soundFontProgram ?: 0,
+                        displayName = item.name
+                    )
+                } else {
+                    DemoProjectFactory.createBuiltinInstrumentDevice(0, instId, 0)
+                }
+                if (!track.isMidiTrack) {
+                    val newIdx = appendNewTrackForItem(isAudio = false, name = item.name) ?: return
+                    val projNow = latestProject
+                    val updated = projNow.copy(
+                        tracks = projNow.tracks.map { t ->
+                            if (t.index != newIdx) t else {
+                                val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                            }
+                        }
+                    )
+                    commitProject(updated, fullEngineReload = false, label = "+ ${item.name}")
+                    engine.syncTrackDevicesInPlace(updated, newIdx)
+                    statusBanner = strings.resourceAppliedToast(item.name, item.name.take(20))
+                    return
+                }
+                val updated = curProj.copy(
+                    tracks = curProj.tracks.map { t ->
+                        if (t.index != targetTrackIdx) t else {
+                            val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                            t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                        }
+                    }
+                )
+                commitProject(updated, fullEngineReload = false, label = item.name)
+                engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+                statusBanner = strings.resourceAppliedToast(item.name, track.name)
+            }
+
+            item.fxPluginId != null -> {
+                addBuiltinFxToTrack(targetTrackIdx, item.fxPluginId!!)
+            }
+
+            item.fxDelayAmount != null || item.fxReverbAmount != null -> {
+                val delayAmt = item.fxDelayAmount ?: track.sendDelay
+                val reverbAmt = item.fxReverbAmount ?: track.sendReverb
+                val updated = curProj.copy(
+                    tracks = curProj.tracks.map { t ->
+                        if (t.index != targetTrackIdx) t else t.copy(sendDelay = delayAmt, sendReverb = reverbAmt)
+                    }
+                )
+                engine.syncAllTrackMixers(updated)
+                commitProject(updated, label = item.name)
+                statusBanner = strings.resourceAppliedToast(item.name, track.name)
+            }
+
+            item.aapPlugin != null -> {
+                val plugin = item.aapPlugin!!
+                if (plugin.isInstrument && !track.isMidiTrack) {
+                    // Instruments belong on MIDI tracks -> auto-create a new MIDI track!
+                    val newIdx = appendNewTrackForItem(isAudio = false, name = plugin.displayName) ?: return
+                    scope.launch {
+                        val ok = engine.mountRemoteAapPlugin(newIdx, 0, plugin)
+                        if (ok) {
+                            val newDev = DeviceModel(
+                                slotIndex = 0,
+                                pluginId = plugin.pluginId,
+                                packageName = plugin.packageName,
+                                displayName = plugin.displayName,
+                                isInstrument = true,
+                                backend = DeviceBackend.REMOTE_AAP_PLUGIN,
+                                hasNativeGui = plugin.hasGui
+                            )
+                            commitProject(
+                                latestProject.copy(
+                                    tracks = latestProject.tracks.map { t ->
+                                        if (t.index != newIdx) t else t.copy(
+                                            devices = listOf(newDev) + t.devices.filterNot { it.isInstrument }
+                                        )
+                                    }
+                                ),
+                                label = "+ ${plugin.displayName}"
+                            )
+                            statusBanner = strings.resourceAppliedToast(plugin.displayName, plugin.displayName)
+                        }
+                    }
+                    return
+                }
+                val usedSlots = track.devices.map { it.slotIndex }.toSet()
+                val targetSlot = if (plugin.isInstrument) {
+                    0
+                } else {
+                    val start = if (track.devices.any { it.isInstrument } || track.isMidiTrack) 1 else 0
+                    (start..7).firstOrNull { it !in usedSlots } ?: return
+                }
+                scope.launch {
+                    val ok = engine.mountRemoteAapPlugin(targetTrackIdx, targetSlot, plugin)
+                    if (ok) {
+                        val newDev = DeviceModel(
+                            slotIndex = targetSlot,
+                            pluginId = plugin.pluginId,
+                            packageName = plugin.packageName,
+                            displayName = plugin.displayName,
+                            isInstrument = plugin.isInstrument,
+                            backend = DeviceBackend.REMOTE_AAP_PLUGIN,
+                            hasNativeGui = plugin.hasGui
+                        )
+                        commitProject(
+                            latestProject.copy(
+                                tracks = latestProject.tracks.map { t ->
+                                    if (t.index != targetTrackIdx) t else {
+                                        val cleaned = if (plugin.isInstrument) {
+                                            t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                        } else {
+                                            t.devices.filterNot { it.slotIndex == targetSlot }
+                                        }
+                                        t.copy(devices = (cleaned + newDev).sortedBy { it.slotIndex })
+                                    }
+                                }
+                            ),
+                            label = "+ ${plugin.displayName}"
+                        )
+                        statusBanner = strings.resourceAppliedToast(plugin.displayName, track.name)
+                    }
+                }
+            }
+
+            item.vocalVoicebank != null -> {
+                val vb = item.vocalVoicebank!!
+                val newInst = DemoProjectFactory.createOpenUtauVocalDevice(0, vb)
+                mountingVoicebankLabel = vb.name
+                try {
+                    // Strict TrackType.VOCAL isolation: voicebanks only mount on Vocal tracks;
+                    // applying a voicebank onto MIDI/Audio/Group automatically creates a dedicated Vocal track!
+                    if (!track.isVocalTrack) {
+                        val newIdx = appendNewTrackForItem(
+                            isAudio = false,
+                            name = vb.name,
+                            initialInstrument = newInst,
+                            isVocal = true
+                        ) ?: return
+                        selectedTrackIndex = newIdx
+                        statusBanner = strings.resourceAppliedToast(vb.name, vb.name.take(20))
+                        return
+                    }
+                    val projNow = latestProject
+                    val updated = projNow.copy(
+                        tracks = projNow.tracks.map { t ->
+                            if (t.index != targetTrackIdx) t else {
+                                val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                t.copy(devices = (listOf(newInst) + fx).sortedBy { it.slotIndex })
+                            }
+                        }
+                    )
+                    commitProject(updated, fullEngineReload = false, label = vb.name)
+                    engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+                    selectedTrackIndex = targetTrackIdx
+                    statusBanner = strings.resourceAppliedToast(vb.name, updated.tracks.getOrNull(targetTrackIdx)?.name ?: vb.name)
+                } finally {
+                    scope.launch {
+                        delay(260L)
+                        if (mountingVoicebankLabel == vb.name) mountingVoicebankLabel = null
+                    }
+                }
+            }
+
+            item.clapPlugin != null -> {
+                val clap = item.clapPlugin!!
+                val resolvedIdx = if (clap.isInstrument && !track.isMidiTrack) {
+                    appendNewTrackForItem(isAudio = false, name = clap.displayName) ?: return
+                } else targetTrackIdx
+                val targetTrk = latestProject.tracks.getOrNull(resolvedIdx) ?: return
+                val usedSlots = targetTrk.devices.map { it.slotIndex }.toSet()
+                val targetSlot = if (clap.isInstrument) 0 else {
+                    val start = if (targetTrk.devices.any { it.isInstrument } || targetTrk.isMidiTrack) 1 else 0
+                    (start..7).firstOrNull { it !in usedSlots } ?: return
+                }
+                scope.launch {
+                    val params = engine.mountLocalClapPlugin(resolvedIdx, targetSlot, clap)
+                    if (params != null) {
+                        val newDev = DeviceModel(
+                            slotIndex = targetSlot,
+                            pluginId = clap.pluginId,
+                            sourcePath = clap.filePath,
+                            displayName = clap.displayName,
+                            isInstrument = clap.isInstrument,
+                            backend = DeviceBackend.LOCAL_CLAP_PLUGIN,
+                            parameters = params
+                        )
+                        commitProject(
+                            latestProject.copy(
+                                tracks = latestProject.tracks.map { t ->
+                                    if (t.index != resolvedIdx) t else {
+                                        val cleaned = if (clap.isInstrument) {
+                                            t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                        } else {
+                                            t.devices.filterNot { it.slotIndex == targetSlot }
+                                        }
+                                        t.copy(devices = (cleaned + newDev).sortedBy { it.slotIndex })
+                                    }
+                                }
+                            ),
+                            label = "+ ${clap.displayName}"
+                        )
+                        selectedTrackIndex = resolvedIdx
+                        statusBanner = strings.resourceAppliedToast(clap.displayName, targetTrk.name)
+                    } else {
+                        statusBanner = if (settings.language == AppLanguage.ZH_CN) "CLAP 插件加载失败" else "Failed to load CLAP plugin"
+                    }
+                }
+            }
+
+            item.lanPlugin != null -> {
+                val lan = item.lanPlugin!!
+                val resolvedIdx = if (lan.isInstrument && !track.isMidiTrack) {
+                    appendNewTrackForItem(isAudio = false, name = lan.displayName) ?: return
+                } else targetTrackIdx
+                val targetTrk = latestProject.tracks.getOrNull(resolvedIdx) ?: return
+                val usedSlots = targetTrk.devices.map { it.slotIndex }.toSet()
+                val targetSlot = if (lan.isInstrument) 0 else {
+                    val start = if (targetTrk.devices.any { it.isInstrument } || targetTrk.isMidiTrack) 1 else 0
+                    (start..7).firstOrNull { it !in usedSlots } ?: return
+                }
+                scope.launch {
+                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "正在桥接电脑插件 ${lan.displayName}…" else "Bridging PC plugin ${lan.displayName}…"
+                    val params = engine.mountRemoteLanPlugin(resolvedIdx, targetSlot, lan)
+                    if (params != null) {
+                        val newDev = DeviceModel(
+                            slotIndex = targetSlot,
+                            pluginId = lan.pluginId,
+                            sourcePath = "${lan.serverHost}:${lan.serverPort}",
+                            displayName = lan.displayName,
+                            isInstrument = lan.isInstrument,
+                            backend = DeviceBackend.REMOTE_LAN_BRIDGE,
+                            hasNativeGui = lan.hasGui,
+                            parameters = params
+                        )
+                        commitProject(
+                            latestProject.copy(
+                                tracks = latestProject.tracks.map { t ->
+                                    if (t.index != resolvedIdx) t else {
+                                        val cleaned = if (lan.isInstrument) {
+                                            t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                        } else {
+                                            t.devices.filterNot { it.slotIndex == targetSlot }
+                                        }
+                                        t.copy(devices = (cleaned + newDev).sortedBy { it.slotIndex })
+                                    }
+                                }
+                            ),
+                            label = "+ PC ${lan.displayName}"
+                        )
+                        selectedTrackIndex = resolvedIdx
+                        statusBanner = strings.resourceAppliedToast(lan.displayName, targetTrk.name)
+                    } else {
+                        statusBanner = if (settings.language == AppLanguage.ZH_CN) {
+                            "连接电脑插件失败，请确认 IridesBridgeServer 正在运行"
+                        } else {
+                            "PC Bridge failed. Check IridesBridgeServer is running."
+                        }
+                    }
+                }
+            }
+
+            !item.audioFilePath.isNullOrBlank() -> {
+                val resolvedTrackIdx = if (track.isAudioTrack) {
+                    targetTrackIdx
+                } else {
+                    // Strict Audio/MIDI independence: audio samples always go onto an Audio track!
+                    appendNewTrackForItem(isAudio = true, name = item.name) ?: return
+                }
+                val path = item.audioFilePath!!
+                scope.launch {
+                    val decoded = withContext(Dispatchers.IO) { engine.getOrDecodeAudio(path) } ?: return@launch
+                    val durBeats = (decoded.durationSec * latestProject.bpm / 60.0).coerceAtLeast(1.0)
+                    val tNow = latestProject.tracks.getOrNull(resolvedTrackIdx) ?: return@launch
+                    val startBeat = tNow.clips.maxOfOrNull { it.endBeat } ?: 0.0
+                    val clipId = "audio_${resolvedTrackIdx}_${System.currentTimeMillis()}"
+                    val audioClip = MidiClipModel(
+                        id = clipId,
+                        name = item.name.take(24),
+                        colorHex = tNow.colorHex,
+                        startBeat = startBeat,
+                        lengthBeats = durBeats,
+                        loopLengthBeats = durBeats,
+                        looping = false,
+                        muted = false,
+                        audioFilePath = path,
+                        audioOffsetSec = 0.0,
+                        audioDurationSec = decoded.durationSec,
+                        waveformPeaks = decoded.waveformPeaks,
+                        notes = emptyList()
+                    )
+                    val resolved = ClipArrangementOps.resolveNonOverlapping(tNow.clips, listOf(audioClip))
+                    updateTrackClips(resolvedTrackIdx, resolved, recordHistory = true)
+                    selectedTrackIndex = resolvedTrackIdx
+                    selectedClipId = clipId
+                    statusBanner = strings.resourceAppliedToast(item.name, tNow.name)
+                }
+            }
+        }
+    }
+
+    fun createTrackWithResource(item: ResourceItem) {
+        val isAudioItem = !item.audioFilePath.isNullOrBlank()
+        // Direct atomic track creation for OpenUtau voicebanks, Synth presets, and Built-in instruments
+        // (eliminates any transient Wavetable synth sound when dragging a voicebank or instrument!)
+        val directVocal = item.vocalVoicebank
+        if (directVocal != null) {
+            mountingVoicebankLabel = directVocal.name
+            val vocalDev = DemoProjectFactory.createOpenUtauVocalDevice(0, directVocal)
+            val newIdx = appendNewTrackForItem(
+                isAudio = false,
+                name = directVocal.name,
+                initialInstrument = vocalDev
+            )
+            scope.launch {
+                delay(280L)
+                if (mountingVoicebankLabel == directVocal.name) mountingVoicebankLabel = null
+            }
+            if (newIdx != null) {
+                statusBanner = strings.resourceAppliedToast(directVocal.name, directVocal.name.take(20))
+            }
+            return
+        }
+        val directSynthSpec = item.synthPresetId?.let { pid -> SynthPresetCatalog.allPresets.firstOrNull { it.id == pid } }
+        if (directSynthSpec != null) {
+            val instDev = SynthPresetCatalog.createDeviceForPreset(0, directSynthSpec)
+            val newIdx = appendNewTrackForItem(
+                isAudio = false,
+                name = item.name,
+                initialInstrument = instDev
+            )
+            if (newIdx != null) {
+                statusBanner = strings.resourceAppliedToast(item.name, item.name.take(20))
+            }
+            return
+        }
+        if (item.builtinInstrumentId != null) {
+            val instId = item.builtinInstrumentId!!
+            val instDev = if (instId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID) {
+                DemoProjectFactory.createSoundFontDevice(
+                    slotIndex = 0,
+                    bank = item.soundFontBank ?: 0,
+                    program = item.soundFontProgram ?: 0,
+                    displayName = item.name
+                )
+            } else {
+                DemoProjectFactory.createBuiltinInstrumentDevice(0, instId, 0)
+            }
+            val newIdx = appendNewTrackForItem(
+                isAudio = false,
+                name = item.name,
+                initialInstrument = instDev
+            )
+            if (newIdx != null) {
+                statusBanner = strings.resourceAppliedToast(item.name, item.name.take(20))
+            }
+            return
+        }
+        val newIdx = appendNewTrackForItem(
+            isAudio = isAudioItem,
+            name = item.name,
+            presetIndex = item.synthPresetIndex ?: (latestProject.tracks.size % 5)
+        ) ?: return
+        if (item.fxPluginId != null || item.aapPlugin != null || item.clapPlugin != null || item.lanPlugin != null || isAudioItem) {
+            applyResourceToTrack(item, newIdx)
+        } else {
+            statusBanner = strings.resourceAppliedToast(item.name, item.name.take(20))
+        }
+    }
+
+    fun cancelCountIn() {
+        countInJob?.cancel()
+        countInJob = null
+        countInRemaining = 0
+    }
+
+    /**
+     * Resolves BOTH an Audio recording target AND a MIDI recording target simultaneously!
+     *  - If an Audio track AND a MIDI track are armed, BOTH record at the same time!
+     *  - If only one type is armed, records that armed track.
+     *  - If none is armed, falls back cleanly to the currently selected track.
+     */
+    fun resolveSimultaneousRecordTargets(): Pair<TrackModel?, TrackModel?> {
+        val cur = latestProject
+        val armedAudio = cur.tracks.firstOrNull { it.armed && it.isAudioTrack }
+        val armedMidi = cur.tracks.firstOrNull { it.armed && it.acceptsNoteClips }
+        if (armedAudio != null || armedMidi != null) {
+            return armedAudio to armedMidi
+        }
+        val sel = cur.tracks.getOrNull(safeTrackIdx)?.takeUnless { it.isGroupTrack }
+            ?: cur.tracks.firstOrNull { !it.isGroupTrack }
+        return if (sel?.isAudioTrack == true) (sel to null) else (null to sel)
+    }
+
+    fun rebuildLiveRecordingPreviews(beatPos: Double) {
+        val list = mutableListOf<ActiveRecordingPreview>()
+        val audioIdx = recordingAudioTrackIndex
+        if (isAudioRecording && audioIdx != null) {
+            list.add(
+                ActiveRecordingPreview(
+                    trackIndex = audioIdx,
+                    startBeat = audioRecStartBeat,
+                    currentEndBeat = maxOf(beatPos, audioRecStartBeat + 0.5),
+                    notes = emptyList(),
+                    isAudioRecording = true,
+                    waveformPeaks = micRecorder.getLivePeaksSnapshot()
+                )
+            )
+        }
+        if (isMidiRecording && recorder.isRecording) {
+            recorder.updatePlayhead(beatPos)?.let { list.add(it) }
+        }
+        recordingPreviews = list
+    }
+
+    fun stopRecordingAndCommit() {
+        cancelCountIn()
+        if (!isRecording) return
+
+        val wasAudio = isAudioRecording
+        val wasMidi = isMidiRecording
+        val audioIdx = recordingAudioTrackIndex
+        val midiIdx = recordingMidiTrackIndex
+
+        isRecording = false
+        isAudioRecording = false
+        isMidiRecording = false
+        recordingAudioTrackIndex = null
+        recordingMidiTrackIndex = null
+        recordingPreviews = emptyList()
+
+        // 1. Finalize MIDI recording immediately (if active)
+        var savedMidiNotes = -1
+        if (wasMidi && midiIdx != null) {
+            val midiTrack = latestProject.tracks.getOrNull(midiIdx)
+            val rawClip = if (midiTrack != null && midiTrack.isMidiTrack) {
+                recorder.stopAndFinalize(
+                    endBeat = latestTelemetry.beatPosition,
+                    clipId = "rec_${midiIdx}_${System.currentTimeMillis()}",
+                    clipName = "Rec #${midiTrack.clips.size + 1}",
+                    colorHex = midiTrack.colorHex
+                )
+            } else {
+                recorder.cancel()
+                null
+            }
+            if (rawClip != null && midiTrack != null) {
+                val stampedClip = rawClip.copy(
+                    looping = settings.newClipLoopByDefault,
+                    timeSigNumerator = latestProject.timeSigNumerator,
+                    timeSigDenominator = latestProject.timeSigDenominator,
+                    scaleEnabled = latestProject.scaleEnabled,
+                    scaleRoot = latestProject.scaleRoot,
+                    scaleType = latestProject.scaleType
+                )
+                if (settings.recordOverdub) {
+                    val (mergedList, activeId) = ClipArrangementOps.overdubMergeClip(midiTrack.clips, stampedClip)
+                    updateTrackClips(midiIdx, mergedList, recordHistory = true)
+                    selectedTrackIndex = midiIdx
+                    selectedClipId = activeId
+                } else {
+                    val resolved = ClipArrangementOps.resolveNonOverlapping(midiTrack.clips, listOf(stampedClip))
+                    updateTrackClips(midiIdx, resolved, recordHistory = true)
+                    selectedTrackIndex = midiIdx
+                    selectedClipId = stampedClip.id
+                }
+                savedMidiNotes = stampedClip.notes.size
+            }
+        } else if (recorder.isRecording) {
+            recorder.cancel()
+        }
+
+        // 2. Finalize Microphone Audio recording asynchronously (if active)
+        if (wasAudio && audioIdx != null) {
+            val recorded = micRecorder.stop()
+            val midiCountSnapshot = savedMidiNotes
+            if (recorded != null) {
+                scope.launch {
+                    isApplyingAudioEdit = true
+                    val decoded = withContext(Dispatchers.IO) { engine.decodeAndCacheAudio(recorded.file) }
+                    importedAudioFiles = storage.listImportedAudioFiles()
+                    if (decoded != null) {
+                        val curProj = latestProject
+                        val trkNow = curProj.tracks.getOrNull(audioIdx)
+                        if (trkNow != null && trkNow.isAudioTrack) {
+                            val durBeats = (decoded.durationSec * curProj.bpm / 60.0).coerceAtLeast(0.5)
+                            val clipId = "mic_${audioIdx}_${System.currentTimeMillis()}"
+                            val audioClip = MidiClipModel(
+                                id = clipId,
+                                name = "Mic #${trkNow.clips.size + 1}",
+                                colorHex = trkNow.colorHex,
+                                startBeat = recorded.startBeat.coerceAtLeast(0.0),
+                                lengthBeats = durBeats,
+                                loopLengthBeats = durBeats,
+                                looping = false,
+                                muted = false,
+                                audioFilePath = recorded.file.absolutePath,
+                                audioOffsetSec = 0.0,
+                                audioDurationSec = decoded.durationSec,
+                                waveformPeaks = decoded.waveformPeaks.ifEmpty { recorded.waveformPeaks },
+                                notes = emptyList()
+                            )
+                            val resolved = ClipArrangementOps.resolveNonOverlapping(trkNow.clips, listOf(audioClip))
+                            val nextProj = curProj.copy(
+                                tracks = curProj.tracks.map { t ->
+                                    if (t.index == audioIdx) t.copy(clips = resolved) else t
+                                }
+                            )
+                            commitProject(nextProj, label = if (midiCountSnapshot >= 0) "Mic + MIDI Rec" else "Mic Rec")
+                            engine.syncTrackClipsAsync(audioIdx, resolved)
+                            if (midiCountSnapshot < 0) {
+                                selectedTrackIndex = audioIdx
+                                selectedClipId = clipId
+                                statusBanner = strings.importDoneToast(audioClip.name)
+                            } else {
+                                statusBanner = strings.recordDualSavedToast(midiCountSnapshot)
+                            }
+                        }
+                    }
+                    isApplyingAudioEdit = false
+                }
+            }
+        } else if (savedMidiNotes >= 0) {
+            statusBanner = strings.recordSavedToast(savedMidiNotes)
+        }
+    }
+
+    fun beginActualRecording() {
+        val (audioTarget, midiTarget) = resolveSimultaneousRecordTargets()
+        if (audioTarget == null && midiTarget == null) return
+        val startB = latestTelemetry.beatPosition
+
+        var audioStarted = false
+        var midiStarted = false
+
+        if (audioTarget != null) {
+            val destFile = File(File(context.filesDir, "audio").apply { mkdirs() }, "mic_${System.currentTimeMillis()}.wav")
+            val prefDev = AudioDeviceCatalog.findInputDeviceInfo(context, settings.audioInputDeviceId)
+            audioStarted = micRecorder.start(
+                trackIndex = audioTarget.index,
+                startBeat = startB,
+                destFile = destFile,
+                preferredDevice = prefDev,
+                channelMode = settings.audioInputChannelMode
+            )
+            if (audioStarted) {
+                audioRecStartBeat = startB
+                recordingAudioTrackIndex = audioTarget.index
+                isAudioRecording = true
+            } else {
+                statusBanner = strings.micPermissionDenied
+            }
+        }
+
+        if (midiTarget != null) {
+            recorder.start(trackIndex = midiTarget.index, startBeat = startB, quantizeBeats = 0.0)
+            recordingMidiTrackIndex = midiTarget.index
+            isMidiRecording = true
+            midiStarted = true
+        }
+
+        if (!audioStarted && !midiStarted) return
+        isRecording = true
+        rebuildLiveRecordingPreviews(startB)
+        if (!latestTelemetry.playing) engine.play()
+    }
+
+    fun startRecordingWithCountIn() {
+        val countBeats = settings.countInBeats.coerceIn(0, 16)
+        if (countBeats <= 0) {
+            beginActualRecording()
+            return
+        }
+        cancelCountIn()
+        val sndType = settings.countInSoundType
+        val beatMs = (60_000.0 / project.bpm.coerceIn(40.0, 240.0)).toLong().coerceAtLeast(220L)
+        val meterNum = project.timeSigNumerator.coerceIn(1, 16)
+        countInJob = scope.launch {
+            for (i in 0 until countBeats) {
+                countInRemaining = countBeats - i
+                val accented = (i % meterNum == 0)
+                CountInSoundPlayer.playBeatTone(sndType, accented)
+                delay(beatMs)
+            }
+            countInRemaining = 0
+            countInJob = null
+            beginActualRecording()
+        }
+    }
+
+    val micPermissionLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (granted) {
+            startRecordingWithCountIn()
+        } else {
+            statusBanner = strings.micPermissionDenied
+        }
+    }
+
+    fun startRecording() {
+        val (audioTarget, midiTarget) = resolveSimultaneousRecordTargets()
+        if (audioTarget == null && midiTarget == null) return
+        if (audioTarget != null) {
+            val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+            if (!hasPerm) {
+                micPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                return
+            }
+        }
+        startRecordingWithCountIn()
+    }
+
+    fun toggleRecording() {
+        if (countInRemaining > 0) {
+            cancelCountIn()
+        } else if (isRecording) {
+            stopRecordingAndCommit()
+        } else {
+            startRecording()
+        }
+    }
+
+    fun openProjectBundleInStudio(
+        bundle: ProjectBundle,
+        initialTrack: Int = 0,
+        isNewUnsaved: Boolean = false
+    ) {
+        val targetProject = bundle.project
+        cancelHomePreview()
+        samplePreviewPlayer.stop()
+        isUnsavedNewProject = isNewUnsaved
+        unsavedDraftFileName = null
+        if (isRecording) {
+            if (isAudioRecording) {
+                micRecorder.cancel()
+                isAudioRecording = false
+            }
+            if (isMidiRecording) {
+                recorder.cancel()
+                isMidiRecording = false
+            }
+            isRecording = false
+            recordingAudioTrackIndex = null
+            recordingMidiTrackIndex = null
+            recordingPreviews = emptyList()
+        }
+        engine.stop()
+        aiActiveJob?.cancel()
+        aiActiveJob = null
+        aiStreaming = null
+        aiPendingAttachments = emptyList()
+        val sessionKey = "${targetProject.createdAtMs}_${targetProject.name}"
+        currentProjectSessionKey = sessionKey
+        // Merge persisted AI chat history from .irides bundle with standalone ai_sessions.json
+        val bundleMsgs = fromSavedAiMessages(bundle.aiChatHistory)
+        val localMsgs = aiMessagesByProject[sessionKey].orEmpty()
+        if (bundleMsgs.isNotEmpty() && (localMsgs.isEmpty() || bundleMsgs.size > localMsgs.size)) {
+            setSessionAiMessages(sessionKey, bundleMsgs)
+        }
+        lastSentCtxHashBySession.remove(sessionKey)
+        if (bundle.editHistory.isNotEmpty()) {
+            history.restore(bundle.editHistory, bundle.editHistoryCursor, targetProject)
+            history.replaceCurrentWithoutHistory(targetProject)
+        } else {
+            history.reset(targetProject)
+        }
+        project = targetProject
+        lastSavedProject = targetProject
+        sessionWorkSeconds = 0L
+        historyRev++
+        checkedTrackIndices = emptySet()
+        checkedClipKeys = emptySet()
+        importedAudioFiles = storage.listImportedAudioFiles()
+        val trackIdx = initialTrack.coerceIn(0, (targetProject.tracks.size - 1).coerceAtLeast(0))
+        selectedTrackIndex = trackIdx
+        selectedClipId = targetProject.tracks.getOrNull(trackIdx)?.clips?.firstOrNull()?.id
+        engine.loadProject(targetProject, resetTransport = true)
+        currentScreen = AppScreen.STUDIO
+    }
+
+    fun openProjectInStudio(
+        targetProject: DawProjectModel,
+        initialTrack: Int = 0,
+        isNewUnsaved: Boolean = false
+    ) {
+        openProjectBundleInStudio(
+            bundle = ProjectBundle(project = targetProject),
+            initialTrack = initialTrack,
+            isNewUnsaved = isNewUnsaved
+        )
+    }
+
+    fun exitStudioToHome(saveFirst: Boolean) {
+        samplePreviewPlayer.stop()
+        if (isRecording) stopRecordingAndCommit()
+        engine.stop()
+        if (saveFirst) {
+            saveCurrentProject(silentAutoSave = false)
+        } else if (isUnsavedNewProject) {
+            unsavedDraftFileName?.let { draft ->
+                storage.deleteProject(draft)
+            }
+        }
+        isUnsavedNewProject = false
+        unsavedDraftFileName = null
+        engine.unloadProjectForHome()
+        sessionWorkSeconds = 0L
+        savedProjects = storage.listProjects()
+        projectFolders = storage.listFolders()
+        showExitUnsavedDialog = false
+        showFilePopover = false
+        showHistoryPopover = false
+        exportingTracks = emptyList()
+        currentScreen = AppScreen.HOME
+    }
+
+    fun requestNavigateHome() {
+        if (isRecording) stopRecordingAndCommit()
+        if (isDirty || (isUnsavedNewProject && unsavedDraftFileName != null)) {
+            showExitUnsavedDialog = true
+        } else {
+            exitStudioToHome(saveFirst = false)
+        }
+    }
+
+    fun performUndo() {
+        if (isRecording) stopRecordingAndCommit()
+        val restored = history.undo() ?: return
+        project = restored
+        historyRev++
+        checkedClipKeys = emptySet()
+        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0))
+        engine.loadProject(restored)
+    }
+
+    fun performRedo() {
+        if (isRecording) stopRecordingAndCommit()
+        val restored = history.redo() ?: return
+        project = restored
+        historyRev++
+        checkedClipKeys = emptySet()
+        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0))
+        engine.loadProject(restored)
+    }
+
+    fun jumpHistoryTo(index: Int) {
+        if (isRecording) stopRecordingAndCommit()
+        val restored = history.jumpTo(index) ?: return
+        project = restored
+        historyRev++
+        checkedClipKeys = emptySet()
+        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0))
+        engine.loadProject(restored)
+    }
+
+    fun buildCurrentBundleForSnapshot(): ProjectBundle {
+        val stamped = latestProject.copy(
+            workTimeSeconds = latestProject.workTimeSeconds + sessionWorkSeconds
+        )
+        val currentChat = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty())
+        return ProjectBundle(
+            project = stamped,
+            aiChatHistory = currentChat,
+            editHistory = history.entries(),
+            editHistoryCursor = history.currentIndex
+        )
+    }
+
+    fun createProjectSnapshot(label: String) {
+        scope.launch {
+            if (isRecording) stopRecordingAndCommit()
+            val key = currentProjectSessionKey
+            val bundle = buildCurrentBundleForSnapshot()
+            val cap = settings.maxProjectSnapshots.coerceIn(5, 100)
+            val created = withContext(Dispatchers.IO) {
+                storage.createSnapshot(
+                    projectKey = key,
+                    bundle = bundle,
+                    label = label,
+                    maxSnapshots = cap,
+                    isAuto = false
+                )
+            }
+            if (currentProjectSessionKey == key) {
+                projectSnapshots = withContext(Dispatchers.IO) { storage.listSnapshots(key) }
+            }
+            val msg = if (settings.language == AppLanguage.ZH_CN) {
+                "已创建历史快照「${created.label}」"
+            } else {
+                "Snapshot created: ${created.label}"
+            }
+            statusBanner = msg
+            infoBarHint = msg
+        }
+    }
+
+    fun restoreProjectSnapshot(snapshotId: String) {
+        scope.launch {
+            if (isRecording) stopRecordingAndCommit()
+            val key = currentProjectSessionKey
+            val targetMeta = projectSnapshots.firstOrNull { it.id == snapshotId }
+            val cap = settings.maxProjectSnapshots.coerceIn(5, 100)
+            val backupBundle = buildCurrentBundleForSnapshot()
+            val backupLabel = if (settings.language == AppLanguage.ZH_CN) {
+                "恢复前自动备份"
+            } else {
+                "Auto backup before checkout"
+            }
+            val loaded = withContext(Dispatchers.IO) {
+                storage.createSnapshot(
+                    projectKey = key,
+                    bundle = backupBundle,
+                    label = backupLabel,
+                    maxSnapshots = cap,
+                    isAuto = true
+                )
+                storage.loadSnapshot(key, snapshotId)
+            }
+            if (loaded != null && currentProjectSessionKey == key) {
+                val restoredProj = loaded.project
+                engine.stop()
+                commitProject(
+                    next = restoredProj,
+                    fullEngineReload = true,
+                    label = targetMeta?.label ?: "Snapshot"
+                )
+                checkedTrackIndices = emptySet()
+                checkedClipKeys = emptySet()
+                val safeIdx = selectedTrackIndex.coerceIn(0, (restoredProj.tracks.size - 1).coerceAtLeast(0))
+                selectedTrackIndex = safeIdx
+                selectedClipId = restoredProj.tracks.getOrNull(safeIdx)?.clips?.firstOrNull()?.id
+                projectSnapshots = withContext(Dispatchers.IO) { storage.listSnapshots(key) }
+                val msg = if (settings.language == AppLanguage.ZH_CN) {
+                    "已恢复快照「${targetMeta?.label ?: snapshotId}」（恢复前状态已自动备份）"
+                } else {
+                    "Checked out '${targetMeta?.label ?: snapshotId}' (previous state auto-backed up)"
+                }
+                statusBanner = msg
+                infoBarHint = msg
+            } else if (loaded == null) {
+                val msg = if (settings.language == AppLanguage.ZH_CN) {
+                    "历史快照读取失败"
+                } else {
+                    "Failed to load snapshot"
+                }
+                statusBanner = msg
+            }
+        }
+    }
+
+    fun deleteProjectSnapshot(snapshotId: String) {
+        scope.launch {
+            val key = currentProjectSessionKey
+            withContext(Dispatchers.IO) {
+                storage.deleteSnapshot(key, snapshotId)
+            }
+            if (currentProjectSessionKey == key) {
+                projectSnapshots = withContext(Dispatchers.IO) { storage.listSnapshots(key) }
+            }
+        }
+    }
+
+    fun executeGestureAction(action: GestureAction) {
+        if (action == GestureAction.NONE) return
+        when (action) {
+            GestureAction.UNDO -> {
+                if (history.canUndo) {
+                    performUndo()
+                    infoBarHint = strings.undo
+                    statusBanner = strings.undo
+                }
+            }
+            GestureAction.REDO -> {
+                if (history.canRedo) {
+                    performRedo()
+                    infoBarHint = strings.redo
+                    statusBanner = strings.redo
+                }
+            }
+            GestureAction.PLAY_STOP -> {
+                if (telemetry.playing) {
+                    if (isRecording || countInRemaining > 0) stopRecordingAndCommit()
+                    engine.stop()
+                } else {
+                    engine.play()
+                }
+                infoBarHint = "${strings.play} / ${strings.stop}"
+            }
+            GestureAction.TOGGLE_RECORD -> {
+                toggleRecording()
+                infoBarHint = strings.record
+            }
+            GestureAction.TOGGLE_PIANO -> {
+                updateSettings(settings.copy(layout = settings.layout.copy(showKeyboardDock = !settings.layout.showKeyboardDock)))
+                infoBarHint = strings.keyboard
+            }
+            GestureAction.TOGGLE_BOTTOM_DOCK -> {
+                updateSettings(settings.copy(layout = settings.layout.copy(showBottomDock = !settings.layout.showBottomDock)))
+                infoBarHint = strings.toggleBottomDock
+            }
+            GestureAction.TOGGLE_BROWSER -> {
+                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = !settings.layout.showResourceBrowser)))
+                infoBarHint = strings.resourceBrowser
+            }
+            GestureAction.NONE -> Unit
+        }
+    }
+
+    BackHandler(enabled = showSettingsDialog || homeExportMeta != null || exportingTracks.isNotEmpty() || showFilePopover || showHistoryPopover || currentScreen == AppScreen.STUDIO) {
+        when {
+            showSettingsDialog -> showSettingsDialog = false
+            homeExportMeta != null -> homeExportMeta = null
+            exportingTracks.isNotEmpty() -> exportingTracks = emptyList()
+            showFilePopover -> showFilePopover = false
+            showHistoryPopover -> showHistoryPopover = false
+            currentScreen == AppScreen.STUDIO -> requestNavigateHome()
+        }
+    }
+
+    // ================= MULTI-FORMAT EXPORT / SHARE / IMPORT (WAV / MP3 / M4A / FLAC / MIDI / IRIDES) =================
+    fun sanitizeName(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "IridesWave" }
+
+    fun queryDisplayName(uri: Uri, fallback: String): String {
+        return runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: fallback
+    }
+
+    fun launchShareIntent(file: File, mimeType: String) {
+        runCatching {
+            val contentUri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val intent = Intent(Intent.ACTION_SEND).apply {
+                type = mimeType
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(intent, strings.exportShareAction))
+        }
+    }
+
+    fun executeSafWrite(uri: Uri, req: PendingExportRequest) {
+        scope.launch {
+            val audioFmt = req.format.toAudioFormatOrNull()
+            if (audioFmt != null) {
+                statusBanner = strings.renderingBusy
+                val tempOut = File(context.cacheDir, "export_${System.currentTimeMillis()}.${audioFmt.extension}")
+                val ok = engine.renderProjectToFormat(req.targetProject, tempOut, audioFmt, maxBeatsCap = 2400.0)
+                if (ok && tempOut.exists()) {
+                    withContext(Dispatchers.IO) {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            tempOut.inputStream().use { inp -> inp.copyTo(out) }
+                        }
+                        tempOut.delete()
+                    }
+                    statusBanner = strings.exportDoneToast("${req.displayBaseName}.${audioFmt.extension}")
+                } else {
+                    statusBanner = null
+                }
+            } else if (req.format == ExportFormat.MIDI_SMF) {
+                val bytes = withContext(Dispatchers.IO) { MidiFileExporter.encodeProjectToMidi(req.targetProject) }
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
+                }
+                statusBanner = strings.exportDoneToast("${req.displayBaseName}.mid")
+            } else {
+                val bundleToExport = if (req.targetProject.createdAtMs == project.createdAtMs && req.targetProject.name == project.name) {
+                    ProjectBundle(
+                        project = req.targetProject,
+                        aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
+                        editHistory = history.entries(),
+                        editHistoryCursor = history.currentIndex
+                    )
+                } else {
+                    ProjectBundle(project = req.targetProject)
+                }
+                val json = ProjectSerializer.encodeProjectBundle(bundleToExport)
+                withContext(Dispatchers.IO) {
+                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                }
+                statusBanner = strings.exportDoneToast("${req.displayBaseName}.irides")
+            }
+        }
+    }
+
+    fun shareProjectOrTrack(targetProj: DawProjectModel, format: ExportFormat, baseName: String) {
+        scope.launch {
+            val safe = sanitizeName(baseName)
+            val audioFmt = format.toAudioFormatOrNull()
+            if (audioFmt != null) {
+                statusBanner = strings.renderingBusy
+                val out = File(context.cacheDir, "$safe.${audioFmt.extension}")
+                val ok = engine.renderProjectToFormat(targetProj, out, audioFmt, maxBeatsCap = 2400.0)
+                statusBanner = null
+                if (ok && out.exists()) launchShareIntent(out, audioFmt.mimeType)
+            } else if (format == ExportFormat.MIDI_SMF) {
+                val out = File(context.cacheDir, "$safe.mid")
+                withContext(Dispatchers.IO) {
+                    out.writeBytes(MidiFileExporter.encodeProjectToMidi(targetProj))
+                }
+                launchShareIntent(out, format.mimeType)
+            } else {
+                val out = File(context.cacheDir, "$safe.irides")
+                val bundleToShare = if (targetProj.createdAtMs == project.createdAtMs && targetProj.name == project.name) {
+                    ProjectBundle(
+                        project = targetProj,
+                        aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
+                        editHistory = history.entries(),
+                        editHistoryCursor = history.currentIndex
+                    )
+                } else {
+                    ProjectBundle(project = targetProj)
+                }
+                withContext(Dispatchers.IO) {
+                    out.writeText(ProjectSerializer.encodeProjectBundle(bundleToShare), Charsets.UTF_8)
+                }
+                launchShareIntent(out, format.mimeType)
+            }
+        }
+    }
+
+    val exportWavLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/wav")) { uri ->
+        val req = pendingSafExport; pendingSafExport = null
+        if (uri != null && req != null) executeSafWrite(uri, req)
+    }
+    val exportMp3Launcher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mpeg")) { uri ->
+        val req = pendingSafExport; pendingSafExport = null
+        if (uri != null && req != null) executeSafWrite(uri, req)
+    }
+    val exportM4aLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/mp4")) { uri ->
+        val req = pendingSafExport; pendingSafExport = null
+        if (uri != null && req != null) executeSafWrite(uri, req)
+    }
+    val exportFlacLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/flac")) { uri ->
+        val req = pendingSafExport; pendingSafExport = null
+        if (uri != null && req != null) executeSafWrite(uri, req)
+    }
+    val exportMidiLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("audio/midi")) { uri ->
+        val req = pendingSafExport; pendingSafExport = null
+        if (uri != null && req != null) executeSafWrite(uri, req)
+    }
+    val exportProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+        val req = pendingSafExport; pendingSafExport = null
+        if (uri != null && req != null) executeSafWrite(uri, req)
+    }
+
+    fun launchSafExport(targetProj: DawProjectModel, format: ExportFormat, baseName: String) {
+        val safe = sanitizeName(baseName)
+        pendingSafExport = PendingExportRequest(targetProj, format, safe)
+        val fileName = "$safe.${format.extension}"
+        when (format) {
+            ExportFormat.AUDIO_WAV -> exportWavLauncher.launch(fileName)
+            ExportFormat.AUDIO_MP3 -> exportMp3Launcher.launch(fileName)
+            ExportFormat.AUDIO_M4A -> exportM4aLauncher.launch(fileName)
+            ExportFormat.AUDIO_FLAC -> exportFlacLauncher.launch(fileName)
+            ExportFormat.MIDI_SMF -> exportMidiLauncher.launch(fileName)
+            ExportFormat.PROJECT_IRIDES -> exportProjectLauncher.launch(fileName)
+        }
+    }
+
+    val importAudioLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val isZh = settings.language == AppLanguage.ZH_CN
+            val fileName = queryDisplayName(uri, "Audio.wav")
+            audioImportBusyMessage = if (isZh) "正在导入音频：$fileName…" else "Importing audio: $fileName…"
+            try {
+                val copied = withContext(Dispatchers.IO) {
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        storage.copyImportedAudio(stream, fileName)
+                    }
+                } ?: return@launch
+                importedAudioFiles = storage.listImportedAudioFiles()
+
+                audioImportBusyMessage = if (isZh) "正在解码音频并生成波形：$fileName…" else "Decoding audio & waveform: $fileName…"
+                val decoded = withContext(Dispatchers.IO) { engine.decodeAndCacheAudio(copied) } ?: return@launch
+
+            val curProj = latestProject
+            val explicitAudioTrackIdx = pendingAudioImportTrackIdx
+            pendingAudioImportTrackIdx = null
+            val existingAudioTrack = explicitAudioTrackIdx?.let { idx ->
+                curProj.tracks.getOrNull(idx)?.takeIf { it.isAudioTrack }
+            }
+
+            val cleanName = fileName.substringBeforeLast('.').take(24).ifBlank { "Audio" }
+            val durationBeats = (decoded.durationSec * curProj.bpm / 60.0).coerceAtLeast(1.0)
+
+            if (existingAudioTrack != null) {
+                val resolvedIdx = existingAudioTrack.index
+                val startBeat = existingAudioTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0
+                val clipId = "audio_${resolvedIdx}_${System.currentTimeMillis()}"
+                val audioClip = MidiClipModel(
+                    id = clipId,
+                    name = cleanName,
+                    colorHex = existingAudioTrack.colorHex,
+                    startBeat = startBeat,
+                    lengthBeats = durationBeats,
+                    loopLengthBeats = durationBeats,
+                    looping = false,
+                    muted = false,
+                    audioFilePath = copied.absolutePath,
+                    audioOffsetSec = 0.0,
+                    audioDurationSec = decoded.durationSec,
+                    waveformPeaks = decoded.waveformPeaks,
+                    notes = emptyList()
+                )
+                val resolved = ClipArrangementOps.resolveNonOverlapping(existingAudioTrack.clips, listOf(audioClip))
+                updateTrackClips(resolvedIdx, resolved, recordHistory = true)
+                selectedTrackIndex = resolvedIdx
+                selectedClipId = clipId
+                statusBanner = strings.importDoneToast(audioClip.name)
+            } else {
+                // Importing audio creates a dedicated new Audio Track (strict Audio/MIDI independence!)
+                val newIdx = curProj.tracks.size
+                val color = TrackColorResolver.resolveNewTrackColor(
+                    settings = settings,
+                    existingTrackColors = curProj.tracks.map { it.colorHex }
+                )
+                val clipId = "audio_${newIdx}_${System.currentTimeMillis()}"
+                val audioClip = MidiClipModel(
+                    id = clipId,
+                    name = cleanName,
+                    colorHex = color,
+                    startBeat = 0.0,
+                    lengthBeats = durationBeats,
+                    loopLengthBeats = durationBeats,
+                    looping = false,
+                    muted = false,
+                    audioFilePath = copied.absolutePath,
+                    audioOffsetSec = 0.0,
+                    audioDurationSec = decoded.durationSec,
+                    waveformPeaks = decoded.waveformPeaks,
+                    notes = emptyList()
+                )
+                val newAudioTrack = DemoProjectFactory.createNewAudioTrack(
+                    index = newIdx,
+                    name = cleanName.take(20),
+                    colorHex = color
+                ).copy(clips = listOf(audioClip))
+                commitProject(
+                    curProj.copy(tracks = curProj.tracks + newAudioTrack),
+                    fullEngineReload = true,
+                    label = "+ ${newAudioTrack.name}"
+                )
+                selectedTrackIndex = newIdx
+                selectedClipId = clipId
+                statusBanner = strings.importDoneToast(audioClip.name)
+            }
+            } finally {
+                audioImportBusyMessage = null
+            }
+        }
+    }
+
+    val importClapLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val fileName = queryDisplayName(uri, "plugin.clap")
+            val imported = withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    engine.importClapPlugin(stream, fileName)
+                }
+            }.orEmpty()
+            statusBanner = if (imported.isNotEmpty()) {
+                if (settings.language == AppLanguage.ZH_CN) "已导入 CLAP 插件：${imported.first().displayName}"
+                else "Imported CLAP: ${imported.first().displayName}"
+            } else {
+                if (settings.language == AppLanguage.ZH_CN) "未识别为有效的 Android ARM64 CLAP 插件"
+                else "Invalid or non-ARM64 CLAP plugin file"
+            }
+        }
+    }
+
+    val importVoicebankLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val fileName = queryDisplayName(uri, "voicebank.zip")
+            statusBanner = if (settings.language == AppLanguage.ZH_CN) "正在导入 OpenUtau 声库…" else "Importing OpenUtau voicebank…"
+            val imported = withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.use { stream ->
+                    engine.importVocalVoicebank(stream, fileName)
+                }
+            }
+            statusBanner = when {
+                fileName.endsWith(".onnx", ignoreCase = true) ->
+                    if (settings.language == AppLanguage.ZH_CN) "已导入共享 DiffSinger 声码器：$fileName"
+                    else "Imported shared DiffSinger vocoder: $fileName"
+                imported != null ->
+                    if (settings.language == AppLanguage.ZH_CN) "已导入 OpenUtau 声库：${imported.name}"
+                    else "Imported OpenUtau bank: ${imported.name}"
+                else ->
+                    if (settings.language == AppLanguage.ZH_CN) "未在压缩包内找到 oto.ini 或 dsconfig.yaml"
+                    else "No oto.ini or dsconfig.yaml found in archive"
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        if (settings.lanBridgeHost.isNotBlank()) {
+            engine.connectLanBridgeServer(settings.lanBridgeHost, settings.lanBridgePort)
+        }
+    }
+
+    val importProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val text = withContext(Dispatchers.IO) {
+                context.contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
+            } ?: return@launch
+            val meta = storage.importProjectJson(text) ?: return@launch
+            savedProjects = storage.listProjects()
+            val loaded = storage.loadProjectBundle(meta.fileName)
+            if (loaded != null) {
+                renderPreviewInBackground(loaded.project, meta.fileName)
+                if (currentScreen == AppScreen.STUDIO) openProjectBundleInStudio(loaded, initialTrack = 0)
+            }
+            statusBanner = strings.importDoneToast(meta.projectName)
+        }
+    }
+
+    // Irides Chat Multimodal File Attachment Picker (Sheet Music Images / MIDI / Audio)
+    val aiAttachFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        aiAttachmentBusy = true
+        val bpmNow = project.bpm
+        scope.launch {
+            try {
+                val displayName = queryDisplayName(uri, "attachment")
+                val mime = (context.contentResolver.getType(uri) ?: "").lowercase()
+                val lowerName = displayName.lowercase()
+                val att: AiMediaAttachment? = withContext(Dispatchers.IO) {
+                    val rawBytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() }
+                        ?: return@withContext null
+                    when {
+                        mime.startsWith("image/") || lowerName.endsWith(".png") || lowerName.endsWith(".jpg") ||
+                            lowerName.endsWith(".jpeg") || lowerName.endsWith(".webp") -> {
+                            val b64 = DawAiApiClient.encodeImageBytesToJpegBase64(rawBytes, maxEdge = 1280)
+                                ?: return@withContext null
+                            AiMediaAttachment(
+                                kind = AiAttachmentKind.IMAGE,
+                                displayName = displayName,
+                                mimeType = "image/jpeg",
+                                base64Data = b64,
+                                textSummary = "[Attached image: $displayName — inspect sheet music / chords / visual cues carefully]"
+                            )
+                        }
+
+                        mime.contains("midi") || lowerName.endsWith(".mid") || lowerName.endsWith(".midi") -> {
+                            val parsed = MidiFileImporter.parseSmf(rawBytes) ?: return@withContext null
+                            AiMediaAttachment(
+                                kind = AiAttachmentKind.MIDI,
+                                displayName = displayName,
+                                mimeType = "audio/midi",
+                                textSummary = parsed.toCompactAiContext(displayName)
+                            )
+                        }
+
+                        mime.startsWith("audio/") || lowerName.endsWith(".wav") || lowerName.endsWith(".mp3") ||
+                            lowerName.endsWith(".m4a") || lowerName.endsWith(".flac") || lowerName.endsWith(".ogg") -> {
+                            val ext = displayName.substringAfterLast('.', "wav")
+                            val tmpFile = File(context.cacheDir, "irides_att_${System.currentTimeMillis()}.$ext")
+                            tmpFile.writeBytes(rawBytes)
+                            val encoded = DawAiApiClient.encodeAnyAudioFileToMono16kWavBase64(tmpFile, maxSeconds = 15.0)
+                            val durSec = encoded?.second ?: 4.0
+                            val durBeats = (durSec * bpmNow / 60.0).coerceAtLeast(1.0)
+                            val tmpClip = MidiClipModel(
+                                id = "att_audio_tmp",
+                                name = displayName,
+                                colorHex = 0L,
+                                startBeat = 0.0,
+                                lengthBeats = durBeats,
+                                audioFilePath = tmpFile.absolutePath,
+                                audioDurationSec = durSec
+                            )
+                            val notes = runCatching { engine.analyzeAudioClipToMidi(tmpClip, bpmNow) }.getOrDefault(emptyList())
+                            engine.removeCachedAudio(tmpFile.absolutePath)
+                            runCatching { tmpFile.delete() }
+                            val noteSketch = if (notes.isNotEmpty()) {
+                                val compact = notes.take(48).joinToString(",") { n ->
+                                    "[${n.pitch},${"%.2f".format(n.startBeat).trimEnd('0').trimEnd('.')},${"%.2f".format(n.durationBeats).trimEnd('0').trimEnd('.')},${"%.1f".format(n.velocity)}]"
+                                }
+                                " | Extracted melody notes(${notes.size}):[$compact]"
+                            } else ""
+                            AiMediaAttachment(
+                                kind = AiAttachmentKind.AUDIO,
+                                displayName = "$displayName (${"%.1f".format(durSec)}s)",
+                                mimeType = "audio/wav",
+                                base64Data = encoded?.first,
+                                durationSec = durSec,
+                                textSummary = "[Attached audio '$displayName' (${"%.1f".format(durSec)}s)$noteSketch]"
+                            )
+                        }
+
+                        else -> null
+                    }
+                }
+                if (att != null) {
+                    aiPendingAttachments = (aiPendingAttachments + att).takeLast(4)
+                } else {
+                    statusBanner = "Unsupported file: $displayName"
+                }
+            } catch (t: Throwable) {
+                DiagnosticLogger.logRuntimeError("AiAttachFile", "Failed to load attachment", t)
+                statusBanner = t.message ?: "Attachment failed"
+            } finally {
+                aiAttachmentBusy = false
+            }
+        }
+    }
+
+    // Dual-Mode Voice Input Helpers (Mode A: Speech-to-Text Dictation | Mode B: Sing/Hum Audio + MIDI)
+    LaunchedEffect(aiIsHumRecording) {
+        if (aiIsHumRecording) {
+            aiHumRecordSeconds = 0
+            while (aiIsHumRecording) {
+                delay(1000L)
+                aiHumRecordSeconds++
+                if (aiHumRecordSeconds >= 15) {
+                    // Auto-stop hum recording at 15s to keep audio payload compact
+                    break
+                }
+            }
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            runCatching { aiSpeechRecognizer?.destroy() }
+            runCatching { aiHumRecorder.cancel() }
+        }
+    }
+
+    fun startSpeechDictationInternal() {
+        if (!SpeechRecognizer.isRecognitionAvailable(context)) {
+            statusBanner = strings.iridesVoiceNoSpeech
+            return
+        }
+        runCatching { aiSpeechRecognizer?.destroy() }
+        val recognizer = SpeechRecognizer.createSpeechRecognizer(context)
+        aiSpeechRecognizer = recognizer
+        recognizer.setRecognitionListener(object : RecognitionListener {
+            override fun onReadyForSpeech(params: Bundle?) { aiIsDictating = true }
+            override fun onBeginningOfSpeech() {}
+            override fun onRmsChanged(rmsdB: Float) {}
+            override fun onBufferReceived(buffer: ByteArray?) {}
+            override fun onEndOfSpeech() {}
+            override fun onError(error: Int) {
+                aiIsDictating = false
+                if (error != SpeechRecognizer.ERROR_NO_MATCH && error != SpeechRecognizer.ERROR_CLIENT) {
+                    DiagnosticLogger.logRuntimeError("SpeechRecognizer", "Error code=$error")
+                }
+            }
+            override fun onResults(results: Bundle?) {
+                aiIsDictating = false
+                val text = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)?.firstOrNull()?.trim()
+                if (!text.isNullOrEmpty()) {
+                    aiDictatedTextEvent = System.nanoTime() to text
+                }
+            }
+            override fun onPartialResults(partialResults: Bundle?) {}
+            override fun onEvent(eventType: Int, params: Bundle?) {}
+        })
+        val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+            putExtra(RecognizerIntent.EXTRA_LANGUAGE, if (settings.language == AppLanguage.ZH_CN) "zh-CN" else "en-US")
+            putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, false)
+        }
+        aiIsDictating = true
+        recognizer.startListening(intent)
+    }
+
+    fun stopSpeechDictationInternal() {
+        runCatching { aiSpeechRecognizer?.stopListening() }
+        aiIsDictating = false
+    }
+
+    fun startHumRecordingInternal() {
+        val dest = File(context.cacheDir, "irides_hum_${System.currentTimeMillis()}.wav")
+        aiHumDestFile = dest
+        val ok = aiHumRecorder.start(
+            trackIndex = 0,
+            startBeat = 0.0,
+            destFile = dest,
+            preferredDevice = AudioDeviceCatalog.findInputDeviceInfo(context, settings.audioInputDeviceId),
+            channelMode = AudioInputChannelMode.MONO_SUM
+        )
+        if (ok) {
+            aiIsHumRecording = true
+        } else {
+            statusBanner = "Mic busy"
+        }
+    }
+
+    fun stopHumRecordingInternal() {
+        if (!aiIsHumRecording) return
+        aiIsHumRecording = false
+        val recResult = aiHumRecorder.stop()
+        val destFile = recResult?.file ?: aiHumDestFile ?: return
+        aiAttachmentBusy = true
+        val bpmNow = project.bpm
+        scope.launch {
+            try {
+                val att = withContext(Dispatchers.IO) {
+                    val encoded = DawAiApiClient.encodeCompactMono16kWavBase64(destFile, maxSeconds = 15.0)
+                    val durSec = encoded?.second ?: recResult?.durationSec ?: 2.0
+                    val durBeats = (durSec * bpmNow / 60.0).coerceAtLeast(1.0)
+                    val tmpClip = MidiClipModel(
+                        id = "hum_rec_tmp",
+                        name = "Hum Take",
+                        colorHex = 0L,
+                        startBeat = 0.0,
+                        lengthBeats = durBeats,
+                        audioFilePath = destFile.absolutePath,
+                        audioDurationSec = durSec
+                    )
+                    val notes = runCatching { engine.analyzeAudioClipToMidi(tmpClip, bpmNow) }.getOrDefault(emptyList())
+                    engine.removeCachedAudio(destFile.absolutePath)
+                    runCatching { destFile.delete() }
+                    val noteSummary = if (notes.isNotEmpty()) {
+                        val compact = notes.take(64).joinToString(",") { n ->
+                            "[${n.pitch},${"%.2f".format(n.startBeat).trimEnd('0').trimEnd('.')},${"%.2f".format(n.durationBeats).trimEnd('0').trimEnd('.')},${"%.1f".format(n.velocity)}]"
+                        }
+                        " | Extracted vocal/hum melody(${notes.size} notes):[$compact]"
+                    } else ""
+                    val label = if (settings.language == AppLanguage.ZH_CN) {
+                        "哼唱 ${"%.1f".format(durSec)}s" + (if (notes.isNotEmpty()) " (${notes.size}音符)" else "")
+                    } else {
+                        "Hum ${"%.1f".format(durSec)}s" + (if (notes.isNotEmpty()) " (${notes.size}n)" else "")
+                    }
+                    AiMediaAttachment(
+                        kind = AiAttachmentKind.HUM_RECORDING,
+                        displayName = label,
+                        mimeType = "audio/wav",
+                        base64Data = encoded?.first,
+                        durationSec = durSec,
+                        textSummary = "[User hummed/sang a musical melody (${"%.1f".format(durSec)}s)$noteSummary. Use this hummed melody/rhythm as the musical reference!]"
+                    )
+                }
+                aiPendingAttachments = (aiPendingAttachments + att).takeLast(4)
+            } catch (t: Throwable) {
+                DiagnosticLogger.logRuntimeError("AiHumRecord", "Hum capture failed", t)
+            } finally {
+                aiAttachmentBusy = false
+            }
+        }
+    }
+
+    val aiVoicePermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        val action = pendingAiVoiceAction
+        pendingAiVoiceAction = null
+        if (granted) {
+            if (action == "dictate") startSpeechDictationInternal()
+            else if (action == "hum") startHumRecordingInternal()
+        }
+    }
+
+    fun requestAiVoiceMode(mode: String) {
+        val hasPerm = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED
+        if (hasPerm) {
+            if (mode == "dictate") startSpeechDictationInternal() else startHumRecordingInternal()
+        } else {
+            pendingAiVoiceAction = mode
+            aiVoicePermLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
+
+    // Live Hardware MIDI Input Hook
+    DisposableEffect(midiManager) {
+        midiManager.listener = object : HardwareMidiManager.Listener {
+            override fun onMidiNoteOn(pitch: Int, velocity: Float) {
+                if (latestCurrentScreen != AppScreen.STUDIO) return
+                val trackIdx = latestInputTrackIdx
+                engine.noteOn(trackIdx, pitch, velocity)
+                if (recorder.isRecording) recorder.onNoteOn(pitch, velocity, latestTelemetry.beatPosition)
+                scope.launch(Dispatchers.Main.immediate) { externalPressedNotes = externalPressedNotes + pitch }
+            }
+
+            override fun onMidiNoteOff(pitch: Int) {
+                if (latestCurrentScreen != AppScreen.STUDIO) return
+                val trackIdx = latestInputTrackIdx
+                engine.noteOff(trackIdx, pitch)
+                if (recorder.isRecording) recorder.onNoteOff(pitch, latestTelemetry.beatPosition)
+                scope.launch(Dispatchers.Main.immediate) { externalPressedNotes = externalPressedNotes - pitch }
+            }
+
+            override fun onMidiCc(ccNumber: Int, normalizedValue: Float) {
+                if (latestCurrentScreen != AppScreen.STUDIO) return
+                engine.sendCc(latestInputTrackIdx, ccNumber, normalizedValue)
+            }
+
+            override fun onMidiPitchBend(bipolarValue: Float) {
+                if (latestCurrentScreen != AppScreen.STUDIO) return
+                engine.sendPitchBend(latestInputTrackIdx, bipolarValue)
+            }
+        }
+        onDispose { midiManager.listener = null }
+    }
+
+    LaunchedEffect(isRecording, isAudioRecording, isMidiRecording, telemetry.beatPosition) {
+        if (isRecording) {
+            rebuildLiveRecordingPreviews(telemetry.beatPosition)
+        }
+    }
+
+    LaunchedEffect(statusBanner) {
+        if (statusBanner != null && statusBanner != strings.renderingBusy) {
+            delay(2000L)
+            statusBanner = null
+        }
+    }
+
+    // Same-track other clips & multi-selected other tracks' ghost notes on TRUE SONG TIMELINE
+    // Carrying trackIndex & clipId so clicking ANY note in the Piano Roll switches cleanly to it!
+    val sameTrackOtherClips = remember(selectedTrack, selectedClip) {
+        val activeId = selectedClip?.id
+        selectedTrack?.clips?.filter { it.id != activeId && !it.isAudioClip } ?: emptyList()
+    }
+
+    val ghostNotesSongTimeline = remember(project.tracks, safeTrackIdx, checkedTrackIndices, checkedClipKeys) {
+        val out = mutableListOf<GhostNoteItem>()
+        val extraTrackSet = checkedTrackIndices + checkedClipKeys.map { it.first }
+        for (ti in extraTrackSet) {
+            if (ti == safeTrackIdx) continue
+            val t = project.tracks.getOrNull(ti) ?: continue
+            val specificClipIds = checkedClipKeys.filter { it.first == ti }.map { it.second }.toSet()
+            val includeAll = ti in checkedTrackIndices
+            for (c in t.clips) {
+                if (c.muted || c.isAudioClip) continue
+                if (!includeAll && c.id !in specificClipIds) continue
+                for (n in ClipArrangementOps.unrollClipNotes(c)) {
+                    out.add(
+                        GhostNoteItem(
+                            pitch = n.pitch,
+                            startBeat = c.startBeat + n.startBeat,
+                            durationBeats = n.durationBeats,
+                            colorHex = c.colorHex,
+                            trackIndex = ti,
+                            clipId = c.id
+                        )
+                    )
+                }
+            }
+        }
+        out
+    }
+
+    val wavetablePreview = remember(tableIdx, morphVal) { engine.getWavetablePreview(tableIdx, morphVal) }
+    val canUndo = remember(historyRev) { history.canUndo }
+    val canRedo = remember(historyRev) { history.canRedo }
+
+    val baseDensity = LocalDensity.current
+    val scaledDensity = remember(baseDensity, settings.uiScale) {
+        val sc = settings.uiScale.coerceIn(0.75f, 1.25f)
+        Density(density = baseDensity.density * sc, fontScale = baseDensity.fontScale * sc)
+    }
+
+    IridesStudioTheme(settings = settings) {
+        CompositionLocalProvider(
+            LocalStrings provides strings,
+            LocalDensity provides scaledDensity,
+            LocalAnimationSpeed provides settings.animationSpeed
+        ) {
+            val p = LocalStudioPalette.current
+            val animSpeed = LocalAnimationSpeed.current
+            val density = LocalDensity.current
+
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(p.bgDeepest)
+                    .displayCutoutPadding()
+                    .onPreviewKeyEvent { keyEvent ->
+                        if (currentScreen != AppScreen.STUDIO) return@onPreviewKeyEvent false
+                        if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                        when {
+                            keyEvent.isCtrlPressed && keyEvent.key == Key.Z && keyEvent.isShiftPressed -> {
+                                performRedo(); true
+                            }
+                            keyEvent.isCtrlPressed && keyEvent.key == Key.Z -> {
+                                performUndo(); true
+                            }
+                            keyEvent.isCtrlPressed && keyEvent.key == Key.Y -> {
+                                performRedo(); true
+                            }
+                            keyEvent.isCtrlPressed && keyEvent.key == Key.S -> {
+                                val meta = saveCurrentProject()
+                                statusBanner = strings.fileSavedToast(meta.projectName)
+                                true
+                            }
+                            keyEvent.key == Key.R && renameTarget == null && !showFilePopover && !showSettingsDialog && !showAiCopilot -> {
+                                toggleRecording(); true
+                            }
+                            keyEvent.key == Key.Spacebar && renameTarget == null && !showFilePopover && !showSettingsDialog && !showAiCopilot -> {
+                                if (telemetry.playing) {
+                                    if (isRecording) stopRecordingAndCommit()
+                                    engine.stop()
+                                } else {
+                                    engine.play()
+                                }
+                                true
+                            }
+                            else -> false
+                        }
+                    }
+            ) {
+                Crossfade(
+                    targetState = currentScreen,
+                    animationSpec = tween(StudioMotion.durationMs(220, animSpeed)),
+                    label = "rootScreen"
+                ) { screen ->
+                    when (screen) {
+                        // ===================== HOME GALLERY (ANDROID-LAUNCHER FOLDERS + PROJECTS) =====================
+                        AppScreen.HOME -> {
+                            HomeScreen(
+                                projects = savedProjects,
+                                folders = projectFolders,
+                                connectedMidiDevices = connectedMidiDevices,
+                                previewPlayingFileName = previewPlayingFile,
+                                previewLoadingFileName = previewLoadingFile,
+                                previewProgress = previewProgress,
+                                previewPositionMs = previewPositionMs,
+                                previewDurationMs = previewDurationMs,
+                                onTogglePreview = { meta ->
+                                    if (previewPlayingFile == meta.fileName || previewLoadingFile == meta.fileName) {
+                                        cancelHomePreview()
+                                    } else {
+                                        cancelHomePreview()
+                                        val reqSeq = homePreviewRequestSeq
+                                        homePreviewJob = scope.launch {
+                                            try {
+                                                val wav = storage.previewFileFor(meta.fileName)
+                                                if (wav.exists() && wav.length() > 44L && wav.lastModified() >= meta.lastModifiedMs) {
+                                                    if (latestCurrentScreen == AppScreen.HOME && homePreviewRequestSeq == reqSeq) {
+                                                        previewPlayer.playFile(meta.fileName, wav)
+                                                    }
+                                                } else {
+                                                    previewLoadingFile = meta.fileName
+                                                    val proj = storage.loadProject(meta.fileName)
+                                                    val ok = if (proj != null && latestCurrentScreen == AppScreen.HOME && homePreviewRequestSeq == reqSeq) {
+                                                        engine.renderProjectToWav(proj, wav, maxBeatsCap = 64.0)
+                                                    } else false
+                                                    if (homePreviewRequestSeq == reqSeq) {
+                                                        previewLoadingFile = null
+                                                    }
+                                                    if (ok && wav.exists() && latestCurrentScreen == AppScreen.HOME && homePreviewRequestSeq == reqSeq) {
+                                                        savedProjects = storage.listProjects()
+                                                        previewPlayer.playFile(meta.fileName, wav)
+                                                    }
+                                                }
+                                            } finally {
+                                                if (homePreviewRequestSeq == reqSeq && previewLoadingFile == meta.fileName) {
+                                                    previewLoadingFile = null
+                                                }
+                                            }
+                                        }
+                                    }
+                                },
+                                onSeekPreview = { frac -> previewPlayer.seekTo(frac) },
+                                onOpenProject = { meta ->
+                                    val loaded = storage.loadProjectBundle(meta.fileName)
+                                    if (loaded != null) openProjectBundleInStudio(loaded, initialTrack = 0)
+                                },
+                                onCreateBlankProject = {
+                                    val blank = DemoProjectFactory.createBlankProject(
+                                        name = "Untitled ${savedProjects.size + 1}",
+                                        firstTrackName = "${strings.newTrackPrefix} 1"
+                                    ).let { proj ->
+                                        val c = TrackColorResolver.resolveNewTrackColor(settings)
+                                        proj.copy(tracks = proj.tracks.map { it.copy(colorHex = c) })
+                                    }
+                                    openProjectInStudio(blank, initialTrack = 0, isNewUnsaved = true)
+                                },
+                                onCreateDemoProject = {
+                                    val demo = DemoProjectFactory.createStarterSession().copy(name = "IridesWave Demo")
+                                    openProjectInStudio(demo, initialTrack = 3, isNewUnsaved = true)
+                                },
+                                onCreateAmbientProject = {
+                                    val ambient = DemoProjectFactory.createAmbientTemplate().copy(name = "Aurora Ambient")
+                                    openProjectInStudio(ambient, initialTrack = 1, isNewUnsaved = true)
+                                },
+                                onImportProjectFile = { importProjectLauncher.launch(arrayOf("*/*")) },
+                                onCreateFolder = { name ->
+                                    val color = TrackColorResolver.resolveNewTrackColor(settings)
+                                    storage.createFolder(name, color)
+                                    projectFolders = storage.listFolders()
+                                },
+                                onRenameFolder = { fid, newName ->
+                                    storage.renameFolder(fid, newName)
+                                    projectFolders = storage.listFolders()
+                                },
+                                onDeleteFolder = { fid ->
+                                    storage.deleteFolder(fid)
+                                    projectFolders = storage.listFolders()
+                                    savedProjects = storage.listProjects()
+                                },
+                                onMoveProjectsToFolder = { fileNames, folderId ->
+                                    storage.moveProjectsToFolder(fileNames, folderId)
+                                    savedProjects = storage.listProjects()
+                                },
+                                onRenameProject = { meta, newName ->
+                                    if (previewPlayingFile == meta.fileName || previewLoadingFile == meta.fileName) cancelHomePreview()
+                                    storage.renameProject(meta.fileName, newName)
+                                    savedProjects = storage.listProjects()
+                                },
+                                onDuplicateProject = { meta ->
+                                    storage.duplicateProject(meta.fileName)
+                                    savedProjects = storage.listProjects()
+                                },
+                                onExportProject = { meta ->
+                                    homeExportMeta = meta
+                                },
+                                onDeleteProjects = { fileNames ->
+                                    if (previewPlayingFile in fileNames || previewLoadingFile in fileNames) cancelHomePreview()
+                                    fileNames.forEach { storage.deleteProject(it) }
+                                    savedProjects = storage.listProjects()
+                                },
+                                onOpenSettings = {
+                                    audioOutputDevices = AudioDeviceCatalog.listOutputDevices(context)
+                                    audioInputDevices = AudioDeviceCatalog.listInputDevices(context)
+                                    engine.refreshAudioStats()
+                                    midiManager.rescan()
+                                    settingsInitialCategory = SettingsCategory.GENERAL
+                                    showSettingsDialog = true
+                                }
+                            )
+                        }
+
+                        // ===================== DAW STUDIO WORKSPACE =====================
+                        AppScreen.STUDIO -> {
+                            val latestTwoTap by rememberUpdatedState(settings.twoFingerTapAction)
+                            val latestThreeTap by rememberUpdatedState(settings.threeFingerTapAction)
+                            val latestMultiSwipe by rememberUpdatedState(settings.multiFingerSwipeAction)
+                            val latestFourSwipe by rememberUpdatedState(settings.fourFingerSwipeAction)
+                            val latestPianoVisible by rememberUpdatedState(settings.layout.showKeyboardDock)
+                            val latestPianoBounds by rememberUpdatedState(pianoSheetBounds)
+
+                            BoxWithConstraints(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    // Non-blocking Multi-Touch Gesture Modifier Observer (2-finger tap Undo, 3-finger tap Redo, 3/4-finger swipe!)
+                                    // Suppressed whenever ANY finger touches inside the Bottom Piano Sheet!
+                                    .pointerInput(Unit) {
+                                        val tapSlopPx = 24.dp.toPx()
+                                        val swipeThreshPx = 56.dp.toPx()
+                                        awaitPointerEventScope {
+                                            var gestureActive = false
+                                            var startedInPiano = false
+                                            var startMs = 0L
+                                            var maxFingers = 0
+                                            val downPositions = mutableMapOf<PointerId, Offset>()
+                                            val lastPositions = mutableMapOf<PointerId, Offset>()
+                                            var maxTravel = 0f
+
+                                            while (true) {
+                                                val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                val pressed = event.changes.filter { it.pressed }
+                                                val pBounds = if (latestPianoVisible) latestPianoBounds else null
+                                                for (ch in event.changes) {
+                                                    if (ch.pressed && !downPositions.containsKey(ch.id)) {
+                                                        downPositions[ch.id] = ch.position
+                                                        if (pBounds != null && pBounds.contains(ch.position)) {
+                                                            startedInPiano = true
+                                                        }
+                                                    }
+                                                    lastPositions[ch.id] = ch.position
+                                                    downPositions[ch.id]?.let { orig ->
+                                                        val d = (ch.position - orig).getDistance()
+                                                        if (d > maxTravel) maxTravel = d
+                                                    }
+                                                }
+                                                if (pressed.isNotEmpty()) {
+                                                    if (!gestureActive) {
+                                                        gestureActive = true
+                                                        startMs = System.currentTimeMillis()
+                                                        maxFingers = pressed.size
+                                                        maxTravel = 0f
+                                                    } else if (pressed.size > maxFingers) {
+                                                        maxFingers = pressed.size
+                                                    }
+                                                } else if (gestureActive) {
+                                                    val elapsed = System.currentTimeMillis() - startMs
+                                                    if (!startedInPiano && !showSettingsDialog && !showFilePopover && exportingTracks.isEmpty()) {
+                                                        when {
+                                                            maxFingers == 2 && elapsed < 290L && maxTravel < tapSlopPx -> {
+                                                                executeGestureAction(latestTwoTap)
+                                                            }
+                                                            maxFingers == 3 && elapsed < 340L && maxTravel < tapSlopPx * 1.2f -> {
+                                                                executeGestureAction(latestThreeTap)
+                                                            }
+                                                            maxFingers == 3 && maxTravel >= swipeThreshPx -> {
+                                                                executeGestureAction(latestMultiSwipe)
+                                                            }
+                                                            maxFingers >= 4 && maxTravel >= swipeThreshPx -> {
+                                                                executeGestureAction(latestFourSwipe)
+                                                            }
+                                                        }
+                                                    }
+                                                    gestureActive = false
+                                                    startedInPiano = false
+                                                    maxFingers = 0
+                                                    maxTravel = 0f
+                                                    downPositions.clear()
+                                                    lastPositions.clear()
+                                                }
+                                            }
+                                        }
+                                    }
+                            ) {
+                                val studioMaxWidth = maxWidth
+                                val studioMaxHeight = maxHeight
+                                val isCompactPhoneStudio = studioMaxWidth < 640.dp
+                                Column(
+                                    modifier = Modifier.fillMaxSize()
+                                ) {
+                                    // 1. Floating Glass Top Transport Bar
+                                    TransportBar(
+                                        telemetry = telemetry,
+                                        timeSigNumerator = project.timeSigNumerator,
+                                        timeSigDenominator = project.timeSigDenominator,
+                                        globalScaleEnabled = project.scaleEnabled,
+                                        globalScaleRoot = project.scaleRoot,
+                                        globalScaleType = project.scaleType,
+                                        isRecording = isRecording,
+                                        countInRemaining = countInRemaining,
+                                        countInBeats = settings.countInBeats,
+                                        countInSoundType = settings.countInSoundType,
+                                        recordOverdub = settings.recordOverdub,
+                                        masterVolume = project.masterVolume,
+                                        canUndo = canUndo,
+                                        canRedo = canRedo,
+                                        showResourceBrowser = settings.layout.showResourceBrowser,
+                                        hasUnsavedChanges = isDirty,
+                                        isSaving = isSavingProject,
+                                        onSaveProject = { triggerManualSave() },
+                                        showHistoryPopover = showHistoryPopover,
+                                        showBottomDock = settings.layout.showBottomDock,
+                                        showKeyboard = settings.layout.showKeyboardDock,
+                                        showInfoBar = settings.layout.showInfoBar,
+                                        showFilePopover = showFilePopover,
+                                        aiCopilotEnabled = settings.aiConfig.enabled,
+                                        showAiCopilot = showAiCopilot,
+                                        midiDeviceCount = connectedMidiDevices.size,
+                                        lastMidiActivityMs = lastMidiActivityMs,
+                                        onNavigateHome = { requestNavigateHome() },
+                                        onToggleResourceBrowser = {
+                                            updateSettings(
+                                                settings.copy(
+                                                    layout = settings.layout.copy(
+                                                        showResourceBrowser = !settings.layout.showResourceBrowser
+                                                    )
+                                                )
+                                            )
+                                        },
+                                        onToggleHistoryPopover = {
+                                            showFilePopover = false
+                                            showHistoryPopover = !showHistoryPopover
+                                        },
+                                        onToggleFilePopover = {
+                                            showHistoryPopover = false
+                                            val nextOpen = !showFilePopover
+                                            showFilePopover = nextOpen
+                                            if (nextOpen) {
+                                                scope.launch(Dispatchers.IO) {
+                                                    val freshList = storage.listProjects()
+                                                    withContext(Dispatchers.Main) {
+                                                        savedProjects = freshList
+                                                    }
+                                                }
+                                            }
+                                        },
+                                        onToggleAiCopilot = {
+                                            updateSettings(
+                                                settings.copy(
+                                                    layout = settings.layout.copy(
+                                                        showAiAssistant = !settings.layout.showAiAssistant
+                                                    )
+                                                )
+                                            )
+                                        },
+                                        onToggleInfoBar = {
+                                            updateSettings(
+                                                settings.copy(
+                                                    layout = settings.layout.copy(
+                                                        showInfoBar = !settings.layout.showInfoBar
+                                                    )
+                                                )
+                                            )
+                                        },
+                                        onUndo = { performUndo() },
+                                        onRedo = { performRedo() },
+                                        onPlay = { engine.play() },
+                                        onStop = {
+                                            if (isRecording || countInRemaining > 0) stopRecordingAndCommit()
+                                            engine.stop()
+                                        },
+                                        onToggleRecord = { toggleRecording() },
+                                        onToggleOverdub = {
+                                            updateSettings(settings.copy(recordOverdub = !settings.recordOverdub))
+                                        },
+                                        onReturnToZero = { engine.seekToBeat(0.0) },
+                                        onToggleLoop = {
+                                            val next = !project.loopEnabled
+                                            commitProject(project.copy(loopEnabled = next))
+                                            engine.setLoop(next, project.loopStartBeat, project.loopEndBeat)
+                                        },
+                                        onToggleMetronome = {
+                                            val next = !project.metronomeEnabled
+                                            commitProject(project.copy(metronomeEnabled = next))
+                                            engine.setMetronome(next)
+                                        },
+                                        onCountInBeatsChange = { beats ->
+                                            updateSettings(settings.copy(countInBeats = beats))
+                                        },
+                                        onCountInSoundTypeChange = { st ->
+                                            updateSettings(settings.copy(countInSoundType = st))
+                                            engine.setMetronomeSoundType(st)
+                                        },
+                                        onBpmDragStart = { pushDragCheckpoint() },
+                                        onBpmChange = { bpm ->
+                                            previewProject(project.copy(bpm = bpm))
+                                            engine.setBpm(bpm)
+                                        },
+                                        onGlobalTimeSigChange = { num, den ->
+                                            commitProject(ClipArrangementOps.applyGlobalTimeSignature(project, num, den))
+                                            infoBarHint = "${strings.globalTimeSigTitle}: $num/$den"
+                                        },
+                                        onGlobalScaleChange = { enabled, root, type ->
+                                            commitProject(ClipArrangementOps.applyGlobalScale(project, enabled, root, type))
+                                            infoBarHint = "${strings.globalScaleTitle}: ${if (enabled) strings.scaleTypeName(type) else "OFF"}"
+                                        },
+                                        onAuditionScaleKeyDown = { pitch ->
+                                            val targetIdx = project.tracks.getOrNull(selectedTrackIndex)
+                                                ?.takeIf { it.isMidiTrack || it.isVocalTrack }?.index
+                                                ?: project.tracks.firstOrNull { it.isMidiTrack || it.isVocalTrack }?.index
+                                                ?: 0
+                                            engine.noteOn(targetIdx, pitch.coerceIn(0, 127), 0.82f)
+                                        },
+                                        onAuditionScaleKeyUp = { pitch ->
+                                            val targetIdx = project.tracks.getOrNull(selectedTrackIndex)
+                                                ?.takeIf { it.isMidiTrack || it.isVocalTrack }?.index
+                                                ?: project.tracks.firstOrNull { it.isMidiTrack || it.isVocalTrack }?.index
+                                                ?: 0
+                                            engine.noteOff(targetIdx, pitch.coerceIn(0, 127))
+                                        },
+                                        onMasterVolumeChange = { vol ->
+                                            previewProject(project.copy(masterVolume = vol))
+                                            engine.setMasterVolume(vol)
+                                        },
+                                        onToggleBottomDock = {
+                                            updateSettings(
+                                                settings.copy(
+                                                    layout = settings.layout.copy(
+                                                        showBottomDock = !settings.layout.showBottomDock
+                                                    )
+                                                )
+                                            )
+                                        },
+                                        onToggleKeyboard = {
+                                            updateSettings(
+                                                settings.copy(
+                                                    layout = settings.layout.copy(
+                                                        showKeyboardDock = !settings.layout.showKeyboardDock
+                                                    )
+                                                )
+                                            )
+                                        },
+                                        onOpenSettings = {
+                                            audioOutputDevices = AudioDeviceCatalog.listOutputDevices(context)
+                                            audioInputDevices = AudioDeviceCatalog.listInputDevices(context)
+                                            engine.refreshAudioStats()
+                                            midiManager.rescan()
+                                            settingsInitialCategory = SettingsCategory.GENERAL
+                                            showSettingsDialog = true
+                                        },
+                                        onInfoHint = { hint -> infoBarHint = hint }
+                                    )
+
+    // 2. Main Studio Workspace Row:
+                                    //    LEFT/CENTER: [Resource Browser | Arrangement View] + [Bottom Dock (Device Chain / Piano Roll)]
+                                    //    RIGHT:       [Docked Resizable Irides Assistant Sidebar] (side-by-side, zero floating scrim!)
+                                    BoxWithConstraints(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .fillMaxWidth()
+                                            .padding(horizontal = 12.dp)
+                                    ) {
+                                        val totalWorkspacePx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
+                                        val showBottom = settings.layout.showBottomDock && selectedTrack != null
+                                        val bottomRatio = settings.layout.bottomPanelRatio.coerceIn(0.15f, 1.0f)
+                                        val bottomMaximized = showBottom && bottomRatio >= 0.94f
+                                        val dockHeightDp = if (bottomMaximized) maxHeight else (maxHeight * bottomRatio)
+                                        val maxAssistDp = (maxWidth * 0.52f).coerceIn(210.dp, 480.dp)
+                                        val minAssistDp = 210.dp.coerceAtMost(maxAssistDp)
+                                        val clampedAssistW = assistantPanelWidthDp.dp.coerceIn(minAssistDp, maxAssistDp)
+
+                                        Row(modifier = Modifier.fillMaxSize()) {
+                                        Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                                            // TOP AREA: Resource Browser side-by-side with Arrangement View
+                                            if (!bottomMaximized) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .fillMaxWidth()
+                                                ) {
+                                                    AnimatedVisibility(
+                                                        visible = settings.layout.showResourceBrowser && !isCompactPhoneStudio,
+                                                        enter = StudioMotion.leftPanelEnter(animSpeed),
+                                                        exit = StudioMotion.leftPanelExit(animSpeed)
+                                                    ) {
+                                                        Row(modifier = Modifier.fillMaxHeight()) {
+                                                            ResourceBrowserPanel(
+                                                                discoveredAapPlugins = discoveredAap,
+                                                                discoveredClapPlugins = discoveredClap,
+                                                                discoveredLanPlugins = discoveredLanPlugins,
+                                                                connectedLanServer = connectedLanServer,
+                                                                vocalVoicebanks = vocalVoicebanks,
+                                                                importedAudioFiles = importedAudioFiles,
+                                                                resourceGroups = settings.resourceGroups,
+                                                                resourceGroupAssignments = settings.resourceGroupAssignments,
+                                                                pluginNotes = settings.pluginNotes,
+                                                                onSavePluginNote = { noteKey, noteText ->
+                                                                    val nextNotes = settings.pluginNotes.toMutableMap()
+                                                                    if (noteText.isBlank()) nextNotes.remove(noteKey) else nextNotes[noteKey] = noteText.trim()
+                                                                    updateSettings(settings.copy(pluginNotes = nextNotes))
+                                                                },
+                                                                doubleTapAction = settings.pluginDoubleTapAction,
+                                                                previewPlayingAudioPath = previewPlayingSamplePath,
+                                                                previewPlayingInstrumentId = previewPlayingInstrumentId,
+                                                                previewLoadingInstrumentId = previewLoadingInstrumentId,
+                                                                onTogglePreviewAudio = { f -> togglePreviewAudioFile(f) },
+                                                                onTogglePreviewInstrument = { inst -> togglePreviewInstrument(inst) },
+                                                                onRenameAudioFile = { f, newName -> renameImportedAudioFile(f, newName) },
+                                                                onDeleteAudioFiles = { list -> deleteImportedAudioFiles(list) },
+                                                                onCreateResourceGroup = { grpName ->
+                                                                    if (grpName !in settings.resourceGroups) {
+                                                                        updateSettings(settings.copy(resourceGroups = settings.resourceGroups + grpName))
+                                                                    }
+                                                                },
+                                                                onAssignResourceToGroup = { itemId, grpName ->
+                                                                    val nextMap = settings.resourceGroupAssignments.toMutableMap()
+                                                                    if (grpName == null) nextMap.remove(itemId) else nextMap[itemId] = grpName
+                                                                    updateSettings(settings.copy(resourceGroupAssignments = nextMap))
+                                                                },
+                                                                onRescanAap = {
+                                                                    engine.scanAapPlugins()
+                                                                    engine.scanClapPlugins()
+                                                                    engine.scanVocalVoicebanks()
+                                                                },
+                                                                onImportClapClick = { importClapLauncher.launch(arrayOf("*/*")) },
+                                                                onImportVoicebankClick = { importVoicebankLauncher.launch(arrayOf("*/*")) },
+                                                                onOpenDiffSingerHub = { showDiffSingerHub = true },
+                                                                onOpenLanBridgeSettings = {
+                                                                    settingsInitialCategory = SettingsCategory.PLUGINS
+                                                                    showSettingsDialog = true
+                                                                },
+                                                                onImportAudioClick = {
+                                                                    pendingAudioImportTrackIdx = null
+                                                                    importAudioLauncher.launch(arrayOf("audio/*"))
+                                                                },
+                                                                onQuickApplyItem = { item -> applyResourceToTrack(item, safeTrackIdx) },
+                                                                onCreateTrackWithItem = { item -> createTrackWithResource(item) },
+                                                                onDragStart = { item, rootPos ->
+                                                                    draggingResource = item
+                                                                    resourceDragRootPos = rootPos
+                                                                    val isAudioItem = !item.audioFilePath.isNullOrBlank()
+                                                                    val overRack = !isAudioItem && settings.layout.showBottomDock &&
+                                                                        activeBottomTab == BottomDetailTab.DEVICE_CHAIN &&
+                                                                        (deviceRackBounds?.contains(rootPos) == true)
+                                                                    isDroppingOnDeviceRack = overRack
+                                                                    if (overRack) {
+                                                                        resourceDropTrackIdx = null
+                                                                        resourceHeaderInsertTrackIdx = null
+                                                                        isDroppingOnEmptyArrangement = false
+                                                                    } else {
+                                                                        val hit = hitTrackAtRootPos(rootPos)
+                                                                        if (isAudioItem && hit != null && rootPos.x <= trackHeaderRightX) {
+                                                                            resourceHeaderInsertTrackIdx = hit
+                                                                            resourceDropTrackIdx = null
+                                                                            isDroppingOnEmptyArrangement = false
+                                                                        } else if (hit != null) {
+                                                                            resourceHeaderInsertTrackIdx = null
+                                                                            resourceDropTrackIdx = hit
+                                                                            isDroppingOnEmptyArrangement = false
+                                                                        } else {
+                                                                            resourceHeaderInsertTrackIdx = null
+                                                                            resourceDropTrackIdx = null
+                                                                            isDroppingOnEmptyArrangement = canDropCreateNewTrack(item) && (arrangementBounds?.contains(rootPos) == true)
+                                                                        }
+                                                                    }
+                                                                },
+                                                                onDragMove = { delta ->
+                                                                    resourceDragRootPos += delta
+                                                                    val item = draggingResource
+                                                                    val isAudioItem = !(item?.audioFilePath.isNullOrBlank())
+                                                                    val overRack = !isAudioItem && settings.layout.showBottomDock &&
+                                                                        activeBottomTab == BottomDetailTab.DEVICE_CHAIN &&
+                                                                        (deviceRackBounds?.contains(resourceDragRootPos) == true)
+                                                                    isDroppingOnDeviceRack = overRack
+                                                                    if (overRack) {
+                                                                        resourceDropTrackIdx = null
+                                                                        resourceHeaderInsertTrackIdx = null
+                                                                        isDroppingOnEmptyArrangement = false
+                                                                    } else {
+                                                                        val hit = hitTrackAtRootPos(resourceDragRootPos)
+                                                                        if (isAudioItem && hit != null && resourceDragRootPos.x <= trackHeaderRightX) {
+                                                                            resourceHeaderInsertTrackIdx = hit
+                                                                            resourceDropTrackIdx = null
+                                                                            isDroppingOnEmptyArrangement = false
+                                                                        } else if (hit != null) {
+                                                                            resourceHeaderInsertTrackIdx = null
+                                                                            resourceDropTrackIdx = hit
+                                                                            isDroppingOnEmptyArrangement = false
+                                                                        } else {
+                                                                            resourceHeaderInsertTrackIdx = null
+                                                                            resourceDropTrackIdx = null
+                                                                            isDroppingOnEmptyArrangement = canDropCreateNewTrack(item) && (arrangementBounds?.contains(resourceDragRootPos) == true)
+                                                                        }
+                                                                    }
+                                                                },
+                                                                onDragEnd = {
+                                                                    val item = draggingResource
+                                                                    val dstTrack = resourceDropTrackIdx
+                                                                    val headerInsert = resourceHeaderInsertTrackIdx
+                                                                    val dropRack = isDroppingOnDeviceRack
+                                                                    val dropEmpty = isDroppingOnEmptyArrangement
+                                                                    draggingResource = null
+                                                                    resourceDropTrackIdx = null
+                                                                    resourceHeaderInsertTrackIdx = null
+                                                                    isDroppingOnDeviceRack = false
+                                                                    isDroppingOnEmptyArrangement = false
+                                                                    if (item != null) {
+                                                                        when {
+                                                                            dropRack -> applyResourceToTrack(item, safeTrackIdx)
+                                                                            headerInsert != null && !item.audioFilePath.isNullOrBlank() -> {
+                                                                                insertNewAudioTrackWithSample(item, headerInsert)
+                                                                            }
+                                                                            dstTrack != null -> applyResourceToTrack(item, dstTrack)
+                                                                            dropEmpty && canDropCreateNewTrack(item) -> createTrackWithResource(item)
+                                                                        }
+                                                                    }
+                                                                },
+                                                                onDragCancel = {
+                                                                    draggingResource = null
+                                                                    resourceDropTrackIdx = null
+                                                                    resourceHeaderInsertTrackIdx = null
+                                                                    isDroppingOnDeviceRack = false
+                                                                    isDroppingOnEmptyArrangement = false
+                                                                },
+                                                                modifier = Modifier.width(settings.layout.resourceBrowserWidthDp.coerceIn(160f, 340f).dp)
+                                                            )
+
+                                                            VerticalResizeSplitter(
+                                                                onDragDeltaPx = { deltaPx ->
+                                                                    val deltaDp = with(density) { deltaPx.toDp().value }
+                                                                    val nextW = (settings.layout.resourceBrowserWidthDp + deltaDp).coerceIn(160f, 340f)
+                                                                    updateSettings(settings.copy(layout = settings.layout.copy(resourceBrowserWidthDp = nextW)))
+                                                                }
+                                                            )
+                                                        }
+                                                    }
+
+                                                    ArrangementView(
+                                                        project = project,
+                                                        playheadBeat = telemetry.beatPosition,
+                                                        playheadBeatProvider = { smoothPlayheadState.value },
+                                                        isPlaying = telemetry.playing,
+                                                        playheadFollowMode = settings.playheadFollowMode,
+                                                        trackMeters = telemetry.trackMeters,
+                                                        recordingPreviews = recordingPreviews,
+                                                        vocalClipRenderProgress = vocalClipRenderProgress,
+                                                        trackHeightMode = settings.trackHeightMode,
+                                                        trackHeightDp = settings.trackHeightDp,
+                                                        layout = settings.layout,
+                                                        clipGridSnap = settings.clipGridSnap,
+                                                        clipSnapEnabled = settings.clipSnapEnabled,
+                                                        snapSensitivity = settings.snapSensitivity,
+                                                        clipDoubleTapAction = settings.clipDoubleTapAction,
+                                                        trackDoubleTapAction = settings.trackDoubleTapAction,
+                                                        showLyricsOnMidiClips = settings.showLyricsOnMidiClips,
+                                                        hasClipClipboard = clipClipboard.isNotEmpty(),
+                                                        onCutClips = { keys ->
+                                                            val curProj = latestProject
+                                                            val found = keys.mapNotNull { (ti, cid) ->
+                                                                curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid }?.let { ti to it }
+                                                            }
+                                                            if (found.isNotEmpty()) {
+                                                                val minTrk = found.minOf { it.first }
+                                                                val minBeat = found.minOf { it.second.startBeat }
+                                                                clipClipboard = found.map { (ti, c) ->
+                                                                    (ti - minTrk) to c.copy(startBeat = (c.startBeat - minBeat).coerceAtLeast(0.0))
+                                                                }
+                                                                val byTrack = keys.groupBy({ it.first }, { it.second })
+                                                                val updatedTracks = curProj.tracks.map { t ->
+                                                                    val rmIds = byTrack[t.index]?.toSet() ?: return@map t
+                                                                    t.copy(clips = t.clips.filterNot { it.id in rmIds })
+                                                                }
+                                                                val nextProj = curProj.copy(tracks = updatedTracks)
+                                                                commitProject(nextProj, label = "${strings.menuCut} ${found.size}")
+                                                                byTrack.keys.forEach { ti -> syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L) }
+                                                                checkedClipKeys = emptySet()
+                                                                if (selectedClipId != null && keys.any { it.second == selectedClipId }) {
+                                                                    selectedClipId = nextProj.tracks.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
+                                                                }
+                                                                statusBanner = if (settings.language == AppLanguage.ZH_CN) "已剪切 ${found.size} 个片段" else "Cut ${found.size} clip(s)"
+                                                            }
+                                                        },
+                                                        onCopyClips = { keys ->
+                                                            val curProj = latestProject
+                                                            val found = keys.mapNotNull { (ti, cid) ->
+                                                                curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid }?.let { ti to it }
+                                                            }
+                                                            if (found.isNotEmpty()) {
+                                                                val minTrk = found.minOf { it.first }
+                                                                val minBeat = found.minOf { it.second.startBeat }
+                                                                clipClipboard = found.map { (ti, c) ->
+                                                                    (ti - minTrk) to c.copy(startBeat = (c.startBeat - minBeat).coerceAtLeast(0.0))
+                                                                }
+                                                                statusBanner = if (settings.language == AppLanguage.ZH_CN) "已复制 ${found.size} 个片段" else "Copied ${found.size} clip(s)"
+                                                            }
+                                                        },
+                                                        onPasteClipsAt = { dstTrackIdx, dstBeat ->
+                                                            val curProj = latestProject
+                                                            if (clipClipboard.isNotEmpty() && curProj.tracks.isNotEmpty()) {
+                                                                val safeBeat = dstBeat.coerceAtLeast(0.0)
+                                                                val additionsByTrack = mutableMapOf<Int, MutableList<MidiClipModel>>()
+                                                                var firstPastedTrack: Int? = null
+                                                                var firstPastedClipId: String? = null
+                                                                val nowTs = System.currentTimeMillis()
+                                                                clipClipboard.forEachIndexed { idx, (relTrack, srcClip) ->
+                                                                    val ti = (dstTrackIdx + relTrack).coerceIn(0, curProj.tracks.lastIndex)
+                                                                    val dstTrack = curProj.tracks[ti]
+                                                                    val compatible = when {
+                                                                        dstTrack.isGroupTrack -> false
+                                                                        srcClip.isAudioClip -> dstTrack.isAudioTrack
+                                                                        else -> dstTrack.acceptsNoteClips
+                                                                    }
+                                                                    if (compatible) {
+                                                                        val newId = "paste_${ti}_${idx}_$nowTs"
+                                                                        val pasted = srcClip.copy(
+                                                                            id = newId,
+                                                                            colorHex = dstTrack.colorHex,
+                                                                            startBeat = safeBeat + srcClip.startBeat,
+                                                                            notes = srcClip.notes.map { it.copy(id = MidiNoteIdGenerator.next()) }
+                                                                        )
+                                                                        additionsByTrack.getOrPut(ti) { mutableListOf() }.add(pasted)
+                                                                        if (firstPastedClipId == null) {
+                                                                            firstPastedTrack = ti
+                                                                            firstPastedClipId = newId
+                                                                        }
+                                                                    }
+                                                                }
+                                                                if (additionsByTrack.isNotEmpty()) {
+                                                                    val updatedTracks = curProj.tracks.map { t ->
+                                                                        val added = additionsByTrack[t.index] ?: return@map t
+                                                                        t.copy(clips = ClipArrangementOps.resolveNonOverlapping(t.clips, added))
+                                                                    }
+                                                                    val nextProj = curProj.copy(tracks = updatedTracks)
+                                                                    val pastedCount = additionsByTrack.values.sumOf { it.size }
+                                                                    commitProject(nextProj, label = "${strings.menuPaste} $pastedCount")
+                                                                    additionsByTrack.keys.forEach { ti -> syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L) }
+                                                                    firstPastedTrack?.let { selectedTrackIndex = it }
+                                                                    firstPastedClipId?.let { selectedClipId = it }
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "已粘贴 $pastedCount 个片段" else "Pasted $pastedCount clip(s)"
+                                                                } else {
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "目标音轨类型与剪贴板片段不匹配" else "Target track type does not match clipboard clips"
+                                                                }
+                                                            }
+                                                        },
+                                                        waveformStyle = settings.waveformStyle,
+                                                        waveformDetail = settings.waveformDetail,
+                                                        clipNotePreviewColorMode = settings.clipNotePreviewColorMode,
+                                                        selectedTrackIndex = safeTrackIdx,
+                                                        selectedClipId = selectedClip?.id,
+                                                        checkedTrackIndices = checkedTrackIndices,
+                                                        checkedClipKeys = checkedClipKeys,
+                                                        resourceDropTrackIndex = resourceDropTrackIdx,
+                                                        resourceHeaderInsertTrackIndex = resourceHeaderInsertTrackIdx,
+                                                        isDropEmptyCreateTrack = isDroppingOnEmptyArrangement,
+                                                        externalDragRootPos = if (draggingResource != null) resourceDragRootPos else null,
+                                                        onHeaderRightXInRoot = { rx -> trackHeaderRightX = rx },
+                                                        onTrackRowBoundsInRoot = { idx, rect -> trackRowBounds[idx] = rect },
+                                                        onToggleTrackChecked = { idx ->
+                                                            checkedTrackIndices = if (idx in checkedTrackIndices) {
+                                                                checkedTrackIndices - idx
+                                                            } else {
+                                                                checkedTrackIndices + idx
+                                                            }
+                                                        },
+                                                        onToggleClipChecked = { ti, cid ->
+                                                            val key = ti to cid
+                                                            checkedClipKeys = if (key in checkedClipKeys) {
+                                                                checkedClipKeys - key
+                                                            } else {
+                                                                checkedClipKeys + key
+                                                            }
+                                                        },
+                                                        onClearSelections = {
+                                                            checkedTrackIndices = emptySet()
+                                                            checkedClipKeys = emptySet()
+                                                        },
+                                                        onChangeClipGridSnap = { snap ->
+                                                            updateSettings(settings.copy(clipGridSnap = snap))
+                                                        },
+                                                        onToggleClipSnap = { enabled ->
+                                                            updateSettings(settings.copy(clipSnapEnabled = enabled))
+                                                        },
+                                                        onResizeTrackHeaderDp = { newW ->
+                                                            updateSettings(
+                                                                settings.copy(
+                                                                    layout = settings.layout.copy(trackHeaderWidthDp = newW)
+                                                                )
+                                                            )
+                                                        },
+                                                        onToggleTrackHeaderCollapsed = {
+                                                            updateSettings(
+                                                                settings.copy(
+                                                                    layout = settings.layout.copy(
+                                                                        trackHeaderCollapsed = !settings.layout.trackHeaderCollapsed
+                                                                    )
+                                                                )
+                                                            )
+                                                        },
+                                                        onChangeTrackHeightDp = { newHeightDp ->
+                                                            val clamped = newHeightDp.coerceIn(24f, 150f)
+                                                            val inferredMode = when {
+                                                                clamped <= 38f -> TrackHeightMode.MICRO
+                                                                clamped <= 74f -> TrackHeightMode.COMPACT
+                                                                clamped <= 104f -> TrackHeightMode.STANDARD
+                                                                else -> TrackHeightMode.LARGE
+                                                            }
+                                                            updateSettings(
+                                                                settings.copy(
+                                                                    trackHeightMode = inferredMode,
+                                                                    trackHeightDp = clamped
+                                                                )
+                                                            )
+                                                        },
+                                                        onSelectTrack = { idx ->
+                                                            selectedTrackIndex = idx
+                                                            selectedClipId = project.tracks.getOrNull(idx)?.clips?.firstOrNull()?.id
+                                                            project.tracks.getOrNull(idx)?.let { infoBarHint = "${it.name} · ${it.clips.size} clips" }
+                                                        },
+                                                        onSelectClip = { trackIdx, clipId ->
+                                                            selectedTrackIndex = trackIdx
+                                                            selectedClipId = clipId
+                                                            project.tracks.getOrNull(trackIdx)?.clips?.firstOrNull { it.id == clipId }?.let {
+                                                                infoBarHint = "${it.name} · ${it.timeSigNumerator}/${it.timeSigDenominator}"
+                                                            }
+                                                        },
+                                                        onOpenPianoRoll = { trackIdx, clipId ->
+                                                            selectedTrackIndex = trackIdx
+                                                            selectedClipId = clipId
+                                                            activeBottomTab = BottomDetailTab.PIANO_ROLL
+                                                            if (!settings.layout.showBottomDock) {
+                                                                updateSettings(
+                                                                    settings.copy(
+                                                                        layout = settings.layout.copy(showBottomDock = true)
+                                                                    )
+                                                                )
+                                                            }
+                                                        },
+                                                        onCreateClipAt = { trackIdx, startBeat ->
+                                                            val track = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                            if (!track.acceptsNoteClips) return@ArrangementView
+                                                            val newId = "clip_${trackIdx}_${System.currentTimeMillis()}"
+                                                            val barLen = project.beatsPerBar.coerceAtLeast(1.0)
+                                                            val newClip = MidiClipModel(
+                                                                id = newId,
+                                                                name = "${track.name.take(8)} #${track.clips.size + 1}",
+                                                                colorHex = track.colorHex,
+                                                                startBeat = startBeat,
+                                                                lengthBeats = barLen,
+                                                                loopLengthBeats = barLen,
+                                                                looping = settings.newClipLoopByDefault,
+                                                                timeSigNumerator = project.timeSigNumerator,
+                                                                timeSigDenominator = project.timeSigDenominator,
+                                                                scaleEnabled = project.scaleEnabled,
+                                                                scaleRoot = project.scaleRoot,
+                                                                scaleType = project.scaleType,
+                                                                notes = emptyList()
+                                                            )
+                                                            val resolved = ClipArrangementOps.resolveNonOverlapping(track.clips, listOf(newClip))
+                                                            updateTrackClips(trackIdx, resolved, recordHistory = true)
+                                                            selectedTrackIndex = trackIdx
+                                                            selectedClipId = newId
+                                                            activeBottomTab = BottomDetailTab.PIANO_ROLL
+                                                            if (!settings.layout.showBottomDock) {
+                                                                updateSettings(
+                                                                    settings.copy(
+                                                                        layout = settings.layout.copy(showBottomDock = true)
+                                                                    )
+                                                                )
+                                                            }
+                                                        },
+                                                        onDuplicateClips = { keys ->
+                                                            val byTrack = keys.groupBy({ it.first }, { it.second })
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                val ids = byTrack[t.index]?.toSet() ?: return@map t
+                                                                val srcs = t.clips.filter { it.id in ids }
+                                                                if (srcs.isEmpty()) return@map t
+                                                                val shift = (srcs.maxOf { it.endBeat } - srcs.minOf { it.startBeat }).coerceAtLeast(1.0)
+                                                                val copies = srcs.mapIndexed { idx, src ->
+                                                                    src.copy(
+                                                                        id = "clip_${t.index}_${idx}_${System.currentTimeMillis()}",
+                                                                        startBeat = src.startBeat + shift
+                                                                    )
+                                                                }
+                                                                t.copy(clips = ClipArrangementOps.resolveNonOverlapping(t.clips, copies))
+                                                            }
+                                                            val nextProj = project.copy(tracks = updatedTracks)
+                                                            commitProject(nextProj)
+                                                            byTrack.keys.forEach { ti ->
+                                                                syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L)
+                                                            }
+                                                        },
+                                                        onSplitClipsAtPlayhead = { keys ->
+                                                            val splitBeat = latestTelemetry.beatPosition
+                                                            val byTrack = keys.groupBy({ it.first }, { it.second })
+                                                            var splitCount = 0
+                                                            var lastRightClip: Pair<Int, String>? = null
+                                                            val touchedTracks = mutableSetOf<Int>()
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                val ids = byTrack[t.index]?.toSet() ?: return@map t
+                                                                var trackChanged = false
+                                                                val nextClips = mutableListOf<MidiClipModel>()
+                                                                for (c in t.clips) {
+                                                                    if (c.id in ids) {
+                                                                        val splitRes = ClipArrangementOps.splitClipAtBeat(
+                                                                            clip = c,
+                                                                            splitBeat = splitBeat,
+                                                                            bpm = project.bpm,
+                                                                            rightId = "${c.id}_s${System.currentTimeMillis()}_${splitCount}"
+                                                                        )
+                                                                        if (splitRes != null) {
+                                                                            nextClips.add(splitRes.first)
+                                                                            nextClips.add(splitRes.second)
+                                                                            splitCount++
+                                                                            trackChanged = true
+                                                                            lastRightClip = t.index to splitRes.second.id
+                                                                        } else {
+                                                                            nextClips.add(c)
+                                                                        }
+                                                                    } else {
+                                                                        nextClips.add(c)
+                                                                    }
+                                                                }
+                                                                if (trackChanged) {
+                                                                    touchedTracks.add(t.index)
+                                                                    t.copy(clips = sortClipsByStart(nextClips))
+                                                                } else t
+                                                            }
+                                                            if (splitCount > 0) {
+                                                                val nextProj = project.copy(tracks = updatedTracks)
+                                                                commitProject(nextProj, label = strings.menuSplitClipAtPlayhead)
+                                                                touchedTracks.forEach { ti ->
+                                                                    syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L)
+                                                                }
+                                                                lastRightClip?.let { (ti, rid) ->
+                                                                    if (ti == safeTrackIdx) selectedClipId = rid
+                                                                }
+                                                            } else {
+                                                                statusBanner = strings.splitClipOutsideHint
+                                                            }
+                                                        },
+                                                        onDeleteClips = { keys ->
+                                                            val byTrack = keys.groupBy({ it.first }, { it.second })
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                val ids = byTrack[t.index]?.toSet() ?: return@map t
+                                                                t.copy(clips = t.clips.filterNot { it.id in ids })
+                                                            }
+                                                            val nextProj = project.copy(tracks = updatedTracks)
+                                                            commitProject(nextProj)
+                                                            byTrack.keys.forEach { ti ->
+                                                                syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L)
+                                                            }
+                                                            checkedClipKeys = checkedClipKeys - keys
+                                                            if (selectedClipId != null && (safeTrackIdx to selectedClipId!!) in keys) {
+                                                                selectedClipId = updatedTracks.getOrNull(safeTrackIdx)?.clips?.firstOrNull()?.id
+                                                            }
+                                                        },
+                                                        onConvertAudioClipsToMidi = { keys ->
+                                                            convertAudioClipsToMidiTrack(keys)
+                                                        },
+                                                        onRenderMidiClipsToAudio = { keys ->
+                                                            renderMidiClipsToAudioTrack(keys)
+                                                        },
+                                                        onConvertMidiClipsToVocal = { keys ->
+                                                            convertMidiClipsToVocalTrack(keys)
+                                                        },
+                                                        onConvertAudioClipsToVocal = { keys ->
+                                                            convertAudioClipsToVocalTrack(keys)
+                                                        },
+                                                        onExportVocalClipsToMidi = { keys ->
+                                                            exportVocalClipsToMidiTrack(keys)
+                                                        },
+                                                        onExportVocalClipsToAudio = { keys ->
+                                                            renderMidiClipsToAudioTrack(keys)
+                                                        },
+                                                        onToggleClipsMuted = { keys ->
+                                                            val allSelectedClips = keys.mapNotNull { (ti, cid) ->
+                                                                project.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid }
+                                                            }
+                                                            if (allSelectedClips.isEmpty()) return@ArrangementView
+                                                            val targetMuted = allSelectedClips.any { !it.muted }
+                                                            val byTrack = keys.groupBy({ it.first }, { it.second })
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                val ids = byTrack[t.index]?.toSet() ?: return@map t
+                                                                t.copy(clips = t.clips.map { c ->
+                                                                    if (c.id in ids) c.copy(muted = targetMuted) else c
+                                                                })
+                                                            }
+                                                            val nextProj = project.copy(tracks = updatedTracks)
+                                                            commitProject(nextProj)
+                                                            byTrack.keys.forEach { ti ->
+                                                                syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L)
+                                                            }
+                                                        },
+                                                        onMergeClips = { keys ->
+                                                            val selectedList = keys.mapNotNull { (ti, cid) ->
+                                                                project.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid }?.let { ti to it }
+                                                            }
+                                                            val midiEntries = selectedList.filterNot { it.second.isAudioClip }
+                                                            if (midiEntries.size < 2) return@ArrangementView
+                                                            val targetTrackIdx = midiEntries.minOf { it.first }
+                                                            val mergedId = "merged_${targetTrackIdx}_${System.currentTimeMillis()}"
+                                                            val merged = ClipArrangementOps.mergeClips(
+                                                                clips = midiEntries.map { it.second },
+                                                                mergedId = mergedId,
+                                                                mergedName = "${midiEntries.first().second.name} +"
+                                                            ) ?: return@ArrangementView
+
+                                                            val removedByTrack = midiEntries.groupBy({ it.first }, { it.second.id })
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                val removedIds = removedByTrack[t.index]?.toSet().orEmpty()
+                                                                val withoutSrc = t.clips.filterNot { it.id in removedIds }
+                                                                if (t.index == targetTrackIdx) {
+                                                                    t.copy(clips = ClipArrangementOps.resolveNonOverlapping(withoutSrc, listOf(merged)))
+                                                                } else {
+                                                                    t.copy(clips = withoutSrc)
+                                                                }
+                                                            }
+                                                            val nextProj = project.copy(tracks = updatedTracks)
+                                                            commitProject(nextProj)
+                                                            (removedByTrack.keys + targetTrackIdx).forEach { ti ->
+                                                                syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L)
+                                                            }
+                                                            checkedClipKeys = emptySet()
+                                                            selectedTrackIndex = targetTrackIdx
+                                                            selectedClipId = mergedId
+                                                        },
+                                                        onChangeClipsColor = { keys, col ->
+                                                            val byTrack = keys.groupBy({ it.first }, { it.second })
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                val ids = byTrack[t.index]?.toSet() ?: return@map t
+                                                                t.copy(clips = t.clips.map { c -> if (c.id in ids) c.copy(colorHex = col) else c })
+                                                            }
+                                                            commitProject(project.copy(tracks = updatedTracks))
+                                                        },
+                                                        onRequestRenameClip = { trackIdx, clipId ->
+                                                            val clip = project.tracks.getOrNull(trackIdx)?.clips?.firstOrNull { it.id == clipId }
+                                                            if (clip != null) renameTarget = RenameTarget.Clip(trackIdx, clipId, clip.name)
+                                                        },
+                                                        onChangeClipLength = { trackIdx, clipId, newLen ->
+                                                            val track = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                            val target = track.clips.firstOrNull { it.id == clipId } ?: return@ArrangementView
+                                                            val resized = target.copy(lengthBeats = newLen, loopLengthBeats = newLen.coerceAtMost(16.0))
+                                                            val resolved = ClipArrangementOps.resolveNonOverlapping(track.clips, listOf(resized))
+                                                            updateTrackClips(trackIdx, resolved, recordHistory = true)
+                                                        },
+                                                        onResizeClipBounds = { trackIdx, clipId, newStart, newLen, commit ->
+                                                            if (commit) {
+                                                                pushDragCheckpoint()
+                                                            } else {
+                                                                val track = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                                val target = track.clips.firstOrNull { it.id == clipId } ?: return@ArrangementView
+                                                                val resized = target.copy(
+                                                                    startBeat = newStart,
+                                                                    lengthBeats = newLen,
+                                                                    loopLengthBeats = target.loopLengthBeats.coerceAtMost(newLen).coerceAtLeast(0.25)
+                                                                )
+                                                                val resolved = ClipArrangementOps.resolveNonOverlapping(track.clips, listOf(resized))
+                                                                updateTrackClips(trackIdx, resolved, recordHistory = false)
+                                                            }
+                                                        },
+                                                        onMoveClipsBatch = { keys, deltaBeats, deltaTracks ->
+                                                            if (keys.isEmpty()) return@ArrangementView
+                                                            val maxTrackIdx = (project.tracks.size - 1).coerceAtLeast(0)
+                                                            val removedBySrc = keys.groupBy({ it.first }, { it.second })
+                                                            val incomingByDst = mutableMapOf<Int, MutableList<MidiClipModel>>()
+                                                            val newCheckedKeys = mutableSetOf<Pair<Int, String>>()
+                                                            var blockedCrossType = false
+
+                                                            for ((srcIdx, cid) in keys) {
+                                                                val srcTrack = project.tracks.getOrNull(srcIdx) ?: continue
+                                                                val clip = srcTrack.clips.firstOrNull { it.id == cid } ?: continue
+                                                                val candidateIdx = (srcIdx + deltaTracks).coerceIn(0, maxTrackIdx)
+                                                                val candidateTrack = project.tracks.getOrNull(candidateIdx)
+                                                                // Strict track-type isolation: MIDI <-> MIDI, VOCAL <-> VOCAL, AUDIO <-> AUDIO only!
+                                                                val compatible = candidateTrack != null &&
+                                                                    !candidateTrack.isGroupTrack &&
+                                                                    (srcTrack.trackType == candidateTrack.trackType) &&
+                                                                    (clip.isAudioClip == candidateTrack.isAudioTrack)
+                                                                val dstIdx = if (compatible) {
+                                                                    candidateIdx
+                                                                } else {
+                                                                    if (candidateIdx != srcIdx) blockedCrossType = true
+                                                                    srcIdx
+                                                                }
+                                                                val moved = clip.copy(startBeat = (clip.startBeat + deltaBeats).coerceAtLeast(0.0))
+                                                                incomingByDst.getOrPut(dstIdx) { mutableListOf() }.add(moved)
+                                                                if ((srcIdx to cid) in checkedClipKeys) newCheckedKeys.add(dstIdx to cid)
+                                                            }
+
+                                                            if (blockedCrossType) {
+                                                                infoBarHint = strings.incompatibleTrackHint
+                                                            }
+
+                                                            val affectedTracks = removedBySrc.keys + incomingByDst.keys
+                                                            val updatedTracks = project.tracks.map { t ->
+                                                                if (t.index !in affectedTracks) t
+                                                                else {
+                                                                    val removedIds = removedBySrc[t.index]?.toSet().orEmpty()
+                                                                    val base = t.clips.filterNot { it.id in removedIds }
+                                                                    val inc = incomingByDst[t.index].orEmpty()
+                                                                    t.copy(clips = ClipArrangementOps.resolveNonOverlapping(base, inc))
+                                                                }
+                                                            }
+                                                            val nextProj = project.copy(tracks = updatedTracks)
+                                                            commitProject(nextProj)
+                                                            affectedTracks.forEach { ti ->
+                                                                syncTrackClipsAndVocal(nextProj, ti, vocalDebounceMs = 0L)
+                                                            }
+                                                            if (checkedClipKeys.isNotEmpty()) {
+                                                                checkedClipKeys = (checkedClipKeys - keys) + newCheckedKeys
+                                                            }
+                                                            val firstDst = incomingByDst.keys.firstOrNull()
+                                                            if (firstDst != null) {
+                                                                selectedTrackIndex = firstDst
+                                                                selectedClipId = incomingByDst[firstDst]?.firstOrNull()?.id
+                                                            }
+                                                        },
+                                                        onReorderTrack = { fromIdx, toIdx ->
+                                                            val reordered = ClipArrangementOps.reorderTracks(project.tracks, fromIdx, toIdx)
+                                                            commitProject(project.copy(tracks = reordered), fullEngineReload = true, label = "Reorder Track")
+                                                            selectedTrackIndex = toIdx.coerceIn(0, reordered.lastIndex)
+                                                            checkedTrackIndices = emptySet()
+                                                            checkedClipKeys = emptySet()
+                                                        },
+                                                        onReorderTracksBatch = { movingSet, targetIdx ->
+                                                            val reordered = ClipArrangementOps.reorderTracksBatch(project.tracks, movingSet, targetIdx)
+                                                            val movedUids = movingSet.mapNotNull { project.tracks.getOrNull(it)?.trackUid }.toSet()
+                                                            commitProject(project.copy(tracks = reordered), fullEngineReload = true, label = "Reorder ${movingSet.size} Tracks")
+                                                            checkedTrackIndices = reordered.filter { it.trackUid in movedUids }.map { it.index }.toSet()
+                                                            selectedTrackIndex = checkedTrackIndices.minOrNull() ?: 0
+                                                            checkedClipKeys = emptySet()
+                                                        },
+                                                        onAssignTrackGroup = { trackIdx, groupUid ->
+                                                            val target = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                            if (target.isGroupTrack) return@ArrangementView
+                                                            val updatedList = project.tracks.map { t ->
+                                                                when {
+                                                                    t.index == trackIdx -> t.copy(groupId = groupUid)
+                                                                    groupUid != null && t.trackUid == groupUid -> t.copy(groupCollapsed = false)
+                                                                    else -> t
+                                                                }
+                                                            }
+                                                            // Place track right below its target Group track for clean visual grouping
+                                                            val finalTracks = if (groupUid != null) {
+                                                                val grpPos = updatedList.indexOfFirst { it.trackUid == groupUid }
+                                                                val trkPos = updatedList.indexOfFirst { it.trackUid == target.trackUid }
+                                                                if (grpPos >= 0 && trkPos >= 0 && trkPos != grpPos + 1) {
+                                                                    val destPos = if (trkPos < grpPos) grpPos else (grpPos + 1).coerceAtMost(updatedList.lastIndex)
+                                                                    ClipArrangementOps.reorderTracks(updatedList, trkPos, destPos)
+                                                                } else updatedList
+                                                            } else updatedList
+                                                            val newSel = finalTracks.indexOfFirst { it.trackUid == target.trackUid }.coerceAtLeast(0)
+                                                            commitProject(project.copy(tracks = finalTracks), fullEngineReload = true, label = if (groupUid != null) strings.menuAssignGroup else strings.menuRemoveFromGroup)
+                                                            selectedTrackIndex = newSel
+                                                            checkedTrackIndices = emptySet()
+                                                            checkedClipKeys = emptySet()
+                                                        },
+                                                        onAssignTracksGroupBatch = { trackIndices, groupUid ->
+                                                            val validNonGroup = trackIndices.filter { idx ->
+                                                                project.tracks.getOrNull(idx)?.isGroupTrack == false
+                                                            }.toSet()
+                                                            if (validNonGroup.isEmpty()) return@ArrangementView
+                                                            val updatedList = project.tracks.map { t ->
+                                                                when {
+                                                                    t.index in validNonGroup -> t.copy(groupId = groupUid)
+                                                                    groupUid != null && t.trackUid == groupUid -> t.copy(groupCollapsed = false)
+                                                                    else -> t
+                                                                }
+                                                            }
+                                                            val finalTracks = if (groupUid != null) {
+                                                                val grpPos = updatedList.indexOfFirst { it.trackUid == groupUid }
+                                                                if (grpPos >= 0) {
+                                                                    ClipArrangementOps.reorderTracksBatch(
+                                                                        updatedList,
+                                                                        validNonGroup,
+                                                                        (grpPos + 1).coerceAtMost(updatedList.lastIndex)
+                                                                    )
+                                                                } else updatedList
+                                                            } else updatedList
+                                                            commitProject(project.copy(tracks = finalTracks), fullEngineReload = true, label = if (groupUid != null) strings.menuAssignGroup else strings.menuRemoveFromGroup)
+                                                            checkedTrackIndices = emptySet()
+                                                            checkedClipKeys = emptySet()
+                                                        },
+                                                        onToggleGroupCollapsed = { trackIdx ->
+                                                            previewProject(
+                                                                project.copy(
+                                                                    tracks = project.tracks.map { t ->
+                                                                        if (t.index == trackIdx && t.isGroupTrack) {
+                                                                            t.copy(groupCollapsed = !t.groupCollapsed)
+                                                                        } else t
+                                                                    }
+                                                                )
+                                                            )
+                                                        },
+                                                        onLoopDragStart = { pushDragCheckpoint("Loop") },
+                                                        onLoopRangeChange = { startBeat, endBeat ->
+                                                            val next = project.copy(loopStartBeat = startBeat, loopEndBeat = endBeat)
+                                                            previewProject(next)
+                                                            engine.setLoop(next.loopEnabled, startBeat, endBeat)
+                                                        },
+                                                        onAddTrack = { trackType ->
+                                                            val nextIdx = project.tracks.size
+                                                            if (nextIdx < 16) {
+                                                                val color = TrackColorResolver.resolveNewTrackColor(
+                                                                    settings = settings,
+                                                                    existingTrackColors = project.tracks.map { it.colorHex }
+                                                                )
+                                                                val newTrack = when (trackType) {
+                                                                    TrackType.MIDI -> DemoProjectFactory.createNewWavetableTrack(
+                                                                        index = nextIdx,
+                                                                        name = "${strings.newTrackPrefix} ${nextIdx + 1}",
+                                                                        colorHex = color,
+                                                                        presetIndex = nextIdx % 5
+                                                                    )
+                                                                    TrackType.AUDIO -> DemoProjectFactory.createNewAudioTrack(
+                                                                        index = nextIdx,
+                                                                        name = "Audio ${nextIdx + 1}",
+                                                                        colorHex = color
+                                                                    )
+                                                                    TrackType.VOCAL -> {
+                                                                        val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
+                                                                            ?: vocalVoicebanks.firstOrNull()
+                                                                            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+                                                                        DemoProjectFactory.createNewVocalTrack(
+                                                                            index = nextIdx,
+                                                                            name = "${strings.newVocalTrack} ${project.tracks.count { it.isVocalTrack } + 1}",
+                                                                            colorHex = color,
+                                                                            voicebank = defaultVb
+                                                                        )
+                                                                    }
+                                                                    TrackType.GROUP -> DemoProjectFactory.createNewGroupTrack(
+                                                                        index = nextIdx,
+                                                                        name = "Group ${project.tracks.count { it.isGroupTrack } + 1}",
+                                                                        colorHex = color
+                                                                    )
+                                                                }
+                                                                val engineIdx = engine.addTrack(newTrack)
+                                                                if (engineIdx >= 0) {
+                                                                    commitProject(
+                                                                        project.copy(tracks = project.tracks + newTrack.copy(index = engineIdx)),
+                                                                        label = "+ ${newTrack.name}"
+                                                                    )
+                                                                    selectedTrackIndex = engineIdx
+                                                                    selectedClipId = null
+                                                                }
+                                                            }
+                                                        },
+                                                        onImportAudioToTrack = { trackIdx ->
+                                                            pendingAudioImportTrackIdx = trackIdx
+                                                            importAudioLauncher.launch(arrayOf("audio/*"))
+                                                        },
+                                                        onDuplicateTrack = { trackIdx ->
+                                                            if (project.tracks.size < 16) {
+                                                                val src = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                                val newIdx = project.tracks.size
+                                                                val dupClips = src.clips.mapIndexed { ci, c ->
+                                                                    c.copy(id = "clip_${newIdx}_${ci}_${System.currentTimeMillis()}")
+                                                                }
+                                                                val dup = src.copy(
+                                                                    index = newIdx,
+                                                                    trackUid = "trk_${System.nanoTime()}_$newIdx",
+                                                                    name = "${src.name} (2)",
+                                                                    clips = dupClips,
+                                                                    armed = false
+                                                                )
+                                                                commitProject(project.copy(tracks = project.tracks + dup), fullEngineReload = true, label = "Duplicate ${src.name}")
+                                                                selectedTrackIndex = newIdx
+                                                            }
+                                                        },
+                                                        onDeleteTrack = { trackIdx ->
+                                                            if (project.tracks.size > 1) {
+                                                                val removedTrack = project.tracks.getOrNull(trackIdx)
+                                                                val removedGroupUid = removedTrack?.takeIf { it.isGroupTrack }?.trackUid
+                                                                val remaining = project.tracks
+                                                                    .filterNot { it.index == trackIdx }
+                                                                    .mapIndexed { idx, t ->
+                                                                        t.copy(
+                                                                            index = idx,
+                                                                            groupId = if (removedGroupUid != null && t.groupId == removedGroupUid) null else t.groupId
+                                                                        )
+                                                                    }
+                                                                commitProject(project.copy(tracks = remaining), fullEngineReload = true, label = "Delete ${removedTrack?.name ?: "Track"}")
+                                                                checkedTrackIndices = emptySet()
+                                                                checkedClipKeys = emptySet()
+                                                                selectedTrackIndex = trackIdx.coerceAtMost(remaining.lastIndex)
+                                                                selectedClipId = remaining.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
+                                                            }
+                                                        },
+                                                        onDeleteTracksBatch = { indicesToDelete ->
+                                                            val valid = indicesToDelete.filter { it in project.tracks.indices }.toSet()
+                                                            if (valid.isNotEmpty() && valid.size < project.tracks.size) {
+                                                                val removedGroupUids = project.tracks
+                                                                    .filter { it.index in valid && it.isGroupTrack }
+                                                                    .map { it.trackUid }
+                                                                    .toSet()
+                                                                val remaining = project.tracks
+                                                                    .filterNot { it.index in valid }
+                                                                    .mapIndexed { idx, t ->
+                                                                        t.copy(
+                                                                            index = idx,
+                                                                            groupId = if (t.groupId in removedGroupUids) null else t.groupId
+                                                                        )
+                                                                    }
+                                                                commitProject(project.copy(tracks = remaining), fullEngineReload = true, label = "Delete ${valid.size} Tracks")
+                                                                checkedTrackIndices = emptySet()
+                                                                checkedClipKeys = emptySet()
+                                                                selectedTrackIndex = selectedTrackIndex.coerceIn(0, remaining.lastIndex)
+                                                                selectedClipId = remaining.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
+                                                            }
+                                                        },
+                                                        onRequestRenameTrack = { trackIdx ->
+                                                            val track = project.tracks.getOrNull(trackIdx)
+                                                            if (track != null) renameTarget = RenameTarget.Track(trackIdx, track.name)
+                                                        },
+                                                        onChangeTrackColor = { trackIdx, col ->
+                                                            commitProject(
+                                                                project.copy(
+                                                                    tracks = project.tracks.map { t ->
+                                                                        if (t.index == trackIdx) t.copy(colorHex = col) else t
+                                                                    }
+                                                                )
+                                                            )
+                                                        },
+                                                        onChangeTracksColorBatch = { trackIndices, col ->
+                                                            commitProject(
+                                                                project.copy(
+                                                                    tracks = project.tracks.map { t ->
+                                                                        if (t.index in trackIndices) t.copy(colorHex = col) else t
+                                                                    }
+                                                                ),
+                                                                label = "Color ${trackIndices.size} Tracks"
+                                                            )
+                                                        },
+                                                        onExportTrack = { trackIdx ->
+                                                            exportingTracks = listOfNotNull(project.tracks.getOrNull(trackIdx))
+                                                        },
+                                                        onExportTracksBatch = { trackIndices ->
+                                                            val list = trackIndices.sorted().mapNotNull { project.tracks.getOrNull(it) }
+                                                            if (list.isNotEmpty()) exportingTracks = list
+                                                        },
+                                                        onToggleMuteTracksBatch = { trackIndices ->
+                                                            val targets = project.tracks.filter { it.index in trackIndices }
+                                                            if (targets.isEmpty()) return@ArrangementView
+                                                            val targetMuted = targets.any { !it.muted }
+                                                            val updated = project.copy(
+                                                                tracks = project.tracks.map { t ->
+                                                                    if (t.index in trackIndices) t.copy(muted = targetMuted) else t
+                                                                }
+                                                            )
+                                                            engine.syncAllTrackMixers(updated)
+                                                            commitProject(updated, label = "Mute ${trackIndices.size} Tracks")
+                                                        },
+                                                        onResetTrackMixer = { trackIdx ->
+                                                            val next = project.copy(
+                                                                tracks = project.tracks.map { t ->
+                                                                    if (t.index == trackIdx) {
+                                                                        t.copy(volume = if (t.isGroupTrack) 1.0f else 0.85f, pan = 0f, muted = false, solo = false)
+                                                                    } else t
+                                                                }
+                                                            )
+                                                            engine.syncAllTrackMixers(next)
+                                                            commitProject(next, label = "Reset Mixer")
+                                                        },
+                                                        onSeekBeat = { beat -> engine.seekToBeat(beat) },
+                                                        onMixerDragStart = { pushDragCheckpoint("Mixer") },
+                                                        onTrackVolumeChange = { trackIdx, vol ->
+                                                            val next = project.copy(
+                                                                tracks = project.tracks.map { t ->
+                                                                    if (t.index == trackIdx) t.copy(volume = vol) else t
+                                                                }
+                                                            )
+                                                            engine.syncAllTrackMixers(next)
+                                                            previewProject(next)
+                                                        },
+                                                        onTrackPanChange = { trackIdx, pan ->
+                                                            val next = project.copy(
+                                                                tracks = project.tracks.map { t ->
+                                                                    if (t.index == trackIdx) t.copy(pan = pan) else t
+                                                                }
+                                                            )
+                                                            engine.syncAllTrackMixers(next)
+                                                            previewProject(next)
+                                                        },
+                                                        onToggleMute = { trackIdx ->
+                                                            val next = project.copy(
+                                                                tracks = project.tracks.map { t ->
+                                                                    if (t.index == trackIdx) t.copy(muted = !t.muted) else t
+                                                                }
+                                                            )
+                                                            engine.syncAllTrackMixers(next)
+                                                            commitProject(next, label = "Mute")
+                                                        },
+                                                        onToggleSolo = { trackIdx ->
+                                                            val next = project.copy(
+                                                                tracks = project.tracks.map { t ->
+                                                                    if (t.index == trackIdx) t.copy(solo = !t.solo) else t
+                                                                }
+                                                            )
+                                                            engine.syncAllTrackMixers(next)
+                                                            commitProject(next, label = "Solo")
+                                                        },
+                                                        onToggleArm = { trackIdx ->
+                                                            // Independent Audio & MIDI Arming -> enables simultaneous Microphone + MIDI recording!
+                                                            val target = project.tracks.getOrNull(trackIdx)
+                                                            if (target != null && !target.isGroupTrack) {
+                                                                val nextArmed = !target.armed
+                                                                commitProject(
+                                                                    project.copy(
+                                                                        tracks = project.tracks.map { t ->
+                                                                            when {
+                                                                                t.index == trackIdx -> t.copy(armed = nextArmed)
+                                                                                t.trackType == target.trackType && nextArmed -> t.copy(armed = false)
+                                                                                else -> t
+                                                                            }
+                                                                        }
+                                                                    ),
+                                                                    label = "Arm ${target.name}"
+                                                                )
+                                                                selectedTrackIndex = trackIdx
+                                                            }
+                                                        },
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .fillMaxHeight()
+                                                            .onGloballyPositioned { coords ->
+                                                                arrangementBounds = coords.boundsInRoot()
+                                                            }
+                                                    )
+                                                }
+                                            }
+
+                                            // BOTTOM AREA: Full-Width Animated Bottom Dock (Device Chain / Piano Roll)
+                                            AnimatedVisibility(
+                                                visible = showBottom,
+                                                enter = StudioMotion.bottomDockEnter(animSpeed),
+                                                exit = StudioMotion.bottomDockExit(animSpeed)
+                                            ) {
+                                                val trk = selectedTrack ?: return@AnimatedVisibility
+                                                Column(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .height(dockHeightDp)
+                                                ) {
+                                                    HorizontalResizeSplitter(
+                                                        onDragDeltaPx = { deltaPx ->
+                                                            val deltaRatio = -deltaPx / totalWorkspacePx
+                                                            val nextRatio = (settings.layout.bottomPanelRatio + deltaRatio).coerceIn(0.15f, 1.0f)
+                                                            updateSettings(
+                                                                settings.copy(
+                                                                    layout = settings.layout.copy(bottomPanelRatio = nextRatio)
+                                                                )
+                                                            )
+                                                        }
+                                                    )
+
+                                                    val dockShape = RoundedCornerShape(18.dp)
+                                                    Column(
+                                                        modifier = Modifier
+                                                            .weight(1f)
+                                                            .fillMaxWidth()
+                                                            .clip(dockShape)
+                                                            .background(p.bgPanel)
+                                                            .glassBorder(dockShape)
+                                                    ) {
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .fillMaxWidth()
+                                                                .height(34.dp)
+                                                                .padding(horizontal = 10.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            val isAudioDetailMode = trk.isAudioTrack || (selectedClip?.isAudioClip == true)
+                                                            DockTabButton(
+                                                                icon = { fg -> Icon(Icons.Default.Tune, null, tint = fg, modifier = Modifier.size(13.dp)) },
+                                                                label = trk.name,
+                                                                active = activeBottomTab == BottomDetailTab.DEVICE_CHAIN,
+                                                                accent = p.accentSecondary,
+                                                                onClick = { activeBottomTab = BottomDetailTab.DEVICE_CHAIN }
+                                                            )
+                                                            if (!trk.isGroupTrack) {
+                                                                DockTabButton(
+                                                                    icon = { fg ->
+                                                                        Icon(
+                                                                            if (isAudioDetailMode) Icons.Default.GraphicEq else Icons.Default.EditNote,
+                                                                            null,
+                                                                            tint = fg,
+                                                                            modifier = Modifier.size(14.dp)
+                                                                        )
+                                                                    },
+                                                                    label = selectedClip?.name ?: if (isAudioDetailMode) strings.tabAudioClip else strings.tabPianoRoll,
+                                                                    active = activeBottomTab == BottomDetailTab.PIANO_ROLL,
+                                                                    accent = p.accentPrimary,
+                                                                    onClick = { activeBottomTab = BottomDetailTab.PIANO_ROLL }
+                                                                )
+                                                            }
+
+                                                            Spacer(Modifier.weight(1f))
+
+                                                            IconToolButton(
+                                                                width = 24.dp,
+                                                                height = 24.dp,
+                                                                onClick = {
+                                                                    val nextR = if (bottomMaximized) 0.42f else 1.0f
+                                                                    updateSettings(
+                                                                        settings.copy(
+                                                                            layout = settings.layout.copy(bottomPanelRatio = nextR)
+                                                                        )
+                                                                    )
+                                                                }
+                                                            ) { fg ->
+                                                                Icon(
+                                                                    if (bottomMaximized) Icons.Default.CloseFullscreen else Icons.Default.OpenInFull,
+                                                                    contentDescription = null,
+                                                                    tint = fg,
+                                                                    modifier = Modifier.size(13.dp)
+                                                                )
+                                                            }
+                                                            IconToolButton(
+                                                                width = 24.dp,
+                                                                height = 24.dp,
+                                                                onClick = {
+                                                                    updateSettings(
+                                                                        settings.copy(
+                                                                            layout = settings.layout.copy(showBottomDock = false)
+                                                                        )
+                                                                    )
+                                                                }
+                                                            ) { fg ->
+                                                                Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(13.dp))
+                                                            }
+                                                        }
+
+                                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+
+                                                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                                                            when (if (trk.isGroupTrack) BottomDetailTab.DEVICE_CHAIN else activeBottomTab) {
+                                                                BottomDetailTab.DEVICE_CHAIN -> {
+                                                                    DeviceRack(
+                                                                        track = trk,
+                                                                        wavetablePreview = wavetablePreview,
+                                                                        language = settings.language,
+                                                                        isResourceDropTarget = isDroppingOnDeviceRack,
+                                                                        previewPlayingPresetKey = previewPlayingInstrumentId,
+                                                                        previewLoadingPresetKey = previewLoadingInstrumentId,
+                                                                        onSelectSynthPreset = { spec -> applySynthPresetOnTrack(safeTrackIdx, spec) },
+                                                                        onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(safeTrackIdx, spec) },
+                                                                        onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
+                                                                        onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
+                                                                        vocalVoicebanks = vocalVoicebanks,
+                                                                        pluginNotes = settings.pluginNotes,
+                                                                        onSavePluginNote = { noteKey, noteText ->
+                                                                            val nextNotes = settings.pluginNotes.toMutableMap()
+                                                                            if (noteText.isBlank()) nextNotes.remove(noteKey) else nextNotes[noteKey] = noteText.trim()
+                                                                            updateSettings(settings.copy(pluginNotes = nextNotes))
+                                                                        },
+                                                                        pluginDoubleTapAction = settings.pluginDoubleTapAction,
+                                                                        onSelectVocalVoicebank = { vb ->
+                                                                            val newInst = DemoProjectFactory.createOpenUtauVocalDevice(0, vb)
+                                                                            val updated = project.copy(
+                                                                                tracks = project.tracks.map { t ->
+                                                                                    if (t.index != safeTrackIdx) t else {
+                                                                                        val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                                                                                        t.copy(devices = sortDevicesBySlot(listOf(newInst) + fx))
+                                                                                    }
+                                                                                }
+                                                                            )
+                                                                            commitProject(updated, fullEngineReload = false, label = vb.name)
+                                                                            engine.syncTrackDevicesInPlace(updated, safeTrackIdx)
+                                                                            engine.syncVocalTrackLyrics(updated, safeTrackIdx, debounceMs = 0L)
+                                                                        },
+                                                                        onImportVocalVoicebank = { importVoicebankLauncher.launch(arrayOf("*/*")) },
+                                                                        onOpenDiffSingerHub = { showDiffSingerHub = true },
+                                                                        onOpenRemoteBridgeGui = { slotIdx ->
+                                                                            val ok = engine.openRemoteBridgeGui(safeTrackIdx, slotIdx)
+                                                                            statusBanner = if (ok) {
+                                                                                if (settings.language == AppLanguage.ZH_CN) "已在电脑屏幕打开插件界面" else "Opened plugin GUI on PC"
+                                                                            } else {
+                                                                                if (settings.language == AppLanguage.ZH_CN) "未能打开电脑插件界面" else "Could not open PC plugin GUI"
+                                                                            }
+                                                                        },
+                                                                        onParameterChange = { slotIdx, paramId, value ->
+                                                                            val targetDev = trk.devices.firstOrNull { it.slotIndex == slotIdx }
+                                                                            val isWavetablePreset = (paramId == 27 && targetDev?.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP)
+                                                                            val isBuiltinInstPreset = (paramId == 0 && targetDev?.backend == DeviceBackend.BUILTIN_INSTRUMENT)
+                                                                            val nextParams = when {
+                                                                                isWavetablePreset -> DemoProjectFactory.defaultWavetableParams(value.toInt())
+                                                                                isBuiltinInstPreset && targetDev != null -> DemoProjectFactory.defaultParamsForPlugin(targetDev.pluginId, value.toInt())
+                                                                                else -> null
+                                                                            }
+                                                                            if (nextParams != null) {
+                                                                                nextParams.forEach { pm ->
+                                                                                    engine.setDeviceParameterWithGroups(project, safeTrackIdx, slotIdx, pm.id, pm.value)
+                                                                                }
+                                                                            } else {
+                                                                                engine.setDeviceParameterWithGroups(project, safeTrackIdx, slotIdx, paramId, value)
+                                                                            }
+                                                                            val next = project.copy(
+                                                                                tracks = project.tracks.map { t ->
+                                                                                    if (t.index != safeTrackIdx) t else t.copy(
+                                                                                        devices = t.devices.map { d ->
+                                                                                            if (d.slotIndex != slotIdx) d else d.copy(
+                                                                                                parameters = nextParams ?: d.parameters.map { pm ->
+                                                                                                    if (pm.id == paramId) pm.copy(value = value) else pm
+                                                                                                }
+                                                                                            )
+                                                                                        }
+                                                                                    )
+                                                                                }
+                                                                            )
+                                                                            if (isWavetablePreset || isBuiltinInstPreset) {
+                                                                                commitProject(next, label = "Preset")
+                                                                            } else {
+                                                                                previewProject(next)
+                                                                            }
+                                                                            // For OpenUtau vocal devices: Gain (paramId == 6) is pure real-time C++ output trim
+                                                                            // and NEVER triggers DiffSinger re-rendering! Only synth conditioning params (1..5)
+                                                                            // schedule a debounced incremental sync.
+                                                                            if (targetDev?.backend == DeviceBackend.OPENUTAU_VOCAL && paramId in 1..5) {
+                                                                                engine.syncVocalTrackLyrics(next, safeTrackIdx, debounceMs = 480L)
+                                                                            }
+                                                                        },
+                                                                        onToggleDeviceBypass = { slotIdx ->
+                                                                            toggleDeviceBypassOnTrack(safeTrackIdx, slotIdx)
+                                                                        },
+                                                                        onSetDevicesBypassed = { slots, bypassed ->
+                                                                            setDevicesBypassedOnTrack(safeTrackIdx, slots, bypassed)
+                                                                        },
+                                                                        onAddBuiltinFx = { pluginId ->
+                                                                            addBuiltinFxToTrack(safeTrackIdx, pluginId)
+                                                                        },
+                                                                        onRemoveDevice = { slotIdx ->
+                                                                            removeDeviceFromTrack(safeTrackIdx, slotIdx)
+                                                                        },
+                                                                        onRemoveDevicesBatch = { slots ->
+                                                                            removeDevicesBatchFromTrack(safeTrackIdx, slots)
+                                                                        },
+                                                                        onReorderFx = { fromFx, toFx ->
+                                                                            reorderFxOnTrack(safeTrackIdx, fromFx, toFx)
+                                                                        },
+                                                                        onAddAapClick = {
+                                                                            updateSettings(
+                                                                                settings.copy(
+                                                                                    layout = settings.layout.copy(showResourceBrowser = true)
+                                                                                )
+                                                                            )
+                                                                            engine.scanAapPlugins()
+                                                                        },
+                                                                        onTriggerAuditionNote = { pitch ->
+                                                                            engine.noteOn(safeTrackIdx, pitch, 0.92f)
+                                                                            scope.launch {
+                                                                                delay(220L)
+                                                                                engine.noteOff(safeTrackIdx, pitch)
+                                                                            }
+                                                                        },
+                                                                        modifier = Modifier.onGloballyPositioned { coords ->
+                                                                            deviceRackBounds = coords.boundsInRoot()
+                                                                        }
+                                                                    )
+                                                                }
+
+                                                                BottomDetailTab.PIANO_ROLL -> {
+                                                                    if (trk.isAudioTrack || selectedClip?.isAudioClip == true) {
+                                                                        AudioClipEditor(
+                                                                            clip = selectedClip?.takeIf { it.isAudioClip },
+                                                                            bpm = project.bpm,
+                                                                            beatsPerBar = project.beatsPerBar,
+                                                                            beatStep = (4.0 / project.timeSigDenominator.coerceIn(2, 16)).coerceAtLeast(0.25),
+                                                                            trackColorHex = trk.colorHex,
+                                                                            playheadBeat = telemetry.beatPosition,
+                                                                            waveformStyle = settings.waveformStyle,
+                                                                            waveformDetail = settings.waveformDetail,
+                                                                            isApplyingAudio = isApplyingAudioEdit,
+                                                                            onEstimateBpm = { c ->
+                                                                                val path = c.audioFilePath
+                                                                                if (path != null) engine.estimateAudioBpm(path, c.audioOffsetSec, c.audioDurationSec) else project.bpm
+                                                                            },
+                                                                            onPreviewClip = { previewClip ->
+                                                                                val cur = latestProject
+                                                                                val curTrk = cur.tracks.getOrNull(trk.index) ?: return@AudioClipEditor
+                                                                                val updatedClips = curTrk.clips.map { c ->
+                                                                                    if (c.id == previewClip.id) previewClip else c
+                                                                                }
+                                                                                previewProject(
+                                                                                    cur.copy(
+                                                                                        tracks = cur.tracks.map { t ->
+                                                                                            if (t.index == trk.index) t.copy(clips = updatedClips) else t
+                                                                                        }
+                                                                                    )
+                                                                                )
+                                                                            },
+                                                                            onUpdateClip = { updatedClip, commitHistory ->
+                                                                                val updatedClips = trk.clips.map { c ->
+                                                                                    if (c.id == updatedClip.id) updatedClip else c
+                                                                                }
+                                                                                val nextProj = project.copy(
+                                                                                    tracks = project.tracks.map { t ->
+                                                                                        if (t.index == trk.index) t.copy(clips = updatedClips) else t
+                                                                                    }
+                                                                                )
+                                                                                if (commitHistory) commitProject(nextProj, label = "Audio Clip") else previewProject(nextProj)
+                                                                                scope.launch {
+                                                                                    isApplyingAudioEdit = true
+                                                                                    engine.syncAudioClipMetaOrReload(trk.index, updatedClips)
+                                                                                    isApplyingAudioEdit = false
+                                                                                }
+                                                                            },
+                                                                            onSeekBeat = { beat -> engine.seekToBeat(beat) },
+                                                                            onImportAudioClick = {
+                                                                                pendingAudioImportTrackIdx = trk.index
+                                                                                importAudioLauncher.launch(arrayOf("audio/*"))
+                                                                            },
+                                                                            onInfoHint = { hint -> infoBarHint = hint }
+                                                                        )
+                                                                    } else {
+                                                                        PianoRollEditor(
+                                                                            activeTrackIndex = safeTrackIdx,
+                                                                            clip = selectedClip?.takeUnless { it.isAudioClip },
+                                                                            sameTrackOtherClips = sameTrackOtherClips,
+                                                                            trackColorHex = trk.colorHex,
+                                                                            ghostNotesSongTimeline = ghostNotesSongTimeline,
+                                                                            playheadBeat = telemetry.beatPosition,
+                                                                            playheadBeatProvider = { smoothPlayheadState.value },
+                                                                            onSeekBeat = { beat -> engine.seekToBeat(beat) },
+                                                                            isVocalTrack = trk.isVocalTrack || trk.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL },
+                                                                            showVocalWaveform = settings.pianoRollShowVocalWaveform,
+                                                                            onToggleShowVocalWaveform = { show ->
+                                                                                updateSettings(settings.copy(pianoRollShowVocalWaveform = show))
+                                                                            },
+                                                                            vocalWaveformPeaks = selectedClip?.let { vocalClipWaveforms[safeTrackIdx to it.id] }.orEmpty(),
+                                                                            onOpenChordGenerator = { showChordGeneratorDialog = true },
+                                                                            isPlaying = telemetry.playing,
+                                                                            playheadFollowMode = settings.playheadFollowMode,
+                                                                            defaultGridSnap = settings.defaultGridSnap,
+                                                                            noteSnapEnabled = settings.noteSnapEnabled,
+                                                                            snapSensitivity = settings.snapSensitivity,
+                                                                            velocityLaneHeightDp = settings.layout.velocityLaneHeightDp,
+                                                                            auditionEnabledDefault = settings.auditionNotesInPianoRoll,
+                                                                            onSwitchToTrackClip = { targetTrackIdx, targetClipId ->
+                                                                                selectedTrackIndex = targetTrackIdx.coerceIn(0, (project.tracks.size - 1).coerceAtLeast(0))
+                                                                                selectedClipId = targetClipId
+                                                                            },
+                                                                            onUpdateClipMeta = { updatedClip ->
+                                                                                val prevClip = trk.clips.firstOrNull { it.id == updatedClip.id }
+                                                                                val isExpanded = prevClip != null && updatedClip.lengthBeats > prevClip.lengthBeats + 1e-4
+                                                                                val updatedClips = if (isExpanded) {
+                                                                                    ClipArrangementOps.resolveNonOverlapping(
+                                                                                        trk.clips.filterNot { it.id == updatedClip.id },
+                                                                                        listOf(updatedClip)
+                                                                                    )
+                                                                                } else {
+                                                                                    trk.clips.map { c ->
+                                                                                        if (c.id == updatedClip.id) updatedClip else c
+                                                                                    }
+                                                                                }
+                                                                                val isGainOnlyChange = prevClip != null &&
+                                                                                    prevClip.copy(clipGain = updatedClip.clipGain) == updatedClip
+                                                                                if (isGainOnlyChange) {
+                                                                                    val cur = latestProject
+                                                                                    val next = cur.copy(
+                                                                                        tracks = cur.tracks.map { t ->
+                                                                                            if (t.index == trk.index) t.copy(clips = updatedClips) else t
+                                                                                        }
+                                                                                    )
+                                                                                    previewProject(next)
+                                                                                    engine.syncVocalClipGains(next, trk.index)
+                                                                                } else {
+                                                                                    updateTrackClips(trk.index, updatedClips, recordHistory = false)
+                                                                                }
+                                                                            },
+                                                                            onToggleNoteSnap = { enabled ->
+                                                                                updateSettings(settings.copy(noteSnapEnabled = enabled))
+                                                                            },
+                                                                            onResizeVelocityLaneDp = { newH ->
+                                                                                updateSettings(
+                                                                                    settings.copy(
+                                                                                        layout = settings.layout.copy(velocityLaneHeightDp = newH)
+                                                                                    )
+                                                                                )
+                                                                            },
+                                                                            onEditGestureStart = { pushDragCheckpoint() },
+                                                                            onNotesChanged = { updatedNotes ->
+                                                                                val clip = selectedClip ?: return@PianoRollEditor
+                                                                                val updatedClips = trk.clips.map { c ->
+                                                                                    if (c.id == clip.id) c.copy(notes = updatedNotes) else c
+                                                                                }
+                                                                                updateTrackClips(trk.index, updatedClips, recordHistory = false)
+                                                                            },
+                                                                            onAuditionNote = { pitch, velocity ->
+                                                                                scope.launch {
+                                                                                    engine.noteOn(trk.index, pitch, velocity)
+                                                                                    delay(160L)
+                                                                                    engine.noteOff(trk.index, pitch)
+                                                                                }
+                                                                            },
+                                                                            noteClipboard = noteClipboard,
+                                                                            onUpdateNoteClipboard = { noteClipboard = it },
+                                                                            onAuditionChordDown = { pitches ->
+                                                                                pitches.forEach { p -> engine.noteOn(trk.index, p, 0.82f) }
+                                                                            },
+                                                                            onAuditionChordUp = { pitches ->
+                                                                                pitches.forEach { p -> engine.noteOff(trk.index, p) }
+                                                                            },
+                                                                            onInfoHint = { hint -> infoBarHint = hint }
+                                                                        )
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // RIGHT DOCKED SIDEBAR: Irides Assistant (side-by-side with tracks, resizable!)
+                                        AnimatedVisibility(
+                                            visible = showAiCopilot && settings.aiConfig.enabled,
+                                            enter = StudioMotion.rightPanelEnter(animSpeed),
+                                            exit = StudioMotion.rightPanelExit(animSpeed)
+                                        ) {
+                                            val activeAiTrack = project.tracks.getOrNull(selectedTrackIndex)
+                                            val activeAiClip = activeAiTrack?.clips?.firstOrNull { it.id == selectedClipId }
+                                            val curProv = settings.aiConfig.activeProvider
+                                            val curBalance = curProv?.id?.let { aiBalanceByProvider[it] }
+
+                                            fun refreshActiveBalance() {
+                                                val prov = settings.aiConfig.activeProvider ?: return
+                                                if (aiBalanceLoading) return
+                                                aiBalanceLoading = true
+                                                scope.launch {
+                                                    val res = DawAiApiClient.fetchProviderBalance(prov)
+                                                    aiBalanceLoading = false
+                                                    res.onSuccess { info ->
+                                                        aiBalanceByProvider = aiBalanceByProvider + (prov.id to info)
+                                                    }
+                                                }
+                                            }
+
+                                            fun auditionSelectedPatchForAi() {
+                                                val trk = project.tracks.getOrNull(selectedTrackIndex) ?: return
+                                                if (!trk.isMidiTrack || aiAttachmentBusy) return
+                                                aiAttachmentBusy = true
+                                                scope.launch {
+                                                    try {
+                                                        val att = withContext(Dispatchers.IO) {
+                                                            val probeProj = DawAiContextBuilder.buildInstrumentAuditionProject(trk)
+                                                            val tmpWav = File(context.cacheDir, "irides_patch_aud_${System.currentTimeMillis()}.wav")
+                                                            val ok = engine.renderProjectToWav(probeProj, tmpWav, maxBeatsCap = 6.0)
+                                                            val encoded = if (ok) DawAiApiClient.encodeCompactMono16kWavBase64(tmpWav, maxSeconds = 4.0) else null
+                                                            runCatching { tmpWav.delete() }
+                                                            val instName = trk.devices.firstOrNull { it.isInstrument }?.displayName ?: trk.name
+                                                            val paramDump = trk.devices.joinToString(" | ") { dev ->
+                                                                val ps = dev.parameters.joinToString(",") { "${it.id}:${it.name}=${"%.2f".format(it.normalized())}" }
+                                                                "s${dev.slotIndex}(${dev.displayName}):$ps"
+                                                            }
+                                                            AiMediaAttachment(
+                                                                kind = AiAttachmentKind.PATCH_AUDITION,
+                                                                displayName = "${trk.name} (${"%.1f".format(encoded?.second ?: 3.0)}s)",
+                                                                mimeType = "audio/wav",
+                                                                base64Data = encoded?.first,
+                                                                durationSec = encoded?.second,
+                                                                textSummary = "[PATCH_AUDITION Track#${trk.index} '${trk.name}' inst='$instName': 3s audition audio of current synth/instrument + FX chain attached. Params: $paramDump]"
+                                                            )
+                                                        }
+                                                        aiPendingAttachments = (aiPendingAttachments + att).takeLast(4)
+                                                        statusBanner = strings.iridesPatchAuditionAdded(trk.name)
+                                                    } catch (t: Throwable) {
+                                                        DiagnosticLogger.logRuntimeError("PatchAudition", "Audition render failed", t)
+                                                    } finally {
+                                                        aiAttachmentBusy = false
+                                                    }
+                                                }
+                                            }
+
+                                            fun launchIridesTurn(userPromptText: String, regenerateMsgId: Long?) {
+                                                // Allow seamless user interjection while AI is streaming!
+                                                if (aiStreaming != null) {
+                                                    if (regenerateMsgId != null) return
+                                                    aiActiveJob?.cancel()
+                                                    aiActiveJob = null
+                                                    aiStreaming = null
+                                                }
+                                                val targetSessionKey = currentProjectSessionKey
+                                                val sessionSnapshot = aiMessagesByProject[targetSessionKey].orEmpty()
+                                                // DSH-style stable prefix: NEVER slice with takeLast(4); preserve deterministic turns so KV-cache hits!
+                                                val priorTurns = sessionSnapshot
+                                                    .takeWhile { regenerateMsgId == null || it.id != regenerateMsgId }
+                                                    .filter { m -> m.isUser || m.activeVersion?.error == null }
+                                                    .map { m ->
+                                                        val v = m.activeVersion
+                                                        AiChatTurn(
+                                                            role = if (m.isUser) "user" else "assistant",
+                                                            content = if (v?.plan != null) "${v.plan.summary}: ${v.plan.explanation}" else m.text
+                                                        )
+                                                    }
+                                                val attachmentsSnapshot = if (regenerateMsgId == null) aiPendingAttachments else emptyList()
+                                                if (regenerateMsgId == null) aiPendingAttachments = emptyList()
+                                                val effectivePrompt = userPromptText.ifBlank {
+                                                    if (settings.language == AppLanguage.ZH_CN) "请根据我附带的乐谱/音频/音色试听内容进行音乐分析与编曲处理。"
+                                                    else "Analyze the attached sheet music / audio / MIDI / patch audition and arrange accordingly."
+                                                }
+                                                val cfgSnapshot = settings.aiConfig
+                                                val langSnapshot = settings.language
+                                                val provSnapshot = cfgSnapshot.activeProvider
+                                                val provName = provSnapshot?.displayName ?: "-"
+                                                val provProto = provSnapshot?.protocol?.name ?: "UNKNOWN"
+                                                val modelName = cfgSnapshot.resolvedModelId
+                                                val projSnapshot = project
+                                                val selTrkSnapshot = selectedTrackIndex
+                                                val selClipSnapshot = selectedClipId
+                                                val liveStateSnapshot = DawAiLiveWorkspaceState(
+                                                    isPlaying = telemetry.playing,
+                                                    cpuLoadPercent = telemetry.cpuLoadPercent,
+                                                    checkedTrackIndices = checkedTrackIndices,
+                                                    checkedClipKeys = checkedClipKeys,
+                                                    activeBottomTab = activeBottomTab.name,
+                                                    showBottomDock = settings.layout.showBottomDock,
+                                                    showKeyboardDock = settings.layout.showKeyboardDock,
+                                                    defaultGridSnap = settings.defaultGridSnap.label,
+                                                    clipGridSnap = settings.clipGridSnap.label,
+                                                    noteSnapEnabled = settings.noteSnapEnabled,
+                                                    clipSnapEnabled = settings.clipSnapEnabled,
+                                                    newClipLoopByDefault = settings.newClipLoopByDefault,
+                                                    autoPauseAfterLastClip = settings.autoPauseAfterLastClip,
+                                                    remoteBridgeHost = connectedLanServer?.let { "${it.hostName}(${it.host})" },
+                                                    remoteVocalEnabled = settings.remoteVocalServerEnabled,
+                                                    remotePluginCount = discoveredLanPlugins.size,
+                                                    preferredVocalVoicebankId = aiSelectedVocalVoicebankId
+                                                )
+                                                val rawCtxSnapshot = DawAiContextBuilder.buildPromptContext(
+                                                    project = projSnapshot,
+                                                    selectedTrackIndex = selTrkSnapshot,
+                                                    selectedClipId = selClipSnapshot,
+                                                    playheadBeat = telemetry.beatPosition,
+                                                    userPrompt = effectivePrompt,
+                                                    liveState = liveStateSnapshot
+                                                )
+                                                // Project Context Delta Elision: avoid re-sending identical project dump on follow-up turns!
+                                                val ctxHash = rawCtxSnapshot.hashCode()
+                                                val ctxSnapshot = if (regenerateMsgId == null && priorTurns.isNotEmpty() && lastSentCtxHashBySession[targetSessionKey] == ctxHash) {
+                                                    "[CTX_UNCHANGED]"
+                                                } else {
+                                                    lastSentCtxHashBySession[targetSessionKey] = ctxHash
+                                                    rawCtxSnapshot
+                                                }
+                                                val userMsgId = System.nanoTime()
+                                                if (regenerateMsgId == null) {
+                                                    setSessionAiMessages(
+                                                        targetSessionKey,
+                                                        sessionSnapshot + AiCopilotMessage(
+                                                            id = userMsgId,
+                                                            isUser = true,
+                                                            timestampMs = System.currentTimeMillis(),
+                                                            text = effectivePrompt,
+                                                            attachmentLabels = attachmentsSnapshot.map { it.displayName }
+                                                        )
+                                                    )
+                                                }
+                                                aiStreaming = IridesStreamingState(
+                                                    targetMessageId = regenerateMsgId,
+                                                    modelId = modelName
+                                                )
+                                                val job = scope.launch {
+                                                    try {
+                                                        // Optional Multimodal Audio Input: attach compact 16kHz mono WAV (up to 12s)
+                                                        var audioB64: String? = null
+                                                        val hasUserAudioAtt = attachmentsSnapshot.any {
+                                                            it.kind in listOf(AiAttachmentKind.AUDIO, AiAttachmentKind.PATCH_AUDITION, AiAttachmentKind.HUM_RECORDING) &&
+                                                                !it.base64Data.isNullOrBlank()
+                                                        }
+                                                        if (cfgSnapshot.enableAudioInput && !hasUserAudioAtt) {
+                                                            val encoded = withContext(Dispatchers.IO) {
+                                                                val selClipObj = projSnapshot.tracks.getOrNull(selTrkSnapshot)
+                                                                    ?.clips?.firstOrNull { it.id == selClipSnapshot }
+                                                                val directFile = selClipObj?.audioFilePath?.let { File(it) }?.takeIf { it.exists() }
+                                                                if (directFile != null) {
+                                                                    DawAiApiClient.encodeCompactMono16kWavBase64(directFile, maxSeconds = 12.0)
+                                                                } else {
+                                                                    val tmpWav = File(context.cacheDir, "irides_listen_tmp.wav")
+                                                                    val ok = engine.renderProjectToWav(projSnapshot, tmpWav, maxBeatsCap = 16.0)
+                                                                    val resEnc = if (ok) DawAiApiClient.encodeCompactMono16kWavBase64(tmpWav, maxSeconds = 12.0) else null
+                                                                    runCatching { tmpWav.delete() }
+                                                                    resEnc
+                                                                }
+                                                            }
+                                                            if (encoded != null) {
+                                                                audioB64 = encoded.first
+                                                                if (regenerateMsgId == null) {
+                                                                    setSessionAiMessages(
+                                                                        targetSessionKey,
+                                                                        aiMessagesByProject[targetSessionKey].orEmpty().map { m ->
+                                                                            if (m.id == userMsgId) m.copy(audioAttachedSec = encoded.second) else m
+                                                                        }
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+
+                                                        val activeSkillsSnap = settings.aiSkills.filter { it.id in settings.enabledAiSkillIds }
+                                                        val result = DawAiApiClient.requestDawPlan(
+                                                            config = cfgSnapshot,
+                                                            language = langSnapshot,
+                                                            projectContext = ctxSnapshot,
+                                                            history = priorTurns,
+                                                            userPrompt = effectivePrompt,
+                                                            audioWavBase64 = audioB64,
+                                                            attachments = attachmentsSnapshot,
+                                                            cacheSessionKey = targetSessionKey,
+                                                            generatorToolsEnabled = settings.aiGeneratorToolsEnabled,
+                                                            activeSkills = activeSkillsSnap,
+                                                            installedVoicebanks = vocalVoicebanks,
+                                                            discoveredClapPlugins = discoveredClap,
+                                                            discoveredAapPlugins = discoveredAap,
+                                                            discoveredLanPlugins = discoveredLanPlugins,
+                                                            pluginNotes = settings.pluginNotes,
+                                                            preferredVocalVoicebankId = aiSelectedVocalVoicebankId,
+                                                            onProgress = { prog ->
+                                                                aiStreaming = IridesStreamingState(
+                                                                    targetMessageId = regenerateMsgId,
+                                                                    modelId = modelName,
+                                                                    thinkingText = prog.thinkingText,
+                                                                    contentText = prog.contentText,
+                                                                    approxOutputTokens = prog.approxOutputTokens,
+                                                                    elapsedMs = prog.elapsedMs,
+                                                                    tokensPerSec = prog.tokensPerSec
+                                                                )
+                                                            }
+                                                        )
+                                                        val newVersion = when (result) {
+                                                            is AiRequestResult.Success -> {
+                                                                if (result.plan.actions.isEmpty() && result.rawText.trimStart().startsWith("{")) {
+                                                                    DiagnosticLogger.logAiParseFallback(provName, modelName, result.rawText)
+                                                                }
+                                                                IridesPlanVersion(
+                                                                    timestampMs = System.currentTimeMillis(),
+                                                                    providerName = provName,
+                                                                    modelId = modelName,
+                                                                    thinkingText = result.thinkingText,
+                                                                    rawText = result.rawText,
+                                                                    plan = result.plan,
+                                                                    usage = result.usage
+                                                                )
+                                                            }
+                                                            is AiRequestResult.Error -> {
+                                                                DiagnosticLogger.logAiError(provName, modelName, provProto, result.message)
+                                                                IridesPlanVersion(
+                                                                    timestampMs = System.currentTimeMillis(),
+                                                                    providerName = provName,
+                                                                    modelId = modelName,
+                                                                    thinkingText = result.thinkingText,
+                                                                    error = result.message,
+                                                                    usage = AiUsageStats(elapsedMs = result.elapsedMs)
+                                                                )
+                                                            }
+                                                        }
+                                                        val latestList = aiMessagesByProject[targetSessionKey].orEmpty()
+                                                        if (regenerateMsgId == null) {
+                                                            setSessionAiMessages(
+                                                                targetSessionKey,
+                                                                latestList + AiCopilotMessage(
+                                                                    isUser = false,
+                                                                    timestampMs = newVersion.timestampMs,
+                                                                    text = newVersion.plan?.explanation ?: newVersion.error.orEmpty(),
+                                                                    versions = listOf(newVersion),
+                                                                    activeVersionIndex = 0
+                                                                )
+                                                            )
+                                                        } else {
+                                                            setSessionAiMessages(
+                                                                targetSessionKey,
+                                                                latestList.map { m ->
+                                                                    if (m.id == regenerateMsgId) {
+                                                                        val nextVers = m.versions + newVersion
+                                                                        m.copy(
+                                                                            versions = nextVers,
+                                                                            activeVersionIndex = nextVers.lastIndex
+                                                                        )
+                                                                    } else m
+                                                                }
+                                                            )
+                                                        }
+                                                        if (result is AiRequestResult.Success && curBalance != null) {
+                                                            refreshActiveBalance()
+                                                        }
+                                                    } catch (_: kotlinx.coroutines.CancellationException) {
+                                                        val partial = aiStreaming
+                                                        if (partial != null && (partial.thinkingText.isNotBlank() || partial.contentText.isNotBlank())) {
+                                                            val stoppedVer = IridesPlanVersion(
+                                                                timestampMs = System.currentTimeMillis(),
+                                                                providerName = provName,
+                                                                modelId = modelName,
+                                                                thinkingText = partial.thinkingText,
+                                                                error = if (langSnapshot == AppLanguage.ZH_CN) "已手动停止生成" else "Generation stopped",
+                                                                usage = AiUsageStats(
+                                                                    completionTokens = partial.approxOutputTokens,
+                                                                    totalTokens = partial.approxOutputTokens,
+                                                                    isEstimated = true,
+                                                                    elapsedMs = partial.elapsedMs,
+                                                                    tokensPerSec = partial.tokensPerSec
+                                                                )
+                                                            )
+                                                            if (regenerateMsgId == null) {
+                                                                setSessionAiMessages(
+                                                                    targetSessionKey,
+                                                                    aiMessagesByProject[targetSessionKey].orEmpty() + AiCopilotMessage(
+                                                                        isUser = false,
+                                                                        timestampMs = stoppedVer.timestampMs,
+                                                                        text = stoppedVer.error.orEmpty(),
+                                                                        versions = listOf(stoppedVer),
+                                                                        activeVersionIndex = 0
+                                                                    )
+                                                                )
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        aiStreaming = null
+                                                        aiActiveJob = null
+                                                    }
+                                                }
+                                                aiActiveJob = job
+                                            }
+
+                                            // Auto-fetch balance once when opening sidebar for a ready provider
+                                            LaunchedEffect(curProv?.id, showAiCopilot) {
+                                                if (showAiCopilot && curProv != null && curProv.isReady && curProv.id !in aiBalanceByProvider) {
+                                                    refreshActiveBalance()
+                                                }
+                                            }
+
+                                            Row(modifier = Modifier.fillMaxHeight()) {
+                                                VerticalResizeSplitter(
+                                                    onDragDeltaPx = { deltaPx ->
+                                                        val deltaDp = -deltaPx / density.density
+                                                        assistantPanelWidthDp = (assistantPanelWidthDp + deltaDp).coerceIn(210f, 480f)
+                                                    }
+                                                )
+                                                IridesAssistantPanel(
+                                                    language = settings.language,
+                                                    aiConfig = settings.aiConfig,
+                                                    activeTrackName = activeAiTrack?.name ?: "-",
+                                                    activeClipName = activeAiClip?.name,
+                                                    messages = aiMessages,
+                                                    streaming = aiStreaming,
+                                                    balanceInfo = curBalance,
+                                                    balanceLoading = aiBalanceLoading,
+                                                    pendingAttachments = aiPendingAttachments,
+                                                    attachmentBusy = aiAttachmentBusy,
+                                                    isDictating = aiIsDictating,
+                                                    isHumRecording = aiIsHumRecording,
+                                                    humRecordSeconds = aiHumRecordSeconds,
+                                                    dictatedTextEvent = aiDictatedTextEvent,
+                                                    canUndo = canUndo,
+                                                    onSelectModel = { provId, modelId ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiConfig = settings.aiConfig.copy(
+                                                                    activeProviderId = provId,
+                                                                    activeModelId = modelId
+                                                                )
+                                                            )
+                                                        )
+                                                    },
+                                                    onCycleThinkingMode = { nextMode ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiConfig = settings.aiConfig.copy(thinkingMode = nextMode)
+                                                            )
+                                                        )
+                                                    },
+                                                    onToggleAudioInput = { enabled ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiConfig = settings.aiConfig.copy(enableAudioInput = enabled)
+                                                            )
+                                                        )
+                                                    },
+                                                    onRefreshBalance = { refreshActiveBalance() },
+                                                    onPickAttachmentFile = {
+                                                        aiAttachFileLauncher.launch(arrayOf("image/*", "audio/*", "audio/midi", "audio/x-midi", "*/*"))
+                                                    },
+                                                    onAuditionCurrentPatch = { auditionSelectedPatchForAi() },
+                                                    onRemoveAttachment = { attId ->
+                                                        aiPendingAttachments = aiPendingAttachments.filterNot { it.id == attId }
+                                                    },
+                                                    onStartDictation = { requestAiVoiceMode("dictate") },
+                                                    onStopDictation = { stopSpeechDictationInternal() },
+                                                    onStartHumRecording = { requestAiVoiceMode("hum") },
+                                                    onStopHumRecording = { stopHumRecordingInternal() },
+                                                    onSendPrompt = { userText -> launchIridesTurn(userText, null) },
+                                                    onSubmitQuestionAnswers = { ansText -> launchIridesTurn(ansText, null) },
+                                                    aiSkills = settings.aiSkills,
+                                                    enabledSkillIds = settings.enabledAiSkillIds,
+                                                    onToggleSkill = { skillId ->
+                                                        val nextIds = if (skillId in settings.enabledAiSkillIds) {
+                                                            settings.enabledAiSkillIds - skillId
+                                                        } else {
+                                                            settings.enabledAiSkillIds + skillId
+                                                        }
+                                                        updateSettings(settings.copy(enabledAiSkillIds = nextIds))
+                                                    },
+                                                    onSaveCustomSkill = { customSkill ->
+                                                        val clean = customSkill.copy(isBuiltIn = false)
+                                                        val exists = settings.aiSkills.any { it.id == clean.id && !it.isBuiltIn }
+                                                        val nextSkills = if (exists) {
+                                                            settings.aiSkills.map { if (it.id == clean.id && !it.isBuiltIn) clean else it }
+                                                        } else {
+                                                            settings.aiSkills + clean
+                                                        }
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiSkills = nextSkills,
+                                                                enabledAiSkillIds = settings.enabledAiSkillIds + clean.id
+                                                            )
+                                                        )
+                                                    },
+                                                    onDeleteCustomSkill = { skillId ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiSkills = settings.aiSkills.filterNot { it.id == skillId && !it.isBuiltIn },
+                                                                enabledAiSkillIds = settings.enabledAiSkillIds - skillId
+                                                            )
+                                                        )
+                                                    },
+                                                    onStopGenerating = { aiActiveJob?.cancel() },
+                                                    onRegenerate = { msgId ->
+                                                        val idx = aiMessages.indexOfFirst { it.id == msgId }
+                                                        val prevUser = if (idx > 0) {
+                                                            aiMessages.subList(0, idx).lastOrNull { it.isUser }?.text
+                                                        } else null
+                                                        if (!prevUser.isNullOrBlank()) {
+                                                            launchIridesTurn(prevUser, msgId)
+                                                        }
+                                                    },
+                                                    onSelectVersion = { msgId, verIdx ->
+                                                        updateCurrentAiMessages { list ->
+                                                            list.map { m ->
+                                                                if (m.id == msgId) {
+                                                                    m.copy(activeVersionIndex = verIdx.coerceIn(0, (m.versions.size - 1).coerceAtLeast(0)))
+                                                                } else m
+                                                            }
+                                                        }
+                                                    },
+                                                    onApplyVersion = { msgId, verId ->
+                                                        val msg = aiMessages.firstOrNull { it.id == msgId } ?: return@IridesAssistantPanel
+                                                        val ver = msg.versions.firstOrNull { it.id == verId } ?: return@IridesAssistantPanel
+                                                        val plan = ver.plan ?: return@IridesAssistantPanel
+
+                                                        // Re-applying an already-applied version (e.g. reconstructing a lost project
+                                                        // from persisted AI chat history after a crash) always applies cleanly onto
+                                                        // the current `project`! Switching between sibling versions still checks out
+                                                        // from the sibling's pre-apply snapshot to avoid duplicating tracks.
+                                                        val otherApplied = msg.versions.firstOrNull { it.id != verId && it.isApplied }
+                                                        val baseProject = if (!ver.isApplied && otherApplied?.preApplySnapshot != null) {
+                                                            otherApplied.preApplySnapshot
+                                                        } else {
+                                                            project
+                                                        }
+                                                        val prevBpm = project.bpm
+                                                        val needsFull = (!ver.isApplied && otherApplied?.preApplySnapshot != null)
+                                                        val res = DawAiCommandExecutor.applyPlan(
+                                                            project = baseProject,
+                                                            plan = plan,
+                                                            settings = settings,
+                                                            selectedTrackIndex = selectedTrackIndex.coerceIn(0, (baseProject.tracks.size - 1).coerceAtLeast(0)),
+                                                            selectedClipId = selectedClipId,
+                                                            installedVoicebanks = vocalVoicebanks,
+                                                            discoveredClapPlugins = discoveredClap,
+                                                            discoveredAapPlugins = discoveredAap,
+                                                            discoveredLanPlugins = discoveredLanPlugins,
+                                                            preferredVocalVoicebankId = aiSelectedVocalVoicebankId
+                                                        )
+                                                        val forceFullReload = needsFull || res.requiresFullReload
+                                                        commitProject(
+                                                            res.updatedProject,
+                                                            fullEngineReload = forceFullReload,
+                                                            label = "Irides: ${plan.summary.take(18)}"
+                                                        )
+                                                        if (!forceFullReload) {
+                                                            if (res.updatedProject.bpm != prevBpm) {
+                                                                engine.setBpm(res.updatedProject.bpm)
+                                                            }
+                                                            if (res.updatedProject.metronomeEnabled != baseProject.metronomeEnabled) {
+                                                                engine.setMetronome(res.updatedProject.metronomeEnabled)
+                                                            }
+                                                            if (res.updatedProject.loopEnabled != baseProject.loopEnabled ||
+                                                                res.updatedProject.loopStartBeat != baseProject.loopStartBeat ||
+                                                                res.updatedProject.loopEndBeat != baseProject.loopEndBeat
+                                                            ) {
+                                                                engine.setLoop(
+                                                                    res.updatedProject.loopEnabled,
+                                                                    res.updatedProject.loopStartBeat,
+                                                                    res.updatedProject.loopEndBeat
+                                                                )
+                                                            }
+                                                            engine.syncAllTrackMixers(res.updatedProject)
+                                                            res.modifiedTrackIndices.forEach { tIdx ->
+                                                                val updatedTrack = res.updatedProject.tracks.getOrNull(tIdx)
+                                                                if (updatedTrack != null) {
+                                                                    engine.syncTrackDevicesInPlace(res.updatedProject, tIdx)
+                                                                    syncTrackClipsAndVocal(res.updatedProject, tIdx, vocalDebounceMs = 0L)
+                                                                }
+                                                            }
+                                                        }
+                                                        res.newPlayheadBeat?.let { engine.seekToBeat(it) }
+                                                        res.newSelectedTrackIndex?.let { selectedTrackIndex = it }
+                                                        res.newSelectedClipId?.let { selectedClipId = it }
+                                                        updateCurrentAiMessages { list ->
+                                                            list.map { m ->
+                                                                if (m.id == msgId) {
+                                                                    m.copy(
+                                                                        versions = m.versions.map { v ->
+                                                                            when (v.id) {
+                                                                                verId -> v.copy(isApplied = true, preApplySnapshot = baseProject)
+                                                                                else -> if (v.isApplied) v.copy(isApplied = false, preApplySnapshot = null) else v
+                                                                            }
+                                                                        }
+                                                                    )
+                                                                } else m
+                                                            }
+                                                        }
+                                                        statusBanner = strings.aiAppliedToast(plan.summary)
+                                                    },
+                                                    onRevertVersion = { msgId, verId ->
+                                                        val msg = aiMessages.firstOrNull { it.id == msgId } ?: return@IridesAssistantPanel
+                                                        val ver = msg.versions.firstOrNull { it.id == verId } ?: return@IridesAssistantPanel
+                                                        val snap = ver.preApplySnapshot ?: return@IridesAssistantPanel
+                                                        commitProject(
+                                                            snap,
+                                                            fullEngineReload = true,
+                                                            label = "Revert: ${(ver.plan?.summary ?: "Irides").take(16)}"
+                                                        )
+                                                        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (snap.tracks.size - 1).coerceAtLeast(0))
+                                                        selectedClipId = snap.tracks.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
+                                                        updateCurrentAiMessages { list ->
+                                                            list.map { m ->
+                                                                if (m.id == msgId) {
+                                                                    m.copy(
+                                                                        versions = m.versions.map { v ->
+                                                                            if (v.id == verId) v.copy(isApplied = false, preApplySnapshot = null) else v
+                                                                        }
+                                                                    )
+                                                                } else m
+                                                            }
+                                                        }
+                                                        statusBanner = strings.iridesRevertedToast(ver.plan?.summary ?: "Irides")
+                                                    },
+                                                    onCopyError = { errText ->
+                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                        cm?.setPrimaryClip(ClipData.newPlainText("IridesError", errText))
+                                                        statusBanner = strings.aboutDiagCopied
+                                                    },
+                                                    onUndo = { performUndo() },
+                                                    onClearChat = {
+                                                        aiActiveJob?.cancel()
+                                                        aiStreaming = null
+                                                        updateCurrentAiMessages { emptyList() }
+                                                    },
+                                                    onOpenAiSettings = {
+                                                        settingsInitialCategory = SettingsCategory.AI_COPILOT
+                                                        showSettingsDialog = true
+                                                    },
+                                                    onClose = {
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                layout = settings.layout.copy(showAiAssistant = false)
+                                                            )
+                                                        )
+                                                    },
+                                                    availableVoicebanks = vocalVoicebanks,
+                                                    selectedVocalVoicebankId = aiSelectedVocalVoicebankId,
+                                                    onSelectVocalVoicebank = { aiSelectedVocalVoicebankId = it },
+                                                    pluginNotes = settings.pluginNotes,
+                                                    liveContextBadge = run {
+                                                        val isZhCtx = settings.language == AppLanguage.ZH_CN
+                                                        val bpb = project.beatsPerBar.coerceAtLeast(1.0)
+                                                        val barNum = kotlin.math.floor(telemetry.beatPosition / bpb).toInt() + 1
+                                                        val beatInBarNum = kotlin.math.floor(telemetry.beatPosition % bpb).toInt() + 1
+                                                        val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+                                                        val scaleTag = if (project.scaleEnabled) {
+                                                            "${noteNames[project.scaleRoot.coerceIn(0, 11)]} ${strings.scaleTypeName(project.scaleType)}"
+                                                        } else {
+                                                            if (isZhCtx) "无调式约束" else "Free Scale"
+                                                        }
+                                                        val playPrefix = if (telemetry.playing) "▶ " else ""
+                                                        "$playPrefix${if (isZhCtx) "第${barNum}.${beatInBarNum}拍" else "Bar $barNum.$beatInBarNum"} · ${"%.0f".format(project.bpm)} BPM · $scaleTag"
+                                                    },
+                                                    liveContextDetails = run {
+                                                        val isZhCtx = settings.language == AppLanguage.ZH_CN
+                                                        val list = mutableListOf<String>()
+                                                        val bpb = project.beatsPerBar.coerceAtLeast(1.0)
+                                                        val barNum = kotlin.math.floor(telemetry.beatPosition / bpb).toInt() + 1
+                                                        val beatInBarNum = kotlin.math.floor(telemetry.beatPosition % bpb).toInt() + 1
+                                                        list.add(
+                                                            if (isZhCtx) {
+                                                                "走带：${if (telemetry.playing) "播放中" else "已暂停"} · 第 $barNum 小节第 $beatInBarNum 拍 · 循环${if (project.loopEnabled) "开" else "关"} · 节拍器${if (project.metronomeEnabled) "开" else "关"}"
+                                                            } else {
+                                                                "Transport: ${if (telemetry.playing) "Playing" else "Paused"} · Bar $barNum.$beatInBarNum · Loop ${if (project.loopEnabled) "ON" else "OFF"} · Metro ${if (project.metronomeEnabled) "ON" else "OFF"}"
+                                                            }
+                                                        )
+                                                        val selTrkDesc = activeAiTrack?.let { t ->
+                                                            "#${t.index} ${t.name} (${t.trackType.name})"
+                                                        } ?: "-"
+                                                        val selClipDesc = activeAiClip?.let { c ->
+                                                            if (c.isAudioClip) {
+                                                                "${c.name} [Audio %.1fs]".format(c.audioDurationSec)
+                                                            } else {
+                                                                "${c.name} [${c.notes.size}N]"
+                                                            }
+                                                        } ?: "-"
+                                                        list.add(
+                                                            if (isZhCtx) "当前选中：音轨 $selTrkDesc · 片段 $selClipDesc"
+                                                            else "Selected: Track $selTrkDesc · Clip $selClipDesc"
+                                                        )
+                                                        if (checkedTrackIndices.isNotEmpty() || checkedClipKeys.isNotEmpty()) {
+                                                            list.add(
+                                                                if (isZhCtx) "复选范围：${checkedTrackIndices.size} 条音轨 · ${checkedClipKeys.size} 个片段"
+                                                                else "Checked: ${checkedTrackIndices.size} track(s) · ${checkedClipKeys.size} clip(s)"
+                                                            )
+                                                        }
+                                                        val tabLabel = when (activeBottomTab) {
+                                                            BottomDetailTab.DEVICE_CHAIN -> if (isZhCtx) "效果器/乐器链" else "Device Chain"
+                                                            BottomDetailTab.PIANO_ROLL -> if (isZhCtx) "钢琴窗/音频编辑" else "Piano Roll / Audio"
+                                                        }
+                                                        list.add(
+                                                            if (isZhCtx) "工作区与设置：底栏${if (settings.layout.showBottomDock) tabLabel else "收起"} · 音符网格 ${settings.defaultGridSnap.label} · 片段吸附 ${settings.clipGridSnap.label}"
+                                                            else "Workspace: Dock ${if (settings.layout.showBottomDock) tabLabel else "Hidden"} · Grid ${settings.defaultGridSnap.label} · Clip ${settings.clipGridSnap.label}"
+                                                        )
+                                                        val pcInfo = connectedLanServer?.let { srv ->
+                                                            if (isZhCtx) "电脑桥接：已连 ${srv.hostName}（${discoveredLanPlugins.size} 插件 · 云端歌声${if (settings.remoteVocalServerEnabled) "开" else "关"}）"
+                                                            else "PC Bridge: ${srv.hostName} (${discoveredLanPlugins.size} plugins · Cloud Vocal ${if (settings.remoteVocalServerEnabled) "ON" else "OFF"})"
+                                                        }
+                                                        if (pcInfo != null) list.add(pcInfo)
+                                                        list
+                                                    },
+                                                    modifier = Modifier.width(clampedAssistW)
+                                                )
+                                            }
+                                        }
+                                        }
+                                    }
+
+                                    // 2b. Floating Rounded Liquid-Glass Bottom Info Bar (Context Hint + Live RAM Footprint!)
+                                    AnimatedVisibility(
+                                        visible = settings.layout.showInfoBar,
+                                        enter = StudioMotion.bottomDockEnter(animSpeed),
+                                        exit = StudioMotion.bottomDockExit(animSpeed)
+                                    ) {
+                                        StudioInfoBar(
+                                            hintText = infoBarHint,
+                                            cpuLoadPercent = telemetry.cpuLoadPercent,
+                                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
+                                        )
+                                    }
+                                    if (!settings.layout.showInfoBar) {
+                                        Spacer(Modifier.height(8.dp))
+                                    }
+                                }
+
+                                // 2c. Centered Count-In Countdown HUD before Recording starts
+                                if (countInRemaining > 0) {
+                                    val hudShape = RoundedCornerShape(24.dp)
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.Center)
+                                            .size(86.dp)
+                                            .shadow(24.dp, hudShape)
+                                            .clip(hudShape)
+                                            .background(p.accentArm.copy(alpha = 0.92f))
+                                            .glassBorder(hudShape),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = "$countInRemaining",
+                                            color = Color.White,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 38.sp,
+                                            fontWeight = FontWeight.Bold
+                                        )
+                                    }
+                                }
+
+                                // 2d. Compact Phone Portrait Slide-Over Resource Browser Drawer Overlay
+                                if (isCompactPhoneStudio && settings.layout.showResourceBrowser) {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = 0.36f))
+                                            .clickable(
+                                                indication = null,
+                                                interactionSource = remember { MutableInteractionSource() }
+                                            ) {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                            }
+                                    )
+                                    val drawerW = minOf(300.dp, (studioMaxWidth * 0.84f).coerceAtLeast(220.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.CenterStart)
+                                            .width(drawerW)
+                                            .fillMaxHeight()
+                                            .padding(start = 8.dp, top = 54.dp, bottom = 10.dp)
+                                    ) {
+                                        ResourceBrowserPanel(
+                                            discoveredAapPlugins = discoveredAap,
+                                            discoveredClapPlugins = discoveredClap,
+                                            discoveredLanPlugins = discoveredLanPlugins,
+                                            connectedLanServer = connectedLanServer,
+                                            vocalVoicebanks = vocalVoicebanks,
+                                            importedAudioFiles = importedAudioFiles,
+                                            resourceGroups = settings.resourceGroups,
+                                            resourceGroupAssignments = settings.resourceGroupAssignments,
+                                            pluginNotes = settings.pluginNotes,
+                                            onSavePluginNote = { noteKey, noteText ->
+                                                val nextNotes = settings.pluginNotes.toMutableMap()
+                                                if (noteText.isBlank()) nextNotes.remove(noteKey) else nextNotes[noteKey] = noteText.trim()
+                                                updateSettings(settings.copy(pluginNotes = nextNotes))
+                                            },
+                                            doubleTapAction = settings.pluginDoubleTapAction,
+                                            previewPlayingAudioPath = previewPlayingSamplePath,
+                                            previewPlayingInstrumentId = previewPlayingInstrumentId,
+                                            previewLoadingInstrumentId = previewLoadingInstrumentId,
+                                            onTogglePreviewAudio = { f -> togglePreviewAudioFile(f) },
+                                            onTogglePreviewInstrument = { inst -> togglePreviewInstrument(inst) },
+                                            onRenameAudioFile = { f, newName -> renameImportedAudioFile(f, newName) },
+                                            onDeleteAudioFiles = { list -> deleteImportedAudioFiles(list) },
+                                            onCreateResourceGroup = { grpName ->
+                                                if (grpName !in settings.resourceGroups) {
+                                                    updateSettings(settings.copy(resourceGroups = settings.resourceGroups + grpName))
+                                                }
+                                            },
+                                            onAssignResourceToGroup = { itemId, grpName ->
+                                                val nextMap = settings.resourceGroupAssignments.toMutableMap()
+                                                if (grpName == null) nextMap.remove(itemId) else nextMap[itemId] = grpName
+                                                updateSettings(settings.copy(resourceGroupAssignments = nextMap))
+                                            },
+                                            onRescanAap = {
+                                                engine.scanAapPlugins()
+                                                engine.scanClapPlugins()
+                                                engine.scanVocalVoicebanks()
+                                            },
+                                            onImportClapClick = { importClapLauncher.launch(arrayOf("*/*")) },
+                                            onImportVoicebankClick = { importVoicebankLauncher.launch(arrayOf("*/*")) },
+                                            onOpenDiffSingerHub = {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                                showDiffSingerHub = true
+                                            },
+                                            onOpenLanBridgeSettings = {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                                settingsInitialCategory = SettingsCategory.PLUGINS
+                                                showSettingsDialog = true
+                                            },
+                                            onImportAudioClick = {
+                                                pendingAudioImportTrackIdx = null
+                                                importAudioLauncher.launch(arrayOf("audio/*"))
+                                            },
+                                            onQuickApplyItem = { item ->
+                                                applyResourceToTrack(item, safeTrackIdx)
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                            },
+                                            onCreateTrackWithItem = { item ->
+                                                createTrackWithResource(item)
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                            },
+                                            onDragStart = { item, rootPos ->
+                                                draggingResource = item
+                                                resourceDragRootPos = rootPos
+                                            },
+                                            onDragMove = { delta ->
+                                                resourceDragRootPos += delta
+                                                val item = draggingResource
+                                                val isAudioItem = !(item?.audioFilePath.isNullOrBlank())
+                                                val overRack = !isAudioItem && settings.layout.showBottomDock &&
+                                                    activeBottomTab == BottomDetailTab.DEVICE_CHAIN &&
+                                                    (deviceRackBounds?.contains(resourceDragRootPos) == true)
+                                                isDroppingOnDeviceRack = overRack
+                                                val hitIdx = if (overRack) null else hitTrackAtRootPos(resourceDragRootPos)
+                                                resourceDropTrackIdx = if (!overRack && !(isAudioItem && hitIdx != null && resourceDragRootPos.x <= trackHeaderRightX)) hitIdx else null
+                                                resourceHeaderInsertTrackIdx = if (!overRack && isAudioItem && hitIdx != null && resourceDragRootPos.x <= trackHeaderRightX) hitIdx else null
+                                                isDroppingOnEmptyArrangement = !overRack && hitIdx == null && canDropCreateNewTrack(item) && (arrangementBounds?.contains(resourceDragRootPos) == true)
+                                            },
+                                            onDragEnd = {
+                                                val item = draggingResource
+                                                val overRack = isDroppingOnDeviceRack
+                                                val dstTrack = if (overRack) safeTrackIdx else resourceDropTrackIdx
+                                                val headerInsert = resourceHeaderInsertTrackIdx
+                                                val dropEmpty = isDroppingOnEmptyArrangement
+                                                draggingResource = null
+                                                resourceDropTrackIdx = null
+                                                resourceHeaderInsertTrackIdx = null
+                                                isDroppingOnDeviceRack = false
+                                                isDroppingOnEmptyArrangement = false
+                                                if (item != null) {
+                                                    when {
+                                                        headerInsert != null && !item.audioFilePath.isNullOrBlank() -> insertNewAudioTrackWithSample(item, headerInsert)
+                                                        dstTrack != null -> applyResourceToTrack(item, dstTrack)
+                                                        dropEmpty && canDropCreateNewTrack(item) -> createTrackWithResource(item)
+                                                    }
+                                                }
+                                            },
+                                            onDragCancel = {
+                                                draggingResource = null
+                                                resourceDropTrackIdx = null
+                                                resourceHeaderInsertTrackIdx = null
+                                                isDroppingOnDeviceRack = false
+                                                isDroppingOnEmptyArrangement = false
+                                            },
+                                            modifier = Modifier.fillMaxSize()
+                                        )
+                                    }
+                                }
+
+                                // 2e. Audio-to-MIDI / MIDI-to-Audio Conversion Progress Pill
+                                convertingLabel?.let { lbl ->
+                                    val convShape = RoundedCornerShape(16.dp)
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.TopCenter)
+                                            .padding(top = 56.dp)
+                                            .shadow(18.dp, convShape)
+                                            .clip(convShape)
+                                            .background(p.bgElevated.copy(alpha = 0.96f))
+                                            .glassBorder(convShape)
+                                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        CircularProgressIndicator(
+                                            color = p.accentPrimary,
+                                            strokeWidth = 2.dp,
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                        Text(
+                                            text = lbl,
+                                            color = p.textPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
+                                }
+
+                                // 3. Fixed Bottom-Docked Slide-Up / Slide-Down Piano Sheet (Follows Selected Clip / Track & Clip Scale!)
+                                val pianoTargetTrack = selectedTrack?.takeIf { it.acceptsNoteClips }
+                                    ?: project.tracks.firstOrNull { it.acceptsNoteClips }
+                                    ?: selectedTrack
+                                val pianoActiveClip = selectedClip?.takeUnless { it.isAudioClip }
+                                val pianoScaleEnabled = pianoActiveClip?.scaleEnabled ?: project.scaleEnabled
+                                val pianoScaleRoot = pianoActiveClip?.scaleRoot ?: project.scaleRoot
+                                val pianoScaleType = pianoActiveClip?.scaleType ?: project.scaleType
+                                val pianoAccentColor = pianoActiveClip?.colorHex ?: pianoTargetTrack?.colorHex ?: 0xFF8CA6DB
+                                val pianoActiveSongPitches = remember(project.tracks, telemetry.playing, telemetry.beatPosition) {
+                                    if (!telemetry.playing) emptySet()
+                                    else {
+                                        val set = mutableSetOf<Int>()
+                                        for (t in project.tracks) {
+                                            if (t.muted || !t.acceptsNoteClips) continue
+                                            for (c in t.clips) {
+                                                if (!c.muted && !c.isAudioClip) {
+                                                    set.addAll(ChordHarmonyEngine.activePitchesInClipAtBeat(c, telemetry.beatPosition))
+                                                }
+                                            }
+                                        }
+                                        set
+                                    }
+                                }
+                                val pianoMaxHeightDp = (studioMaxHeight.value * (if (isCompactPhoneStudio) 0.56f else 0.78f)).coerceIn(180f, 760f)
+                                LaunchedEffect(settings.layout.showKeyboardDock) {
+                                    if (!settings.layout.showKeyboardDock) pianoSheetBounds = null
+                                }
+                                AnimatedVisibility(
+                                    visible = settings.layout.showKeyboardDock && pianoTargetTrack != null,
+                                    enter = StudioMotion.bottomSheetEnter(animSpeed),
+                                    exit = StudioMotion.bottomSheetExit(animSpeed),
+                                    modifier = Modifier.align(Alignment.BottomCenter)
+                                ) {
+                                    if (pianoTargetTrack != null) {
+                                        val pianoInstrumentDevice = pianoTargetTrack.devices.firstOrNull { it.isInstrument }
+                                        BottomPianoSheet(
+                                            activeTrackName = pianoActiveClip?.name ?: pianoTargetTrack.name,
+                                            activeTrackColor = pianoAccentColor,
+                                            activeInstrumentDevice = pianoInstrumentDevice,
+                                            language = settings.language,
+                                            previewPlayingPresetKey = previewPlayingInstrumentId,
+                                            previewLoadingPresetKey = previewLoadingInstrumentId,
+                                            onSelectSynthPreset = { spec -> applySynthPresetOnTrack(pianoTargetTrack.index, spec) },
+                                            onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(pianoTargetTrack.index, spec) },
+                                            onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
+                                            onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
+                                            isRecording = isRecording,
+                                            showKeyLabels = settings.showKeyLabelsOnPiano,
+                                            sustainMode = settings.pianoSustainMode,
+                                            pianoHeightDp = settings.layout.pianoHeightDp,
+                                            whiteKeyCount = settings.layout.pianoWhiteKeyCount,
+                                            dualRow = settings.layout.pianoDualRow,
+                                            clipScaleEnabled = pianoScaleEnabled,
+                                            clipScaleRoot = pianoScaleRoot,
+                                            clipScaleType = pianoScaleType,
+                                            externalPressedNotes = externalPressedNotes,
+                                            activeSongPitches = pianoActiveSongPitches,
+                                            maxSheetHeightDp = pianoMaxHeightDp,
+                                            onBoundsInRoot = { rect -> pianoSheetBounds = rect },
+                                            onResizeHeightDp = { newH ->
+                                                updateSettings(settings.copy(layout = settings.layout.copy(pianoHeightDp = newH)))
+                                            },
+                                            onChangeWhiteKeyCount = { count ->
+                                                updateSettings(settings.copy(layout = settings.layout.copy(pianoWhiteKeyCount = count)))
+                                            },
+                                            onToggleDualRow = {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(pianoDualRow = !settings.layout.pianoDualRow)))
+                                            },
+                                            onNoteOn = { pitch, vel ->
+                                                engine.noteOn(pianoTargetTrack.index, pitch, vel)
+                                                if (recorder.isRecording) {
+                                                    recorder.onNoteOn(pitch, vel, latestTelemetry.beatPosition)
+                                                    rebuildLiveRecordingPreviews(latestTelemetry.beatPosition)
+                                                }
+                                            },
+                                            onNoteOff = { pitch ->
+                                                engine.noteOff(pianoTargetTrack.index, pitch)
+                                                if (recorder.isRecording) {
+                                                    recorder.onNoteOff(pitch, latestTelemetry.beatPosition)
+                                                    rebuildLiveRecordingPreviews(latestTelemetry.beatPosition)
+                                                }
+                                            },
+                                            onClose = {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showKeyboardDock = false)))
+                                            }
+                                        )
+                                    }
+                                }
+
+                                // 4. Floating Drag Badge when dragging an Instrument/FX/AAP/Sample onto a Track
+                                draggingResource?.let { res ->
+                                    val badgeShape = RoundedCornerShape(14.dp)
+                                    val accent = Color(res.accentHex)
+                                    Row(
+                                        modifier = Modifier
+                                            .offset {
+                                                IntOffset(
+                                                    (resourceDragRootPos.x - 50f).roundToInt(),
+                                                    (resourceDragRootPos.y - 26f).roundToInt()
+                                                )
+                                            }
+                                            .shadow(18.dp, badgeShape)
+                                            .clip(badgeShape)
+                                            .background(p.bgElevated.copy(alpha = 0.96f))
+                                            .glassBorder(badgeShape)
+                                            .padding(horizontal = 12.dp, vertical = 7.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(7.dp)
+                                    ) {
+                                        Icon(Icons.Default.LibraryMusic, null, tint = accent, modifier = Modifier.size(14.dp))
+                                        Text(res.name, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                                    }
+                                }
+
+                                // 4b. Animated Top-Left Floating History Timeline Popover
+                                val historyEntries = remember(historyRev) { history.entries() }
+                                val historyCursor = remember(historyRev) { history.currentIndex }
+                                HistoryPopover(
+                                    visible = showHistoryPopover,
+                                    entries = historyEntries,
+                                    currentIndex = historyCursor,
+                                    maxSteps = settings.maxUndoSteps,
+                                    onJumpToIndex = { idx -> jumpHistoryTo(idx) },
+                                    onUndo = { performUndo() },
+                                    onRedo = { performRedo() },
+                                    onDismiss = { showHistoryPopover = false },
+                                    language = settings.language,
+                                    snapshots = projectSnapshots,
+                                    maxSnapshots = settings.maxProjectSnapshots,
+                                    currentTrackCount = project.tracks.size,
+                                    currentClipCount = project.tracks.sumOf { it.clips.size },
+                                    currentNoteCount = project.tracks.sumOf { t -> t.clips.sumOf { it.notes.size } },
+                                    onCreateSnapshot = { label -> createProjectSnapshot(label) },
+                                    onRestoreSnapshot = { snapshotId -> restoreProjectSnapshot(snapshotId) },
+                                    onDeleteSnapshot = { snapshotId -> deleteProjectSnapshot(snapshotId) }
+                                )
+
+                                // 5. Animated Top-Right Floating File / Export / Share / Creative Log Popover
+                                FileExportPopover(
+                                    visible = showFilePopover,
+                                    project = projectWithLiveWorkTime,
+                                    savedProjects = savedProjects,
+                                    onSaveLocalProject = { chosenName ->
+                                        val meta = saveCurrentProject(chosenName)
+                                        statusBanner = strings.fileSavedToast(meta.projectName)
+                                    },
+                                    onExportSaveFormat = { fmt, range ->
+                                        val exportProj = if (range != null) {
+                                            ClipArrangementOps.sliceProjectRange(latestProjectWithLog, range.startBeat, range.endBeat)
+                                        } else {
+                                            latestProjectWithLog
+                                        }
+                                        val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
+                                        launchSafExport(exportProj, fmt, "${latestProjectWithLog.name}$rangeSuffix")
+                                    },
+                                    onExportShareFormat = { fmt, range ->
+                                        val exportProj = if (range != null) {
+                                            ClipArrangementOps.sliceProjectRange(latestProjectWithLog, range.startBeat, range.endBeat)
+                                        } else {
+                                            latestProjectWithLog
+                                        }
+                                        val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
+                                        shareProjectOrTrack(exportProj, fmt, "${latestProjectWithLog.name}$rangeSuffix")
+                                    },
+                                    onSyncLoopRangeToTimeline = { startBeat, endBeat ->
+                                        val next = project.copy(loopStartBeat = startBeat, loopEndBeat = endBeat)
+                                        commitProject(next, fullEngineReload = false, label = "Loop")
+                                        engine.setLoop(next.loopEnabled, startBeat, endBeat)
+                                    },
+                                    onImportAudio = { importAudioLauncher.launch(arrayOf("audio/*")) },
+                                    onImportProjectFile = { importProjectLauncher.launch(arrayOf("*/*")) },
+                                    onNewProject = {
+                                        val fresh = DemoProjectFactory.createBlankProject(
+                                            name = "Untitled ${savedProjects.size + 1}",
+                                            firstTrackName = "${strings.newTrackPrefix} 1"
+                                        ).let { proj ->
+                                            val c = TrackColorResolver.resolveNewTrackColor(settings)
+                                            proj.copy(tracks = proj.tracks.map { it.copy(colorHex = c) })
+                                        }
+                                        openProjectInStudio(fresh, initialTrack = 0)
+                                    },
+                                    onLoadProject = { fileName ->
+                                        storage.loadProjectBundle(fileName)?.let { openProjectBundleInStudio(it, initialTrack = 0) }
+                                    },
+                                    onDeleteProject = { fileName ->
+                                        storage.deleteProject(fileName)
+                                        savedProjects = storage.listProjects()
+                                    },
+                                    onDismiss = { showFilePopover = false }
+                                )
+
+                                // 6. Animated Single-Track or Multi-Track Mix Export Overlay
+                                TrackExportOverlay(
+                                    project = projectWithLiveWorkTime,
+                                    tracks = exportingTracks,
+                                    onExportSave = { trks, fmt, range ->
+                                        val isolated = isolateTracksForExport(latestProjectWithLog, trks)
+                                        val mixProj = if (range != null) {
+                                            ClipArrangementOps.sliceProjectRange(isolated, range.startBeat, range.endBeat)
+                                        } else isolated
+                                        val suffix = if (trks.size == 1) trks.first().name else "${trks.size}TracksMix"
+                                        val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
+                                        launchSafExport(mixProj, fmt, "${latestProjectWithLog.name}_${suffix}$rangeSuffix")
+                                    },
+                                    onExportShare = { trks, fmt, range ->
+                                        val isolated = isolateTracksForExport(latestProjectWithLog, trks)
+                                        val mixProj = if (range != null) {
+                                            ClipArrangementOps.sliceProjectRange(isolated, range.startBeat, range.endBeat)
+                                        } else isolated
+                                        val suffix = if (trks.size == 1) trks.first().name else "${trks.size}TracksMix"
+                                        val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
+                                        shareProjectOrTrack(mixProj, fmt, "${latestProjectWithLog.name}_${suffix}$rangeSuffix")
+                                    },
+                                    onSyncLoopRangeToTimeline = { startBeat, endBeat ->
+                                        val next = project.copy(loopStartBeat = startBeat, loopEndBeat = endBeat)
+                                        commitProject(next, fullEngineReload = false, label = "Loop")
+                                        engine.setLoop(next.loopEnabled, startBeat, endBeat)
+                                    },
+                                    onDismiss = { exportingTracks = emptyList() }
+                                )
+                            }
+                        }
+                    }
+                }
+
+                // Audio Import/Decode OR Voicebank Loading/Rendering Progress Pill OR Missing Vocoder Alert
+                val activeAudioImporting = audioImportBusyMessage
+                val activeVocalLoading = vocalBusyMessage ?: mountingVoicebankLabel
+                if (activeAudioImporting != null || activeVocalLoading != null) {
+                    val loadingShape = RoundedCornerShape(16.dp)
+                    val isAudioImportPill = activeAudioImporting != null
+                    val pillAccent = if (isAudioImportPill) p.accentSecondary else Color(0xFFD492B4L)
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 56.dp)
+                            .shadow(14.dp, loadingShape)
+                            .clip(loadingShape)
+                            .background(p.bgElevated.copy(alpha = 0.96f))
+                            .glassBorder(loadingShape)
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(13.dp),
+                            strokeWidth = 1.8.dp,
+                            color = pillAccent
+                        )
+                        val isZh = settings.language == AppLanguage.ZH_CN
+                        val label = when {
+                            activeAudioImporting != null -> activeAudioImporting
+                            vocalBusyMessage != null -> if (isZh) "正在渲染歌声：$activeVocalLoading" else "Rendering vocal: $activeVocalLoading"
+                            else -> if (isZh) "正在加载声库：$activeVocalLoading…" else "Loading voicebank: $activeVocalLoading…"
+                        }
+                        Text(label, color = pillAccent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                } else if (vocalMissingVocoder != null) {
+                    val alertShape = RoundedCornerShape(16.dp)
+                    val isZh = settings.language == AppLanguage.ZH_CN
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.TopCenter)
+                            .padding(top = 56.dp)
+                            .shadow(14.dp, alertShape)
+                            .clip(alertShape)
+                            .background(p.bgElevated.copy(alpha = 0.97f))
+                            .glassBorder(alertShape)
+                            .clickable { showDiffSingerHub = true }
+                            .padding(horizontal = 14.dp, vertical = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            text = if (isZh) "DiffSinger 缺少神经声码器 · 点击一键下载" else "DiffSinger needs neural vocoder · Tap to download",
+                            color = p.accentAmber,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                } else {
+                    // Minimal Floating Status Toast
+                    statusBanner?.let { msg ->
+                        val toastShape = RoundedCornerShape(16.dp)
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 56.dp)
+                                .shadow(14.dp, toastShape)
+                                .clip(toastShape)
+                                .background(p.bgElevated.copy(alpha = 0.96f))
+                                .glassBorder(toastShape)
+                                .padding(horizontal = 16.dp, vertical = 7.dp)
+                        ) {
+                            Text(msg, color = p.accentPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                }
+
+                // ================= ROOT MODALS & ANIMATED SETTINGS OVERLAY =================
+
+                // Home-Screen Direct Project Export Dialog (WAV / MP3 / M4A / FLAC / MIDI / IRIDES)
+                HomeProjectExportDialog(
+                    projectMeta = homeExportMeta,
+                    onExportSave = { meta, fmt ->
+                        val loaded = storage.loadProject(meta.fileName)
+                        if (loaded != null) {
+                            launchSafExport(loaded, fmt, meta.projectName)
+                        }
+                    },
+                    onExportShare = { meta, fmt ->
+                        val loaded = storage.loadProject(meta.fileName)
+                        if (loaded != null) {
+                            shareProjectOrTrack(loaded, fmt, meta.projectName)
+                        }
+                    },
+                    onDismiss = { homeExportMeta = null }
+                )
+
+                // Unsaved Changes Exit Confirmation Modal (不保存 = 3 chars!)
+                if (showExitUnsavedDialog) {
+                    AlertDialog(
+                        onDismissRequest = { showExitUnsavedDialog = false },
+                        containerColor = p.bgElevated,
+                        shape = RoundedCornerShape(22.dp),
+                        title = { Text(strings.unsavedTitle, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
+                        text = { Text(project.name, color = p.textSecondary, fontSize = 13.sp) },
+                        dismissButton = {
+                            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                TextButton(onClick = { showExitUnsavedDialog = false }) { Text(strings.cancel, color = p.textSecondary) }
+                                TextButton(onClick = { exitStudioToHome(saveFirst = false) }) {
+                                    Text(strings.unsavedDiscardExit, color = p.accentArm, fontWeight = FontWeight.Medium)
+                                }
+                            }
+                        },
+                        confirmButton = {
+                            TextButton(onClick = { exitStudioToHome(saveFirst = true) }) {
+                                Text(strings.unsavedSaveExit, color = p.accentPrimary, fontWeight = FontWeight.Bold)
+                            }
+                        }
+                    )
+                }
+
+                // Rename Track / Clip Modal
+                renameTarget?.let { target ->
+                    var textVal by remember(target) {
+                        mutableStateOf(
+                            when (target) {
+                                is RenameTarget.Track -> target.currentName
+                                is RenameTarget.Clip -> target.currentName
+                            }
+                        )
+                    }
+                    AlertDialog(
+                        onDismissRequest = { renameTarget = null },
+                        containerColor = p.bgElevated,
+                        shape = RoundedCornerShape(20.dp),
+                        title = {
+                            Text(
+                                text = when (target) {
+                                    is RenameTarget.Track -> strings.renameTrackTitle
+                                    is RenameTarget.Clip -> strings.renameClipTitle
+                                },
+                                color = p.textPrimary,
+                                fontSize = 15.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        text = {
+                            OutlinedTextField(
+                                value = textVal,
+                                onValueChange = { textVal = it },
+                                singleLine = true,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = p.textPrimary,
+                                    unfocusedTextColor = p.textPrimary,
+                                    focusedBorderColor = p.accentPrimary,
+                                    unfocusedBorderColor = p.borderSubtle,
+                                    focusedContainerColor = p.bgPanel,
+                                    unfocusedContainerColor = p.bgPanel
+                                )
+                            )
+                        },
+                        dismissButton = { TextButton(onClick = { renameTarget = null }) { Text(strings.cancel, color = p.textSecondary) } },
+                        confirmButton = {
+                            TextButton(
+                                onClick = {
+                                    val clean = textVal.trim()
+                                    if (clean.isNotEmpty()) {
+                                        when (target) {
+                                            is RenameTarget.Track -> {
+                                                commitProject(
+                                                    project.copy(
+                                                        tracks = project.tracks.map { t ->
+                                                            if (t.index == target.trackIndex) t.copy(name = clean) else t
+                                                        }
+                                                    )
+                                                )
+                                            }
+                                            is RenameTarget.Clip -> {
+                                                val trk = project.tracks.getOrNull(target.trackIndex)
+                                                if (trk != null) {
+                                                    val updated = trk.clips.map { c ->
+                                                        if (c.id == target.clipId) c.copy(name = clean) else c
+                                                    }
+                                                    updateTrackClips(target.trackIndex, updated, recordHistory = true)
+                                                }
+                                            }
+                                        }
+                                    }
+                                    renameTarget = null
+                                }
+                            ) { Text(strings.confirm, color = p.accentPrimary, fontWeight = FontWeight.Bold) }
+                        }
+                    )
+                }
+
+                // Unified Animated Settings Overlay (accessible from both Home & Studio)
+                SettingsDialog(
+                    visible = showSettingsDialog,
+                    settings = settings,
+                    initialCategory = settingsInitialCategory,
+                    audioStats = audioStats,
+                    audioOutputDevices = audioOutputDevices,
+                    audioInputDevices = audioInputDevices,
+                    discoveredAapPlugins = discoveredAap,
+                    discoveredClapPlugins = discoveredClap,
+                    discoveredLanServers = discoveredLanServers,
+                    connectedLanServer = connectedLanServer,
+                    discoveredLanPlugins = discoveredLanPlugins,
+                    lanBridgeBusy = lanBridgeBusy,
+                    vocalVoicebanks = vocalVoicebanks,
+                    installedVocoderCount = installedVocoders.size,
+                    onOpenDiffSingerHub = {
+                        showSettingsDialog = false
+                        showDiffSingerHub = true
+                    },
+                    connectedMidiDevices = connectedMidiDevices,
+                    onUpdateSettings = { updateSettings(it) },
+                    onBufferMultiplierChange = { engine.setBufferMultiplier(it) },
+                    onOutputDeviceChange = { devId -> engine.setOutputDeviceId(devId) },
+                    onRefreshAudioDevices = {
+                        audioOutputDevices = AudioDeviceCatalog.listOutputDevices(context)
+                        audioInputDevices = AudioDeviceCatalog.listInputDevices(context)
+                        engine.refreshAudioStats()
+                    },
+                    onRestartAudioEngine = { engine.restartAudio() },
+                    onRescanAapPlugins = { engine.scanAapPlugins() },
+                    onRescanClapPlugins = { engine.scanClapPlugins() },
+                    onImportClapPlugin = { importClapLauncher.launch(arrayOf("*/*")) },
+                    onScanLanBridgeServers = {
+                        scope.launch {
+                            lanBridgeBusy = true
+                            val found = engine.discoverLanBridgeServers()
+                            lanBridgeBusy = false
+                            statusBanner = if (found.isNotEmpty()) {
+                                if (settings.language == AppLanguage.ZH_CN) "发现 ${found.size} 台局域网/USB 电脑服务"
+                                else "Found ${found.size} PC Bridge server(s)"
+                            } else {
+                                if (settings.language == AppLanguage.ZH_CN) "未发现电脑服务，请确认电脑已启动 IridesBridgeServer"
+                                else "No PC Bridge found. Start IridesBridgeServer on PC."
+                            }
+                        }
+                    },
+                    onConnectLanBridge = { host, port ->
+                        scope.launch {
+                            lanBridgeBusy = true
+                            val res = engine.connectLanBridgeServer(host, port)
+                            lanBridgeBusy = false
+                            if (res != null) {
+                                // Also sync remote vocal host if not yet configured so PC Cloud voicebanks work right away
+                                if (settings.remoteVocalServerHost.isBlank()) {
+                                    updateSettings(
+                                        settings.copy(
+                                            remoteVocalServerHost = host,
+                                            remoteVocalServerPort = if (port == 24860) 24861 else port + 1
+                                        )
+                                    )
+                                }
+                                statusBanner = if (settings.language == AppLanguage.ZH_CN) {
+                                    "已连接 ${res.first.hostName}（${res.second.size} 个插件）"
+                                } else {
+                                    "Connected to ${res.first.hostName} (${res.second.size} plugins)"
+                                }
+                            } else {
+                                statusBanner = if (settings.language == AppLanguage.ZH_CN) "无法连接 $host:$port"
+                                else "Cannot reach $host:$port"
+                            }
+                        }
+                    },
+                    onDisconnectLanBridge = { engine.disconnectLanBridge() },
+                    onImportVocalVoicebank = { importVoicebankLauncher.launch(arrayOf("*/*")) },
+                    onDeleteVocalVoicebank = { vb -> engine.deleteVocalVoicebank(vb) },
+                    vocalCacheSummary = remember(showSettingsDialog, vocalCacheVersion, settings.language) {
+                        val (cnt, bytes) = engine.getVocalDiskCacheStats()
+                        val mb = bytes / (1024.0 * 1024.0)
+                        if (settings.language == AppLanguage.ZH_CN) "$cnt 段乐句 · ${"%.1f".format(mb)} MB"
+                        else "$cnt segments · ${"%.1f".format(mb)} MB"
+                    },
+                    onClearVocalCache = {
+                        engine.clearVocalDiskCache()
+                        vocalCacheVersion++
+                        statusBanner = if (settings.language == AppLanguage.ZH_CN) "已清理歌声磁盘缓存" else "Vocal disk cache cleared"
+                    },
+                    remoteVocalServerStatus = remoteVocalServerStatus,
+                    onTestRemoteVocalServer = { host, port ->
+                        scope.launch {
+                            val displayPort = if (port == 24860) 24861 else port
+                            remoteVocalServerStatus = if (settings.language == AppLanguage.ZH_CN) "正在连接 $host:$displayPort…" else "Connecting to $host:$displayPort…"
+                            val st = engine.probeRemoteStudioStatus(host, port)
+                            remoteVocalServerStatus = if (st != null) {
+                                val banksCount = st.voicebanks.size
+                                val banksPreview = if (st.voicebanks.isNotEmpty()) " (${st.voicebanks.take(3).joinToString(", ")})" else ""
+                                if (settings.language == AppLanguage.ZH_CN) {
+                                    "已连接 ${st.hostName}:${st.controlPort} · ${st.vocalProvider} · 声库 $banksCount 个$banksPreview" +
+                                        (if (!st.vocalRenderEnabled) "（请在电脑端开启歌声渲染开关）" else "")
+                                } else {
+                                    "Connected ${st.hostName}:${st.controlPort} · ${st.vocalProvider} · $banksCount voicebanks$banksPreview" +
+                                        (if (!st.vocalRenderEnabled) " (enable Vocal Render on PC)" else "")
+                                }
+                            } else {
+                                if (settings.language == AppLanguage.ZH_CN) "无法连接 $host:$displayPort，请确认电脑已启动 IridesStudioLink"
+                                else "Cannot reach $host:$displayPort. Start IridesStudioLink on PC."
+                            }
+                        }
+                    },
+                    onRescanMidiDevices = { midiManager.rescan() },
+                    onTestAiConnection = { prov, model -> DawAiApiClient.testConnection(prov, model) },
+                    onFetchAiModels = { prov -> DawAiApiClient.fetchModels(prov) },
+                    onCopyDiagLogs = { text ->
+                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("IridesWaveLogs", text))
+                        statusBanner = strings.aboutDiagCopied
+                    },
+                    onShareDiagLogs = {
+                        val f = DiagnosticLogger.getLogFile()
+                        if (f != null && f.exists() && f.length() > 0L) {
+                            launchShareIntent(f, "text/plain")
+                        } else {
+                            statusBanner = strings.aboutDiagLogsEmpty
+                        }
+                    },
+                    onDismiss = { showSettingsDialog = false }
+                )
+
+                if (showChordGeneratorDialog) {
+                    val curTrk = project.tracks.getOrNull(safeTrackIdx)
+                    val curNoteClip = selectedClip?.takeUnless { it.isAudioClip }
+                    ChordGrooveGeneratorDialog(
+                        language = settings.language,
+                        beatsPerBar = project.beatsPerBar,
+                        hasSelectedNoteClip = curTrk != null && curTrk.acceptsNoteClips && curNoteClip != null,
+                        onDismiss = { showChordGeneratorDialog = false },
+                        onApplyNotes = { genNotes, clipName, lenBeats, createNewTrack, trackName, instrumentKey ->
+                            showChordGeneratorDialog = false
+                            val safeNotes = MidiNoteIdGenerator.ensureUnique(genNotes)
+                            if (safeNotes.isEmpty()) return@ChordGrooveGeneratorDialog
+                            val curProj = latestProject
+                            if (createNewTrack && curProj.tracks.size < 16) {
+                                val newIdx = curProj.tracks.size
+                                val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
+                                val instDev = when (instrumentKey) {
+                                    "real-piano" -> DemoProjectFactory.createSoundFontDevice(0, 0, 0, "Grand Piano")
+                                    "real-bass" -> DemoProjectFactory.createSoundFontDevice(0, 0, 33, "Finger Bass")
+                                    "drum-kit" -> DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, 0)
+                                    else -> DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 0)
+                                }
+                                val clipId = "gen_${newIdx}_${System.nanoTime()}"
+                                val newClip = MidiClipModel(
+                                    id = clipId,
+                                    name = clipName.take(24),
+                                    colorHex = color,
+                                    startBeat = 0.0,
+                                    lengthBeats = lenBeats.coerceIn(1.0, 256.0),
+                                    loopLengthBeats = lenBeats.coerceIn(1.0, 256.0),
+                                    looping = settings.newClipLoopByDefault,
+                                    timeSigNumerator = curProj.timeSigNumerator,
+                                    timeSigDenominator = curProj.timeSigDenominator,
+                                    scaleEnabled = curProj.scaleEnabled,
+                                    scaleRoot = curProj.scaleRoot,
+                                    scaleType = curProj.scaleType,
+                                    notes = safeNotes
+                                )
+                                val newTrack = DemoProjectFactory.createNewWavetableTrack(newIdx, trackName.take(20), color)
+                                    .copy(devices = listOf(instDev), clips = listOf(newClip))
+                                commitProject(curProj.copy(tracks = curProj.tracks + newTrack), fullEngineReload = true, label = "+ $trackName")
+                                selectedTrackIndex = newIdx
+                                selectedClipId = clipId
+                                statusBanner = if (settings.language == AppLanguage.ZH_CN) "已新建轨道「$trackName」（${safeNotes.size} 个音符）" else "Created '$trackName' (${safeNotes.size} notes)"
+                            } else if (curTrk != null && curTrk.acceptsNoteClips && curNoteClip != null) {
+                                val nextLen = maxOf(curNoteClip.lengthBeats, lenBeats).coerceIn(1.0, 256.0)
+                                val updatedClip = curNoteClip.copy(
+                                    name = clipName.take(24),
+                                    lengthBeats = nextLen,
+                                    loopLengthBeats = nextLen,
+                                    notes = safeNotes
+                                )
+                                val updatedClips = curTrk.clips.map { if (it.id == curNoteClip.id) updatedClip else it }
+                                updateTrackClips(curTrk.index, updatedClips, recordHistory = true)
+                                statusBanner = if (settings.language == AppLanguage.ZH_CN) "已写入「$clipName」（${safeNotes.size} 个音符）" else "Inserted '$clipName' (${safeNotes.size} notes)"
+                            }
+                        }
+                    )
+                }
+
+                if (showDiffSingerHub) {
+                    val isZhHub = settings.language == AppLanguage.ZH_CN
+                    DiffSingerHubDialog(
+                        isZh = isZhHub,
+                        diffSingerSteps = settings.diffSingerSteps,
+                        installedVocoders = installedVocoders,
+                        installedVoicebanks = vocalVoicebanks,
+                        downloadProgress = vocalDownloadProgress,
+                        missingVocoderHint = vocalMissingVocoder,
+                        onChangeSteps = { st ->
+                            updateSettings(settings.copy(diffSingerSteps = st))
+                            engine.setDiffSingerSteps(st)
+                        },
+                        onDownloadItem = { item ->
+                            scope.launch {
+                                val title = if (isZhHub) item.titleZh else item.titleEn
+                                val res = engine.downloadVocalPackage(item, title)
+                                statusBanner = res.fold(
+                                    onSuccess = { name ->
+                                        // Automatically re-render any DiffSinger tracks in current project!
+                                        latestProject.tracks.forEach { t ->
+                                            if (t.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL }) {
+                                                engine.syncVocalTrackLyrics(latestProject, t.index)
+                                            }
+                                        }
+                                        if (isZhHub) "安装完成：$name" else "Installed: $name"
+                                    },
+                                    onFailure = { err ->
+                                        if (isZhHub) "下载失败：${err.message ?: "请检查网络"}" else "Download failed: ${err.message}"
+                                    }
+                                )
+                            }
+                        },
+                        onDownloadCustomUrl = { url, isVoc ->
+                            scope.launch {
+                                val res = engine.downloadCustomVocalUrl(url, isVoc)
+                                statusBanner = res.fold(
+                                    onSuccess = { name ->
+                                        latestProject.tracks.forEach { t ->
+                                            if (t.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL }) {
+                                                engine.syncVocalTrackLyrics(latestProject, t.index)
+                                            }
+                                        }
+                                        if (isZhHub) "安装完成：$name" else "Installed: $name"
+                                    },
+                                    onFailure = { err ->
+                                        if (isZhHub) "下载失败：${err.message ?: "链接无效或网络超时"}" else "Download failed: ${err.message}"
+                                    }
+                                )
+                            }
+                        },
+                        onImportLocalFile = { importVoicebankLauncher.launch(arrayOf("*/*")) },
+                        onDeleteVocoder = { id -> engine.deleteVocoder(id) },
+                        onDeleteVoicebank = { vb -> engine.deleteVocalVoicebank(vb) },
+                        onDismiss = { showDiffSingerHub = false }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun DockTabButton(
+    icon: @Composable (Color) -> Unit,
+    label: String,
+    active: Boolean,
+    accent: Color,
+    onClick: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(10.dp)
+    val fg = if (active) accent else p.textSecondary
+    Row(
+        modifier = Modifier
+            .height(24.dp)
+            .clip(shape)
+            .background(if (active) accent.copy(alpha = 0.16f) else p.bgSurface.copy(alpha = 0.7f))
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        icon(fg)
+        Text(
+            text = label,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+        )
+    }
+}
+
+private fun sortClipsByStart(clips: List<MidiClipModel>): List<MidiClipModel> =
+    clips.sortedBy { it.startBeat }
+
+private fun sortDevicesBySlot(devices: List<DeviceModel>): List<DeviceModel> =
+    devices.sortedBy { it.slotIndex }

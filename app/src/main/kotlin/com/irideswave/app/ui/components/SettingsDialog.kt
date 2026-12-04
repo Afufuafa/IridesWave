@@ -1,0 +1,3161 @@
+package com.irideswave.app.ui.components
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.*
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
+import androidx.compose.material3.Text
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import com.irideswave.app.BuildConfig
+import com.irideswave.app.R
+import com.irideswave.app.storage.DiagnosticLogger
+import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.LocalAnimationSpeed
+import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.buildStudioPalette
+import com.irideswave.app.ui.theme.extractMonetPreviewSwatches
+import com.irideswave.app.ui.theme.glassBorderHighlightAlpha
+import com.irideswave.app.ui.theme.isMonetDynamicColorSupported
+import com.irideswave.app.ui.theme.rememberMonetColorScheme
+import com.irideswave.app.ui.theme.scaledRadius
+import com.irideswave.engine.CountInSoundPlayer
+import com.irideswave.model.*
+import kotlinx.coroutines.launch
+import kotlin.math.abs
+import kotlin.math.roundToInt
+
+enum class SettingsCategory {
+    GENERAL,
+    APPEARANCE,
+    TRACKS,
+    SHORTCUTS,
+    AUDIO,
+    DEVICES,
+    PLUGINS,
+    AI_COPILOT,
+    ABOUT
+}
+
+/**
+ * ReveriePaint-inspired Categorized Settings Overlay:
+ *  - Unified entry/exit motion via StudioMotion (controlled by user AnimationSpeed, up to OFF).
+ *  - Category order: General (top) -> Appearance -> Tracks -> Audio -> Devices -> Plugins (AAP) -> About.
+ *  - UI Scale slider commits ONLY on finger release (onValueChangeFinished) to prevent jitter while sliding.
+ */
+@Composable
+fun SettingsDialog(
+    visible: Boolean,
+    settings: DawSettingsModel,
+    initialCategory: SettingsCategory = SettingsCategory.GENERAL,
+    audioStats: AudioEngineStats,
+    audioOutputDevices: List<AudioDeviceOption> = emptyList(),
+    audioInputDevices: List<AudioDeviceOption> = emptyList(),
+    discoveredAapPlugins: List<DiscoveredAapPlugin>,
+    discoveredClapPlugins: List<DiscoveredClapPlugin> = emptyList(),
+    discoveredLanServers: List<LanBridgeServerInfo> = emptyList(),
+    connectedLanServer: LanBridgeServerInfo? = null,
+    discoveredLanPlugins: List<DiscoveredLanPlugin> = emptyList(),
+    lanBridgeBusy: Boolean = false,
+    vocalVoicebanks: List<OpenUtauVoicebank> = emptyList(),
+    installedVocoderCount: Int = 0,
+    onOpenDiffSingerHub: () -> Unit = {},
+    vocalCacheSummary: String = "",
+    onClearVocalCache: () -> Unit = {},
+    onTestRemoteVocalServer: (String, Int) -> Unit = { _, _ -> },
+    remoteVocalServerStatus: String? = null,
+    connectedMidiDevices: List<ConnectedMidiDevice>,
+    onUpdateSettings: (DawSettingsModel) -> Unit,
+    onBufferMultiplierChange: (Int) -> Unit,
+    onOutputDeviceChange: (Int) -> Unit = {},
+    onRefreshAudioDevices: () -> Unit = {},
+    onRestartAudioEngine: () -> Unit,
+    onRescanAapPlugins: () -> Unit,
+    onRescanClapPlugins: () -> Unit = {},
+    onImportClapPlugin: () -> Unit = {},
+    onScanLanBridgeServers: () -> Unit = {},
+    onConnectLanBridge: (String, Int) -> Unit = { _, _ -> },
+    onDisconnectLanBridge: () -> Unit = {},
+    onImportVocalVoicebank: () -> Unit = {},
+    onDeleteVocalVoicebank: (OpenUtauVoicebank) -> Unit = {},
+    onRescanMidiDevices: () -> Unit,
+    onTestAiConnection: (suspend (LlmProviderProfile, String) -> Result<String>)? = null,
+    onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
+    onCopyDiagLogs: (String) -> Unit = {},
+    onShareDiagLogs: () -> Unit = {},
+    onDismiss: () -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val animSpeed = LocalAnimationSpeed.current
+    var activeCategory by remember { mutableStateOf(initialCategory) }
+    LaunchedEffect(visible, initialCategory) {
+        if (visible) activeCategory = initialCategory
+    }
+    val dialogShape = RoundedCornerShape(p.scaledRadius(24.dp))
+
+    // Draft UI scale while sliding (only applied on finger release!)
+    var draftUiScale by remember(settings.uiScale) { mutableFloatStateOf(settings.uiScale) }
+
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val isCompactPortrait = maxWidth < 620.dp
+        val dialogWidth = if (isCompactPortrait) (maxWidth - 20.dp).coerceAtLeast(280.dp) else minOf(760.dp, (maxWidth - 24.dp).coerceAtLeast(320.dp))
+        val dialogHeight = if (isCompactPortrait) (maxHeight - 36.dp).coerceAtLeast(320.dp) else minOf(530.dp, (maxHeight - 24.dp).coerceAtLeast(300.dp))
+
+        AnimatedVisibility(
+            visible = visible,
+            enter = StudioMotion.scrimEnter(animSpeed),
+            exit = StudioMotion.scrimExit(animSpeed)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.42f))
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) { onDismiss() }
+            )
+        }
+
+        AnimatedVisibility(
+            visible = visible,
+            enter = StudioMotion.modalEnter(animSpeed),
+            exit = StudioMotion.modalExit(animSpeed),
+            modifier = Modifier.align(Alignment.Center)
+        ) {
+            val categoryItems = listOf(
+                Triple(SettingsCategory.GENERAL, Icons.Default.Tune, s.catGeneral),
+                Triple(SettingsCategory.APPEARANCE, Icons.Default.Palette, s.catAppearance),
+                Triple(SettingsCategory.TRACKS, Icons.Default.ViewStream, s.catTracks),
+                Triple(SettingsCategory.SHORTCUTS, Icons.Default.TouchApp, s.catShortcuts),
+                Triple(SettingsCategory.AUDIO, Icons.Default.GraphicEq, s.catAudio),
+                Triple(SettingsCategory.DEVICES, Icons.Default.Usb, s.catDevices),
+                Triple(SettingsCategory.PLUGINS, Icons.Default.Extension, s.catPlugins),
+                Triple(SettingsCategory.AI_COPILOT, Icons.Default.AutoAwesome, s.catAiCopilot),
+                Triple(SettingsCategory.ABOUT, Icons.Default.Info, s.catAbout)
+            )
+            val containerModifier = Modifier
+                .width(dialogWidth)
+                .height(dialogHeight)
+                .shadow(26.dp, dialogShape, ambientColor = Color.Black.copy(alpha = 0.45f))
+                .clip(dialogShape)
+                .background(p.bgDeepest)
+                .glassBorder(dialogShape, highlightAlpha = p.glassBorderHighlightAlpha())
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) {}
+
+            if (isCompactPortrait) {
+                Column(modifier = containerModifier) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.bgPanel)
+                            .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = s.settingsTitle,
+                            color = p.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        IconToolButton(width = 30.dp, height = 30.dp, onClick = onDismiss) { fg ->
+                            Icon(Icons.Default.Close, contentDescription = s.close, tint = fg, modifier = Modifier.size(17.dp))
+                        }
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(p.bgPanel)
+                            .horizontalScroll(rememberScrollState())
+                            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        categoryItems.forEach { (cat, icon, label) ->
+                            val selected = activeCategory == cat
+                            Row(
+                                modifier = Modifier
+                                    .height(30.dp)
+                                    .clip(RoundedCornerShape(15.dp))
+                                    .background(if (selected) p.accentPrimary else p.bgSurface)
+                                    .clickable { activeCategory = cat }
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                Icon(icon, null, tint = if (selected) p.onAccent else p.textSecondary, modifier = Modifier.size(14.dp))
+                                Text(
+                                    text = label,
+                                    color = if (selected) p.onAccent else p.textPrimary,
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium
+                                )
+                            }
+                        }
+                    }
+                    Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+                    SettingsCategoryContent(
+                        activeCategory = activeCategory,
+                        settings = settings,
+                        draftUiScale = draftUiScale,
+                        onDraftUiScaleChange = { draftUiScale = it },
+                        audioStats = audioStats,
+                        audioOutputDevices = audioOutputDevices,
+                        audioInputDevices = audioInputDevices,
+                        discoveredAapPlugins = discoveredAapPlugins,
+                        discoveredClapPlugins = discoveredClapPlugins,
+                        discoveredLanServers = discoveredLanServers,
+                        connectedLanServer = connectedLanServer,
+                        discoveredLanPlugins = discoveredLanPlugins,
+                        lanBridgeBusy = lanBridgeBusy,
+                        vocalVoicebanks = vocalVoicebanks,
+                        installedVocoderCount = installedVocoderCount,
+                        onOpenDiffSingerHub = onOpenDiffSingerHub,
+                        vocalCacheSummary = vocalCacheSummary,
+                        onClearVocalCache = onClearVocalCache,
+                        onTestRemoteVocalServer = onTestRemoteVocalServer,
+                        remoteVocalServerStatus = remoteVocalServerStatus,
+                        connectedMidiDevices = connectedMidiDevices,
+                        onUpdateSettings = onUpdateSettings,
+                        onBufferMultiplierChange = onBufferMultiplierChange,
+                        onOutputDeviceChange = onOutputDeviceChange,
+                        onRefreshAudioDevices = onRefreshAudioDevices,
+                        onRestartAudioEngine = onRestartAudioEngine,
+                        onRescanAapPlugins = onRescanAapPlugins,
+                        onRescanClapPlugins = onRescanClapPlugins,
+                        onImportClapPlugin = onImportClapPlugin,
+                        onScanLanBridgeServers = onScanLanBridgeServers,
+                        onConnectLanBridge = onConnectLanBridge,
+                        onDisconnectLanBridge = onDisconnectLanBridge,
+                        onImportVocalVoicebank = onImportVocalVoicebank,
+                        onDeleteVocalVoicebank = onDeleteVocalVoicebank,
+                        onRescanMidiDevices = onRescanMidiDevices,
+                        onTestAiConnection = onTestAiConnection,
+                        onFetchAiModels = onFetchAiModels,
+                        onCopyDiagLogs = onCopyDiagLogs,
+                        onShareDiagLogs = onShareDiagLogs,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
+            } else {
+            Row(modifier = containerModifier) {
+                // ================= LEFT CATEGORY RAIL (LOGICAL GROUPS WITH SECTION DIVIDERS) =================
+                Column(
+                    modifier = Modifier
+                        .width(176.dp)
+                        .fillMaxHeight()
+                        .background(p.bgPanel)
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 12.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Text(
+                        text = s.settingsTitle,
+                        color = p.textPrimary,
+                        fontSize = 15.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                    )
+
+                    CategoryGroupLabel(s.settingsGroupPrefs)
+                    CategoryNavItem(Icons.Default.Tune, s.catGeneral, activeCategory == SettingsCategory.GENERAL) {
+                        activeCategory = SettingsCategory.GENERAL
+                    }
+                    CategoryNavItem(Icons.Default.Palette, s.catAppearance, activeCategory == SettingsCategory.APPEARANCE) {
+                        activeCategory = SettingsCategory.APPEARANCE
+                    }
+                    CategoryNavItem(Icons.Default.ViewStream, s.catTracks, activeCategory == SettingsCategory.TRACKS) {
+                        activeCategory = SettingsCategory.TRACKS
+                    }
+                    CategoryNavItem(Icons.Default.TouchApp, s.catShortcuts, activeCategory == SettingsCategory.SHORTCUTS) {
+                        activeCategory = SettingsCategory.SHORTCUTS
+                    }
+
+                    CategorySectionDivider()
+                    CategoryGroupLabel(s.settingsGroupAudioExt)
+                    CategoryNavItem(Icons.Default.GraphicEq, s.catAudio, activeCategory == SettingsCategory.AUDIO) {
+                        activeCategory = SettingsCategory.AUDIO
+                    }
+                    CategoryNavItem(Icons.Default.Usb, s.catDevices, activeCategory == SettingsCategory.DEVICES) {
+                        activeCategory = SettingsCategory.DEVICES
+                    }
+                    CategoryNavItem(Icons.Default.Extension, s.catPlugins, activeCategory == SettingsCategory.PLUGINS) {
+                        activeCategory = SettingsCategory.PLUGINS
+                    }
+
+                    CategorySectionDivider()
+                    CategoryGroupLabel(s.settingsGroupAiInfo)
+                    CategoryNavItem(Icons.Default.AutoAwesome, s.catAiCopilot, activeCategory == SettingsCategory.AI_COPILOT) {
+                        activeCategory = SettingsCategory.AI_COPILOT
+                    }
+                    CategoryNavItem(Icons.Default.Info, s.catAbout, activeCategory == SettingsCategory.ABOUT) {
+                        activeCategory = SettingsCategory.ABOUT
+                    }
+                }
+
+                // ================= RIGHT CATEGORY CONTENT =================
+                Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = when (activeCategory) {
+                                SettingsCategory.GENERAL -> s.catGeneral
+                                SettingsCategory.APPEARANCE -> s.catAppearance
+                                SettingsCategory.TRACKS -> s.catTracks
+                                SettingsCategory.SHORTCUTS -> s.catShortcuts
+                                SettingsCategory.AUDIO -> s.catAudio
+                                SettingsCategory.DEVICES -> s.catDevices
+                                SettingsCategory.PLUGINS -> s.catPlugins
+                                SettingsCategory.AI_COPILOT -> s.catAiCopilot
+                                SettingsCategory.ABOUT -> s.catAbout
+                            },
+                            color = p.textPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                        IconToolButton(width = 30.dp, height = 30.dp, onClick = onDismiss) { fg ->
+                            Icon(Icons.Default.Close, contentDescription = s.close, tint = fg, modifier = Modifier.size(17.dp))
+                        }
+                    }
+
+                    SettingsCategoryContent(
+                        activeCategory = activeCategory,
+                        settings = settings,
+                        draftUiScale = draftUiScale,
+                        onDraftUiScaleChange = { draftUiScale = it },
+                        audioStats = audioStats,
+                        audioOutputDevices = audioOutputDevices,
+                        audioInputDevices = audioInputDevices,
+                        discoveredAapPlugins = discoveredAapPlugins,
+                        discoveredClapPlugins = discoveredClapPlugins,
+                        discoveredLanServers = discoveredLanServers,
+                        connectedLanServer = connectedLanServer,
+                        discoveredLanPlugins = discoveredLanPlugins,
+                        lanBridgeBusy = lanBridgeBusy,
+                        vocalVoicebanks = vocalVoicebanks,
+                        installedVocoderCount = installedVocoderCount,
+                        onOpenDiffSingerHub = onOpenDiffSingerHub,
+                        vocalCacheSummary = vocalCacheSummary,
+                        onClearVocalCache = onClearVocalCache,
+                        onTestRemoteVocalServer = onTestRemoteVocalServer,
+                        remoteVocalServerStatus = remoteVocalServerStatus,
+                        connectedMidiDevices = connectedMidiDevices,
+                        onUpdateSettings = onUpdateSettings,
+                        onBufferMultiplierChange = onBufferMultiplierChange,
+                        onOutputDeviceChange = onOutputDeviceChange,
+                        onRefreshAudioDevices = onRefreshAudioDevices,
+                        onRestartAudioEngine = onRestartAudioEngine,
+                        onRescanAapPlugins = onRescanAapPlugins,
+                        onRescanClapPlugins = onRescanClapPlugins,
+                        onImportClapPlugin = onImportClapPlugin,
+                        onScanLanBridgeServers = onScanLanBridgeServers,
+                        onConnectLanBridge = onConnectLanBridge,
+                        onDisconnectLanBridge = onDisconnectLanBridge,
+                        onImportVocalVoicebank = onImportVocalVoicebank,
+                        onDeleteVocalVoicebank = onDeleteVocalVoicebank,
+                        onRescanMidiDevices = onRescanMidiDevices,
+                        onTestAiConnection = onTestAiConnection,
+                        onFetchAiModels = onFetchAiModels,
+                        onCopyDiagLogs = onCopyDiagLogs,
+                        onShareDiagLogs = onShareDiagLogs,
+                        modifier = Modifier.weight(1f).fillMaxWidth()
+                    )
+                }
+            }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SettingsCategoryContent(
+    activeCategory: SettingsCategory,
+    settings: DawSettingsModel,
+    draftUiScale: Float,
+    onDraftUiScaleChange: (Float) -> Unit,
+    audioStats: AudioEngineStats,
+    audioOutputDevices: List<AudioDeviceOption>,
+    audioInputDevices: List<AudioDeviceOption>,
+    discoveredAapPlugins: List<DiscoveredAapPlugin>,
+    discoveredClapPlugins: List<DiscoveredClapPlugin>,
+    discoveredLanServers: List<LanBridgeServerInfo>,
+    connectedLanServer: LanBridgeServerInfo?,
+    discoveredLanPlugins: List<DiscoveredLanPlugin>,
+    lanBridgeBusy: Boolean,
+    vocalVoicebanks: List<OpenUtauVoicebank>,
+    installedVocoderCount: Int,
+    onOpenDiffSingerHub: () -> Unit,
+    vocalCacheSummary: String,
+    onClearVocalCache: () -> Unit,
+    onTestRemoteVocalServer: (String, Int) -> Unit,
+    remoteVocalServerStatus: String?,
+    connectedMidiDevices: List<ConnectedMidiDevice>,
+    onUpdateSettings: (DawSettingsModel) -> Unit,
+    onBufferMultiplierChange: (Int) -> Unit,
+    onOutputDeviceChange: (Int) -> Unit,
+    onRefreshAudioDevices: () -> Unit,
+    onRestartAudioEngine: () -> Unit,
+    onRescanAapPlugins: () -> Unit,
+    onRescanClapPlugins: () -> Unit,
+    onImportClapPlugin: () -> Unit,
+    onScanLanBridgeServers: () -> Unit,
+    onConnectLanBridge: (String, Int) -> Unit,
+    onDisconnectLanBridge: () -> Unit,
+    onImportVocalVoicebank: () -> Unit,
+    onDeleteVocalVoicebank: (OpenUtauVoicebank) -> Unit,
+    onRescanMidiDevices: () -> Unit,
+    onTestAiConnection: (suspend (LlmProviderProfile, String) -> Result<String>)? = null,
+    onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
+    onCopyDiagLogs: (String) -> Unit = {},
+    onShareDiagLogs: () -> Unit = {},
+    modifier: Modifier = Modifier
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val animSpeed = LocalAnimationSpeed.current
+    Crossfade(
+        targetState = activeCategory,
+        animationSpec = tween(StudioMotion.durationMs(160, animSpeed)),
+        label = "settingsCat",
+        modifier = modifier
+    ) { cat ->
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 18.dp, vertical = 8.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            when (cat) {
+                                // ---------- 1. GENERAL (AT TOP!) ----------
+                                SettingsCategory.GENERAL -> {
+                                    SettingsCard(title = s.settingsLanguage) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            SegmentedChoice("简体中文", settings.language == AppLanguage.ZH_CN, Modifier.weight(1f)) {
+                                                onUpdateSettings(settings.copy(language = AppLanguage.ZH_CN))
+                                            }
+                                            SegmentedChoice("English", settings.language == AppLanguage.EN, Modifier.weight(1f)) {
+                                                onUpdateSettings(settings.copy(language = AppLanguage.EN))
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsAnimationSpeed) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                            AnimationSpeed.entries.forEach { sp ->
+                                                SegmentedChoice(
+                                                    text = s.animSpeedName(sp),
+                                                    selected = settings.animationSpeed == sp,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(animationSpeed = sp))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsMaxUndoSteps) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                            listOf(16, 32, 64, 128, 256).forEach { limit ->
+                                                SegmentedChoice(
+                                                    text = "$limit",
+                                                    selected = settings.maxUndoSteps == limit,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(maxUndoSteps = limit))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsMaxProjectSnapshots) {
+                                        StudioIntStepperSlider(
+                                            icon = Icons.Default.History,
+                                            label = s.settingsMaxProjectSnapshots,
+                                            value = settings.maxProjectSnapshots.coerceIn(5, 100),
+                                            valueRange = 5..100,
+                                            step = 5,
+                                            valueText = s.settingsSnapshotCountValue(settings.maxProjectSnapshots.coerceIn(5, 100)),
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 20,
+                                            onValueChange = { cap ->
+                                                onUpdateSettings(settings.copy(maxProjectSnapshots = cap.coerceIn(5, 100)))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+
+                                    SettingsCard(title = s.settingsAutoSave) {
+                                        val isZh = settings.language == AppLanguage.ZH_CN
+                                        SettingsSwitchRow(
+                                            label = s.settingsAutoSaveEnable,
+                                            checked = settings.autoSaveEnabled,
+                                            onCheckedChange = { on ->
+                                                onUpdateSettings(settings.copy(autoSaveEnabled = on))
+                                            }
+                                        )
+                                        if (settings.autoSaveEnabled) {
+                                            val presets = listOf(30, 60, 120, 300, 600)
+                                            fun formatInterval(sec: Int): String = when {
+                                                sec < 60 -> if (isZh) "${sec}秒" else "${sec}s"
+                                                sec % 60 == 0 -> if (isZh) "${sec / 60}分钟" else "${sec / 60}m"
+                                                else -> if (isZh) "${sec / 60}分${sec % 60}秒" else "${sec / 60}m${sec % 60}s"
+                                            }
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                presets.forEach { sec ->
+                                                    SegmentedChoice(
+                                                        text = formatInterval(sec),
+                                                        selected = settings.autoSaveIntervalSec == sec,
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        onUpdateSettings(settings.copy(autoSaveIntervalSec = sec))
+                                                    }
+                                                }
+                                            }
+                                            SettingsRow(label = s.settingsAutoSaveInterval) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(p.bgSurface)
+                                                            .clickable {
+                                                                val step = if (settings.autoSaveIntervalSec <= 120) 15 else 30
+                                                                onUpdateSettings(
+                                                                    settings.copy(
+                                                                        autoSaveIntervalSec = (settings.autoSaveIntervalSec - step).coerceIn(15, 1800)
+                                                                    )
+                                                                )
+                                                            }
+                                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Text("−", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                                    }
+                                                    Text(
+                                                        text = formatInterval(settings.autoSaveIntervalSec),
+                                                        color = p.accentPrimary,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.5.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        modifier = Modifier.widthIn(min = 54.dp)
+                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .background(p.bgSurface)
+                                                            .clickable {
+                                                                val step = if (settings.autoSaveIntervalSec < 120) 15 else 30
+                                                                onUpdateSettings(
+                                                                    settings.copy(
+                                                                        autoSaveIntervalSec = (settings.autoSaveIntervalSec + step).coerceIn(15, 1800)
+                                                                    )
+                                                                )
+                                                            }
+                                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                    ) {
+                                                        Text("+", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsWorkspaceLayout) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            SegmentedChoice(s.layoutPresetBalanced, false, Modifier.weight(1f)) {
+                                                onUpdateSettings(settings.copy(layout = WorkspaceLayoutConfig()))
+                                            }
+                                            SegmentedChoice(s.layoutPresetPianoFocus, false, Modifier.weight(1f)) {
+                                                onUpdateSettings(settings.copy(layout = settings.layout.copy(bottomPanelRatio = 0.60f, showBottomDock = true)))
+                                            }
+                                            SegmentedChoice(s.layoutPresetSynthFocus, false, Modifier.weight(1f)) {
+                                                onUpdateSettings(settings.copy(layout = settings.layout.copy(bottomPanelRatio = 0.48f, showBottomDock = true)))
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- 2. THEME & DEFERRED UI SCALE ----------
+                                SettingsCategory.APPEARANCE -> {
+                                    val monetSupported = remember { isMonetDynamicColorSupported() }
+                                    val monetDark = rememberMonetColorScheme(isLight = false)
+                                    val monetLight = rememberMonetColorScheme(isLight = true)
+                                    val liveMonetSwatches = remember(p.isLight, monetDark, monetLight) {
+                                        val scheme = if (p.isLight) monetLight else monetDark
+                                        if (scheme != null) extractMonetPreviewSwatches(scheme) else emptyList()
+                                    }
+                                    val isMonetSkin = settings.surfaceSkin == SurfaceSkin.MONET_DARK ||
+                                        settings.surfaceSkin == SurfaceSkin.MONET_LIGHT
+
+                                    // Live Theme Preview Banner
+                                    SettingsCard(title = s.settingsThemeLivePreview) {
+                                        val bannerShape = RoundedCornerShape(p.scaledRadius(14.dp))
+                                        Column(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(bannerShape)
+                                                .background(p.bgFloating)
+                                                .glassBorder(
+                                                    shape = bannerShape,
+                                                    highlightAlpha = p.glassBorderHighlightAlpha()
+                                                )
+                                                .padding(12.dp),
+                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Text(
+                                                        text = s.skinName(settings.surfaceSkin),
+                                                        color = p.textPrimary,
+                                                        fontSize = 12.5.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
+                                                            .background(p.bgSurface)
+                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = if (p.isLight) s.settingsThemeLightBadge else s.settingsThemeDarkBadge,
+                                                            color = p.textSecondary,
+                                                            fontSize = 9.5.sp,
+                                                            fontWeight = FontWeight.Medium
+                                                        )
+                                                    }
+                                                    if (p.isMonetActive) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
+                                                                .background(p.accentPrimary.copy(alpha = 0.18f))
+                                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = s.settingsMonetActiveBadge,
+                                                                color = p.accentPrimary,
+                                                                fontSize = 9.5.sp,
+                                                                fontWeight = FontWeight.SemiBold
+                                                            )
+                                                        }
+                                                    } else if (settings.customAccentColorHex != null) {
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
+                                                                .background(p.accentPrimary.copy(alpha = 0.18f))
+                                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                        ) {
+                                                            Text(
+                                                                text = s.settingsCustomAccentActive,
+                                                                color = p.accentPrimary,
+                                                                fontSize = 9.5.sp,
+                                                                fontWeight = FontWeight.SemiBold
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    listOf(
+                                                        p.accentPrimary,
+                                                        p.accentSecondary,
+                                                        p.accentPlay,
+                                                        p.accentAmber
+                                                    ).forEach { chipColor ->
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(12.dp)
+                                                                .clip(CircleShape)
+                                                                .background(chipColor)
+                                                                .border(0.75.dp, p.borderActive, CircleShape)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            // Miniature DAW timeline strip preview responding live to skin/glass/radius/contrast
+                                            val laneShape = RoundedCornerShape(p.scaledRadius(9.dp))
+                                            val clipShape = RoundedCornerShape(p.scaledRadius(6.dp))
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .height(28.dp)
+                                                    .clip(laneShape)
+                                                    .background(p.bgCanvas)
+                                                    .border(0.75.dp, p.glassBorder, laneShape)
+                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .width(42.dp)
+                                                        .fillMaxHeight()
+                                                        .clip(clipShape)
+                                                        .background(p.bgPanel)
+                                                        .border(0.5.dp, p.borderHairline, clipShape)
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(1.2f)
+                                                        .fillMaxHeight()
+                                                        .clip(clipShape)
+                                                        .background(p.accentPrimary.copy(alpha = 0.85f))
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(0.8f)
+                                                        .fillMaxHeight()
+                                                        .clip(clipShape)
+                                                        .background(p.accentSecondary.copy(alpha = 0.78f))
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .weight(0.6f)
+                                                        .fillMaxHeight()
+                                                        .clip(clipShape)
+                                                        .background(p.accentPlay.copy(alpha = 0.72f))
+                                                )
+                                            }
+                                            if (!monetSupported && (settings.useDynamicMonetColor || isMonetSkin)) {
+                                                Text(
+                                                    text = s.settingsMonetUnavailableNote,
+                                                    color = p.textMuted,
+                                                    fontSize = 10.sp,
+                                                    lineHeight = 13.5.sp
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Android 12+ Material You Monet Dynamic Color Card
+                                    SettingsCard(title = s.settingsMonetTitle) {
+                                        SettingsSwitchRow(
+                                            label = s.settingsMonetTitle,
+                                            checked = settings.useDynamicMonetColor
+                                        ) { enabled ->
+                                            onUpdateSettings(
+                                                settings.copy(
+                                                    useDynamicMonetColor = enabled,
+                                                    customAccentColorHex = if (enabled) null else settings.customAccentColorHex
+                                                )
+                                            )
+                                        }
+                                        if (monetSupported && liveMonetSwatches.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(p.scaledRadius(10.dp)))
+                                                    .background(p.bgSurface)
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = s.settingsMonetWallpaperSwatches,
+                                                    color = p.textSecondary,
+                                                    fontSize = 10.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    liveMonetSwatches.forEach { swatch ->
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(14.dp)
+                                                                .clip(CircleShape)
+                                                                .background(swatch)
+                                                                .border(0.75.dp, p.borderActive, CircleShape)
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        } else if (!monetSupported) {
+                                            Text(
+                                                text = s.settingsMonetUnavailableNote,
+                                                color = p.textMuted,
+                                                fontSize = 10.sp,
+                                                lineHeight = 13.5.sp
+                                            )
+                                        }
+                                    }
+
+                                    // All 7 SurfaceSkin Visual Theme Cards (2-column grid with live mini-preview)
+                                    SettingsCard(title = s.settingsSurfaceSkin) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            SurfaceSkin.entries.chunked(2).forEach { rowSkins ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    rowSkins.forEach { skin ->
+                                                        val preview = buildStudioPalette(
+                                                            skin = skin,
+                                                            accent = settings.accentPreset,
+                                                            useDynamicMonetColor = settings.useDynamicMonetColor,
+                                                            customAccentColorHex = settings.customAccentColorHex,
+                                                            glassOpacity = settings.glassOpacity,
+                                                            cornerRadiusScale = settings.cornerRadiusScale,
+                                                            surfaceContrast = settings.surfaceContrast,
+                                                            monetDarkScheme = monetDark,
+                                                            monetLightScheme = monetLight
+                                                        )
+                                                        val selected = settings.surfaceSkin == skin
+                                                        val cardShape = RoundedCornerShape(p.scaledRadius(12.dp))
+                                                        val swatchShape = RoundedCornerShape(p.scaledRadius(7.dp))
+                                                        val skinUsesMonet = skin == SurfaceSkin.MONET_DARK || skin == SurfaceSkin.MONET_LIGHT
+                                                        Row(
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .clip(cardShape)
+                                                                .background(if (selected) p.accentPrimary.copy(alpha = 0.16f) else p.bgSurface)
+                                                                .border(
+                                                                    width = if (selected) 1.3.dp else 0.75.dp,
+                                                                    color = if (selected) p.accentPrimary else p.borderHairline,
+                                                                    shape = cardShape
+                                                                )
+                                                                .clickable { onUpdateSettings(settings.copy(surfaceSkin = skin)) }
+                                                                .padding(horizontal = 9.dp, vertical = 8.dp),
+                                                            verticalAlignment = Alignment.CenterVertically,
+                                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                        ) {
+                                                            // Live mini studio swatch preview
+                                                            Column(
+                                                                modifier = Modifier
+                                                                    .size(width = 36.dp, height = 24.dp)
+                                                                    .clip(swatchShape)
+                                                                    .background(preview.bgDeepest)
+                                                                    .border(0.75.dp, preview.borderActive, swatchShape)
+                                                                    .padding(3.dp),
+                                                                verticalArrangement = Arrangement.SpaceBetween
+                                                            ) {
+                                                                Box(
+                                                                    modifier = Modifier
+                                                                        .fillMaxWidth()
+                                                                        .height(6.dp)
+                                                                        .clip(RoundedCornerShape(2.dp))
+                                                                        .background(preview.bgPanel)
+                                                                )
+                                                                Row(
+                                                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                                                    verticalAlignment = Alignment.CenterVertically
+                                                                ) {
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .size(6.dp)
+                                                                            .clip(CircleShape)
+                                                                            .background(preview.accentPrimary)
+                                                                    )
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .size(6.dp)
+                                                                            .clip(CircleShape)
+                                                                            .background(preview.accentSecondary)
+                                                                    )
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .weight(1f)
+                                                                            .height(4.dp)
+                                                                            .clip(RoundedCornerShape(2.dp))
+                                                                            .background(preview.bgSurfaceHover)
+                                                                    )
+                                                                }
+                                                            }
+                                                            Column(
+                                                                modifier = Modifier.weight(1f),
+                                                                verticalArrangement = Arrangement.spacedBy(1.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = s.skinName(skin),
+                                                                    color = if (selected) p.accentPrimary else p.textPrimary,
+                                                                    fontSize = 11.sp,
+                                                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                                    maxLines = 1,
+                                                                    overflow = TextOverflow.Ellipsis
+                                                                )
+                                                                Text(
+                                                                    text = when {
+                                                                        skinUsesMonet -> "Material You"
+                                                                        preview.isLight -> s.settingsThemeLightBadge
+                                                                        else -> s.settingsThemeDarkBadge
+                                                                    },
+                                                                    color = p.textMuted,
+                                                                    fontSize = 9.sp,
+                                                                    maxLines = 1
+                                                                )
+                                                            }
+                                                            if (selected) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Check,
+                                                                    contentDescription = null,
+                                                                    tint = p.accentPrimary,
+                                                                    modifier = Modifier.size(14.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                    if (rowSkins.size == 1) {
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Accent Presets + 12 Free Custom Accent Swatches
+                                    SettingsCard(title = s.settingsAccentColor) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                        ) {
+                                            AccentPreset.entries.forEach { preset ->
+                                                val selected = settings.customAccentColorHex == null && settings.accentPreset == preset
+                                                val c = Color(preset.primaryHex)
+                                                val chipShape = RoundedCornerShape(p.scaledRadius(12.dp))
+                                                Column(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(chipShape)
+                                                        .background(if (selected) c.copy(alpha = 0.18f) else p.bgSurface)
+                                                        .border(
+                                                            width = if (selected) 1.2.dp else 0.dp,
+                                                            color = if (selected) c else Color.Transparent,
+                                                            shape = chipShape
+                                                        )
+                                                        .clickable {
+                                                            onUpdateSettings(
+                                                                settings.copy(
+                                                                    accentPreset = preset,
+                                                                    customAccentColorHex = null
+                                                                )
+                                                            )
+                                                        }
+                                                        .padding(vertical = 8.dp),
+                                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(c))
+                                                    Text(
+                                                        text = s.accentName(preset),
+                                                        color = if (selected) c else p.textSecondary,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(0.5.dp)
+                                                .background(p.borderHairline)
+                                        )
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = s.settingsCustomAccentTitle,
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                settings.customAccentColorHex?.let { hex ->
+                                                    Text(
+                                                        text = "#%06X".format(hex and 0xFFFFFFL),
+                                                        color = p.accentPrimary,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp,
+                                                        fontWeight = FontWeight.SemiBold
+                                                    )
+                                                }
+                                            }
+                                            if (settings.customAccentColorHex != null) {
+                                                ActionPill(
+                                                    text = s.settingsCustomAccentReset,
+                                                    accent = p.accentSecondary
+                                                ) {
+                                                    onUpdateSettings(settings.copy(customAccentColorHex = null))
+                                                }
+                                            }
+                                        }
+
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            CUSTOM_ACCENT_SWATCHES.chunked(6).forEach { rowHues ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                                    verticalAlignment = Alignment.CenterVertically
+                                                ) {
+                                                    rowHues.forEach { hex ->
+                                                        val swatchColor = Color(hex)
+                                                        val chosen = settings.customAccentColorHex == hex
+                                                        Box(
+                                                            modifier = Modifier
+                                                                .size(28.dp)
+                                                                .clip(CircleShape)
+                                                                .background(swatchColor)
+                                                                .border(
+                                                                    width = if (chosen) 2.2.dp else 0.75.dp,
+                                                                    color = if (chosen) p.textPrimary else p.borderSubtle,
+                                                                    shape = CircleShape
+                                                                )
+                                                                .clickable {
+                                                                    onUpdateSettings(settings.copy(customAccentColorHex = hex))
+                                                                },
+                                                            contentAlignment = Alignment.Center
+                                                        ) {
+                                                            if (chosen) {
+                                                                Icon(
+                                                                    imageVector = Icons.Default.Check,
+                                                                    contentDescription = null,
+                                                                    tint = p.onAccent,
+                                                                    modifier = Modifier.size(14.dp)
+                                                                )
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Deep Style Tuning: Glass Opacity, Corner Roundness, Surface Contrast
+                                    SettingsCard(title = s.settingsThemeTuningTitle) {
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.BlurOn,
+                                            label = s.settingsGlassOpacity,
+                                            value = settings.glassOpacity.coerceIn(0.55f, 1.00f),
+                                            valueRange = 0.55f..1.00f,
+                                            step = 0.05f,
+                                            valueText = "${(settings.glassOpacity.coerceIn(0.55f, 1.00f) * 100f).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 0.88f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.55f, 1.00f)
+                                                onUpdateSettings(settings.copy(glassOpacity = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.RoundedCorner,
+                                            label = s.settingsCornerRoundness,
+                                            value = settings.cornerRadiusScale.coerceIn(0.40f, 1.40f),
+                                            valueRange = 0.40f..1.40f,
+                                            step = 0.10f,
+                                            valueText = "${(settings.cornerRadiusScale.coerceIn(0.40f, 1.40f) * 100f).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 1.00f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 10f).roundToInt() / 10f).coerceIn(0.40f, 1.40f)
+                                                onUpdateSettings(settings.copy(cornerRadiusScale = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.Contrast,
+                                            label = s.settingsSurfaceContrast,
+                                            value = settings.surfaceContrast.coerceIn(0.80f, 1.25f),
+                                            valueRange = 0.80f..1.25f,
+                                            step = 0.05f,
+                                            valueText = "${(settings.surfaceContrast.coerceIn(0.80f, 1.25f) * 100f).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 1.00f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.80f, 1.25f)
+                                                onUpdateSettings(settings.copy(surfaceContrast = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                    }
+
+                                    // UI SCALE: Only commits on finger release / step click (onValueChangeFinished)!
+                                    SettingsCard(title = s.settingsUiScale) {
+                                        val latestDraftScaleRef = remember { floatArrayOf(draftUiScale) }
+                                        SideEffect { latestDraftScaleRef[0] = draftUiScale }
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.ZoomIn,
+                                            label = s.settingsUiScale,
+                                            value = draftUiScale,
+                                            valueRange = 0.75f..1.25f,
+                                            step = 0.05f,
+                                            valueText = "${(draftUiScale * 100).roundToInt()}%",
+                                            accentColor = if (abs(draftUiScale - settings.uiScale) > 0.005f) p.accentAmber else p.accentPrimary,
+                                            defaultValue = 1.0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.75f, 1.25f)
+                                                latestDraftScaleRef[0] = snapped
+                                                onDraftUiScaleChange(snapped)
+                                            },
+                                            onValueChangeFinished = {
+                                                val committed = latestDraftScaleRef[0].coerceIn(0.75f, 1.25f)
+                                                if (abs(committed - settings.uiScale) > 0.001f) {
+                                                    onUpdateSettings(settings.copy(uiScale = committed))
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            listOf(0.85f to "85%", 1.0f to "100%", 1.15f to "115%", 1.25f to "125%").forEach { (sc, lbl) ->
+                                                SegmentedChoice(
+                                                    text = lbl,
+                                                    selected = abs(settings.uiScale - sc) < 0.02f,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    latestDraftScaleRef[0] = sc
+                                                    onDraftUiScaleChange(sc)
+                                                    onUpdateSettings(settings.copy(uiScale = sc))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // Signature IridesWave ("光波") Waveform Style & Detail Customization with Live Preview!
+                                    SettingsCard(title = s.settingsWaveformStyle) {
+                                        val previewPeaks = remember {
+                                            List(192) { i ->
+                                                val t = i / 192.0
+                                                val env = kotlin.math.sin(t * Math.PI).toFloat().coerceAtLeast(0.12f)
+                                                val pulse = kotlin.math.abs(kotlin.math.sin(t * 24.0) * kotlin.math.cos(t * 7.5)).toFloat()
+                                                (0.14f + env * (0.28f + 0.58f * pulse)).coerceIn(0.08f, 0.98f)
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(52.dp)
+                                                .clip(RoundedCornerShape(12.dp))
+                                                .background(p.bgDeepest)
+                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                        ) {
+                                            androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
+                                                drawStudioWaveform(
+                                                    peaks = previewPeaks,
+                                                    clipColor = p.accentPrimary,
+                                                    accentPrimary = p.accentPrimary,
+                                                    accentSecondary = p.accentSecondary,
+                                                    isLight = p.isLight,
+                                                    style = settings.waveformStyle,
+                                                    detail = settings.waveformDetail
+                                                )
+                                            }
+                                        }
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            WaveformStyle.entries.forEach { ws ->
+                                                SegmentedChoice(
+                                                    text = s.waveformStyleName(ws),
+                                                    selected = settings.waveformStyle == ws,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(waveformStyle = ws))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsWaveformDetail) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            WaveformDetail.entries.forEach { wd ->
+                                                SegmentedChoice(
+                                                    text = s.waveformDetailName(wd),
+                                                    selected = settings.waveformDetail == wd,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(waveformDetail = wd))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsClipNotePreviewColor) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            ClipNotePreviewColorMode.entries.forEach { cm ->
+                                                SegmentedChoice(
+                                                    text = s.clipNotePreviewColorModeName(cm),
+                                                    selected = settings.clipNotePreviewColorMode == cm,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(clipNotePreviewColorMode = cm))
+                                                }
+                                            }
+                                        }
+                                        SettingsSwitchRow(
+                                            label = s.settingsPianoRollVocalWaveform,
+                                            checked = settings.pianoRollShowVocalWaveform
+                                        ) {
+                                            onUpdateSettings(settings.copy(pianoRollShowVocalWaveform = it))
+                                        }
+                                    }
+                                }
+
+                                // ---------- 3. TRACKS & EDITING ----------
+                                SettingsCategory.TRACKS -> {
+                                    SettingsCard(title = s.settingsTrackColorMode) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            TrackColorMode.entries.forEach { mode ->
+                                                SegmentedChoice(
+                                                    text = s.trackColorModeName(mode),
+                                                    selected = settings.trackColorMode == mode,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(trackColorMode = mode))
+                                                }
+                                            }
+                                        }
+
+                                        if (settings.trackColorMode == TrackColorMode.FIXED) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                STUDIO_COLOR_SWATCHES.forEach { col ->
+                                                    val chosen = settings.fixedTrackColorHex == col
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(24.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(col))
+                                                            .border(
+                                                                width = if (chosen) 2.2.dp else 0.dp,
+                                                                color = if (chosen) p.textPrimary else Color.Transparent,
+                                                                shape = CircleShape
+                                                            )
+                                                            .clickable { onUpdateSettings(settings.copy(fixedTrackColorHex = col)) }
+                                                    )
+                                                }
+                                            }
+                                        } else {
+                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                TrackColorPalette.entries.forEach { pal ->
+                                                    val active = settings.trackColorPalette == pal
+                                                    val rowShape = RoundedCornerShape(12.dp)
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .fillMaxWidth()
+                                                            .clip(rowShape)
+                                                            .background(if (active) p.accentPrimary.copy(alpha = 0.16f) else p.bgSurface)
+                                                            .border(
+                                                                width = if (active) 1.dp else 0.dp,
+                                                                color = if (active) p.accentPrimary else Color.Transparent,
+                                                                shape = rowShape
+                                                            )
+                                                            .clickable { onUpdateSettings(settings.copy(trackColorPalette = pal)) }
+                                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.SpaceBetween
+                                                    ) {
+                                                        Text(
+                                                            text = s.trackColorPaletteName(pal),
+                                                            color = if (active) p.accentPrimary else p.textPrimary,
+                                                            fontSize = 11.5.sp,
+                                                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal
+                                                        )
+                                                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                                            pal.swatches.take(6).forEach { hex ->
+                                                                Box(modifier = Modifier.size(12.dp).clip(CircleShape).background(Color(hex)))
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsWorkspaceLayout) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            Text(
+                                                text = s.settingsTrackHeight,
+                                                color = p.textPrimary,
+                                                fontSize = 12.sp
+                                            )
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                TrackHeightMode.entries.forEach { mode ->
+                                                    val isPresetSelected = settings.trackHeightMode == mode &&
+                                                        abs(settings.trackHeightDp - mode.rowDp.toFloat()) <= 1.5f
+                                                    SegmentedChoice(
+                                                        text = "${s.trackHeightModeName(mode)} ${mode.rowDp}",
+                                                        selected = isPresetSelected,
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                trackHeightMode = mode,
+                                                                trackHeightDp = mode.rowDp.toFloat()
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                            StudioCompactSlider(
+                                                icon = Icons.Default.Height,
+                                                label = s.settingsCustomTrackHeight,
+                                                value = settings.trackHeightDp.coerceIn(24f, 150f),
+                                                valueRange = 24f..150f,
+                                                step = 2f,
+                                                valueText = "${settings.trackHeightDp.coerceIn(24f, 150f).roundToInt()} dp",
+                                                accentColor = if (settings.trackHeightDp <= 38f) p.accentSecondary else p.accentPrimary,
+                                                defaultValue = 92f,
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw / 2f).roundToInt() * 2f).coerceIn(24f, 150f)
+                                                    val inferredMode = when {
+                                                        snapped <= 38f -> TrackHeightMode.MICRO
+                                                        snapped <= 78f -> TrackHeightMode.COMPACT
+                                                        snapped <= 104f -> TrackHeightMode.STANDARD
+                                                        else -> TrackHeightMode.LARGE
+                                                    }
+                                                    onUpdateSettings(
+                                                        settings.copy(
+                                                            trackHeightMode = inferredMode,
+                                                            trackHeightDp = snapped
+                                                        )
+                                                    )
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                        }
+                                        SettingsRow(label = s.settingsPlayheadFollow) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                PlayheadFollowMode.entries.forEach { mode ->
+                                                    SegmentedChoice(s.playheadFollowName(mode), settings.playheadFollowMode == mode) {
+                                                        onUpdateSettings(settings.copy(playheadFollowMode = mode))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsRow(label = s.settingsDefaultGrid) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                GridSnap.entries.forEach { snap ->
+                                                    SegmentedChoice(snap.label, settings.defaultGridSnap == snap) {
+                                                        onUpdateSettings(settings.copy(defaultGridSnap = snap))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.GridOn,
+                                            label = s.settingsSnapSensitivity,
+                                            value = settings.snapSensitivity,
+                                            valueRange = 0.15f..1.0f,
+                                            step = 0.05f,
+                                            valueText = "${(settings.snapSensitivity * 100).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 0.75f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.15f, 1.0f)
+                                                onUpdateSettings(settings.copy(snapSensitivity = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        SettingsRow(label = s.settingsClipDoubleTap) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                ClipDoubleTapAction.entries.forEach { act ->
+                                                    SegmentedChoice(s.clipDoubleTapName(act), settings.clipDoubleTapAction == act) {
+                                                        onUpdateSettings(settings.copy(clipDoubleTapAction = act))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsRow(label = s.settingsTrackDoubleTap) {
+                                            val trackDblActions = listOf(
+                                                ClipDoubleTapAction.TOGGLE_SELECT,
+                                                ClipDoubleTapAction.CONTEXT_MENU
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                trackDblActions.forEach { act ->
+                                                    val isSelected = if (act == ClipDoubleTapAction.TOGGLE_SELECT) {
+                                                        settings.trackDoubleTapAction == ClipDoubleTapAction.TOGGLE_SELECT
+                                                    } else {
+                                                        settings.trackDoubleTapAction != ClipDoubleTapAction.TOGGLE_SELECT
+                                                    }
+                                                    SegmentedChoice(s.clipDoubleTapName(act), isSelected) {
+                                                        onUpdateSettings(settings.copy(trackDoubleTapAction = act))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsRow(label = s.settingsPluginDoubleTap) {
+                                            val pluginDblActions = listOf(
+                                                ClipDoubleTapAction.TOGGLE_SELECT,
+                                                ClipDoubleTapAction.CONTEXT_MENU
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                pluginDblActions.forEach { act ->
+                                                    val isSelected = if (act == ClipDoubleTapAction.TOGGLE_SELECT) {
+                                                        settings.pluginDoubleTapAction == ClipDoubleTapAction.TOGGLE_SELECT
+                                                    } else {
+                                                        settings.pluginDoubleTapAction != ClipDoubleTapAction.TOGGLE_SELECT
+                                                    }
+                                                    SegmentedChoice(s.clipDoubleTapName(act), isSelected) {
+                                                        onUpdateSettings(settings.copy(pluginDoubleTapAction = act))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsRow(label = s.settingsPianoSustainMode) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                PianoSustainMode.entries.forEach { mode ->
+                                                    SegmentedChoice(s.sustainModeName(mode), settings.pianoSustainMode == mode) {
+                                                        onUpdateSettings(settings.copy(pianoSustainMode = mode))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsSwitchRow(s.layoutShowPan, settings.layout.showMixerPanSliders) {
+                                            onUpdateSettings(settings.copy(layout = settings.layout.copy(showMixerPanSliders = it)))
+                                        }
+                                        SettingsSwitchRow(s.layoutShowMeters, settings.layout.showStereoMeters) {
+                                            onUpdateSettings(settings.copy(layout = settings.layout.copy(showStereoMeters = it)))
+                                        }
+                                        SettingsSwitchRow(s.settingsAuditionNotes, settings.auditionNotesInPianoRoll) {
+                                            onUpdateSettings(settings.copy(auditionNotesInPianoRoll = it))
+                                        }
+                                        SettingsSwitchRow(s.settingsShowKeyNames, settings.showKeyLabelsOnPiano) {
+                                            onUpdateSettings(settings.copy(showKeyLabelsOnPiano = it))
+                                        }
+                                        SettingsSwitchRow(s.settingsNewClipLoopDefault, settings.newClipLoopByDefault) {
+                                            onUpdateSettings(settings.copy(newClipLoopByDefault = it))
+                                        }
+                                        SettingsSwitchRow(s.settingsShowLyricsOnMidiClips, settings.showLyricsOnMidiClips) {
+                                            onUpdateSettings(settings.copy(showLyricsOnMidiClips = it))
+                                        }
+                                        SettingsSwitchRow(s.settingsAutoPauseAfterLastClip, settings.autoPauseAfterLastClip) {
+                                            onUpdateSettings(settings.copy(autoPauseAfterLastClip = it))
+                                        }
+                                    }
+
+                                    // Recording Overdub & Count-In Metronome Settings
+                                    SettingsCard(title = s.settingsRecordingSection) {
+                                        SettingsSwitchRow(s.recordOverdub, settings.recordOverdub) {
+                                            onUpdateSettings(settings.copy(recordOverdub = it))
+                                        }
+                                        SettingsRow(label = s.countInLabel) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                listOf(0, 2, 4, 8).forEach { beats ->
+                                                    SegmentedChoice(s.countInBeatsLabel(beats), settings.countInBeats == beats) {
+                                                        onUpdateSettings(settings.copy(countInBeats = beats))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsRow(label = s.countInSoundLabel) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                CountInSoundType.entries.forEach { snd ->
+                                                    SegmentedChoice(s.countInSoundName(snd), settings.countInSoundType == snd) {
+                                                        onUpdateSettings(settings.copy(countInSoundType = snd))
+                                                        CountInSoundPlayer.playBeatTone(snd, accented = true)
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- 3b. SHORTCUTS & TOUCH GESTURE MODIFIERS ----------
+                                SettingsCategory.SHORTCUTS -> {
+                                    SettingsCard(title = s.settingsTouchGestures) {
+                                        GestureActionDropdownRow(
+                                            label = s.gestureTwoFingerTap,
+                                            current = settings.twoFingerTapAction,
+                                            onSelect = { onUpdateSettings(settings.copy(twoFingerTapAction = it)) }
+                                        )
+                                        GestureActionDropdownRow(
+                                            label = s.gestureThreeFingerTap,
+                                            current = settings.threeFingerTapAction,
+                                            onSelect = { onUpdateSettings(settings.copy(threeFingerTapAction = it)) }
+                                        )
+                                        GestureActionDropdownRow(
+                                            label = s.gestureMultiFingerSwipe,
+                                            current = settings.multiFingerSwipeAction,
+                                            onSelect = { onUpdateSettings(settings.copy(multiFingerSwipeAction = it)) }
+                                        )
+                                        GestureActionDropdownRow(
+                                            label = s.gestureFourFingerSwipe,
+                                            current = settings.fourFingerSwipeAction,
+                                            onSelect = { onUpdateSettings(settings.copy(fourFingerSwipeAction = it)) }
+                                        )
+                                    }
+
+                                    SettingsCard(title = s.settingsKeyboardShortcuts) {
+                                        AboutInfoRow(s.undo, "Ctrl + Z")
+                                        AboutInfoRow(s.redo, "Ctrl + Shift + Z / Ctrl + Y")
+                                        AboutInfoRow(s.fileSave, "Ctrl + S")
+                                        AboutInfoRow("${s.play} / ${s.stop}", "Space")
+                                        AboutInfoRow(s.record, "R")
+                                    }
+                                }
+
+                                // ---------- 4. AUDIO ENGINE & I/O DEVICES / CHANNELS ----------
+                                SettingsCategory.AUDIO -> {
+                                    SettingsCard(title = "Oboe / AAudio") {
+                                        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            StatBadge(s.settingsSampleRate, "${audioStats.sampleRate} Hz", Modifier.weight(1f))
+                                            StatBadge(s.settingsBurstSize, "${audioStats.framesPerBurst}", Modifier.weight(1f))
+                                            StatBadge(s.settingsEstLatency, "%.1f ms".format(audioStats.estimatedLatencyMs), Modifier.weight(1f))
+                                        }
+                                        SettingsRow(label = s.settingsBufferProfile) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                SegmentedChoice(s.bufferLow, settings.bufferMultiplier == 1) {
+                                                    onUpdateSettings(settings.copy(bufferMultiplier = 1))
+                                                    onBufferMultiplierChange(1)
+                                                }
+                                                SegmentedChoice(s.bufferBalanced, settings.bufferMultiplier == 2) {
+                                                    onUpdateSettings(settings.copy(bufferMultiplier = 2))
+                                                    onBufferMultiplierChange(2)
+                                                }
+                                                SegmentedChoice(s.bufferSafe, settings.bufferMultiplier == 3) {
+                                                    onUpdateSettings(settings.copy(bufferMultiplier = 3))
+                                                    onBufferMultiplierChange(3)
+                                                }
+                                            }
+                                        }
+                                        SettingsRow(label = "Audio Stream") {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                ActionPill(text = s.audioRefreshDevices, accent = p.accentSecondary, onClick = onRefreshAudioDevices)
+                                                ActionPill(text = s.restartAudioEngine, accent = p.accentPrimary, onClick = onRestartAudioEngine)
+                                            }
+                                        }
+                                    }
+
+                                    // Complete Audio Input & Output Device + Input Channel Routing
+                                    SettingsCard(title = "${s.audioOutputDevice} / ${s.audioInputDevice}") {
+                                        // Output Device Picker
+                                        var outExpanded by remember { mutableStateOf(false) }
+                                        val selectedOutLabel = audioOutputDevices.firstOrNull { it.id == settings.audioOutputDeviceId }?.name
+                                            ?: s.audioSystemDefault
+                                        SettingsRow(label = s.audioOutputDevice) {
+                                            Box {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .clickable { outExpanded = true }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(selectedOutLabel, color = p.accentPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp))
+                                                    Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                                }
+                                                StudioDropdownMenu(expanded = outExpanded, onDismissRequest = { outExpanded = false }) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(s.audioSystemDefault, color = if (settings.audioOutputDeviceId == 0) p.accentPrimary else p.textPrimary, fontSize = 12.sp) },
+                                                        onClick = {
+                                                            outExpanded = false
+                                                            onUpdateSettings(settings.copy(audioOutputDeviceId = 0))
+                                                            onOutputDeviceChange(0)
+                                                        }
+                                                    )
+                                                    audioOutputDevices.forEach { dev ->
+                                                        DropdownMenuItem(
+                                                            text = { Text("${dev.name} (${dev.maxChannels}ch)", color = if (settings.audioOutputDeviceId == dev.id) p.accentPrimary else p.textPrimary, fontSize = 12.sp) },
+                                                            onClick = {
+                                                                outExpanded = false
+                                                                onUpdateSettings(settings.copy(audioOutputDeviceId = dev.id))
+                                                                onOutputDeviceChange(dev.id)
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Input Microphone / USB Audio Interface Picker
+                                        var inExpanded by remember { mutableStateOf(false) }
+                                        val selectedInLabel = audioInputDevices.firstOrNull { it.id == settings.audioInputDeviceId }?.name
+                                            ?: s.audioSystemDefault
+                                        SettingsRow(label = s.audioInputDevice) {
+                                            Box {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .clickable { inExpanded = true }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(selectedInLabel, color = p.accentSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp))
+                                                    Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                                }
+                                                StudioDropdownMenu(expanded = inExpanded, onDismissRequest = { inExpanded = false }) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(s.audioSystemDefault, color = if (settings.audioInputDeviceId == 0) p.accentSecondary else p.textPrimary, fontSize = 12.sp) },
+                                                        onClick = {
+                                                            inExpanded = false
+                                                            onUpdateSettings(settings.copy(audioInputDeviceId = 0))
+                                                        }
+                                                    )
+                                                    audioInputDevices.forEach { dev ->
+                                                        DropdownMenuItem(
+                                                            text = { Text("${dev.name} (${dev.maxChannels}ch)", color = if (settings.audioInputDeviceId == dev.id) p.accentSecondary else p.textPrimary, fontSize = 12.sp) },
+                                                            onClick = {
+                                                                inExpanded = false
+                                                                onUpdateSettings(settings.copy(audioInputDeviceId = dev.id))
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // Input Channel Mode Selector
+                                        SettingsRow(label = s.audioInputChannel) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                AudioInputChannelMode.entries.forEach { mode ->
+                                                    SegmentedChoice(
+                                                        text = s.audioChannelModeName(mode),
+                                                        selected = settings.audioInputChannelMode == mode
+                                                    ) {
+                                                        onUpdateSettings(settings.copy(audioInputChannelMode = mode))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- 5. DEVICES (MIDI HARDWARE DEVICE & CHANNEL ROUTING!) ----------
+                                SettingsCategory.DEVICES -> {
+                                    SettingsCard(title = s.midiSectionTitle) {
+                                        SettingsRow(
+                                            label = if (connectedMidiDevices.isEmpty()) s.midiNoDevices
+                                            else s.midiInputReady(connectedMidiDevices.size)
+                                        ) {
+                                            ActionPill(text = s.midiRescan, accent = p.accentPrimary, onClick = onRescanMidiDevices)
+                                        }
+
+                                        // MIDI Input Device Selector
+                                        var midiDevExpanded by remember { mutableStateOf(false) }
+                                        val selectedMidiDevLabel = if (settings.midiInputDeviceId < 0) s.midiAllDevices
+                                        else connectedMidiDevices.firstOrNull { it.id == settings.midiInputDeviceId }?.name ?: s.midiAllDevices
+                                        SettingsRow(label = s.midiInputDevice) {
+                                            Box {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .clickable { midiDevExpanded = true }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(selectedMidiDevLabel, color = p.accentPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.widthIn(max = 180.dp))
+                                                    Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                                }
+                                                StudioDropdownMenu(expanded = midiDevExpanded, onDismissRequest = { midiDevExpanded = false }) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(s.midiAllDevices, color = if (settings.midiInputDeviceId < 0) p.accentPrimary else p.textPrimary, fontSize = 12.sp) },
+                                                        onClick = {
+                                                            midiDevExpanded = false
+                                                            onUpdateSettings(settings.copy(midiInputDeviceId = -1))
+                                                        }
+                                                    )
+                                                    connectedMidiDevices.forEach { dev ->
+                                                        DropdownMenuItem(
+                                                            text = { Text(dev.name, color = if (settings.midiInputDeviceId == dev.id) p.accentPrimary else p.textPrimary, fontSize = 12.sp) },
+                                                            onClick = {
+                                                                midiDevExpanded = false
+                                                                onUpdateSettings(settings.copy(midiInputDeviceId = dev.id))
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        // MIDI Input Channel Selector (Omni or Ch 1..16)
+                                        var midiChExpanded by remember { mutableStateOf(false) }
+                                        val midiChLabel = if (settings.midiInputChannel == 0) s.midiAllChannels else "Ch ${settings.midiInputChannel}"
+                                        SettingsRow(label = s.midiInputChannel) {
+                                            Box {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .clickable { midiChExpanded = true }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(midiChLabel, color = p.accentSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                                                    Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                                }
+                                                StudioDropdownMenu(expanded = midiChExpanded, onDismissRequest = { midiChExpanded = false }) {
+                                                    DropdownMenuItem(
+                                                        text = { Text(s.midiAllChannels, color = if (settings.midiInputChannel == 0) p.accentSecondary else p.textPrimary, fontSize = 12.sp) },
+                                                        onClick = {
+                                                            midiChExpanded = false
+                                                            onUpdateSettings(settings.copy(midiInputChannel = 0))
+                                                        }
+                                                    )
+                                                    for (ch in 1..16) {
+                                                        DropdownMenuItem(
+                                                            text = { Text("Ch $ch", color = if (settings.midiInputChannel == ch) p.accentSecondary else p.textPrimary, fontSize = 12.sp) },
+                                                            onClick = {
+                                                                midiChExpanded = false
+                                                                onUpdateSettings(settings.copy(midiInputChannel = ch))
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        connectedMidiDevices.forEach { dev ->
+                                            val isSelectedDev = settings.midiInputDeviceId < 0 || settings.midiInputDeviceId == dev.id
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.bgSurface)
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(if (isSelectedDev) p.accentPlay else p.textMuted))
+                                                Text(dev.name, color = p.textPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f))
+                                                Text("${dev.outputPortCount}P", color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- 6. PLUGINS (OPENUTAU + CLAP v1.2 + LAN PC BRIDGE + AAP v0.12.2!) ----------
+                                SettingsCategory.PLUGINS -> {
+                                    val isZh = settings.language == AppLanguage.ZH_CN
+
+                                    // 6A. OpenUtau Dual-Backend Singing Engine (UTAU oto.ini + DiffSinger ONNX)
+                                    SettingsCard(title = if (isZh) "OpenUtau 歌声合成引擎（DiffSinger ONNX + UTAU）" else "OpenUtau Vocal Engine (DiffSinger ONNX + UTAU)") {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (isZh) {
+                                                    "声库 ${vocalVoicebanks.size} · 声码器 $installedVocoderCount"
+                                                } else {
+                                                    "${vocalVoicebanks.size} bank(s) · $installedVocoderCount vocoder(s)"
+                                                },
+                                                color = p.textSecondary,
+                                                fontSize = 11.5.sp,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            ActionPill(
+                                                text = if (isZh) "下载开源声库/声码器" else "Download Hub",
+                                                accent = Color(0xFFA596C4L),
+                                                onClick = onOpenDiffSingerHub
+                                            )
+                                            ActionPill(
+                                                text = if (isZh) "导入本地" else "Import",
+                                                accent = Color(0xFFD492B4L),
+                                                onClick = onImportVocalVoicebank
+                                            )
+                                        }
+                                        vocalVoicebanks.forEach { vb ->
+                                            val tag = when (vb.backend) {
+                                                VocalBackendKind.OPENUTAU_DIFFSINGER -> "DiffSinger"
+                                                VocalBackendKind.OPENUTAU_UTAU -> "UTAU"
+                                                VocalBackendKind.BUILTIN_FORMANT -> if (isZh) "内置歌声" else "Built-in"
+                                            }
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.bgSurface)
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(Icons.Default.RecordVoiceOver, null, tint = Color(vb.accentHex), modifier = Modifier.size(15.dp))
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(vb.name, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("${vb.author} · ${vb.language}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                Text(tag, color = Color(vb.accentHex), fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                                                if (!vb.isBundled) {
+                                                    IconToolButton(width = 22.dp, height = 22.dp, onClick = { onDeleteVocalVoicebank(vb) }) { fg ->
+                                                        Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        // Vocal Disk Cache + Audio-to-Vocal options
+                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(s.settingsVocalCacheTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
+                                                Text(
+                                                    text = vocalCacheSummary.ifBlank { s.settingsVocalCacheEmpty },
+                                                    color = p.textMuted,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            ActionPill(
+                                                text = s.settingsVocalCacheClear,
+                                                accent = p.accentArm,
+                                                onClick = onClearVocalCache
+                                            )
+                                        }
+                                        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+                                        Text(
+                                            text = s.settingsAudioToVocalSection,
+                                            color = p.textSecondary,
+                                            fontSize = 10.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                        SettingsSwitchRow(
+                                            label = s.settingsAudioToVocalExtractExpr,
+                                            checked = settings.audioToVocalExtractExpression
+                                        ) {
+                                            onUpdateSettings(settings.copy(audioToVocalExtractExpression = it))
+                                        }
+                                        SettingsSwitchRow(
+                                            label = s.settingsAudioToVocalAutoLyrics,
+                                            checked = settings.audioToVocalAutoLyrics
+                                        ) {
+                                            onUpdateSettings(settings.copy(audioToVocalAutoLyrics = it))
+                                        }
+                                        SettingsSwitchRow(
+                                            label = s.settingsAudioToVocalSplitClips,
+                                            checked = settings.audioToVocalSplitClips
+                                        ) {
+                                            onUpdateSettings(settings.copy(audioToVocalSplitClips = it))
+                                        }
+                                    }
+
+                                    // 6A2. Remote PC Vocal Render Server (IridesStudioLink)
+                                    SettingsCard(title = s.settingsRemoteVocalTitle) {
+                                        var draftVocalHost by remember(settings.remoteVocalServerHost) { mutableStateOf(settings.remoteVocalServerHost) }
+                                        var draftVocalPort by remember(settings.remoteVocalServerPort) { mutableStateOf(settings.remoteVocalServerPort.toString()) }
+
+                                        SettingsSwitchRow(
+                                            label = s.settingsRemoteVocalEnable,
+                                            checked = settings.remoteVocalServerEnabled
+                                        ) { enabled ->
+                                            val h = draftVocalHost.trim().ifBlank {
+                                                if (enabled && settings.lanBridgeHost.isNotBlank()) {
+                                                    settings.lanBridgeHost.trim().also { draftVocalHost = it }
+                                                } else {
+                                                    ""
+                                                }
+                                            }
+                                            val pt = draftVocalPort.toIntOrNull()?.coerceIn(1024, 65535)
+                                                ?: settings.remoteVocalServerPort.takeIf { it in 1024..65535 }
+                                                ?: 24861
+                                            if (draftVocalPort.isBlank()) draftVocalPort = pt.toString()
+                                            onUpdateSettings(
+                                                settings.copy(
+                                                    remoteVocalServerEnabled = enabled,
+                                                    remoteVocalServerHost = h,
+                                                    remoteVocalServerPort = pt
+                                                )
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1.7f)
+                                                    .height(32.dp)
+                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .background(p.bgSurface)
+                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .padding(horizontal = 9.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (draftVocalHost.isEmpty()) {
+                                                    Text(s.settingsRemoteVocalHostHint, color = p.textMuted, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                BasicTextField(
+                                                    value = draftVocalHost,
+                                                    onValueChange = { next ->
+                                                        draftVocalHost = next
+                                                        onUpdateSettings(settings.copy(remoteVocalServerHost = next.trim()))
+                                                    },
+                                                    singleLine = true,
+                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                                    cursorBrush = SolidColor(p.accentPrimary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(68.dp)
+                                                    .height(32.dp)
+                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .background(p.bgSurface)
+                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .padding(horizontal = 8.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (draftVocalPort.isEmpty()) {
+                                                    Text(
+                                                        text = "24861",
+                                                        color = p.textMuted,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 11.sp,
+                                                        maxLines = 1
+                                                    )
+                                                }
+                                                BasicTextField(
+                                                    value = draftVocalPort,
+                                                    onValueChange = { raw ->
+                                                        val filtered = raw.filter { ch -> ch.isDigit() }.take(5)
+                                                        draftVocalPort = filtered
+                                                        val parsed = filtered.toIntOrNull()
+                                                        if (parsed != null && parsed in 1024..65535) {
+                                                            onUpdateSettings(settings.copy(remoteVocalServerPort = parsed))
+                                                        }
+                                                    },
+                                                    singleLine = true,
+                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                                    cursorBrush = SolidColor(p.accentPrimary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                            ActionPill(
+                                                text = s.settingsRemoteVocalTest,
+                                                accent = p.accentPrimary,
+                                                onClick = {
+                                                    val h = draftVocalHost.trim().ifBlank {
+                                                        settings.lanBridgeHost.trim().also { fallback ->
+                                                            if (fallback.isNotEmpty()) draftVocalHost = fallback
+                                                        }
+                                                    }
+                                                    val pt = draftVocalPort.toIntOrNull()?.coerceIn(1024, 65535) ?: 24861
+                                                    if (draftVocalPort.isBlank()) draftVocalPort = pt.toString()
+                                                    onUpdateSettings(
+                                                        settings.copy(
+                                                            remoteVocalServerHost = h,
+                                                            remoteVocalServerPort = pt
+                                                        )
+                                                    )
+                                                    if (h.isNotEmpty()) {
+                                                        onTestRemoteVocalServer(h, pt)
+                                                    }
+                                                }
+                                            )
+                                        }
+                                        if (!remoteVocalServerStatus.isNullOrBlank()) {
+                                            Text(
+                                                text = remoteVocalServerStatus,
+                                                color = p.accentPlay,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.sp
+                                            )
+                                        }
+                                    }
+
+                                    // 6B. Native Android ARM64 CLAP v1.2 Plugins
+                                    SettingsCard(title = if (isZh) "原生 CLAP v1.2 插件（Android ARM64）" else "Native CLAP v1.2 Plugins (ARM64)") {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Text(
+                                                text = if (isZh) "已发现 ${discoveredClapPlugins.size} 个原生 CLAP 插件" else "${discoveredClapPlugins.size} CLAP plugin(s)",
+                                                color = p.textSecondary,
+                                                fontSize = 11.5.sp,
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            ActionPill(
+                                                text = if (isZh) "导入 .clap" else "Import .clap",
+                                                accent = Color(0xFF7FA8B4L),
+                                                onClick = onImportClapPlugin
+                                            )
+                                            ActionPill(
+                                                text = s.aapRescan,
+                                                accent = p.accentSecondary,
+                                                onClick = onRescanClapPlugins
+                                            )
+                                        }
+                                        discoveredClapPlugins.forEach { clap ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.bgSurface)
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    if (clap.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
+                                                    null,
+                                                    tint = Color(0xFF7FA8B4L),
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(clap.displayName, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text("${clap.vendor} · v${clap.version} · ${if (clap.isBundled) (if (isZh) "内置原生包" else "Bundled") else (if (isZh) "已导入" else "Imported")}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                Text(
+                                                    text = if (clap.isInstrument) s.aapInstrument else s.aapEffect,
+                                                    color = Color(0xFF7FA8B4L),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // 6C. LAN / USB-C PC Plugin Bridge (IridesStudioLink)
+                                    SettingsCard(title = if (isZh) "电脑插件桥接（IridesStudioLink）" else "PC Plugin Bridge (IridesStudioLink)") {
+                                        var draftHost by remember(settings.lanBridgeHost) { mutableStateOf(settings.lanBridgeHost) }
+                                        var draftPort by remember(settings.lanBridgePort) { mutableStateOf(settings.lanBridgePort.toString()) }
+                                        val isUsbConnected = connectedLanServer?.host == "127.0.0.1"
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1.7f)
+                                                    .height(32.dp)
+                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .background(p.bgSurface)
+                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .padding(horizontal = 9.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                if (draftHost.isEmpty()) {
+                                                    Text(if (isZh) "电脑 IP（如 192.168.1.8 或 127.0.0.1）" else "PC IP (e.g. 192.168.1.8 / 127.0.0.1)", color = p.textMuted, fontSize = 10.5.sp, maxLines = 1)
+                                                }
+                                                BasicTextField(
+                                                    value = draftHost,
+                                                    onValueChange = { draftHost = it },
+                                                    singleLine = true,
+                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                                    cursorBrush = SolidColor(p.accentPrimary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(68.dp)
+                                                    .height(32.dp)
+                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .background(p.bgSurface)
+                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .padding(horizontal = 8.dp),
+                                                contentAlignment = Alignment.CenterStart
+                                            ) {
+                                                BasicTextField(
+                                                    value = draftPort,
+                                                    onValueChange = { draftPort = it.filter { ch -> ch.isDigit() }.take(5) },
+                                                    singleLine = true,
+                                                    textStyle = TextStyle(color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 11.sp),
+                                                    cursorBrush = SolidColor(p.accentPrimary),
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            // One-tap USB-C Direct Connect button (sets 127.0.0.1:24860 bridge + 127.0.0.1:24861 vocal)
+                                            val usbShape = RoundedCornerShape(10.dp)
+                                            val usbAccent = if (isUsbConnected) p.accentPlay else p.accentPrimary
+                                            Row(
+                                                modifier = Modifier
+                                                    .clip(usbShape)
+                                                    .background(usbAccent.copy(alpha = if (isUsbConnected) 0.22f else 0.16f))
+                                                    .border(0.75.dp, usbAccent.copy(alpha = 0.45f), usbShape)
+                                                    .clickable {
+                                                        draftHost = "127.0.0.1"
+                                                        draftPort = "24860"
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                lanBridgeHost = "127.0.0.1",
+                                                                lanBridgePort = 24860,
+                                                                remoteVocalServerHost = "127.0.0.1",
+                                                                remoteVocalServerPort = 24861
+                                                            )
+                                                        )
+                                                        onConnectLanBridge("127.0.0.1", 24860)
+                                                    }
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Usb,
+                                                    contentDescription = null,
+                                                    tint = usbAccent,
+                                                    modifier = Modifier.size(13.dp)
+                                                )
+                                                Text(
+                                                    text = s.settingsUsbDirectConnect,
+                                                    color = usbAccent,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    maxLines = 1
+                                                )
+                                            }
+                                            ActionPill(
+                                                text = if (lanBridgeBusy) (if (isZh) "扫描中…" else "Scanning…") else (if (isZh) "扫描局域网" else "Scan LAN"),
+                                                accent = p.accentSecondary,
+                                                onClick = onScanLanBridgeServers
+                                            )
+                                            ActionPill(
+                                                text = if (isZh) "连接电脑" else "Connect",
+                                                accent = Color(0xFFD4A276L),
+                                                onClick = {
+                                                    val h = draftHost.trim()
+                                                    val pt = draftPort.toIntOrNull()?.coerceIn(1024, 65535) ?: 24860
+                                                    if (h.isNotEmpty()) {
+                                                        onUpdateSettings(settings.copy(lanBridgeHost = h, lanBridgePort = pt))
+                                                        onConnectLanBridge(h, pt)
+                                                    }
+                                                }
+                                            )
+                                            if (connectedLanServer != null) {
+                                                ActionPill(
+                                                    text = if (isZh) "断开" else "Disconnect",
+                                                    accent = p.accentArm,
+                                                    onClick = onDisconnectLanBridge
+                                                )
+                                            }
+                                        }
+
+                                        Text(
+                                            text = s.settingsUsbDirectTip,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+
+                                        if (discoveredLanServers.isNotEmpty()) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                discoveredLanServers.forEach { srv ->
+                                                    val isConn = connectedLanServer?.host == srv.host && connectedLanServer.port == srv.port
+                                                    Row(
+                                                        modifier = Modifier
+                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .background(if (isConn) p.accentPlay.copy(alpha = 0.20f) else p.bgSurface)
+                                                            .clickable {
+                                                                draftHost = srv.host
+                                                                draftPort = srv.port.toString()
+                                                                onUpdateSettings(settings.copy(lanBridgeHost = srv.host, lanBridgePort = srv.port))
+                                                                onConnectLanBridge(srv.host, srv.port)
+                                                            }
+                                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                    ) {
+                                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (isConn) p.accentPlay else Color(0xFFD4A276L)))
+                                                        Text(
+                                                            text = "${srv.hostName} (${srv.host}) · ${srv.pluginCount}" +
+                                                                if (srv.rttMs > 0) " · ${srv.rttMs}ms" else "",
+                                                            color = p.textPrimary,
+                                                            fontSize = 10.sp,
+                                                            fontWeight = if (isConn) FontWeight.SemiBold else FontWeight.Normal
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (connectedLanServer != null) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.accentPlay.copy(alpha = 0.12f))
+                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(p.accentPlay))
+                                                Text(
+                                                    text = if (isZh) {
+                                                        "已连接 ${connectedLanServer.hostName} (${connectedLanServer.host}:${connectedLanServer.port}) · ${discoveredLanPlugins.size} 个电脑插件" +
+                                                            if (connectedLanServer.rttMs > 0) " · ${connectedLanServer.rttMs}ms" else ""
+                                                    } else {
+                                                        "Connected: ${connectedLanServer.hostName} (${connectedLanServer.host}:${connectedLanServer.port}) · ${discoveredLanPlugins.size} plugin(s)" +
+                                                            if (connectedLanServer.rttMs > 0) " · ${connectedLanServer.rttMs}ms" else ""
+                                                    },
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                            discoveredLanPlugins.forEach { lp ->
+                                                Row(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Icon(
+                                                        if (lp.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
+                                                        null,
+                                                        tint = Color(0xFFD4A276L),
+                                                        modifier = Modifier.size(14.dp)
+                                                    )
+                                                    Column(modifier = Modifier.weight(1f)) {
+                                                        Text(lp.displayName, color = p.textPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                        Text("${lp.vendor} · PC ${lp.formatLabel}", color = p.textMuted, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    }
+                                                    Text(
+                                                        text = if (lp.isInstrument) s.aapInstrument else s.aapEffect,
+                                                        color = Color(0xFFD4A276L),
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // 6D. Android Audio Plugin (AAP v0.12.2)
+                                    SettingsCard(title = s.settingsAapSection) {
+                                        SettingsRow(label = s.settingsAapDiscovered(discoveredAapPlugins.size)) {
+                                            ActionPill(text = s.aapRescan, accent = p.accentSecondary, onClick = onRescanAapPlugins)
+                                        }
+
+                                        // Built-in Wavetable AAP Plugin Badge
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(p.bgSurface)
+                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            Box(modifier = Modifier.size(7.dp).clip(CircleShape).background(p.accentPlay))
+                                            Column(modifier = Modifier.weight(1f)) {
+                                                Text("IridesWave Wavetable Synth", color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                                                Text(s.aboutBuiltinAap, color = p.textMuted, fontSize = 10.sp)
+                                            }
+                                            Text("AAP 0.12", color = p.accentSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                        }
+
+                                        discoveredAapPlugins.forEach { plug ->
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(p.bgSurface)
+                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Icon(
+                                                    if (plug.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
+                                                    contentDescription = null,
+                                                    tint = if (plug.isInstrument) p.accentPrimary else p.accentSecondary,
+                                                    modifier = Modifier.size(15.dp)
+                                                )
+                                                Column(modifier = Modifier.weight(1f)) {
+                                                    Text(plug.displayName, color = p.textPrimary, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Text(plug.developer.ifBlank { plug.packageName }, color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                }
+                                                Text(
+                                                    text = if (plug.isInstrument) s.aapInstrument else s.aapEffect,
+                                                    color = if (plug.isInstrument) p.accentPrimary else p.accentSecondary,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // ---------- 7. MODELS (DSH-STYLE ISOLATED MULTI-PROVIDER & MODEL MANAGER) ----------
+                                SettingsCategory.AI_COPILOT -> {
+                                    SettingsCard(title = s.settingsAiGeneratorCardTitle) {
+                                        SettingsSwitchRow(
+                                            label = s.settingsAiGeneratorToolsToggle,
+                                            checked = settings.aiGeneratorToolsEnabled
+                                        ) {
+                                            onUpdateSettings(settings.copy(aiGeneratorToolsEnabled = it))
+                                        }
+                                    }
+                                    ModelsSettingsSection(
+                                        aiConfig = settings.aiConfig,
+                                        onUpdateAiConfig = { nextAi ->
+                                            onUpdateSettings(settings.copy(aiConfig = nextAi))
+                                        },
+                                        onTestConnection = onTestAiConnection,
+                                        onFetchModels = onFetchAiModels
+                                    )
+                                }
+
+                                // ---------- 8. ABOUT (REAL APP ICON + FLOATING CREDITS & CHANGELOG MODALS) ----------
+                                SettingsCategory.ABOUT -> {
+                                    val isZh = settings.language == AppLanguage.ZH_CN
+                                    var showCreditsModal by remember { mutableStateOf(false) }
+                                    var showChangelogModal by remember { mutableStateOf(false) }
+
+                                    // Hero Identity Card with real app icon
+                                    val heroShape = RoundedCornerShape(p.scaledRadius(18.dp))
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(heroShape)
+                                            .background(p.bgPanel)
+                                            .glassBorder(heroShape, highlightAlpha = p.glassBorderHighlightAlpha())
+                                            .padding(14.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                                    ) {
+                                        Image(
+                                            painter = painterResource(R.drawable.ic_irides_logo),
+                                            contentDescription = s.appName,
+                                            contentScale = ContentScale.Fit,
+                                            modifier = Modifier
+                                                .size(56.dp)
+                                                .clip(RoundedCornerShape(14.dp))
+                                        )
+                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                            ) {
+                                                Text(s.appName, color = p.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .background(p.accentPrimary.copy(alpha = 0.16f))
+                                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                ) {
+                                                    Text("v${BuildConfig.VERSION_NAME}", color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                                }
+                                            }
+                                            Text(s.aboutTagline, color = p.textSecondary, fontSize = 11.5.sp)
+                                        }
+                                    }
+
+                                    // Compact Core Specs Card
+                                    SettingsCard(title = s.catAbout) {
+                                        AboutInfoRow(s.aboutVersionLabel, "${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
+                                        AboutInfoRow(s.aboutPackageLabel, "com.irideswave.daw")
+                                        AboutInfoRow(if (isZh) "开源协议" else "License", "GNU GPL v3.0 (github.com/Afufuafa/IridesWave)")
+                                        AboutInfoRow(s.aboutEngineLabel, "C++17 RT Core · DeferredReclaimer · Oboe 1.11.0 · ONNX")
+                                        AboutInfoRow(s.aboutPluginSpecLabel, "CLAP v1.2 · OpenUtau Dual-Backend · USB-C / LAN Bridge · AAP 0.12")
+                                        AboutInfoRow(s.aboutCodecsLabel, "WAV · LAME MP3 · AAC M4A · FLAC · SMF MIDI · GeneralUser GS")
+                                    }
+
+                                    // Two side-by-side prominent action buttons -> floating Morandi modals
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                                    ) {
+                                        AboutModalTriggerButton(
+                                            icon = Icons.Default.Code,
+                                            label = s.aboutOpenSourceCredits,
+                                            accent = p.accentSecondary,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { showCreditsModal = true }
+                                        )
+                                        AboutModalTriggerButton(
+                                            icon = Icons.Default.History,
+                                            label = s.aboutChangelogTitle,
+                                            accent = p.accentPrimary,
+                                            modifier = Modifier.weight(1f),
+                                            onClick = { showChangelogModal = true }
+                                        )
+                                    }
+
+                                    // Floating Modal: Open-Source Attributions
+                                    if (showCreditsModal) {
+                                        SettingsFloatingModal(
+                                            title = s.aboutOpenSourceCreditsTitle,
+                                            icon = Icons.Default.Code,
+                                            accent = p.accentSecondary,
+                                            onDismiss = { showCreditsModal = false }
+                                        ) {
+                                            AboutInfoRow("IridesWave (GNU GPL v3.0)", "github.com/Afufuafa/IridesWave")
+                                            AboutInfoRow("CLAP v1.2 ABI (MIT)", "github.com/free-audio/clap")
+                                            AboutInfoRow("OpenUtau 规范 (MIT)", "github.com/stakira/OpenUtau")
+                                            AboutInfoRow("DiffSinger 生态 (Apache-2.0)", "github.com/openvpi/DiffSinger")
+                                            AboutInfoRow("OpenVPI 神经声码器 (按需下载)", "github.com/openvpi/vocoders")
+                                            AboutInfoRow("ONNX Runtime (MIT)", "github.com/microsoft/onnxruntime")
+                                            AboutInfoRow("TinySoundFont (MIT)", "github.com/schellingb/TinySoundFont")
+                                            AboutInfoRow("GeneralUser GS v2.0.3", "github.com/mrbumpy409/GeneralUser-GS")
+                                            AboutInfoRow("Oboe (Apache-2.0)", "github.com/google/oboe")
+                                            AboutInfoRow("AAP v0.12.2 (MIT)", "github.com/atsushieno/aap-core")
+                                            AboutInfoRow("Jump3r (LGPL v2.1+)", "github.com/Sciss/jump3r")
+                                            AboutInfoRow("Bridge 架构参考 (MIT)", "github.com/apohl79/audiogridder")
+                                            AboutInfoRow("VST3 商标声明", "VST is a trademark of Steinberg Media Technologies GmbH")
+                                        }
+                                    }
+
+                                    // Floating Modal: Changelog
+                                    if (showChangelogModal) {
+                                        SettingsFloatingModal(
+                                            title = s.aboutChangelogTitle,
+                                            icon = Icons.Default.History,
+                                            accent = p.accentPrimary,
+                                            onDismiss = { showChangelogModal = false }
+                                        ) {
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2",
+                                                notes = if (isZh) {
+                                                    "正式开源版（GNU GPL v3.0）：① 新增 C++17 音频内核三道内存安全护栏——控制线程延迟回收队列（DeferredReclaimer）杜绝音频线程析构 shared_ptr、线程安全 JNI 引擎句柄注册表杜绝并发销毁 UAF、以及原生 CMake ASan/UBSan 并发压测与 GitHub Actions CI；② 补全 GPL-3.0 LICENSE、TRUST.md、SECURITY.md、THIRD_PARTY_LICENSES.md 与中英文文档；③ 汇集 0.4.2 全系列升级（DSH 风格 AI 助手与创作主权提示、23 调式可弹奏渐变光效钢琴、MIDI 增益扩容与色彩联动、横滑 BPM、无循环播完暂停与全新光波图标）。"
+                                                } else {
+                                                    "Official Open-Source Release (GNU GPL v3.0): 1) Added 3 C++17 audio-kernel memory safety guardrails — control-thread DeferredReclaimer (zero RT-thread shared_ptr teardown), thread-safe JNI Engine Handle Registry (eliminates concurrent close UAF), and native ASan/UBSan concurrency tests + GitHub Actions CI; 2) Published GPL-3.0 LICENSE, TRUST.md, SECURITY.md, THIRD_PARTY_LICENSES.md, and bilingual READMEs; 3) Consolidates all 0.4.2 milestones (DSH-inspired human-first Irides Assistant, playable 23-scale gradient-glow piano, -24..+12 dB gain with visual color linkage, horizontal BPM drag, auto-pause after last clip, and refreshed icon)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev7",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① AI 编曲助手参考 DSH 全面优化：新增可展开的实时工作区上下文条与结构化工具步骤卡片，扩展 AI 可读取的播放头/选中/复选/设置/自动工程诊断信息，并新增人性化力度/微时值、连奏、仅改歌词、增益/静音、克隆/分割片段等低 Token 精细工具；② 确立「人为主导、AI 为技术助教与编曲参谋」的创作理念，快捷入口优先聚焦工程诊断、混音建议、和声参谋与技术润色，并加入创作主权与艺术操守提示；③ 全局调式钢琴改为可弹奏琴键并统一为与钢琴窗一致的琴键根部渐变光效，且两处光效均支持主音/调式切换丝滑平移；④ 片段选项区调式改为主音字母+滑条，MIDI 片段增益移至首位并扩容至 -24~+12 dB，片段色彩明度与不透明度随增益联动；⑤ 顶栏 BPM 改为左右滑动调速，点击屏幕外部自动关闭原地输入。"
+                                                } else {
+                                                    "Dev Preview: 1) DSH-inspired Irides Assistant overhaul with expandable live workspace context bar, structured tool cards, rich live playhead/selection/settings/auto-diagnostics context, and low-token surgical edit tools (humanize, legato, lyrics-only update, clip gain/mute, duplicate/split clip); 2) Shifted AI philosophy to human-first technical co-pilot & creative sounding board with prioritized audit/mix/harmony advice actions and subtle artistic-integrity reminders; 3) Made the global scale 1-octave piano playable with Piano-Roll-matched root-edge gradient glow and silky degree-gliding animations on both pianos; 4) Replaced Clip Inspector's redundant scale piano with a crisp root letter stepper, moved MIDI Clip Gain to #1 (-24..+12 dB), and linked clip color brightness & opacity to clip gain; 5) Switched BPM drag to horizontal slide and enabled click-outside dismissal for inline BPM input."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev6",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① 焕新应用图标设计，视觉辨识度全面升级；② 稳定顶栏 DSP CPU 负载指示器采样平滑度，减少瞬时跳变；③ 顶栏全局调式与拍号升级为按钮锚定悬浮卡片，内置动态一八度钢琴键盘预览并扩展至 23 种音阶调式（含教堂调式、中国五声、日本调式等）；④ BPM 支持顶栏直接内联编辑输入，调速更流畅；⑤ 文件与导出弹出菜单升级为零延迟即时响应；⑥ 设置新增「无循环播完末尾片段自动暂停」开关，并精简主界面工程卡片「…」二级菜单布局。"
+                                                } else {
+                                                    "Dev Preview: 1) Refreshed the app icon for a sharper visual identity; 2) Stabilized the Transport Bar DSP CPU load indicator with smoother readings; 3) Upgraded global Scale & Time Signature pickers to button-anchored popovers featuring an animated 1-octave piano preview and 23 scales (Church modes, Chinese pentatonic, Japanese modes, etc.); 4) Added inline BPM text input directly in the Transport Bar; 5) Upgraded the File & Export popover for zero-lag responsiveness; 6) Added an \"Auto-Pause After Last Clip (Loop Off)\" setting and streamlined the HomeScreen project \"…\" menu."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev5",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① 资源浏览器双击任意乐器/效果器/插件/声库/采样即可直接应用到当前选中音轨；② 钢琴窗选择模式下支持双击并拖动绘制音符与边缘自动扩展，并修复音符二级菜单弹出定位；③ 顶栏新增实时音频 DSP CPU 负载胶囊指示器；④ 修复 MIDI 片段循环播放逻辑，并在设置中新增「新建片段默认开启循环」与「在 MIDI 片段上显示歌词」开关；⑤ 为 MIDI 音轨标签补齐钢琴图标，统一编曲窗片段与钢琴窗音符的剪切/复制/粘贴交互；⑥ 音频片段新增增益/移调/原速微调步进器与实时弹性 FlexSync 波形渲染，和弦建议支持按下即发声。"
+                                                } else {
+                                                    "Dev Preview: 1) Double-tapping any instrument, FX, plugin, voicebank, or audio sample in the Resource Browser now directly applies it to the selected track; 2) Piano Roll select mode now supports double-tap & drag note drawing with auto-expansion, plus fixed note context menu positioning; 3) Added a live Audio DSP CPU load pill to the Transport Bar; 4) Fixed MIDI clip loop playback and added \"Loop New Clips by Default\" & \"Show Lyrics on MIDI Clips\" settings; 5) Added the Piano icon to MIDI track headers and unified Cut/Copy/Paste across arrangement clips and piano roll notes; 6) Added Gain/Pitch/Original BPM steppers with real-time elastic FlexSync waveform rendering on audio clips, plus instant press-to-sound chord suggestions."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev4",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① 修复电脑云端歌声渲染端口偏移导致连接失败的问题，并自动同步电脑端已下载 DiffSinger 声库（如 Chiaki）；② AI 编曲助手新增声库选择器并暴露外部插件与自定义备注，支持直接选用已下载/云端声库与电脑端 VST3/CLAP 插件；③ 全部内置与外来乐器/效果器/插件/声库支持自定义听感备注（资源浏览器与底部机架随时编辑）；④ 新增音轨标签与插件/音色独立双击设置（复选与二级菜单自由切换）；⑤ 深度优化音频转歌声管线（多特征音节切分 + 防伴奏/混响误触发 + 分乐句精确时间戳 AI 歌词识别）。"
+                                                } else {
+                                                    "Dev Preview: 1) Fixed PC remote cloud vocal server port offset connection failures and auto-synced PC-downloaded DiffSinger voicebanks (e.g. Chiaki); 2) Added a Voicebank picker to Irides AI Assistant and exposed external plugins & user remarks so AI can directly use downloaded/cloud voicebanks and PC VST3/CLAP plugins; 3) Added custom tone/usage remarks for all built-in & external instruments, FX, plugins, and voicebanks (editable in Resource Browser & bottom Device Rack); 4) Added independent double-tap settings for Track Headers and Plugins/Sounds (toggle Multi-Select or Secondary Menu); 5) Deeply upgraded Audio-to-Vocal conversion (multi-feature syllable segmentation, accompaniment/reverb false-trigger suppression, and phrase-timestamped AI lyric transcription)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev3",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① 全部滑块回归极简清爽水平滑条（标签与数值位于上方、无遮挡纯滑轨，支持点按定位、平滑拖拽与双击复位）；② 优化设置页分组导航与紧凑布局，精简冗余二级文字说明，新增「音频转歌声自动按停顿拆分为多片段」开关以降低长句渲染压力；③ 电脑桥接新增「USB-C 有线直连」一键低延迟通道（自动联动插件桥接与远程歌声渲染）；④ 关于页换装正式应用图标，并将「开源致谢」与「更新日志」升级为独立悬浮弹窗。"
+                                                } else {
+                                                    "Dev Preview: 1) Restored clean, slim horizontal sliders with label & value cleanly above the track (tap-to-seek, smooth drag, double-tap reset, zero overlap); 2) Reorganized Settings into logical sidebar groups, stripped redundant secondary descriptions, and added an Auto-split Audio-to-Vocal phrase clips toggle to reduce render load; 3) Added one-tap USB-C Direct Connect for low-latency PC Plugin Bridge & remote vocal rendering; 4) Replaced the About logo with the real app icon and moved Open-Source Credits & Changelog into floating modals."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev2",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① 轨道标签栏支持向内折叠为 40dp 极简色条栏（与新增音轨按钮对立摆放），更适配手机等竖屏设备；② 音轨高度支持 24–150dp 连续自由调节与 MICRO 单条总览模式；③ 新增 Git 风格持久化历史快照（可配置 5–100 个上限，支持提交备注、差异对比、恢复前自动备份与一键检出）；④ 外观升级为主题引擎，支持 7 套皮肤、Android 12+ 莫奈壁纸动态取色、自定义强调色与毛玻璃/圆角/对比度微调；⑤ 钢琴窗时间轴播放头支持点按与拖动跳转；⑥ 重写虚拟钢琴 10 指独立触控修复多指干扰，并修复歌声 99% 进度条卡住及主界面预览加载完在工作室误播的问题。"
+                                                } else {
+                                                    "Dev Preview: 1) Inward-collapsible 40dp track header rail opposite the Add Track button for portrait/phone ergonomics; 2) Free 24–150dp continuous track height slider & MICRO single-strip overview mode; 3) Git-style persistent project snapshots (configurable 5–100 cap, commit notes, live diff badges, auto-backup before checkout); 4) Upgraded Appearance to a full Theme engine with 7 skins, Android 12+ Monet dynamic wallpaper color, custom accent swatches, and glass/radius/contrast controls; 5) Draggable & tappable Piano Roll timeline playhead; 6) Rewrote 10-finger independent virtual piano multi-touch, fixed 99% vocal progress pill stall, and prevented home preview audio leaking into Studio."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.2dev1",
+                                                notes = if (isZh) {
+                                                    "开发预览版：① 接入 Android ICU4J 全量 20,992+ 汉字拼音引擎彻底解决「苟/且/铁/撕/霓」等生僻/歌词汉字读错或丢辅音的问题；② 新增 200MB 歌声磁盘 LRU 缓存、独立歌声轨（TrackType.VOCAL）与四向转换、Clip 歌词预览、钢琴窗歌声波形+连续 F0 音高线；③ 新增 C++17 人声精修 WSOLA 弹性时值、3 频带自动测速、连续唱歌转 MIDI（装饰音入弯音线+动态/气声/张力/颤音提取）及 8,192 点高清波形；④ 新增用户前端和声/贝斯/鼓组进行器、AI 交互式提问卡片/随时插话/预制与自制 Skill、图标步进滑块、顶栏保存+自动保存转圈动画与 Clip 音符颜色设置；⑤ 合并 PC 伴侣服务端 IridesStudioLink（CLAP + 原生 VST3 双宿主 + RTX GPU/CPU 云端 DiffSinger 歌声渲染 + 同主题液态玻璃前端）。"
+                                                } else {
+                                                    "Dev Preview: 1) Integrated Android ICU4J full 20,992+ CJK Hanzi-to-Pinyin engine fixing missing/mispronounced Chinese lyrics & lost consonants; 2) Added 200MB vocal disk LRU cache, strictly isolated Vocal tracks with 4-way conversion, clip lyrics & Piano Roll waveform+F0 overlay; 3) Added C++17 WSOLA Vocal Studio FlexSync, 3-band Auto-BPM, continuous Vocal-to-MIDI (ornaments -> Pitch Bend + Dynamics/Breath/Tension/Vibrato) & 8,192-point HD waveforms; 4) Added frontend Chord & Groove Generator, AI ask_user option cards + live interjection + preset/custom Skills, compact icon stepper sliders, top-bar Save button with auto-save spinner & Clip note color mode; 5) Shipped unified PC server IridesStudioLink (CLAP + native VST3 dual host + GPU/CPU cloud DiffSinger vocal renderer + Morandi Liquid-Glass control frontend)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.1",
+                                                notes = if (isZh) {
+                                                    "歌声渲染、稳定性与工作流大升级：① 彻底修复加载开源 DiffSinger 声库（如 Chiaki）及边播边渲触发的 libonnxruntime.so 段错误闪退——升级 ONNX Runtime Android 至 1.32.0、启用 BASIC_OPT 安全图优化、即用即放临时阶段会话、全局 ONNX 互斥锁与后台降权，并新增 OpenUtau 流式 YAML 词典（- {grapheme, phonemes}）分语种解析及 embeds/*.emb 路径修复；② 新增 Vocaloid 风格片段自下而上加载进度条（未满灰色、已满彩色+百分比，满载全彩）+ 静音间隔分段渲染 + 播放线优先动态调度与 C++ 多段无锁热替换；③ 48MB 乐句内容哈希缓存（支持磁盘缓存查看与清空）与编辑防抖，改片段增益/设备 Gain/非歌声参数绝不重渲、撤回秒停瞬时恢复；④ 新增严格隔离的独立歌声轨、歌词预览、MIDI↔歌声↔音频四向转换（含表情提取与 AI 识词选项）、钢琴窗歌声波形+连续 F0 音高线、IridesStudioLink 远程电脑歌声渲染与本地低 Token 和弦/节奏生成器；⑤ AI 编曲助手新增 add_clip 分段创作规范并恢复全部历史版本「重新应用」按钮。"
+                                                } else {
+                                                    "Major Vocal Rendering, Stability & Workflow Upgrade: 1) Fixed native libonnxruntime.so SIGSEGV crashes when loading DiffSinger voicebanks (e.g. Chiaki) or rendering during playback by upgrading ONNX Runtime Android to 1.32.0, enabling BASIC_OPT, releasing temporary stage sessions immediately, serializing ONNX via ReentrantLock + background priority, and adding OpenUtau flow-mapping YAML dictionary isolation & embeds/*.emb path fixes; 2) Added Vocaloid-style bottom-to-top per-clip render progress fill with silence-gap phrase segmentation, playhead-priority scheduling, and C++ lock-free multi-segment hot-swap; 3) Added 48MB content-hashed phrase cache (with disk cache stats & clear) and edit debounce so Gain/Clip Gain/non-synth edits never re-render and Undo cancels & restores instantly; 4) Added strictly isolated Vocal tracks with lyric previews, 4-way MIDI/Vocal/Audio conversion (with expression extraction & optional AI lyrics), Piano Roll vocal waveform + continuous F0 pitch trace, IridesStudioLink remote PC vocal rendering, and local low-token Chord/Bass/Drum generator tools; 5) Updated Irides Assistant with add_clip phrase splitting and restored the Re-apply button across all chat history versions."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.0",
+                                                notes = if (isZh) {
+                                                    "重大升级：完整规范 OpenUtau DiffSinger 神经网络歌声引擎！① 完整实现 OpenUtau 多阶段 ONNX 推理管线（linguistic / pitch / variance / acoustic + NSF-HiFiGAN 神经声码器），内置标准中文声母+韵母切分（如 晶→j+ing、亮→l+iang）与多语种语言 ID 映射，钢琴窗全部歌声表达曲线直连神经网络声学参数，并支持 6/10/20 推理步数切换；② 新增应用内「OpenUtau DiffSinger 开源声库与声码器下载中心」，一键下载 OpenVPI NSF-HiFiGAN / PC-NSF-HiFiGAN / Kouon 声码器（.oudep）与 Chiaki 多语种（中/日/英）/ SPORE 等 DiffSinger 声库，同时支持任意自定义直链与本地 .zip/.oudep 流式零 OOM 导入；③ 柔化无声库时的内置共振峰预览。"
+                                                } else {
+                                                    "Major v0.4.0 Release: Full Spec-Accurate OpenUtau DiffSinger Neural Singing Engine! 1) Complete multi-stage ONNX Runtime Mobile pipeline (linguistic / pitch / variance / acoustic + NSF-HiFiGAN / PC-NSF-HiFiGAN vocoders) with authentic Mandarin OpenCpop initial+final G2P, multilingual language IDs, direct Piano Roll expression curve conditioning, and adjustable 6/10/20 diffusion steps; 2) In-app Open-Source DiffSinger Voicebank & Vocoder Hub with one-click OpenVPI vocoder (.oudep) and community DiffSinger voicebank downloads, custom URL download, and streaming zero-OOM local .zip/.oudep import; 3) Softer built-in formant preview fallback."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.3.2",
+                                                notes = if (isZh) {
+                                                    "钢琴窗与歌声交互精修：① 修复 AI/导入音符共用 id=0 导致无法单选音符及改词覆盖整句变成同一个字的根因，并自动修复旧工程重复音符 ID，补充「晶 → jing」等百余常用演唱汉字；② 长按任意音符（含画笔模式）不再误删，弹出二级菜单支持单独编辑歌词/选中/复制/删除；③ 包络模式弯音线升级为 1:1 对齐钢琴窗实际音高行（含原音高虚线参考），所见即所得调音高；④ 彻底修复包络手绘模式变成单点的问题，支持连续手绘曲线，且曲线点分辨率实时受钢琴窗 1/4、1/8、1/16、1/32 网格分数控制。"
+                                                } else {
+                                                    "Piano Roll & Vocal Polish: 1) Fixed duplicate id=0 bug on AI/imported notes that prevented single-note selection and overwrote entire phrases on lyric edit, added automatic ID healing for saved projects, and expanded Chinese G2P dictionary (including 晶->jing); 2) Long-pressing any note (including Pencil mode) now opens a Note Context Menu (Edit Single Note Lyric / Select / Duplicate / Delete) instead of deleting it; 3) Pitch Bend curve in Envelope Mode now aligns 1:1 to actual Piano Roll note pitch rows with dashed base-pitch guide; 4) Fixed Freehand Envelope Draw to paint continuous interpolated curves whose horizontal point resolution follows the Piano Roll grid snap (1/4, 1/8, 1/16, 1/32, ∞)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.3.1",
+                                                notes = if (isZh) {
+                                                    "歌声合成修复与体验大优化：① 修复拖入声库新建音轨先出合成器声音且无加载提示的问题，新增顶部声库加载/渲染进度条；② 重写内置声库 8 元音+复韵母滑音与 6 类调谐辅音共振峰引擎，输入中文/假名/拼音歌词发音变化清晰可辨（支持无空格自动逐字填词），并大幅校准歌声响度与乐器齐平；③ 钢琴窗包络模式与底部 VEL 栏全面加入歌声动态/气声/性别/张力/颤音/颤频/弯音参数曲线绘制并实时驱动发声；④ 播放线升级 120Hz 屏幕刷新锁相插值与同步平滑滚动，解决跟随视图卡顿；⑤ SoundFont 改为原生 16-bit 采样+按需懒加载自动卸载与内存回收，大幅降低内存占用。"
+                                                } else {
+                                                    "Vocal Engine Fixes, Smooth 120Hz Follow & Memory Optimization: 1) Fixed race condition where dragging a voicebank briefly created a Wavetable synth, and added a floating voicebank loading/rendering progress pill; 2) Overhauled built-in OpenUtauVocalNode with 8 vowels, diphthong formant glides, 6 tuned consonant classes, auto-split CJK lyric entry, and calibrated mix-level vocal loudness matching all other instruments; 3) Added Vocal Dynamics/Breath/Gender/Tension/Vibrato/Vib Rate & Pitch Bend parameter curves to both Envelope Mode and the bottom VEL lane with live real-time DSP modulation; 4) Added display-vsync 120Hz SmoothPlayheadClock & synchronous frame-locked follow scrolling; 5) Cut memory usage significantly via native int16 SoundFont storage, lazy SF2 loading with ref-counted auto-unload, audio-pool pruning, and idle telemetry throttling."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.3.0",
+                                                notes = if (isZh) {
+                                                    "全新 0.3.0 大版本发布！① 原生支持 Android ARM64 CLAP v1.2 插件宿主（基于开源 free-audio/clap MIT 规范），内置原生 CLAP 模拟复音合成器与 Shimmer 混响包并支持导入外部 ARM64 .clap 插件与全参数旋钮自动生成；② 新增局域网 / USB-C 电脑插件桥接（IridesBridgeServer.exe，架构致谢开源 AudioGridder），支持 UDP 自动发现与 USB-C 低延迟直连，平板发 MIDI/干声、电脑实时跑 Vital / FabFilter Pro-Q 4 等桌面 CLAP 插件并支持无损离线导出与一键打开电脑原厂界面；③ 新增 OpenUtau 双后端歌声合成引擎（兼容开源 stakira/OpenUtau MIT、UTAU oto.ini+.wav 与 DiffSinger dsconfig.yaml+.onnx via Microsoft ONNX Runtime MIT），内置 3 款即开即唱声库，钢琴窗新增音符歌词显示与单字/批量填词，Irides 编曲助手全面支持写歌填词；④ 换装全新 1:1 居中应用图标并完整标明所有引用开源原工程。"
+                                                } else {
+                                                    "Major v0.3.0 Release! 1) Native Android ARM64 CLAP v1.2 Host (implementing free-audio/clap, MIT) with bundled native CLAP PolyAnalog synth & Shimmer FX plus external ARM64 .clap import & dynamic knob racks; 2) LAN / USB-C PC Plugin Bridge (IridesBridgeServer, inspired by AudioGridder MIT) with UDP auto-discovery, live MIDI/audio streaming to desktop CLAP plugins (Vital, FabFilter Pro-Q 4, etc.), PC GUI launch & sample-accurate offline bounce; 3) OpenUtau Dual-Backend Singing Engine (compatible with stakira/OpenUtau MIT: UTAU oto.ini+.wav PSOLA resampler + DiffSinger dsconfig.yaml+.onnx via Microsoft ONNX Runtime MIT + 3 built-in vocalists, Piano Roll lyric editing & Irides Assistant lyric writing); 4) Updated uncropped 1:1 launcher icon & full open-source attributions."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.7",
+                                                notes = if (isZh) {
+                                                    "乐器管理器升级为可折叠分层乐器组（类似图层组，将 49 款合成器预设归入「IridesWave 合成器」组、78 款真实采样归入「GeneralUser GS · SF2」组，搜索自动展开）；底部钢琴顶栏新增 C0–C7 可视化音域条与乐器/预设快选入口；时间轴循环条支持长按设置选区起止点，文件/音轨导出新增小节数与可视化片段选区导出；片段菜单在失效/删除前新增「在播放线处分割片段」；全面重构播放线视图切换与跟随防抢控机制，手动滑动及滑动后 2 秒内绝不拉回，若线仍不在屏内则保持自由浏览直至播放线重新进入屏幕后自动续接。"
+                                                } else {
+                                                    "Upgraded Resource Browser instruments into collapsible layer-group trees (49 presets under IridesWave Synth, 78 real samples under GeneralUser GS SF2, auto-expanding on search); redesigned Bottom Piano top bar with visual C0–C7 octave range strip and direct Instrument/Preset picker; added long-press start/end selection on the Timeline Loop Bar plus numeric & visual bar-range fragment export for full song and track stems; added Split at Playhead button before Disable/Delete in the clip menu; upgraded Playhead Page-Turn & Smooth-Follow with smart manual-scroll detach & 2s grace cooldown that never yanks the viewport back until the playhead re-enters the screen."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.6",
+                                                notes = if (isZh) {
+                                                    "集成原生 C++17 SoundFont2 真实多采样音源引擎（TinySoundFont MIT + 开源免费授权 GeneralUser GS v2.0.3 真实录音音色库，内置 78 款真实采样乐器与 8 套真鼓组：立体声大钢琴、民谣/古典/电吉他、真电贝斯、交响弦乐/小提琴/大提琴、长笛、萨克斯、交响铜管、人声合唱、古筝/十三弦与原声架子鼓）；资源浏览器内将所有合成乐器统一合并为「IridesWave 合成器」并在机架内全新设计可分类、可搜索、可一键试听的预设浏览器菜单（审查去重并校准全部 49 款合成器预设，确保音色配得上名称）。"
+                                                } else {
+                                                    "Integrated native C++17 SoundFont2 real multi-sampled instrument engine (TinySoundFont MIT + GeneralUser GS v2.0.3 bank with 78 real recorded acoustic/electric instruments & 8 real drum kits); consolidated all synthetic engines in Resource Browser into unified IridesWave Synth with a brand-new categorized, searchable Preset Browser Menu with inline auditioning (audited & deduplicated all 49 synth presets)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.5",
+                                                notes = if (isZh) {
+                                                    "资源浏览器全部 10 款内置乐器新增一键预览试听；支持将乐器与音频直接拖拽到无音轨的空白区域自动新建音轨；彻底持久化 AI 编曲会话记录（双写本地会话库与 `.irides` 工程文件，重启或覆盖安装不再丢失），并将轻量级撤回历史同步嵌入工程文件；新增可自定义间隔时长的定时自动保存设置；参考 DSH 缓存架构全面升级 AI 请求管线（块级固定窗口前缀保稳、Anthropic 双重 ephemeral 缓存断点、OpenAI prompt_cache_key、工程上下文无变更跳过 `[CTX_UNCHANGED]` 及四协议缓存命中率与折后计费显示）；图标改回不裁剪 1:1 居中比例。"
+                                                } else {
+                                                    "Added instant audition preview for all 10 built-in instruments in Resource Browser; dragging instruments or audio onto empty arrangement space now creates a new track; persisted AI chat sessions across restarts/reinstalls (standalone + embedded inside `.irides` along with compact Undo/Redo history); added configurable Auto-Save settings with presets & custom interval stepper; upgraded AI pipeline with DSH-style prompt caching (epoch-aligned history prefix, Anthropic ephemeral breakpoints, OpenAI prompt_cache_key, `[CTX_UNCHANGED]` elision & live cache hit telemetry); restored uncropped 1:1 launcher icon framing."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.4",
+                                                notes = if (isZh) {
+                                                    "内置无版权 C++17 乐器库由 6 款扩充至 10 款（新增吉他与弹拨乐、复古电钢与风琴、民族与世界乐器、808 与超重低音，共 20 个精选新音色预设）；新增音轨区与钢琴窗播放线自动视图跟随，支持在设置中自由切换「切换视图（翻页）/ 跟随视图（平滑）/ 关闭」；将 Irides 编曲助手面板统一纳入界面布局持久化设置（与资源管理器一致，不再响应系统返回键关闭）；更新全新桌面图标并清理模型服务自定义提供商表单中的第三方中转站名称占位符。"
+                                                } else {
+                                                    "Expanded built-in copyright-free C++17 instruments from 6 to 10 (+Guitar & Pluck, Vintage Keys & Organ, World & Folk, 808 & Sub Bass; 20 new presets); added configurable Playhead View Follow (Page Turn / Smooth Follow / Off) for both Arrangement & Piano Roll; moved Irides Assistant visibility into persistent workspace layout settings (exempt from Android Back key, matching Resource Browser); updated app launcher icon & scrubbed third-party relay brand placeholders from Models settings."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.3",
+                                                notes = if (isZh) {
+                                                    "启用全新定制桌面图标并彻底清理内部 neon 历史命名统一为 IridesWave；新增合成器/乐器音色试听给 AI、聊天框文件导入（乐谱图片/MIDI/音频）及双模语音输入（区分「说话转文字」与「哼唱/录音」双通道）；校对更新日志起始日期。"
+                                                } else {
+                                                    "Applied custom app launcher icon & unified all internal packages/native libs to IridesWave; added synth/instrument patch audition for AI, chat file attachments (sheet music images, MIDI, audio), and dual-mode Voice Input (Speak-to-Text vs Sing/Hum)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.2",
+                                                notes = if (isZh) {
+                                                    "Irides 改为音轨右侧并列停靠面板（可调宽）且各工程会话完全独立；新增 SSE 实时思维链、类 Git 多版本重新生成与切换、防重复应用+回退、时间/Token/速率/花费/余额统计、紧凑协议+思考档位省流；扩展全量 DAW 控制（修改/删除音符与片段、力度/包络/曲速/拍号/调式/循环区）、工程自动命名、多模态音频输入及崩溃/AI 报错日志导出。"
+                                                } else {
+                                                    "Docked Irides right alongside tracks with isolated per-project sessions; added SSE Thinking Chain, Git-style multi-version regenerate & revert, telemetry/cost/balance, token optimization, full DAW edit/delete/clip/meter/loop control, auto project naming, multimodal audio input & persistent crash/AI logs."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.1",
+                                                notes = if (isZh) {
+                                                    "参考 DSH 模型选择器全面重构「模型服务」：各提供商密钥/地址/模型完全独立隔离，新增四协议支持（OpenAI / Responses / Anthropic / Gemini）、OkHttp 现代网络栈、URL 智能补全与实时预览、一键拉取 /models 模型列表及工作室快捷切模；编曲助手更名为 Irides 编曲助手。"
+                                                } else {
+                                                    "Rebuilt Models settings after DSH's model selector: isolated per-provider API keys & catalogs, 4 protocols (OpenAI / Responses / Anthropic / Gemini), OkHttp 4.12 stack, smart URL normalization with live preview, /models discovery, and inline Studio model switcher; renamed to Irides Assistant."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.2.0",
+                                                notes = if (isZh) {
+                                                    "新增内部 DAW 标准化协议与 Irides 编曲助手（和声续写、旋律灵感、合成器调音、鼓组编排、人声MIDI润色、自动扫频），支持自带密钥直连与一键撤回。"
+                                                } else {
+                                                    "Added Internal DAW Protocol & Irides Assistant (Harmony, Melody, Synth Design, Drum Groove, Vocal MIDI Polish, Automation) with BYOK direct API & 1-tap Undo."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.1.3",
+                                                notes = if (isZh) {
+                                                    "重构原生流式音频缓冲池与 RIFF/WAVE 直读管线，彻底修复大音频导入卡顿与杂音；新增主页工程直接导出、资源库试听/重命名/多选与双击菜单。"
+                                                } else {
+                                                    "Rebuilt native streaming PCM pool & direct RIFF/WAVE decoder to eliminate import glitches; added Home project export, Resource Browser preview/rename/multi-select."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.1.2",
+                                                notes = if (isZh) {
+                                                    "新增手机竖屏全面适配、钢琴卷帘调式折叠与音符归入调式、实时和弦识别与功能性下个和弦推荐。"
+                                                } else {
+                                                    "Added phone portrait responsive Studio layout, Piano Roll scale fold & normalize-to-scale, real-time chord recognition & harmonic progression suggestions."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.1.1",
+                                                notes = if (isZh) {
+                                                    "新增 FlexSync 弹性音频变速/变调、YIN+Viterbi 人声优化转 MIDI、离线 MIDI 转音频与 6 套原生无版权乐器。"
+                                                } else {
+                                                    "Added FlexSync elastic audio time-stretch/pitch-shift, vocal-optimized YIN+Viterbi Audio-to-MIDI, MIDI-to-Audio bounce & 6 built-in C++17 instruments."
+                                                }
+                                            )
+                                        }
+                                    }
+
+                                    // Persistent Crash & AI Error Diagnostic Logs Card
+                                    var logRevision by remember { mutableIntStateOf(0) }
+                                    val diagText = remember(logRevision) { DiagnosticLogger.readRecentLogs(12_000) }
+                                    SettingsCard(title = s.aboutDiagLogsTitle) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            ActionPill(s.aboutDiagCopy, p.accentPrimary) {
+                                                if (diagText.isNotBlank()) onCopyDiagLogs(diagText)
+                                            }
+                                            ActionPill(s.aboutDiagShare, p.accentSecondary) {
+                                                onShareDiagLogs()
+                                            }
+                                            ActionPill(s.aboutDiagClear, p.accentArm) {
+                                                DiagnosticLogger.clearLogs()
+                                                logRevision++
+                                            }
+                                        }
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .heightIn(min = 60.dp, max = 180.dp)
+                                                .clip(RoundedCornerShape(10.dp))
+                                                .background(p.bgCanvas)
+                                                .padding(10.dp)
+                                        ) {
+                                            Text(
+                                                text = diagText.ifBlank { s.aboutDiagLogsEmpty },
+                                                color = if (diagText.isBlank()) p.textMuted else p.textSecondary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 9.sp,
+                                                lineHeight = 12.5.sp
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+    }
+}
+
+@Composable
+private fun GestureActionDropdownRow(
+    label: String,
+    current: GestureAction,
+    onSelect: (GestureAction) -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    var expanded by remember { mutableStateOf(false) }
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, color = p.textPrimary, fontSize = 12.sp)
+        Box {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(p.bgSurface)
+                    .clickable { expanded = true }
+                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Text(s.gestureActionName(current), color = p.accentPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
+                Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+            }
+            StudioDropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+                GestureAction.entries.forEach { act ->
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                text = s.gestureActionName(act),
+                                color = if (act == current) p.accentPrimary else p.textPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = if (act == current) FontWeight.Bold else FontWeight.Normal
+                            )
+                        },
+                        onClick = { expanded = false; onSelect(act) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AboutInfoRow(label: String, value: String) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(p.bgSurface.copy(alpha = 0.72f))
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = label,
+            color = p.textSecondary,
+            fontSize = 11.sp,
+            modifier = Modifier.padding(end = 10.dp)
+        )
+        Text(
+            text = value,
+            color = p.textPrimary,
+            fontFamily = FontFamily.Monospace,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f, fill = false)
+        )
+    }
+}
+
+@Composable
+private fun AboutModalTriggerButton(
+    icon: ImageVector,
+    label: String,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(p.scaledRadius(14.dp))
+    Row(
+        modifier = modifier
+            .clip(shape)
+            .background(p.bgPanel)
+            .glassBorder(shape, highlightAlpha = p.glassBorderHighlightAlpha())
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.weight(1f)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(accent.copy(alpha = 0.16f)),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = null,
+                    tint = accent,
+                    modifier = Modifier.size(15.dp)
+                )
+            }
+            Text(
+                text = label,
+                color = p.textPrimary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = p.textMuted,
+            modifier = Modifier.size(16.dp)
+        )
+    }
+}
+
+@Composable
+private fun SettingsFloatingModal(
+    title: String,
+    icon: ImageVector,
+    accent: Color,
+    onDismiss: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val modalShape = RoundedCornerShape(p.scaledRadius(22.dp))
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(Color.Black.copy(alpha = 0.45f))
+                .clickable(
+                    indication = null,
+                    interactionSource = remember { MutableInteractionSource() }
+                ) { onDismiss() }
+                .padding(16.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            val modalW = minOf(560.dp, maxWidth)
+            val modalMaxH = minOf(480.dp, maxHeight)
+            Column(
+                modifier = Modifier
+                    .width(modalW)
+                    .heightIn(max = modalMaxH)
+                    .shadow(28.dp, modalShape, ambientColor = Color.Black.copy(alpha = 0.50f))
+                    .clip(modalShape)
+                    .background(p.bgElevated)
+                    .glassBorder(modalShape, highlightAlpha = p.glassBorderHighlightAlpha())
+                    .clickable(
+                        indication = null,
+                        interactionSource = remember { MutableInteractionSource() }
+                    ) {}
+            ) {
+                // Modal Header
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(p.bgPanel)
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(accent.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(15.dp))
+                        }
+                        Text(
+                            text = title,
+                            color = p.textPrimary,
+                            fontSize = 14.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    IconToolButton(width = 28.dp, height = 28.dp, onClick = onDismiss) { fg ->
+                        Icon(Icons.Default.Close, contentDescription = s.close, tint = fg, modifier = Modifier.size(16.dp))
+                    }
+                }
+                Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                    content = content
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun CategoryGroupLabel(text: String) {
+    val p = LocalStudioPalette.current
+    Text(
+        text = text,
+        color = p.textMuted,
+        fontSize = 9.5.sp,
+        fontWeight = FontWeight.SemiBold,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+        modifier = Modifier.padding(start = 10.dp, top = 4.dp, bottom = 2.dp)
+    )
+}
+
+@Composable
+private fun CategorySectionDivider() {
+    val p = LocalStudioPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .height(0.5.dp)
+            .background(p.borderHairline)
+    )
+}
+
+@Composable
+private fun CategoryNavItem(
+    icon: ImageVector,
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(32.dp)
+            .clip(shape)
+            .background(if (selected) p.accentPrimary.copy(alpha = 0.16f) else Color.Transparent)
+            .clickable { onClick() }
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = if (selected) p.accentPrimary else p.textSecondary,
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = label,
+            color = if (selected) p.accentPrimary else p.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(p.scaledRadius(15.dp))
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(p.bgPanel)
+            .glassBorder(shape, highlightAlpha = p.glassBorderHighlightAlpha())
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Text(title, color = p.textSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+        content()
+    }
+}
+
+@Composable
+private fun SettingsRow(label: String, control: @Composable () -> Unit) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, color = p.textPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(end = 10.dp))
+        control()
+    }
+}
+
+@Composable
+private fun SettingsSwitchRow(label: String, checked: Boolean, onCheckedChange: (Boolean) -> Unit) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(label, color = p.textPrimary, fontSize = 12.sp, modifier = Modifier.weight(1f).padding(end = 10.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = p.onAccent,
+                checkedTrackColor = p.accentPrimary,
+                uncheckedThumbColor = p.textSecondary,
+                uncheckedTrackColor = p.bgSurface
+            )
+        )
+    }
+}
+
+@Composable
+private fun SegmentedChoice(
+    text: String,
+    selected: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(p.scaledRadius(10.dp))
+    Box(
+        modifier = modifier
+            .clip(shape)
+            .background(if (selected) p.accentPrimary else p.bgSurface)
+            .clickable { onClick() }
+            .padding(horizontal = 8.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            color = if (selected) p.onAccent else p.textSecondary,
+            fontSize = 11.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun ActionPill(text: String, accent: Color, onClick: () -> Unit) {
+    val shape = RoundedCornerShape(10.dp)
+    Box(
+        modifier = Modifier
+            .clip(shape)
+            .background(accent.copy(alpha = 0.16f))
+            .clickable { onClick() }
+            .padding(horizontal = 12.dp, vertical = 6.dp)
+    ) {
+        Text(text, color = accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+    }
+}
+
+@Composable
+private fun StatBadge(label: String, value: String, modifier: Modifier = Modifier) {
+    val p = LocalStudioPalette.current
+    val shape = RoundedCornerShape(12.dp)
+    Column(
+        modifier = modifier
+            .clip(shape)
+            .background(p.bgSurface)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(label, color = p.textMuted, fontSize = 10.sp)
+        Text(value, color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun ChangelogEntryRow(version: String, notes: String) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        verticalAlignment = Alignment.Top
+    ) {
+        Box(
+            modifier = Modifier
+                .clip(RoundedCornerShape(6.dp))
+                .background(p.accentPrimary.copy(alpha = 0.14f))
+                .padding(horizontal = 6.dp, vertical = 2.dp)
+        ) {
+            Text(version, color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+        }
+        Text(
+            text = notes,
+            color = p.textSecondary,
+            fontSize = 10.5.sp,
+            lineHeight = 14.5.sp,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+private val CUSTOM_ACCENT_SWATCHES = listOf(
+    0xFF6B8DD6L, // Studio Cobalt
+    0xFF4CA89CL, // Glacier Teal
+    0xFF5FB878L, // Emerald Sage
+    0xFFA3B86CL, // Olive Lime
+    0xFFE2A84BL, // Analog Amber
+    0xFFE07A5FL, // Terracotta Coral
+    0xFFD96B84L, // Dusty Rose
+    0xFFC77DBBL, // Orchid Mauve
+    0xFF9B84E8L, // Electric Lavender
+    0xFF56A8E8L, // Cerulean Sky
+    0xFF8C9BAAL, // Titanium Slate
+    0xFFD4B483L  // Champagne Gold
+)
