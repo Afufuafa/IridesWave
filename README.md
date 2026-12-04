@@ -24,7 +24,7 @@ Maintained by **Afufuafa** and permanently licensed under **GNU GPL v3.0 (`GPL-3
 
 ## Highlights
 
-- **ReveriePaint Morandi Liquid-Glass UI & Material You Monet Theming**
+- **Morandi Liquid-Glass UI & Material You Monet Theming**
   - Desktop-class multi-track Arrangement & Session workflow tuned for touch tablets and collapsible down to phone portrait (`40dp` track rail, continuous `24dp–150dp` track height).
   - 7 built-in themes including Android 12+ Material You Monet dynamic wallpaper color extraction, 12 accent colors, and live glass blur/radius/contrast tuning.
 - **Zero-JUCE C++17 Real-Time Audio Core**
