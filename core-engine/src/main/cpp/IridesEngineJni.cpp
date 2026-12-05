@@ -379,7 +379,9 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeRemoveDevice(JNIEnv*, jobject
     }
 }
 
-JNIEXPORT jboolean JNICALL
+static jobjectArray packAudioNodeParamDescriptors(JNIEnv* env, const AudioNode& node);
+
+JNIEXPORT jobjectArray JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeAttachRemoteAapPlugin(JNIEnv* env, jobject, jlong handle,
                                                                      jint trackIndex, jint deviceSlot,
                                                                      jlong aapClientPtr,
@@ -388,9 +390,9 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAttachRemoteAapPlugin(JNIEnv*
                                                                      jint instanceId,
                                                                      jboolean isInstrument) {
     auto h = fromHandle(handle);
-    if (!h || aapClientPtr == 0) return JNI_FALSE;
+    if (!h || aapClientPtr == 0) return nullptr;
     auto* track = h->engine.getTrack(trackIndex);
-    if (!track) return JNI_FALSE;
+    if (!track) return nullptr;
 
     const char* cId = env->GetStringUTFChars(pluginId, nullptr);
     const char* cName = env->GetStringUTFChars(displayName, nullptr);
@@ -407,8 +409,9 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAttachRemoteAapPlugin(JNIEnv*
     env->ReleaseStringUTFChars(pluginId, cId);
     env->ReleaseStringUTFChars(displayName, cName);
 
-    if (!remoteNode) return JNI_FALSE;
-    return track->setDevice(deviceSlot, remoteNode) ? JNI_TRUE : JNI_FALSE;
+    if (!remoteNode) return nullptr;
+    if (!track->setDevice(deviceSlot, remoteNode)) return nullptr;
+    return packAudioNodeParamDescriptors(env, *remoteNode);
 }
 
 static jobjectArray packAudioNodeParamDescriptors(JNIEnv* env, const AudioNode& node) {
@@ -702,9 +705,12 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetVocalRenderedSegments(
                 phrase.endBeat = phrase.startBeat +
                     (static_cast<double>(n) / phrase.sampleRate) * (phrase.bpm / 60.0);
                 phrase.left.resize(static_cast<size_t>(n));
-                phrase.right.resize(static_cast<size_t>(n));
                 env->GetFloatArrayRegion(lArr, 0, n, phrase.left.data());
-                env->GetFloatArrayRegion(rArr, 0, n, phrase.right.data());
+                // Deduplicate mono vocal buffers in C++ RAM (saves 50% native vocal PCM memory!)
+                if (env->IsSameObject(lArr, rArr) == JNI_FALSE) {
+                    phrase.right.resize(static_cast<size_t>(n));
+                    env->GetFloatArrayRegion(rArr, 0, n, phrase.right.data());
+                }
                 list->push_back(std::move(phrase));
             }
         }
@@ -893,6 +899,44 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackPitchEnvelope(
         env->ReleaseFloatArrayElements(bipolarBends, vs, JNI_ABORT);
     }
     track->setPitchAutomation(std::move(pts));
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackAutomation(
+    JNIEnv* env, jobject, jlong handle, jint trackIndex,
+    jintArray laneCountsArr, jdoubleArray songBeatsArr, jfloatArray valuesArr) {
+    auto h = fromHandle(handle);
+    if (!h) return;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return;
+
+    auto autoSet = std::make_shared<TrackAutomationSet>();
+    if (laneCountsArr && songBeatsArr && valuesArr) {
+        const jsize lcLen = env->GetArrayLength(laneCountsArr);
+        const jsize totalPts = std::min(env->GetArrayLength(songBeatsArr), env->GetArrayLength(valuesArr));
+        jint* laneCounts = env->GetIntArrayElements(laneCountsArr, nullptr);
+        jdouble* beats = (totalPts > 0) ? env->GetDoubleArrayElements(songBeatsArr, nullptr) : nullptr;
+        jfloat* vals = (totalPts > 0) ? env->GetFloatArrayElements(valuesArr, nullptr) : nullptr;
+
+        jsize cursor = 0;
+        const size_t lanesToRead = std::min(static_cast<size_t>(lcLen), TrackAutomationSet::kLaneCount);
+        for (size_t lane = 0; lane < lanesToRead; ++lane) {
+            const jsize cnt = std::max<jsize>(0, laneCounts[lane]);
+            auto& dst = autoSet->lanes[lane];
+            dst.reserve(static_cast<size_t>(cnt));
+            for (jsize k = 0; k < cnt && cursor < totalPts; ++k, ++cursor) {
+                dst.push_back(TrackAutomationPoint{beats[cursor], std::clamp(vals[cursor], 0.0f, 1.0f)});
+            }
+            std::stable_sort(dst.begin(), dst.end(), [](const TrackAutomationPoint& a, const TrackAutomationPoint& b) {
+                return a.songBeat < b.songBeat;
+            });
+        }
+
+        if (beats) env->ReleaseDoubleArrayElements(songBeatsArr, beats, JNI_ABORT);
+        if (vals) env->ReleaseFloatArrayElements(valuesArr, vals, JNI_ABORT);
+        env->ReleaseIntArrayElements(laneCountsArr, laneCounts, JNI_ABORT);
+    }
+    track->setTrackAutomation(std::move(autoSet));
 }
 
 JNIEXPORT void JNICALL
@@ -1526,13 +1570,20 @@ static std::vector<AnalyzedEnvPoint> compactEnvelopeSeries(
     return out;
 }
 
-static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
+struct ExtractedVocalBands {
+    double effSr{24000.0};
+    std::vector<float> rawMono;
+    std::vector<float> bpMono;
+    std::vector<float> hfMono;
+    std::vector<float> formantMono;
+    std::vector<float> lowMono;
+};
+
+static ExtractedVocalBands extractVocalBands(
     const std::string& key,
     double offsetSec,
-    double durationSec,
-    double bpm,
-    bool extractExpression) {
-    VocalAnalysisCoreResult result;
+    double durationSec) {
+    ExtractedVocalBands out;
     std::shared_ptr<std::vector<int16_t>> left;
     std::shared_ptr<std::vector<int16_t>> right;
     int32_t sr = 48000;
@@ -1540,7 +1591,7 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         std::lock_guard<std::mutex> lock(gAudioPoolMutex);
         auto it = gAudioPool.find(key);
         if (it == gAudioPool.end() || !it->second.left || it->second.left->empty()) {
-            return result;
+            return out;
         }
         left = it->second.left;
         right = it->second.right;
@@ -1549,26 +1600,20 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
 
     const size_t total = std::min(left->size(), right->size());
     const size_t startFrame = static_cast<size_t>(std::max(0.0, offsetSec) * sr);
-    if (startFrame + 2048 >= total) return result;
-    const double safeBpm = std::clamp(bpm, 40.0, 240.0);
+    if (startFrame + 512 >= total) return out;
     const double maxAnalyzeSec = std::clamp(durationSec > 0.1 ? durationSec : 120.0, 0.25, 240.0);
     const size_t endFrame = std::min(total, startFrame + static_cast<size_t>(maxAnalyzeSec * sr));
 
-    // Downsample cleanly with box-average anti-aliasing to ~24 kHz for fast, crisp vocal YIN
+    // Downsample cleanly with box-average anti-aliasing to ~24 kHz for fast, crisp vocal analysis
     const int32_t decim = (sr >= 40000) ? 2 : 1;
     const double effSr = static_cast<double>(sr) / static_cast<double>(decim);
-    const size_t winSize = 1536; // ~64ms at 24kHz -> captures 4+ full periods even for low male vocals (~70Hz)
-    const size_t halfWin = winSize / 2;
-    const size_t hopSize = 256;  // ~10.67ms frame step
-    const size_t minLag = std::max<size_t>(18, static_cast<size_t>(effSr / 1080.0)); // ~C6
-    const size_t maxLag = std::min<size_t>(halfWin - 2, static_cast<size_t>(effSr / 68.0)); // ~C#2
+    const size_t monoLen = (endFrame - startFrame) / static_cast<size_t>(decim);
+    if (monoLen < 256) return out;
 
+    out.effSr = effSr;
+    out.rawMono.resize(monoLen);
     const int16_t* pL = left->data();
     const int16_t* pR = right->data();
-    const size_t monoLen = (endFrame - startFrame) / static_cast<size_t>(decim);
-    if (monoLen < winSize + 4) return result;
-
-    std::vector<float> rawMono(monoLen);
     for (size_t i = 0; i < monoLen; ++i) {
         double acc = 0.0;
         const size_t base = startFrame + i * static_cast<size_t>(decim);
@@ -1576,7 +1621,7 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
             const size_t idx = base + static_cast<size_t>(d);
             acc += 0.5 * (static_cast<double>(pL[idx]) + static_cast<double>(pR[idx])) * (1.0 / 32768.0);
         }
-        rawMono[i] = static_cast<float>(acc / static_cast<double>(decim));
+        out.rawMono[i] = static_cast<float>(acc / static_cast<double>(decim));
     }
 
     constexpr double kPi = 3.14159265358979323846;
@@ -1609,257 +1654,112 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
                   (-2.0 * c) / a0, (1.0 - a) / a0);
     };
 
-    // Fundamental band (80 Hz .. 1150 Hz) for YIN
-    std::vector<float> bpMono = rawMono;
-    applyHpf(bpMono, 80.0);
-    applyLpf(bpMono, 1150.0);
+    // Fundamental band (80 Hz .. 1150 Hz)
+    out.bpMono = out.rawMono;
+    applyHpf(out.bpMono, 80.0);
+    applyLpf(out.bpMono, 1150.0);
 
     // Multi-band vocal spectral decomposition (always computed so Pass 7 onset segmentation
-    // always has consonant & formant cues even when extractExpression == false)
-    std::vector<float> hfMono = rawMono;      // 3.0k .. 9.0kHz (consonants / breathiness)
-    applyHpf(hfMono, 3000.0);
-    if (effSr > 19000.0) applyLpf(hfMono, 9000.0);
+    // and Pass 5b timbre shift detection always have consonant & formant cues)
+    out.hfMono = out.rawMono;      // 3.0k .. 9.0kHz (consonants / breathiness)
+    applyHpf(out.hfMono, 3000.0);
+    if (effSr > 19000.0) applyLpf(out.hfMono, 9000.0);
 
-    std::vector<float> formantMono = rawMono; // 900 .. 3200Hz (vocal formants / syllable energy / tension)
-    applyHpf(formantMono, 900.0);
-    applyLpf(formantMono, 3200.0);
+    out.formantMono = out.rawMono; // 900 .. 3200Hz (vocal formants / syllable energy / tension)
+    applyHpf(out.formantMono, 900.0);
+    applyLpf(out.formantMono, 3200.0);
 
-    std::vector<float> lowMono = rawMono;     // 100 .. 750Hz (fundamental / low-band reference)
-    applyHpf(lowMono, 100.0);
-    applyLpf(lowMono, 750.0);
+    out.lowMono = out.rawMono;     // 100 .. 750Hz (fundamental / low-band reference)
+    applyHpf(out.lowMono, 100.0);
+    applyLpf(out.lowMono, 750.0);
 
-    // Pass 1: Per-frame RMS, ZCR, and multi-band spectral RMS
-    const size_t numFrames = (monoLen - winSize) / hopSize + 1;
-    std::vector<float> frameRawRms(numFrames, 0.0f);
-    std::vector<float> frameBpRms(numFrames, 0.0f);
-    std::vector<float> frameZcr(numFrames, 0.0f);
-    std::vector<float> frameHfRms(numFrames, 0.0f);
-    std::vector<float> frameFormantRms(numFrames, 0.0f);
-    std::vector<float> frameLowRms(numFrames, 0.0f);
+    return out;
+}
 
-    for (size_t f = 0; f < numFrames; ++f) {
-        const size_t pos = f * hopSize;
-        double sumRaw = 0.0, sumBp = 0.0;
-        double sumHf = 0.0, sumFmt = 0.0, sumLow = 0.0;
-        int zc = 0;
-        float prev = rawMono[pos];
-        for (size_t j = 0; j < winSize; ++j) {
-            const float xr = rawMono[pos + j];
-            const float xb = bpMono[pos + j];
-            const float xh = hfMono[pos + j];
-            const float xf = formantMono[pos + j];
-            const float xl = lowMono[pos + j];
-            sumRaw += static_cast<double>(xr * xr);
-            sumBp += static_cast<double>(xb * xb);
-            sumHf += static_cast<double>(xh * xh);
-            sumFmt += static_cast<double>(xf * xf);
-            sumLow += static_cast<double>(xl * xl);
-            if ((xr >= 0.0f && prev < 0.0f) || (xr < 0.0f && prev >= 0.0f)) ++zc;
-            prev = xr;
-        }
-        const double invW = 1.0 / static_cast<double>(winSize);
-        frameRawRms[f] = static_cast<float>(std::sqrt(sumRaw * invW));
-        frameBpRms[f] = static_cast<float>(std::sqrt(sumBp * invW));
-        frameZcr[f] = static_cast<float>(zc) * static_cast<float>(invW);
-        frameHfRms[f] = static_cast<float>(std::sqrt(sumHf * invW));
-        frameFormantRms[f] = static_cast<float>(std::sqrt(sumFmt * invW));
-        frameLowRms[f] = static_cast<float>(std::sqrt(sumLow * invW));
-    }
+struct VocalFrameFeatures {
+    size_t numFrames{0};
+    double frameDurSec{0.01};
+    std::vector<float> frameRawRms;
+    std::vector<float> frameBpRms;
+    std::vector<float> frameZcr;
+    std::vector<float> frameHfRms;
+    std::vector<float> frameFormantRms;
+    std::vector<float> frameLowRms;
+    float p95{1e-4f};
+    float rmsGate{0.008f};
+    float p95Raw{1e-4f};
+};
 
-    // Adaptive dynamic noise-floor & vocal-level percentiles (stricter gate suppresses reverb/bleed)
-    std::vector<float> sortedRms = frameBpRms;
+static void finalizeVocalFeaturePercentiles(VocalFrameFeatures& feat) {
+    if (feat.numFrames == 0) return;
+    std::vector<float> sortedRms = feat.frameBpRms;
     std::sort(sortedRms.begin(), sortedRms.end());
     const float p20 = sortedRms[std::min(sortedRms.size() - 1, (sortedRms.size() * 20) / 100)];
-    const float p95 = std::max(1e-4f, sortedRms[std::min(sortedRms.size() - 1, (sortedRms.size() * 95) / 100)]);
-    const float rmsGate = std::max(0.008f, std::min(p95 * 0.17f, p20 * 2.5f + p95 * 0.07f));
+    feat.p95 = std::max(1e-4f, sortedRms[std::min(sortedRms.size() - 1, (sortedRms.size() * 95) / 100)]);
+    feat.rmsGate = std::max(0.008f, std::min(feat.p95 * 0.17f, p20 * 2.5f + feat.p95 * 0.07f));
 
-    std::vector<float> sortedRaw = frameRawRms;
+    std::vector<float> sortedRaw = feat.frameRawRms;
     std::sort(sortedRaw.begin(), sortedRaw.end());
-    const float p95Raw = std::max(1e-4f, sortedRaw[std::min(sortedRaw.size() - 1, (sortedRaw.size() * 95) / 100)]);
+    feat.p95Raw = std::max(1e-4f, sortedRaw[std::min(sortedRaw.size() - 1, (sortedRaw.size() * 95) / 100)]);
+}
 
-    // Pass 2: Multi-candidate YIN CMND per frame (state 0 = unvoiced, states 1..K = pitch candidates)
-    constexpr int kMaxCand = 4;
-    constexpr int kStates = kMaxCand + 1;
-    struct PitchCand {
-        double midiFloat{-1.0};
-        float cmndVal{1.0f};
-    };
-    std::vector<std::array<PitchCand, kMaxCand>> frameCands(numFrames);
-    std::vector<int> frameCandCounts(numFrames, 0);
-    std::vector<float> cmnd(halfWin, 1.0f);
-
-    for (size_t f = 0; f < numFrames; ++f) {
-        const float bpRms = frameBpRms[f];
-        const float rawRms = frameRawRms[f];
-        if (bpRms < rmsGate || (frameZcr[f] > 0.24f && bpRms < rawRms * 0.45f)) {
-            continue;
-        }
-        const size_t pos = f * hopSize;
-        cmnd[0] = 1.0f;
-        double runningSum = 0.0;
-        for (size_t tau = 1; tau <= maxLag; ++tau) {
-            double d = 0.0;
-            for (size_t j = 0; j < halfWin; ++j) {
-                const float delta = bpMono[pos + j] - bpMono[pos + j + tau];
-                d += static_cast<double>(delta * delta);
-            }
-            runningSum += d;
-            cmnd[tau] = (runningSum > 1e-12)
-                ? static_cast<float>((d * static_cast<double>(tau)) / runningSum)
-                : 1.0f;
-        }
-
-        struct Valley { size_t tau; float val; };
-        std::vector<Valley> valleys;
-        valleys.reserve(16);
-        for (size_t tau = minLag; tau + 1 <= maxLag; ++tau) {
-            if (cmnd[tau] < 0.36f && cmnd[tau] <= cmnd[tau - 1] && cmnd[tau] <= cmnd[tau + 1]) {
-                valleys.push_back(Valley{tau, cmnd[tau]});
-            }
-        }
-        if (valleys.empty()) {
-            size_t bestT = 0;
-            float bestV = 0.34f;
-            for (size_t tau = minLag; tau + 1 <= maxLag; ++tau) {
-                if (cmnd[tau] < bestV) { bestV = cmnd[tau]; bestT = tau; }
-            }
-            if (bestT >= minLag) valleys.push_back(Valley{bestT, bestV});
-        }
-        std::sort(valleys.begin(), valleys.end(), [&](const Valley& a, const Valley& b) {
-            const float sa = a.val + 0.025f * (static_cast<float>(a.tau) / static_cast<float>(maxLag));
-            const float sb = b.val + 0.025f * (static_cast<float>(b.tau) / static_cast<float>(maxLag));
-            return sa < sb;
-        });
-
-        int count = 0;
-        for (const auto& v : valleys) {
-            if (count >= kMaxCand) break;
-            const float s0 = cmnd[v.tau - 1];
-            const float s1 = cmnd[v.tau];
-            const float s2 = cmnd[v.tau + 1];
-            const float denom = 2.0f * (2.0f * s1 - s2 - s0);
-            const double betterTau = (std::fabs(denom) > 1e-6f)
-                ? (static_cast<double>(v.tau) + static_cast<double>(s2 - s0) / static_cast<double>(denom))
-                : static_cast<double>(v.tau);
-            const double hz = effSr / std::max(1.0, betterTau);
-            const double midiF = 69.0 + 12.0 * std::log2(hz / 440.0);
-            if (midiF >= 36.0 && midiF <= 88.0) {
-                frameCands[f][static_cast<size_t>(count)] = PitchCand{midiF, v.val};
-                ++count;
-            }
-        }
-        frameCandCounts[f] = count;
+/**
+ * Shared Pass 4..9 vocal segmentation, octave outlier repair, legato-continuous quantization,
+ * and 5-lane expression extraction used identically by both built-in YIN and external ONNX F0 (SwiftF0).
+ */
+static VocalAnalysisCoreResult runVocalPasses4To9(
+    const VocalFrameFeatures& feat,
+    std::vector<double>& rawF0Track,
+    std::vector<float>& frameCmnd,
+    double safeBpm,
+    bool extractExpression) {
+    VocalAnalysisCoreResult result;
+    const size_t numFrames = feat.numFrames;
+    if (numFrames < 4 || rawF0Track.size() != numFrames || frameCmnd.size() != numFrames) {
+        return result;
     }
 
-    // Pass 3: Viterbi DP for smooth, octave-error-free vocal pitch trajectory
-    std::vector<std::array<double, kStates>> dpCost(numFrames);
-    std::vector<std::array<int, kStates>> dpBack(numFrames);
-    constexpr double kInf = 1e12;
+    const double frameDurSec = std::max(1e-4, feat.frameDurSec);
+    const auto& frameRawRms = feat.frameRawRms;
+    const auto& frameBpRms = feat.frameBpRms;
+    const auto& frameHfRms = feat.frameHfRms;
+    const auto& frameFormantRms = feat.frameFormantRms;
+    const auto& frameLowRms = feat.frameLowRms;
+    const float p95 = feat.p95;
+    const float rmsGate = feat.rmsGate;
+    const float p95Raw = feat.p95Raw;
 
-    auto stateEmitCost = [&](size_t f, int st) -> double {
-        const int cnt = frameCandCounts[f];
-        if (st == 0) {
-            if (cnt == 0) return 0.0;
-            const float bestCmnd = frameCands[f][0].cmndVal;
-            const float relEnergy = std::clamp(frameBpRms[f] / p95, 0.0f, 1.5f);
-            return (bestCmnd < 0.22f)
-                ? (0.45 + 0.55 * static_cast<double>(relEnergy) * (1.0 - static_cast<double>(bestCmnd)))
-                : 0.14;
-        }
-        const int ci = st - 1;
-        if (ci >= cnt) return kInf;
-        const auto& c = frameCands[f][static_cast<size_t>(ci)];
-        double rangePen = 0.0;
-        if (c.midiFloat < 45.0) rangePen = (45.0 - c.midiFloat) * 0.035;
-        else if (c.midiFloat > 80.0) rangePen = (c.midiFloat - 80.0) * 0.035;
-        return static_cast<double>(c.cmndVal) * 2.2 + rangePen;
+    auto medianOf = [](std::vector<double> v) -> double {
+        if (v.empty()) return -1.0;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    auto medianOfFloat = [](std::vector<float> v) -> float {
+        if (v.empty()) return 1.0f;
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
     };
 
-    for (int st = 0; st < kStates; ++st) {
-        dpCost[0][static_cast<size_t>(st)] = stateEmitCost(0, st);
-        dpBack[0][static_cast<size_t>(st)] = 0;
-    }
-    for (size_t f = 1; f < numFrames; ++f) {
-        for (int st = 0; st < kStates; ++st) {
-            const double emit = stateEmitCost(f, st);
-            if (emit >= kInf * 0.5) {
-                dpCost[f][static_cast<size_t>(st)] = kInf;
-                dpBack[f][static_cast<size_t>(st)] = 0;
-                continue;
-            }
-            double bestPrev = kInf;
-            int bestPIdx = 0;
-            for (int ps = 0; ps < kStates; ++ps) {
-                const double pc = dpCost[f - 1][static_cast<size_t>(ps)];
-                if (pc >= kInf * 0.5) continue;
-                double trans = 0.0;
-                if (ps == 0 && st == 0) {
-                    trans = 0.0;
-                } else if (ps == 0 || st == 0) {
-                    trans = 0.24;
-                } else {
-                    const double p0 = frameCands[f - 1][static_cast<size_t>(ps - 1)].midiFloat;
-                    const double p1 = frameCands[f][static_cast<size_t>(st - 1)].midiFloat;
-                    const double dp = std::fabs(p1 - p0);
-                    if (dp <= 0.9) {
-                        trans = dp * 0.045;
-                    } else if (std::fabs(dp - 12.0) < 1.1 || std::fabs(dp - 24.0) < 1.2) {
-                        trans = 1.45;
-                    } else {
-                        trans = std::min(1.25, 0.14 + dp * 0.075);
-                    }
-                }
-                const double candCost = pc + trans + emit;
-                if (candCost < bestPrev) {
-                    bestPrev = candCost;
-                    bestPIdx = ps;
-                }
-            }
-            dpCost[f][static_cast<size_t>(st)] = bestPrev;
-            dpBack[f][static_cast<size_t>(st)] = bestPIdx;
-        }
-    }
-
-    // Backtrack optimal vocal pitch path + record chosen YIN aperiodicity (CMND)
-    std::vector<double> rawF0Track(numFrames, -1.0);
-    std::vector<float> frameCmnd(numFrames, 1.0f);
-    {
-        int curSt = 0;
-        double bestEnd = kInf;
-        for (int st = 0; st < kStates; ++st) {
-            if (dpCost[numFrames - 1][static_cast<size_t>(st)] < bestEnd) {
-                bestEnd = dpCost[numFrames - 1][static_cast<size_t>(st)];
-                curSt = st;
-            }
-        }
-        for (size_t idx = numFrames; idx-- > 0;) {
-            if (curSt > 0 && (curSt - 1) < frameCandCounts[idx]) {
-                const auto& cand = frameCands[idx][static_cast<size_t>(curSt - 1)];
-                rawF0Track[idx] = cand.midiFloat;
-                frameCmnd[idx] = cand.cmndVal;
-            }
-            curSt = dpBack[idx][static_cast<size_t>(curSt)];
-        }
-    }
-
-    // Pass 4: Bridge tiny unvoiced dips (<= 4 frames ≈ 42ms) between matching pitches
-    const double frameDurSec = static_cast<double>(hopSize) / effSr;
-    const size_t maxBridgeFrames = std::max<size_t>(2, static_cast<size_t>(std::lround(0.042 / frameDurSec)));
+    // Pass 4: Bridge tiny unvoiced dips (<= 65ms) when surrounding pitches are within 1.8 semitones
+    const size_t maxBridgeFrames = std::max<size_t>(2, static_cast<size_t>(std::lround(0.065 / frameDurSec)));
     for (size_t f = 1; f + 2 < numFrames; ++f) {
         if (rawF0Track[f] < 0.0 && rawF0Track[f - 1] > 0.0) {
             size_t gapEnd = f;
             while (gapEnd < numFrames && (gapEnd - f) <= maxBridgeFrames && rawF0Track[gapEnd] < 0.0) ++gapEnd;
             if (gapEnd < numFrames && rawF0Track[gapEnd] > 0.0 &&
-                std::fabs(rawF0Track[gapEnd] - rawF0Track[f - 1]) <= 1.35) {
+                std::fabs(rawF0Track[gapEnd] - rawF0Track[f - 1]) <= 1.8) {
+                const float cLeft = frameCmnd[f - 1];
+                const float cRight = frameCmnd[gapEnd];
                 for (size_t g = f; g < gapEnd; ++g) {
                     const double t = static_cast<double>(g - f + 1) / static_cast<double>(gapEnd - f + 1);
                     rawF0Track[g] = rawF0Track[f - 1] + t * (rawF0Track[gapEnd] - rawF0Track[f - 1]);
+                    frameCmnd[g] = std::min(0.24f, static_cast<float>(cLeft + t * (cRight - cLeft)));
                 }
             }
         }
     }
 
-    // Pass 5: 5-frame median filter on raw YIN MIDI pitch curve (kills micro-spikes while keeping ornaments)
+    // Pass 5: 5-frame median filter on raw MIDI pitch curve (kills micro-spikes while keeping ornaments)
     std::vector<double> pitchTrack = rawF0Track;
     {
         std::vector<double> win;
@@ -1875,6 +1775,168 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
             if (win.size() >= 3) {
                 std::sort(win.begin(), win.end());
                 pitchTrack[f] = win[win.size() / 2];
+            }
+        }
+    }
+
+    // Pass 5b: Phrase-Level Octave Outlier Correction (fixes chest/falsetto/breathy register +/-12 st flips)
+    {
+        std::vector<std::pair<double, double>> weightedClean;
+        std::vector<std::pair<double, double>> weightedAll;
+        weightedClean.reserve(numFrames);
+        weightedAll.reserve(numFrames);
+        for (size_t f = 0; f < numFrames; ++f) {
+            if (pitchTrack[f] <= 0.0) continue;
+            const double w = std::max(1e-4, static_cast<double>(frameBpRms[f]) * std::max(0.1, 1.0 - static_cast<double>(frameCmnd[f])));
+            weightedAll.emplace_back(pitchTrack[f], w);
+            if (frameCmnd[f] < 0.20f) {
+                weightedClean.emplace_back(pitchTrack[f], w);
+            }
+        }
+        auto& refPool = (weightedClean.size() >= 10) ? weightedClean : weightedAll;
+        if (refPool.size() >= 8) {
+            std::sort(refPool.begin(), refPool.end(),
+                      [](const auto& a, const auto& b) { return a.first < b.first; });
+            double totalW = 0.0;
+            for (const auto& pw : refPool) totalW += pw.second;
+            double accW = 0.0;
+            double songMedianMidi = refPool[refPool.size() / 2].first;
+            for (const auto& pw : refPool) {
+                accW += pw.second;
+                if (accW >= 0.5 * totalW) {
+                    songMedianMidi = pw.first;
+                    break;
+                }
+            }
+
+            // Build voiced segments split by unvoiced gaps >= 200ms OR sudden >= 9.0 st register jumps
+            struct VoicedSeg {
+                size_t startFrame;
+                size_t endFrame;
+                double medianMidi;
+                float medCmnd;
+                double fmtLowRatio;
+                size_t voicedCount;
+            };
+            std::vector<VoicedSeg> segs;
+            const size_t phraseGapFrames = std::max<size_t>(4, static_cast<size_t>(std::ceil(0.20 / frameDurSec)));
+            const double neighborWindowSec = 0.60;
+
+            size_t f = 0;
+            while (f < numFrames) {
+                if (pitchTrack[f] <= 0.0) { ++f; continue; }
+                const size_t sStart = f;
+                size_t lastVoiced = f;
+                double lastPitch = pitchTrack[f];
+                std::vector<double> pVals;
+                std::vector<float> cVals;
+                std::vector<double> flVals;
+                pVals.reserve(64);
+                cVals.reserve(64);
+                flVals.reserve(64);
+
+                while (f < numFrames) {
+                    if (pitchTrack[f] > 0.0) {
+                        const size_t unvoicedGap = f - lastVoiced;
+                        if (f > sStart && (unvoicedGap >= phraseGapFrames || std::fabs(pitchTrack[f] - lastPitch) >= 9.0)) {
+                            break;
+                        }
+                        pVals.push_back(pitchTrack[f]);
+                        cVals.push_back(frameCmnd[f]);
+                        flVals.push_back(static_cast<double>(frameFormantRms[f]) / (static_cast<double>(frameLowRms[f]) + 1e-4));
+                        lastVoiced = f;
+                        lastPitch = pitchTrack[f];
+                    } else if ((f - lastVoiced) >= phraseGapFrames) {
+                        break;
+                    }
+                    ++f;
+                }
+                if (!pVals.empty()) {
+                    segs.push_back(VoicedSeg{
+                        sStart,
+                        lastVoiced + 1,
+                        medianOf(pVals),
+                        medianOfFloat(cVals),
+                        medianOf(flVals),
+                        pVals.size()
+                    });
+                }
+                if (f <= lastVoiced) f = lastVoiced + 1;
+            }
+
+            // Evaluate each segment against nearby neighbors (within 0.6s) and songMedianMidi
+            for (size_t s = 0; s < segs.size(); ++s) {
+                const auto& cur = segs[s];
+                int prevIdx = -1;
+                int nextIdx = -1;
+                if (s > 0) {
+                    const double gapPrev = (cur.startFrame >= segs[s - 1].endFrame)
+                        ? (static_cast<double>(cur.startFrame - segs[s - 1].endFrame) * frameDurSec)
+                        : 0.0;
+                    if (gapPrev <= neighborWindowSec) prevIdx = static_cast<int>(s - 1);
+                }
+                if (s + 1 < segs.size()) {
+                    const double gapNext = (segs[s + 1].startFrame >= cur.endFrame)
+                        ? (static_cast<double>(segs[s + 1].startFrame - cur.endFrame) * frameDurSec)
+                        : 0.0;
+                    if (gapNext <= neighborWindowSec) nextIdx = static_cast<int>(s + 1);
+                }
+                if (prevIdx < 0 && nextIdx < 0) continue;
+
+                double nbPitch = 0.0;
+                float nbCmnd = 0.0f;
+                double nbFmtLow = 1.0;
+                bool sandwiched = false;
+
+                if (prevIdx >= 0 && nextIdx >= 0) {
+                    const auto& pSeg = segs[static_cast<size_t>(prevIdx)];
+                    const auto& nSeg = segs[static_cast<size_t>(nextIdx)];
+                    const double dPrev = cur.medianMidi - pSeg.medianMidi;
+                    const double dNext = cur.medianMidi - nSeg.medianMidi;
+                    if (std::fabs(pSeg.medianMidi - nSeg.medianMidi) <= 7.0 &&
+                        ((dPrev >= 10.5 && dPrev <= 13.5 && dNext >= 10.5 && dNext <= 13.5) ||
+                         (dPrev <= -10.5 && dPrev >= -13.5 && dNext <= -10.5 && dNext >= -13.5))) {
+                        sandwiched = true;
+                        nbPitch = 0.5 * (pSeg.medianMidi + nSeg.medianMidi);
+                        nbCmnd = 0.5f * (pSeg.medCmnd + nSeg.medCmnd);
+                        nbFmtLow = 0.5 * (pSeg.fmtLowRatio + nSeg.fmtLowRatio);
+                    } else {
+                        // Pick the neighbor closer to songMedianMidi
+                        const bool usePrev = std::fabs(pSeg.medianMidi - songMedianMidi) <= std::fabs(nSeg.medianMidi - songMedianMidi);
+                        const auto& chosen = usePrev ? pSeg : nSeg;
+                        nbPitch = chosen.medianMidi;
+                        nbCmnd = chosen.medCmnd;
+                        nbFmtLow = chosen.fmtLowRatio;
+                    }
+                } else {
+                    const auto& chosen = segs[static_cast<size_t>(prevIdx >= 0 ? prevIdx : nextIdx)];
+                    nbPitch = chosen.medianMidi;
+                    nbCmnd = chosen.medCmnd;
+                    nbFmtLow = chosen.fmtLowRatio;
+                }
+
+                const double diff = cur.medianMidi - nbPitch;
+                const double absDiff = std::fabs(diff);
+                if (absDiff >= 10.5 && absDiff <= 13.5) {
+                    const double shift = (diff > 0.0) ? -12.0 : 12.0;
+                    const double folded = cur.medianMidi + shift;
+                    const bool closeToNeighbor = (std::fabs(folded - nbPitch) <= 5.0);
+                    const bool closeToSong = (std::fabs(folded - songMedianMidi) <= 8.0) &&
+                                             (std::fabs(folded - songMedianMidi) < std::fabs(cur.medianMidi - songMedianMidi) - 2.0);
+                    const double rCur = std::max(1e-3, cur.fmtLowRatio);
+                    const double rNb = std::max(1e-3, nbFmtLow);
+                    const double timbreRatioChange = std::max(rCur / rNb, rNb / rCur);
+                    const bool mediocreCmnd = (cur.medCmnd >= 0.14f) || (cur.medCmnd > nbCmnd + 0.04f);
+                    const bool timbreShifted = (timbreRatioChange >= 1.55);
+
+                    if (closeToNeighbor && closeToSong && (mediocreCmnd || timbreShifted || sandwiched)) {
+                        for (size_t k = cur.startFrame; k < cur.endFrame && k < numFrames; ++k) {
+                            if (pitchTrack[k] > 0.0) pitchTrack[k] += shift;
+                            if (rawF0Track[k] > 0.0) rawF0Track[k] += shift;
+                        }
+                        segs[s].medianMidi = folded;
+                    }
+                }
             }
         }
     }
@@ -1903,9 +1965,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
     }
 
     // Pass 7: Continuous Singing Segmentation with Sharp Pitch Steps + Multi-Cue Syllable Re-Articulation
-    //  - Absorbs vibrato (alternating sign) while cleanly splitting true >= 0.85 semitone steps lasting >= 55ms
-    //  - Detects consecutive same-pitch syllables via legato RMS valleys, HF consonant bursts, and formant rebounds
-    //  - Rejects unvoiced/noisy bleed (median CMND >= 0.30) and weak micro-glitches (< 85ms & < 30% p95)
     struct RawNote {
         size_t startFrame;
         size_t endFrame;
@@ -1922,17 +1981,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         3, static_cast<size_t>(std::lround(0.065 / frameDurSec)));
     const size_t shortGlitchFrames = std::max<size_t>(
         minNoteFrames, static_cast<size_t>(std::lround(0.085 / frameDurSec)));
-
-    auto medianOf = [](std::vector<double> v) -> double {
-        if (v.empty()) return -1.0;
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
-    auto medianOfFloat = [](std::vector<float> v) -> float {
-        if (v.empty()) return 1.0f;
-        std::sort(v.begin(), v.end());
-        return v[v.size() / 2];
-    };
 
     size_t i = 0;
     bool nextStartsFromOnsetSplit = false;
@@ -1993,12 +2041,10 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
                     ++shiftStreak;
                     shiftSign = curSign;
                 } else {
-                    // Oscillated to opposite side (vibrato/trill) -> restart streak instead of splitting
                     shiftStreak = 1;
                     shiftSign = curSign;
                 }
                 if (shiftStreak >= minSustainedShiftFrames) {
-                    // Roll back transition frames so the next note starts right at the sustained pitch shift
                     const size_t rollback = shiftStreak - 1;
                     if (i > segStart + rollback) {
                         i -= rollback;
@@ -2009,7 +2055,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
                     break;
                 }
             } else {
-                // Within +/- 0.85 st (or returned from a brief grace note/scoop): absorb into SAME note
                 shiftStreak = 0;
                 shiftSign = 0;
                 segCorePitches.push_back(curP);
@@ -2019,7 +2064,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
             }
 
             segCmnds.push_back(frameCmnd[i]);
-            // Track local RMS, formant, and consonant HF ratio with gentle decay
             peakRms = std::max(curRms, peakRms * 0.994f);
             minRecentRms = std::min(minRecentRms * 1.025f, curRms);
             peakFormant = std::max(curFormant, peakFormant * 0.992f);
@@ -2032,7 +2076,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         const float medCmnd = medianOfFloat(segCmnds);
         const bool isWeakMicroGlitch = (segFrames < shortGlitchFrames && peakRms < p95 * 0.30f);
         if (segFrames >= minNoteFrames && !segCorePitches.empty() && medCmnd < 0.30f && !isWeakMicroGlitch) {
-            // Trimmed median on core in-bounds pitches (ignores initial attack scoop & release tail)
             size_t trimLo = (segCorePitches.size() >= 8) ? 2 : 0;
             size_t trimHi = (segCorePitches.size() >= 8) ? (segCorePitches.size() - 1) : segCorePitches.size();
             std::vector<double> core(
@@ -2065,7 +2108,7 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         notes.swap(merged);
     }
 
-    // Pass 8: Adaptive Rhythm Quantization + Monophonic de-overlap
+    // Pass 8: Adaptive Rhythm Quantization + Phrase-Aware Legato Continuity + Monophonic Non-Overlap
     const double beatsPerSec = safeBpm / 60.0;
     auto adaptiveSnapBeat = [](double b) -> double {
         const double q16 = std::round(b * 4.0) / 4.0;
@@ -2073,19 +2116,39 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         return std::max(0.0, std::round(b * 8.0) / 8.0);
     };
 
+    std::vector<double> noteRawStartSec(notes.size(), 0.0);
+    std::vector<double> noteRawEndSec(notes.size(), 0.0);
+    std::vector<double> noteQStart(notes.size(), 0.0);
+    for (size_t k = 0; k < notes.size(); ++k) {
+        noteRawStartSec[k] = static_cast<double>(notes[k].startFrame) * frameDurSec;
+        noteRawEndSec[k] = static_cast<double>(notes[k].endFrame) * frameDurSec;
+        double qs = adaptiveSnapBeat(noteRawStartSec[k] * beatsPerSec);
+        if (k > 0 && qs < noteQStart[k - 1] + 0.125) {
+            qs = noteQStart[k - 1] + 0.125;
+        }
+        noteQStart[k] = qs;
+    }
+
     result.notes.reserve(notes.size());
     for (size_t nIdx = 0; nIdx < notes.size(); ++nIdx) {
         const auto& rn = notes[nIdx];
-        const double rawStartBeat = (static_cast<double>(rn.startFrame) * frameDurSec) * beatsPerSec;
-        const double rawEndBeat = (static_cast<double>(rn.endFrame) * frameDurSec) * beatsPerSec;
-        double qStart = adaptiveSnapBeat(rawStartBeat);
-        double qEnd = std::max(qStart + 0.125, adaptiveSnapBeat(rawEndBeat));
+        const double qStart = noteQStart[nIdx];
+        double qEnd = std::max(qStart + 0.125, adaptiveSnapBeat(noteRawEndSec[nIdx] * beatsPerSec));
 
         if (nIdx + 1 < notes.size()) {
-            const double nextRawStart = (static_cast<double>(notes[nIdx + 1].startFrame) * frameDurSec) * beatsPerSec;
-            const double nextQStart = adaptiveSnapBeat(nextRawStart);
-            if (nextQStart > qStart + 0.0625 && qEnd > nextQStart) {
-                qEnd = nextQStart;
+            const double rawGapSec = std::max(0.0, noteRawStartSec[nIdx + 1] - noteRawEndSec[nIdx]);
+            const double nextQStart = noteQStart[nIdx + 1];
+            if (rawGapSec < 0.18 || notes[nIdx + 1].splitByOnset) {
+                // Same sung phrase (no deliberate breath/rest) or re-articulated syllable -> exact legato connection!
+                qEnd = std::max(qStart + 0.125, nextQStart);
+            } else {
+                // Genuine phrase rest: keep strictly monophonic and avoid closing >= 0.20s rests via quantization
+                if (qEnd > nextQStart) {
+                    qEnd = std::max(qStart + 0.125, nextQStart);
+                }
+                if (rawGapSec >= 0.20 && qEnd >= nextQStart && (nextQStart - qStart) >= 0.25) {
+                    qEnd = std::max(qStart + 0.125, nextQStart - 0.125);
+                }
             }
         }
         const double qDur = std::max(0.125, qEnd - qStart);
@@ -2098,7 +2161,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
     }
 
     // Pass 9: Full Vocal Expression Extraction (PITCH_BEND, DYNAMICS, BREATH, TENSION, VIBRATO)
-    // Map each frame to its active note pitch so PITCH_BEND captures scoops/ornaments/vibrato 1:1
     std::vector<int> frameNotePitch(numFrames, -1);
     for (size_t nIdx = 0; nIdx < notes.size(); ++nIdx) {
         const size_t sF = std::min(numFrames, notes[nIdx].startFrame);
@@ -2107,7 +2169,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
             frameNotePitch[f] = notes[nIdx].pitch;
         }
     }
-    // Fill nearby unmapped voiced frames with nearest note pitch within +/- 6 frames
     for (size_t f = 0; f < numFrames; ++f) {
         if (frameNotePitch[f] >= 0 || rawF0Track[f] <= 0.0) continue;
         for (size_t d = 1; d <= 6; ++d) {
@@ -2126,13 +2187,11 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         const double normR = std::clamp(static_cast<double>(r / p95Raw), 0.0, 1.0);
         const bool inActiveNote = (frameNotePitch[f] >= 0);
         if (inActiveNote) {
-            // Keep DiffSinger VOCAL_DYNAMICS in a natural singing floor (0.26..1.0) during active notes
             dynRaw[f] = std::clamp(0.26 + 0.74 * std::pow(normR, 0.75), 0.26, 1.0);
         } else {
             dynRaw[f] = std::clamp(normR * 0.45, 0.0, 0.26);
         }
 
-        // WORLD D4C-inspired breathiness: YIN aperiodicity + 3.0k-9.0kHz HF energy ratio
         const bool audible = (r > rmsGate * 0.45f);
         if (!audible) {
             breRaw[f] = 0.14;
@@ -2147,7 +2206,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
             const double breVal = 0.55 * aperiodicity + 0.45 * hfRatio;
             breRaw[f] = inActiveNote ? std::clamp(breVal, 0.08, 0.72) : std::clamp(breVal, 0.08, 0.85);
 
-            // Tension: 900-3200Hz formant energy vs 100-750Hz low-band spectral tilt
             const double tiltDb = 20.0 * std::log10(
                 (static_cast<double>(frameFormantRms[f]) + 1e-5) /
                 (static_cast<double>(frameLowRms[f]) + 1e-5));
@@ -2156,7 +2214,7 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
     }
 
     // 4-7.5 Hz local F0 oscillation depth for VOCAL_VIBRATO
-    const size_t vibHalfWin = std::max<size_t>(8, static_cast<size_t>(std::lround(0.15 / frameDurSec))); // +/- 150ms
+    const size_t vibHalfWin = std::max<size_t>(8, static_cast<size_t>(std::lround(0.15 / frameDurSec)));
     constexpr std::array<double, 5> kVibFreqs = {4.2, 5.0, 5.8, 6.6, 7.4};
     constexpr double kTwoPi = 6.28318530717958647692;
     for (size_t f = 0; f < numFrames; ++f) {
@@ -2165,7 +2223,6 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         const size_t hi = std::min(numFrames - 1, f + vibHalfWin);
         const double centerF0 = rawF0Track[f];
 
-        // Collect continuous voiced samples in local window & fit linear trend (removes scoops/slides)
         double sumT = 0.0, sumY = 0.0, sumTT = 0.0, sumTY = 0.0;
         int cnt = 0;
         for (size_t k = lo; k <= hi; ++k) {
@@ -2214,16 +2271,10 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         return out;
     };
 
-    // Cleaner & more conservative DiffSinger pitch-bend curve:
-    //  1) Clamp raw F0 deviation to +/- 1.8 semitones around the active note pitch
-    //  2) Apply 5-frame median filter within matching note frames to reject octave/fricative spikes
-    //  3) Apply 3-frame moving average within matching note frames
-    //  4) Taper smoothly toward 0.5 center in the first/last 24ms of every note
     std::vector<double> pbDiffRaw(numFrames, 0.0);
     for (size_t f = 0; f < numFrames; ++f) {
         if (rawF0Track[f] > 0.0 && frameNotePitch[f] >= 0) {
             const double rawSt = rawF0Track[f] - static_cast<double>(frameNotePitch[f]);
-            // Reject severe octave/subharmonic mis-detections (> 4.5 semitones off note)
             pbDiffRaw[f] = (std::fabs(rawSt) <= 4.5) ? std::clamp(rawSt, -1.8, 1.8) : 0.0;
         }
     }
@@ -2261,7 +2312,7 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
         }
         pbDiffSmooth[f] = (cnt > 0) ? (sum / static_cast<double>(cnt)) : pbDiffMed[f];
     }
-    const double taperFrames = std::max(1.0, 0.024 / frameDurSec); // 24ms boundary taper
+    const double taperFrames = std::max(1.0, 0.024 / frameDurSec);
     for (const auto& rn : notes) {
         const size_t sF = std::min(numFrames, rn.startFrame);
         const size_t eF = std::min(numFrames, rn.endFrame);
@@ -2316,48 +2367,7 @@ static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
     return result;
 }
 
-} // namespace
-
-extern "C" {
-
-/**
- * Continuous Singing-to-MIDI Transcriber (Vibrato & Ornament Tolerant):
- * Returns flat DoubleArray of quads: [startBeat, durationBeats, midiPitch, velocity, ...].
- */
-JNIEXPORT jdoubleArray JNICALL
-Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToMidi(
-    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jdouble bpm) {
-    const std::string key = jstringToStd(env, path);
-    const auto analyzed = runVocalAudioAnalysisInternal(key, offsetSec, durationSec, bpm, false);
-
-    std::vector<double> packed;
-    packed.reserve(analyzed.notes.size() * 4);
-    for (const auto& n : analyzed.notes) {
-        packed.push_back(n.startBeat);
-        packed.push_back(n.durationBeats);
-        packed.push_back(static_cast<double>(n.pitch));
-        packed.push_back(n.velocity);
-    }
-
-    jdoubleArray out = env->NewDoubleArray(static_cast<jsize>(packed.size()));
-    if (!packed.empty()) {
-        env->SetDoubleArrayRegion(out, 0, static_cast<jsize>(packed.size()), packed.data());
-    }
-    return out;
-}
-
-/**
- * Full Singing-to-Vocal Analyzer returning notes + 5 vocal expression curves packed as:
- * [noteCount, pbCount, dynCount, breCount, tenCount, vibCount,
- *  ...notes(pitch, startBeat, durBeats, vel)...,
- *  ...pb(beat, val)..., ...dyn(beat, val)..., ...bre(beat, val)..., ...ten(beat, val)..., ...vib(beat, val)...]
- */
-JNIEXPORT jdoubleArray JNICALL
-Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToVocal(
-    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jdouble bpm) {
-    const std::string key = jstringToStd(env, path);
-    const auto analyzed = runVocalAudioAnalysisInternal(key, offsetSec, durationSec, bpm, true);
-
+static jdoubleArray packVocalAnalysisResult(JNIEnv* env, const VocalAnalysisCoreResult& analyzed) {
     const size_t totalDoubles = 6
         + analyzed.notes.size() * 4
         + analyzed.pitchBend.size() * 2
@@ -2400,10 +2410,1066 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToVocal(
     return out;
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
-    JNIEnv* env, jobject, jlong handle, jstring outputPath,
-    jdouble bpm, jdouble durationBeats, jint sampleRate) {
+static VocalAnalysisCoreResult runVocalAudioAnalysisInternal(
+    const std::string& key,
+    double offsetSec,
+    double durationSec,
+    double bpm,
+    bool extractExpression) {
+    VocalAnalysisCoreResult result;
+    const double safeBpm = std::clamp(bpm, 40.0, 240.0);
+    ExtractedVocalBands bands = extractVocalBands(key, offsetSec, durationSec);
+    const size_t winSize = 1536; // ~64ms at 24kHz -> captures 4+ full periods even for low male vocals (~70Hz)
+    const size_t halfWin = winSize / 2;
+    const size_t hopSize = 256;  // ~10.67ms frame step
+    const size_t monoLen = bands.rawMono.size();
+    if (monoLen < winSize + 4) return result;
+
+    const double effSr = bands.effSr;
+    const size_t minLag = std::max<size_t>(18, static_cast<size_t>(effSr / 1080.0)); // ~C6
+    const size_t maxLag = std::min<size_t>(halfWin - 2, static_cast<size_t>(effSr / 68.0)); // ~C#2
+
+    // Pass 1: Per-frame RMS, ZCR, and multi-band spectral RMS
+    const size_t numFrames = (monoLen - winSize) / hopSize + 1;
+    VocalFrameFeatures feat;
+    feat.numFrames = numFrames;
+    feat.frameDurSec = static_cast<double>(hopSize) / effSr;
+    feat.frameRawRms.assign(numFrames, 0.0f);
+    feat.frameBpRms.assign(numFrames, 0.0f);
+    feat.frameZcr.assign(numFrames, 0.0f);
+    feat.frameHfRms.assign(numFrames, 0.0f);
+    feat.frameFormantRms.assign(numFrames, 0.0f);
+    feat.frameLowRms.assign(numFrames, 0.0f);
+
+    for (size_t f = 0; f < numFrames; ++f) {
+        const size_t pos = f * hopSize;
+        double sumRaw = 0.0, sumBp = 0.0;
+        double sumHf = 0.0, sumFmt = 0.0, sumLow = 0.0;
+        int zc = 0;
+        float prev = bands.rawMono[pos];
+        for (size_t j = 0; j < winSize; ++j) {
+            const float xr = bands.rawMono[pos + j];
+            const float xb = bands.bpMono[pos + j];
+            const float xh = bands.hfMono[pos + j];
+            const float xf = bands.formantMono[pos + j];
+            const float xl = bands.lowMono[pos + j];
+            sumRaw += static_cast<double>(xr * xr);
+            sumBp += static_cast<double>(xb * xb);
+            sumHf += static_cast<double>(xh * xh);
+            sumFmt += static_cast<double>(xf * xf);
+            sumLow += static_cast<double>(xl * xl);
+            if ((xr >= 0.0f && prev < 0.0f) || (xr < 0.0f && prev >= 0.0f)) ++zc;
+            prev = xr;
+        }
+        const double invW = 1.0 / static_cast<double>(winSize);
+        feat.frameRawRms[f] = static_cast<float>(std::sqrt(sumRaw * invW));
+        feat.frameBpRms[f] = static_cast<float>(std::sqrt(sumBp * invW));
+        feat.frameZcr[f] = static_cast<float>(zc) * static_cast<float>(invW);
+        feat.frameHfRms[f] = static_cast<float>(std::sqrt(sumHf * invW));
+        feat.frameFormantRms[f] = static_cast<float>(std::sqrt(sumFmt * invW));
+        feat.frameLowRms[f] = static_cast<float>(std::sqrt(sumLow * invW));
+    }
+    finalizeVocalFeaturePercentiles(feat);
+
+    // Lightweight Goertzel power evaluator for octave-up harmonic verification
+    constexpr double kTwoPi = 6.28318530717958647692;
+    auto goertzelPower = [&](size_t pos, size_t len, double freqHz) -> double {
+        const double w = kTwoPi * (freqHz / effSr);
+        const double coeff = 2.0 * std::cos(w);
+        double s0 = 0.0, s1 = 0.0, s2 = 0.0;
+        for (size_t j = 0; j < len; ++j) {
+            s0 = static_cast<double>(bands.bpMono[pos + j]) + coeff * s1 - s2;
+            s2 = s1;
+            s1 = s0;
+        }
+        return std::max(0.0, s1 * s1 + s2 * s2 - coeff * s1 * s2);
+    };
+
+    // Pass 2: Multi-candidate YIN CMND per frame with subharmonic & 2nd-harmonic octave-trap guards
+    constexpr int kMaxCand = 4;
+    constexpr int kStates = kMaxCand + 1;
+    struct PitchCand {
+        double midiFloat{-1.0};
+        float rawCmnd{1.0f};
+        float scoreCmnd{1.0f};
+    };
+    std::vector<std::array<PitchCand, kMaxCand>> frameCands(numFrames);
+    std::vector<int> frameCandCounts(numFrames, 0);
+    std::vector<float> cmnd(halfWin, 1.0f);
+
+    for (size_t f = 0; f < numFrames; ++f) {
+        const float bpRms = feat.frameBpRms[f];
+        const float rawRms = feat.frameRawRms[f];
+        if (bpRms < feat.rmsGate || (feat.frameZcr[f] > 0.24f && bpRms < rawRms * 0.45f)) {
+            continue;
+        }
+        const size_t pos = f * hopSize;
+        cmnd[0] = 1.0f;
+        double runningSum = 0.0;
+        for (size_t tau = 1; tau <= maxLag; ++tau) {
+            double d = 0.0;
+            for (size_t j = 0; j < halfWin; ++j) {
+                const float delta = bands.bpMono[pos + j] - bands.bpMono[pos + j + tau];
+                d += static_cast<double>(delta * delta);
+            }
+            runningSum += d;
+            cmnd[tau] = (runningSum > 1e-12)
+                ? static_cast<float>((d * static_cast<double>(tau)) / runningSum)
+                : 1.0f;
+        }
+
+        struct Valley {
+            size_t tau;
+            float val;
+            float score;
+        };
+        std::vector<Valley> valleys;
+        valleys.reserve(16);
+        for (size_t tau = minLag; tau + 1 <= maxLag; ++tau) {
+            if (cmnd[tau] < 0.36f && cmnd[tau] <= cmnd[tau - 1] && cmnd[tau] <= cmnd[tau + 1]) {
+                valleys.push_back(Valley{tau, cmnd[tau], cmnd[tau]});
+            }
+        }
+        if (valleys.empty()) {
+            size_t bestT = 0;
+            float bestV = 0.34f;
+            for (size_t tau = minLag; tau + 1 <= maxLag; ++tau) {
+                if (cmnd[tau] < bestV) { bestV = cmnd[tau]; bestT = tau; }
+            }
+            if (bestT >= minLag) valleys.push_back(Valley{bestT, bestV, bestV});
+        }
+
+        // Guard A: Detect subharmonic (octave-down) traps before sorting
+        // If valley tau has another valid valley near tau/2 ([0.47*tau .. 0.53*tau]) with
+        // cmnd[halfTau] <= cmnd[tau] + 0.085f, penalize tau (+0.32f) so the true higher fundamental wins.
+        for (size_t vi = 0; vi < valleys.size(); ++vi) {
+            const size_t tau = valleys[vi].tau;
+            const double loHalf = 0.47 * static_cast<double>(tau);
+            const double hiHalf = 0.53 * static_cast<double>(tau);
+            bool hasHigherFundamental = false;
+            for (size_t hj = 0; hj < valleys.size(); ++hj) {
+                if (hj == vi) continue;
+                const double ht = static_cast<double>(valleys[hj].tau);
+                if (ht >= loHalf && ht <= hiHalf && valleys[hj].val <= valleys[vi].val + 0.085f) {
+                    hasHigherFundamental = true;
+                    break;
+                }
+            }
+            if (hasHigherFundamental) {
+                valleys[vi].score += 0.32f;
+            }
+        }
+
+        // Guard B: Detect 2nd-harmonic (octave-up) traps before sorting
+        // For each valley tau with 2*tau <= maxLag, check if cmnd[2*tau] is genuinely deeper
+        // (cmnd[2*tau] < cmnd[tau] - 0.05f) within vocal register MIDI 45..76 with real fundamental energy.
+        const size_t gLen = std::min<size_t>(halfWin, 512);
+        for (size_t vi = 0; vi < valleys.size(); ++vi) {
+            const size_t tau = valleys[vi].tau;
+            if (tau * 2 > maxLag) continue;
+            const size_t dblLo = std::max(minLag, tau * 2 > 2 ? tau * 2 - 2 : minLag);
+            const size_t dblHi = std::min(maxLag, tau * 2 + 2);
+            size_t bestDblTau = tau * 2;
+            float bestDblVal = cmnd[bestDblTau];
+            for (size_t t = dblLo; t <= dblHi; ++t) {
+                if (cmnd[t] < bestDblVal) {
+                    bestDblVal = cmnd[t];
+                    bestDblTau = t;
+                }
+            }
+            const double dblHz = effSr / static_cast<double>(bestDblTau);
+            const double dblMidi = 69.0 + 12.0 * std::log2(dblHz / 440.0);
+            if (dblMidi >= 45.0 && dblMidi <= 76.0 && bestDblVal < valleys[vi].val - 0.05f) {
+                const double pF0 = goertzelPower(pos, gLen, dblHz);
+                const double pH2 = goertzelPower(pos, gLen, dblHz * 2.0);
+                if (pF0 >= pH2 * 0.12) {
+                    valleys[vi].score += 0.14f;
+                    // Give slight preference to the matching lower fundamental valley if present
+                    for (size_t dj = 0; dj < valleys.size(); ++dj) {
+                        if (valleys[dj].tau >= dblLo && valleys[dj].tau <= dblHi) {
+                            valleys[dj].score = std::max(0.0f, valleys[dj].score - 0.04f);
+                        }
+                    }
+                }
+            }
+        }
+
+        std::sort(valleys.begin(), valleys.end(), [&](const Valley& a, const Valley& b) {
+            const float sa = a.score + 0.025f * (static_cast<float>(a.tau) / static_cast<float>(maxLag));
+            const float sb = b.score + 0.025f * (static_cast<float>(b.tau) / static_cast<float>(maxLag));
+            return sa < sb;
+        });
+
+        int count = 0;
+        for (const auto& v : valleys) {
+            if (count >= kMaxCand) break;
+            const float s0 = cmnd[v.tau - 1];
+            const float s1 = cmnd[v.tau];
+            const float s2 = cmnd[v.tau + 1];
+            const float denom = 2.0f * (2.0f * s1 - s2 - s0);
+            const double betterTau = (std::fabs(denom) > 1e-6f)
+                ? (static_cast<double>(v.tau) + static_cast<double>(s2 - s0) / static_cast<double>(denom))
+                : static_cast<double>(v.tau);
+            const double hz = effSr / std::max(1.0, betterTau);
+            const double midiF = 69.0 + 12.0 * std::log2(hz / 440.0);
+            if (midiF >= 36.0 && midiF <= 88.0) {
+                frameCands[f][static_cast<size_t>(count)] = PitchCand{
+                    midiF,
+                    v.val,
+                    std::clamp(v.score, 0.0f, 0.99f)
+                };
+                ++count;
+            }
+        }
+        frameCandCounts[f] = count;
+    }
+
+    // Pass 3: Viterbi DP for smooth, octave-error-free vocal pitch trajectory
+    std::vector<std::array<double, kStates>> dpCost(numFrames);
+    std::vector<std::array<int, kStates>> dpBack(numFrames);
+    constexpr double kInf = 1e12;
+
+    auto stateEmitCost = [&](size_t f, int st) -> double {
+        const int cnt = frameCandCounts[f];
+        if (st == 0) {
+            if (cnt == 0) return 0.0;
+            const float bestCmnd = frameCands[f][0].rawCmnd;
+            const float relEnergy = std::clamp(feat.frameBpRms[f] / feat.p95, 0.0f, 1.5f);
+            return (bestCmnd < 0.22f)
+                ? (0.45 + 0.55 * static_cast<double>(relEnergy) * (1.0 - static_cast<double>(bestCmnd)))
+                : 0.14;
+        }
+        const int ci = st - 1;
+        if (ci >= cnt) return kInf;
+        const auto& c = frameCands[f][static_cast<size_t>(ci)];
+        double rangePen = 0.0;
+        if (c.midiFloat < 45.0) rangePen = (45.0 - c.midiFloat) * 0.035;
+        else if (c.midiFloat > 80.0) rangePen = (c.midiFloat - 80.0) * 0.035;
+        return static_cast<double>(c.scoreCmnd) * 2.2 + rangePen;
+    };
+
+    for (int st = 0; st < kStates; ++st) {
+        dpCost[0][static_cast<size_t>(st)] = stateEmitCost(0, st);
+        dpBack[0][static_cast<size_t>(st)] = 0;
+    }
+    for (size_t f = 1; f < numFrames; ++f) {
+        for (int st = 0; st < kStates; ++st) {
+            const double emit = stateEmitCost(f, st);
+            if (emit >= kInf * 0.5) {
+                dpCost[f][static_cast<size_t>(st)] = kInf;
+                dpBack[f][static_cast<size_t>(st)] = 0;
+                continue;
+            }
+            double bestPrev = kInf;
+            int bestPIdx = 0;
+            for (int ps = 0; ps < kStates; ++ps) {
+                const double pc = dpCost[f - 1][static_cast<size_t>(ps)];
+                if (pc >= kInf * 0.5) continue;
+                double trans = 0.0;
+                if (ps == 0 && st == 0) {
+                    trans = 0.0;
+                } else if (ps == 0 || st == 0) {
+                    trans = 0.24;
+                } else {
+                    const double p0 = frameCands[f - 1][static_cast<size_t>(ps - 1)].midiFloat;
+                    const double p1 = frameCands[f][static_cast<size_t>(st - 1)].midiFloat;
+                    const double dp = std::fabs(p1 - p0);
+                    if (dp <= 0.9) {
+                        trans = dp * 0.045;
+                    } else if (std::fabs(dp - 12.0) < 1.35) {
+                        trans = 2.65;
+                    } else if (std::fabs(dp - 24.0) < 1.4) {
+                        trans = 2.90;
+                    } else {
+                        trans = std::min(1.25, 0.14 + dp * 0.075);
+                    }
+                }
+                const double candCost = pc + trans + emit;
+                if (candCost < bestPrev) {
+                    bestPrev = candCost;
+                    bestPIdx = ps;
+                }
+            }
+            dpCost[f][static_cast<size_t>(st)] = bestPrev;
+            dpBack[f][static_cast<size_t>(st)] = bestPIdx;
+        }
+    }
+
+    // Backtrack optimal vocal pitch path + record chosen raw YIN aperiodicity (CMND)
+    std::vector<double> rawF0Track(numFrames, -1.0);
+    std::vector<float> frameCmnd(numFrames, 1.0f);
+    {
+        int curSt = 0;
+        double bestEnd = kInf;
+        for (int st = 0; st < kStates; ++st) {
+            if (dpCost[numFrames - 1][static_cast<size_t>(st)] < bestEnd) {
+                bestEnd = dpCost[numFrames - 1][static_cast<size_t>(st)];
+                curSt = st;
+            }
+        }
+        for (size_t idx = numFrames; idx-- > 0;) {
+            if (curSt > 0 && (curSt - 1) < frameCandCounts[idx]) {
+                const auto& cand = frameCands[idx][static_cast<size_t>(curSt - 1)];
+                rawF0Track[idx] = cand.midiFloat;
+                frameCmnd[idx] = cand.rawCmnd;
+            }
+            curSt = dpBack[idx][static_cast<size_t>(curSt)];
+        }
+    }
+
+    return runVocalPasses4To9(feat, rawF0Track, frameCmnd, safeBpm, extractExpression);
+}
+
+// =========================================================================
+// Fast Mixed-Radix Cooley-Tukey / Stockham FFT & STFT/ISTFT (Radices 2,3,4,5)
+// Supports nFft = 512, 960, 4096, 6144, 7680, and any 2^a * 3^b * 5^c size
+// =========================================================================
+
+struct ComplexD {
+    double re{0.0};
+    double im{0.0};
+};
+
+class MixedRadixFft {
+public:
+    explicit MixedRadixFft(int32_t n) : n_(std::max<int32_t>(1, n)) {
+        int32_t rem = n_;
+        while ((rem % 4) == 0) { radices_.push_back(4); rem /= 4; }
+        while ((rem % 2) == 0) { radices_.push_back(2); rem /= 2; }
+        while ((rem % 3) == 0) { radices_.push_back(3); rem /= 3; }
+        while ((rem % 5) == 0) { radices_.push_back(5); rem /= 5; }
+        if (rem > 1) {
+            radices_.push_back(rem);
+        }
+        scratch_.resize(static_cast<size_t>(n_));
+    }
+
+    void transform(std::vector<ComplexD>& data, bool inverse) {
+        if (n_ <= 1 || static_cast<int32_t>(data.size()) < n_) return;
+        constexpr double kTwoPi = 6.283185307179586476925286766559;
+        const double sign = inverse ? 1.0 : -1.0;
+
+        // Precompute constants for radix-3 and radix-5
+        const double c3 = -0.5;
+        const double s3 = sign * 0.866025403784438646763723170753; // sin(2*pi/3)
+        const double c5_1 = 0.309016994374947424102293417183;      // cos(2*pi/5)
+        const double s5_1 = sign * 0.951056516295153572116439333379; // sin(2*pi/5)
+        const double c5_2 = -0.809016994374947424102293417183;     // cos(4*pi/5)
+        const double s5_2 = sign * 0.587785252292473129168705954639; // sin(4*pi/5)
+
+        ComplexD* src = data.data();
+        ComplexD* dst = scratch_.data();
+        int32_t m = 1;
+
+        for (int32_t r : radices_) {
+            const int32_t rm = r * m;
+            const int32_t q = n_ / rm;
+            const double baseAngle = sign * kTwoPi / static_cast<double>(rm);
+
+            if (r == 2) {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double ang = baseAngle * static_cast<double>(k);
+                    const double wRe = std::cos(ang);
+                    const double wIm = std::sin(ang);
+                    for (int32_t j = 0; j < q; ++j) {
+                        const ComplexD v0 = src[j * m + k];
+                        const ComplexD raw1 = src[(q + j) * m + k];
+                        const ComplexD v1{raw1.re * wRe - raw1.im * wIm, raw1.re * wIm + raw1.im * wRe};
+                        const int32_t outBase = j * rm + k;
+                        dst[outBase]     = {v0.re + v1.re, v0.im + v1.im};
+                        dst[outBase + m] = {v0.re - v1.re, v0.im - v1.im};
+                    }
+                }
+            } else if (r == 4) {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double ang = baseAngle * static_cast<double>(k);
+                    const double w1Re = std::cos(ang);
+                    const double w1Im = std::sin(ang);
+                    const double w2Re = w1Re * w1Re - w1Im * w1Im;
+                    const double w2Im = 2.0 * w1Re * w1Im;
+                    const double w3Re = w2Re * w1Re - w2Im * w1Im;
+                    const double w3Im = w2Re * w1Im + w2Im * w1Re;
+                    for (int32_t j = 0; j < q; ++j) {
+                        const ComplexD v0 = src[j * m + k];
+                        const ComplexD r1 = src[(q + j) * m + k];
+                        const ComplexD r2 = src[(2 * q + j) * m + k];
+                        const ComplexD r3 = src[(3 * q + j) * m + k];
+                        const ComplexD v1{r1.re * w1Re - r1.im * w1Im, r1.re * w1Im + r1.im * w1Re};
+                        const ComplexD v2{r2.re * w2Re - r2.im * w2Im, r2.re * w2Im + r2.im * w2Re};
+                        const ComplexD v3{r3.re * w3Re - r3.im * w3Im, r3.re * w3Im + r3.im * w3Re};
+
+                        const ComplexD t0{v0.re + v2.re, v0.im + v2.im};
+                        const ComplexD t1{v0.re - v2.re, v0.im - v2.im};
+                        const ComplexD t2{v1.re + v3.re, v1.im + v3.im};
+                        // sign * i * (v1 - v3): if sign=-1 -> (im, -re); if sign=+1 -> (-im, re)
+                        const ComplexD d13{v1.re - v3.re, v1.im - v3.im};
+                        const ComplexD t3{-sign * d13.im, sign * d13.re};
+
+                        const int32_t outBase = j * rm + k;
+                        dst[outBase]         = {t0.re + t2.re, t0.im + t2.im};
+                        dst[outBase + m]     = {t1.re + t3.re, t1.im + t3.im};
+                        dst[outBase + 2 * m] = {t0.re - t2.re, t0.im - t2.im};
+                        dst[outBase + 3 * m] = {t1.re - t3.re, t1.im - t3.im};
+                    }
+                }
+            } else if (r == 3) {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double ang = baseAngle * static_cast<double>(k);
+                    const double w1Re = std::cos(ang);
+                    const double w1Im = std::sin(ang);
+                    const double w2Re = w1Re * w1Re - w1Im * w1Im;
+                    const double w2Im = 2.0 * w1Re * w1Im;
+                    for (int32_t j = 0; j < q; ++j) {
+                        const ComplexD v0 = src[j * m + k];
+                        const ComplexD r1 = src[(q + j) * m + k];
+                        const ComplexD r2 = src[(2 * q + j) * m + k];
+                        const ComplexD v1{r1.re * w1Re - r1.im * w1Im, r1.re * w1Im + r1.im * w1Re};
+                        const ComplexD v2{r2.re * w2Re - r2.im * w2Im, r2.re * w2Im + r2.im * w2Re};
+
+                        const ComplexD sum12{v1.re + v2.re, v1.im + v2.im};
+                        const ComplexD dif12{v1.re - v2.re, v1.im - v2.im};
+                        const double midRe = v0.re + c3 * sum12.re;
+                        const double midIm = v0.im + c3 * sum12.im;
+                        const double rotRe = -s3 * dif12.im;
+                        const double rotIm =  s3 * dif12.re;
+
+                        const int32_t outBase = j * rm + k;
+                        dst[outBase]         = {v0.re + sum12.re, v0.im + sum12.im};
+                        dst[outBase + m]     = {midRe + rotRe, midIm + rotIm};
+                        dst[outBase + 2 * m] = {midRe - rotRe, midIm - rotIm};
+                    }
+                }
+            } else if (r == 5) {
+                for (int32_t k = 0; k < m; ++k) {
+                    const double ang = baseAngle * static_cast<double>(k);
+                    const double w1Re = std::cos(ang);
+                    const double w1Im = std::sin(ang);
+                    const double w2Re = w1Re * w1Re - w1Im * w1Im;
+                    const double w2Im = 2.0 * w1Re * w1Im;
+                    const double w3Re = w2Re * w1Re - w2Im * w1Im;
+                    const double w3Im = w2Re * w1Im + w2Im * w1Re;
+                    const double w4Re = w2Re * w2Re - w2Im * w2Im;
+                    const double w4Im = 2.0 * w2Re * w2Im;
+                    for (int32_t j = 0; j < q; ++j) {
+                        const ComplexD v0 = src[j * m + k];
+                        const ComplexD r1 = src[(q + j) * m + k];
+                        const ComplexD r2 = src[(2 * q + j) * m + k];
+                        const ComplexD r3 = src[(3 * q + j) * m + k];
+                        const ComplexD r4 = src[(4 * q + j) * m + k];
+                        const ComplexD v1{r1.re * w1Re - r1.im * w1Im, r1.re * w1Im + r1.im * w1Re};
+                        const ComplexD v2{r2.re * w2Re - r2.im * w2Im, r2.re * w2Im + r2.im * w2Re};
+                        const ComplexD v3{r3.re * w3Re - r3.im * w3Im, r3.re * w3Im + r3.im * w3Re};
+                        const ComplexD v4{r4.re * w4Re - r4.im * w4Im, r4.re * w4Im + r4.im * w4Re};
+
+                        const ComplexD s14{v1.re + v4.re, v1.im + v4.im};
+                        const ComplexD d14{v1.re - v4.re, v1.im - v4.im};
+                        const ComplexD s23{v2.re + v3.re, v2.im + v3.im};
+                        const ComplexD d23{v2.re - v3.re, v2.im - v3.im};
+
+                        const double rA_re = v0.re + c5_1 * s14.re + c5_2 * s23.re;
+                        const double rA_im = v0.im + c5_1 * s14.im + c5_2 * s23.im;
+                        const double iA_re = -(s5_1 * d14.im + s5_2 * d23.im);
+                        const double iA_im =   s5_1 * d14.re + s5_2 * d23.re;
+
+                        const double rB_re = v0.re + c5_2 * s14.re + c5_1 * s23.re;
+                        const double rB_im = v0.im + c5_2 * s14.im + c5_1 * s23.im;
+                        const double iB_re = -(s5_2 * d14.im - s5_1 * d23.im);
+                        const double iB_im =   s5_2 * d14.re - s5_1 * d23.re;
+
+                        const int32_t outBase = j * rm + k;
+                        dst[outBase]         = {v0.re + s14.re + s23.re, v0.im + s14.im + s23.im};
+                        dst[outBase + m]     = {rA_re + iA_re, rA_im + iA_im};
+                        dst[outBase + 2 * m] = {rB_re + iB_re, rB_im + iB_im};
+                        dst[outBase + 3 * m] = {rB_re - iB_re, rB_im - iB_im};
+                        dst[outBase + 4 * m] = {rA_re - iA_re, rA_im - iA_im};
+                    }
+                }
+            } else {
+                // Generic radix-r DFT fallback for any remaining prime factor > 5
+                std::vector<ComplexD> v(static_cast<size_t>(r));
+                for (int32_t k = 0; k < m; ++k) {
+                    const double ang = baseAngle * static_cast<double>(k);
+                    for (int32_t j = 0; j < q; ++j) {
+                        for (int32_t p = 0; p < r; ++p) {
+                            const ComplexD raw = src[(p * q + j) * m + k];
+                            const double a = ang * static_cast<double>(p);
+                            const double wr = std::cos(a);
+                            const double wi = std::sin(a);
+                            v[static_cast<size_t>(p)] = {raw.re * wr - raw.im * wi, raw.re * wi + raw.im * wr};
+                        }
+                        const int32_t outBase = j * rm + k;
+                        for (int32_t a = 0; a < r; ++a) {
+                            double sr = 0.0, si = 0.0;
+                            const double stepA = sign * kTwoPi * static_cast<double>(a) / static_cast<double>(r);
+                            for (int32_t p = 0; p < r; ++p) {
+                                const double th = stepA * static_cast<double>(p);
+                                const double wr = std::cos(th);
+                                const double wi = std::sin(th);
+                                const ComplexD& vp = v[static_cast<size_t>(p)];
+                                sr += vp.re * wr - vp.im * wi;
+                                si += vp.re * wi + vp.im * wr;
+                            }
+                            dst[outBase + a * m] = {sr, si};
+                        }
+                    }
+                }
+            }
+
+            std::swap(src, dst);
+            m = rm;
+        }
+
+        if (src != data.data()) {
+            std::copy(src, src + n_, data.data());
+        }
+        if (inverse) {
+            const double invN = 1.0 / static_cast<double>(n_);
+            for (int32_t i = 0; i < n_; ++i) {
+                data[static_cast<size_t>(i)].re *= invN;
+                data[static_cast<size_t>(i)].im *= invN;
+            }
+        }
+    }
+
+private:
+    int32_t n_;
+    std::vector<int32_t> radices_;
+    std::vector<ComplexD> scratch_;
+};
+
+static std::vector<float> makeStftWindow(int32_t nFft, int32_t windowType) {
+    constexpr double kPi = 3.1415926535897932384626433832795;
+    std::vector<float> win(static_cast<size_t>(nFft), 1.0f);
+    if (windowType == 0) {
+        // Periodic Hann window (matches torch.hann_window(nFft, periodic=True))
+        for (int32_t i = 0; i < nFft; ++i) {
+            win[static_cast<size_t>(i)] = static_cast<float>(
+                0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(nFft))));
+        }
+    } else if (windowType == 1) {
+        // Sqrt of periodic Hann window (GTCRN)
+        for (int32_t i = 0; i < nFft; ++i) {
+            const double h = 0.5 * (1.0 - std::cos(2.0 * kPi * static_cast<double>(i) / static_cast<double>(nFft)));
+            win[static_cast<size_t>(i)] = static_cast<float>(std::sqrt(std::max(0.0, h)));
+        }
+    } else if (windowType == 2) {
+        // Vorbis window: sin(pi/2 * sin^2(pi * (i + 0.5) / N)) (DPDFNet2)
+        for (int32_t i = 0; i < nFft; ++i) {
+            const double s = std::sin(kPi * (static_cast<double>(i) + 0.5) / static_cast<double>(nFft));
+            win[static_cast<size_t>(i)] = static_cast<float>(std::sin(0.5 * kPi * s * s));
+        }
+    }
+    return win;
+}
+
+static inline int64_t reflectIndex(int64_t idx, int64_t len) noexcept {
+    if (len <= 1) return 0;
+    while (idx < 0 || idx >= len) {
+        if (idx < 0) idx = -idx;
+        if (idx >= len) idx = 2 * (len - 1) - idx;
+    }
+    return idx;
+}
+
+} // namespace
+
+extern "C" {
+
+/**
+ * Reads stereo int16 PCM from gAudioPool, mixes to mono float [-1, 1], and resamples
+ * (with box-average anti-aliasing when downsampling) to targetSampleRate (capped <= 240s).
+ */
+JNIEXPORT jfloatArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeReadMonoFloatSegment(
+    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jint targetSampleRate) {
+    const std::string key = jstringToStd(env, path);
+    std::shared_ptr<std::vector<int16_t>> left;
+    std::shared_ptr<std::vector<int16_t>> right;
+    int32_t srcSr = 48000;
+    {
+        std::lock_guard<std::mutex> lock(gAudioPoolMutex);
+        auto it = gAudioPool.find(key);
+        if (it == gAudioPool.end() || !it->second.left || it->second.left->empty()) {
+            return env->NewFloatArray(0);
+        }
+        left = it->second.left;
+        right = it->second.right;
+        srcSr = std::max<int32_t>(8000, it->second.sampleRate);
+    }
+
+    const size_t total = std::min(left->size(), right->size());
+    const size_t startFrame = static_cast<size_t>(std::max(0.0, offsetSec) * srcSr);
+    if (startFrame >= total) return env->NewFloatArray(0);
+
+    const int32_t dstSr = std::clamp<int32_t>(targetSampleRate, 8000, 96000);
+    const double maxSec = std::clamp(durationSec > 0.05 ? durationSec : 120.0, 0.05, 240.0);
+    const size_t endFrame = std::min(total, startFrame + static_cast<size_t>(std::ceil(maxSec * srcSr)));
+    const size_t srcLen = endFrame - startFrame;
+    if (srcLen == 0) return env->NewFloatArray(0);
+
+    const size_t maxOutSamples = static_cast<size_t>(240) * static_cast<size_t>(dstSr);
+    const size_t outLen = std::min<size_t>(
+        maxOutSamples,
+        std::max<size_t>(1, static_cast<size_t>(std::llround(
+            static_cast<double>(srcLen) * static_cast<double>(dstSr) / static_cast<double>(srcSr)))));
+
+    const int16_t* pL = left->data() + startFrame;
+    const int16_t* pR = right->data() + startFrame;
+    auto monoAt = [&](size_t idx) -> double {
+        const size_t c = std::min(idx, srcLen - 1);
+        return 0.5 * (static_cast<double>(pL[c]) + static_cast<double>(pR[c])) * (1.0 / 32768.0);
+    };
+
+    std::vector<float> outBuf(outLen, 0.0f);
+    if (dstSr == srcSr) {
+        for (size_t i = 0; i < outLen; ++i) {
+            outBuf[i] = static_cast<float>(monoAt(i));
+        }
+    } else if (dstSr < srcSr) {
+        // Exact fractional box-average anti-aliasing across each output sample's source interval
+        const double ratio = static_cast<double>(srcSr) / static_cast<double>(dstSr);
+        for (size_t i = 0; i < outLen; ++i) {
+            const double s0 = static_cast<double>(i) * ratio;
+            const double s1 = std::min(static_cast<double>(srcLen), s0 + ratio);
+            if (s1 <= s0) {
+                outBuf[i] = static_cast<float>(monoAt(static_cast<size_t>(s0)));
+                continue;
+            }
+            const size_t i0 = static_cast<size_t>(std::floor(s0));
+            const size_t i1 = static_cast<size_t>(std::floor(s1));
+            double sum = 0.0;
+            double wSum = 0.0;
+            if (i0 == i1) {
+                sum = monoAt(i0);
+                wSum = 1.0;
+            } else {
+                const double wFirst = static_cast<double>(i0 + 1) - s0;
+                sum += monoAt(i0) * wFirst;
+                wSum += wFirst;
+                for (size_t k = i0 + 1; k < i1 && k < srcLen; ++k) {
+                    sum += monoAt(k);
+                    wSum += 1.0;
+                }
+                const double wLast = s1 - static_cast<double>(i1);
+                if (wLast > 1e-6 && i1 < srcLen) {
+                    sum += monoAt(i1) * wLast;
+                    wSum += wLast;
+                }
+            }
+            outBuf[i] = static_cast<float>(wSum > 1e-9 ? (sum / wSum) : 0.0);
+        }
+    } else {
+        // Linear interpolation upsampling
+        const double ratio = static_cast<double>(srcSr) / static_cast<double>(dstSr);
+        for (size_t i = 0; i < outLen; ++i) {
+            const double pos = static_cast<double>(i) * ratio;
+            const size_t i0 = static_cast<size_t>(pos);
+            const size_t i1 = std::min(srcLen - 1, i0 + 1);
+            const double frac = pos - static_cast<double>(i0);
+            outBuf[i] = static_cast<float>(monoAt(i0) * (1.0 - frac) + monoAt(i1) * frac);
+        }
+    }
+
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(outBuf.size()));
+    if (!outBuf.empty()) {
+        env->SetFloatArrayRegion(out, 0, static_cast<jsize>(outBuf.size()), outBuf.data());
+    }
+    return out;
+}
+
+/**
+ * Reads stereo int16 PCM from gAudioPool, converts to interleaved stereo float [-1, 1]
+ * ([L0, R0, L1, R1, ...]), and resamples cleanly (fractional box-average when downsampling,
+ * linear interpolation when upsampling) to targetSampleRate (capped <= 240s).
+ */
+JNIEXPORT jfloatArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeReadStereoFloatSegment(
+    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jint targetSampleRate) {
+    const std::string key = jstringToStd(env, path);
+    std::shared_ptr<std::vector<int16_t>> left;
+    std::shared_ptr<std::vector<int16_t>> right;
+    int32_t srcSr = 48000;
+    {
+        std::lock_guard<std::mutex> lock(gAudioPoolMutex);
+        auto it = gAudioPool.find(key);
+        if (it == gAudioPool.end() || !it->second.left || it->second.left->empty()) {
+            return env->NewFloatArray(0);
+        }
+        left = it->second.left;
+        right = it->second.right;
+        srcSr = std::max<int32_t>(8000, it->second.sampleRate);
+    }
+
+    const size_t total = std::min(left->size(), right->size());
+    const size_t startFrame = static_cast<size_t>(std::max(0.0, offsetSec) * srcSr);
+    if (startFrame >= total) return env->NewFloatArray(0);
+
+    const int32_t dstSr = std::clamp<int32_t>(targetSampleRate, 8000, 96000);
+    const double maxSec = std::clamp(durationSec > 0.05 ? durationSec : 120.0, 0.05, 240.0);
+    const size_t endFrame = std::min(total, startFrame + static_cast<size_t>(std::ceil(maxSec * srcSr)));
+    const size_t srcLen = endFrame - startFrame;
+    if (srcLen == 0) return env->NewFloatArray(0);
+
+    const size_t maxOutFrames = static_cast<size_t>(240) * static_cast<size_t>(dstSr);
+    const size_t outFrames = std::min<size_t>(
+        maxOutFrames,
+        std::max<size_t>(1, static_cast<size_t>(std::llround(
+            static_cast<double>(srcLen) * static_cast<double>(dstSr) / static_cast<double>(srcSr)))));
+
+    const int16_t* pL = left->data() + startFrame;
+    const int16_t* pR = right->data() + startFrame;
+    auto sampleL = [&](size_t idx) -> double {
+        const size_t c = std::min(idx, srcLen - 1);
+        return static_cast<double>(pL[c]) * (1.0 / 32768.0);
+    };
+    auto sampleR = [&](size_t idx) -> double {
+        const size_t c = std::min(idx, srcLen - 1);
+        return static_cast<double>(pR[c]) * (1.0 / 32768.0);
+    };
+
+    std::vector<float> outBuf(outFrames * 2, 0.0f);
+    if (dstSr == srcSr) {
+        for (size_t i = 0; i < outFrames; ++i) {
+            outBuf[i * 2]     = static_cast<float>(sampleL(i));
+            outBuf[i * 2 + 1] = static_cast<float>(sampleR(i));
+        }
+    } else if (dstSr < srcSr) {
+        const double ratio = static_cast<double>(srcSr) / static_cast<double>(dstSr);
+        for (size_t i = 0; i < outFrames; ++i) {
+            const double s0 = static_cast<double>(i) * ratio;
+            const double s1 = std::min(static_cast<double>(srcLen), s0 + ratio);
+            if (s1 <= s0) {
+                const size_t idx = static_cast<size_t>(s0);
+                outBuf[i * 2]     = static_cast<float>(sampleL(idx));
+                outBuf[i * 2 + 1] = static_cast<float>(sampleR(idx));
+                continue;
+            }
+            const size_t i0 = static_cast<size_t>(std::floor(s0));
+            const size_t i1 = static_cast<size_t>(std::floor(s1));
+            double sumL = 0.0, sumR = 0.0, wSum = 0.0;
+            if (i0 == i1) {
+                sumL = sampleL(i0);
+                sumR = sampleR(i0);
+                wSum = 1.0;
+            } else {
+                const double wFirst = static_cast<double>(i0 + 1) - s0;
+                sumL += sampleL(i0) * wFirst;
+                sumR += sampleR(i0) * wFirst;
+                wSum += wFirst;
+                for (size_t k = i0 + 1; k < i1 && k < srcLen; ++k) {
+                    sumL += sampleL(k);
+                    sumR += sampleR(k);
+                    wSum += 1.0;
+                }
+                const double wLast = s1 - static_cast<double>(i1);
+                if (wLast > 1e-6 && i1 < srcLen) {
+                    sumL += sampleL(i1) * wLast;
+                    sumR += sampleR(i1) * wLast;
+                    wSum += wLast;
+                }
+            }
+            const double invW = (wSum > 1e-9) ? (1.0 / wSum) : 0.0;
+            outBuf[i * 2]     = static_cast<float>(sumL * invW);
+            outBuf[i * 2 + 1] = static_cast<float>(sumR * invW);
+        }
+    } else {
+        const double ratio = static_cast<double>(srcSr) / static_cast<double>(dstSr);
+        for (size_t i = 0; i < outFrames; ++i) {
+            const double pos = static_cast<double>(i) * ratio;
+            const size_t i0 = static_cast<size_t>(pos);
+            const size_t i1 = std::min(srcLen - 1, i0 + 1);
+            const double frac = pos - static_cast<double>(i0);
+            outBuf[i * 2]     = static_cast<float>(sampleL(i0) * (1.0 - frac) + sampleL(i1) * frac);
+            outBuf[i * 2 + 1] = static_cast<float>(sampleR(i0) * (1.0 - frac) + sampleR(i1) * frac);
+        }
+    }
+
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(outBuf.size()));
+    if (!outBuf.empty()) {
+        env->SetFloatArrayRegion(out, 0, static_cast<jsize>(outBuf.size()), outBuf.data());
+    }
+    return out;
+}
+
+/**
+ * Fast native mixed-radix real STFT (supports nFft = 512, 960, 4096, 6144, 7680, etc.).
+ * windowType: 0 = periodic Hann, 1 = sqrt(periodic Hann), 2 = Vorbis window.
+ * Returns flattened [numFrames * (nFft/2 + 1) * 2] interleaved (re, im) floats.
+ */
+JNIEXPORT jfloatArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeComputeStft(
+    JNIEnv* env, jobject, jfloatArray samplesArr, jint nFft, jint hop, jint windowType, jboolean center) {
+    if (!samplesArr || nFft < 2 || (nFft % 2) != 0 || hop <= 0) {
+        return env->NewFloatArray(0);
+    }
+    const jsize nSamples = env->GetArrayLength(samplesArr);
+    if (nSamples <= 0) return env->NewFloatArray(0);
+
+    std::vector<float> input(static_cast<size_t>(nSamples));
+    env->GetFloatArrayRegion(samplesArr, 0, nSamples, input.data());
+
+    const int32_t pad = (center == JNI_TRUE) ? (nFft / 2) : 0;
+    const int64_t rawPaddedLen = static_cast<int64_t>(nSamples) + static_cast<int64_t>(pad) * 2;
+    const int64_t paddedLen = std::max<int64_t>(rawPaddedLen, static_cast<int64_t>(nFft));
+    std::vector<float> padded(static_cast<size_t>(paddedLen), 0.0f);
+
+    if (center == JNI_TRUE) {
+        for (int64_t i = 0; i < rawPaddedLen; ++i) {
+            const int64_t srcIdx = reflectIndex(i - pad, static_cast<int64_t>(nSamples));
+            padded[static_cast<size_t>(i)] = input[static_cast<size_t>(srcIdx)];
+        }
+    } else {
+        std::copy(input.begin(), input.end(), padded.begin());
+    }
+
+    const int64_t numFrames = 1 + (paddedLen - static_cast<int64_t>(nFft)) / static_cast<int64_t>(hop);
+    const int32_t numBins = nFft / 2 + 1;
+    std::vector<float> win = makeStftWindow(nFft, windowType);
+    MixedRadixFft fft(nFft);
+    std::vector<ComplexD> buf(static_cast<size_t>(nFft));
+
+    std::vector<float> out(static_cast<size_t>(numFrames) * static_cast<size_t>(numBins) * 2, 0.0f);
+    for (int64_t f = 0; f < numFrames; ++f) {
+        const size_t base = static_cast<size_t>(f * static_cast<int64_t>(hop));
+        for (int32_t i = 0; i < nFft; ++i) {
+            buf[static_cast<size_t>(i)] = {
+                static_cast<double>(padded[base + static_cast<size_t>(i)] * win[static_cast<size_t>(i)]),
+                0.0
+            };
+        }
+        fft.transform(buf, false);
+        float* dst = out.data() + static_cast<size_t>(f) * static_cast<size_t>(numBins) * 2;
+        for (int32_t k = 0; k < numBins; ++k) {
+            dst[k * 2]     = static_cast<float>(buf[static_cast<size_t>(k)].re);
+            dst[k * 2 + 1] = static_cast<float>(buf[static_cast<size_t>(k)].im);
+        }
+    }
+
+    jfloatArray res = env->NewFloatArray(static_cast<jsize>(out.size()));
+    if (!out.empty()) {
+        env->SetFloatArrayRegion(res, 0, static_cast<jsize>(out.size()), out.data());
+    }
+    return res;
+}
+
+/**
+ * Fast native mixed-radix real ISTFT matching nativeComputeStft.
+ * specInterleaved: flattened [numFrames * (nFft/2 + 1) * 2] interleaved (re, im) floats.
+ */
+JNIEXPORT jfloatArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeComputeIstft(
+    JNIEnv* env, jobject, jfloatArray specInterleaved, jint numFrames,
+    jint nFft, jint hop, jint windowType, jboolean center, jint targetLen) {
+    if (!specInterleaved || numFrames <= 0 || nFft < 2 || (nFft % 2) != 0 || hop <= 0) {
+        return env->NewFloatArray(0);
+    }
+    const int32_t numBins = nFft / 2 + 1;
+    const int64_t expectedLen = static_cast<int64_t>(numFrames) * static_cast<int64_t>(numBins) * 2;
+    const jsize actualLen = env->GetArrayLength(specInterleaved);
+    if (actualLen < expectedLen) {
+        return env->NewFloatArray(0);
+    }
+
+    std::vector<float> spec(static_cast<size_t>(expectedLen));
+    env->GetFloatArrayRegion(specInterleaved, 0, static_cast<jsize>(expectedLen), spec.data());
+
+    const int64_t fullLen = static_cast<int64_t>(nFft) + static_cast<int64_t>(numFrames - 1) * static_cast<int64_t>(hop);
+    std::vector<double> accum(static_cast<size_t>(fullLen), 0.0);
+    std::vector<double> denom(static_cast<size_t>(fullLen), 0.0);
+    std::vector<float> win = makeStftWindow(nFft, windowType);
+    std::vector<double> winSq(static_cast<size_t>(nFft));
+    for (int32_t i = 0; i < nFft; ++i) {
+        const double w = static_cast<double>(win[static_cast<size_t>(i)]);
+        winSq[static_cast<size_t>(i)] = w * w;
+    }
+
+    MixedRadixFft fft(nFft);
+    std::vector<ComplexD> buf(static_cast<size_t>(nFft));
+    const int32_t half = nFft / 2;
+
+    for (int32_t f = 0; f < numFrames; ++f) {
+        const float* src = spec.data() + static_cast<size_t>(f) * static_cast<size_t>(numBins) * 2;
+        buf[0] = {static_cast<double>(src[0]), 0.0};
+        for (int32_t k = 1; k < half; ++k) {
+            const double re = static_cast<double>(src[k * 2]);
+            const double im = static_cast<double>(src[k * 2 + 1]);
+            buf[static_cast<size_t>(k)] = {re, im};
+            buf[static_cast<size_t>(nFft - k)] = {re, -im};
+        }
+        buf[static_cast<size_t>(half)] = {static_cast<double>(src[half * 2]), 0.0};
+
+        fft.transform(buf, true);
+
+        const size_t base = static_cast<size_t>(static_cast<int64_t>(f) * static_cast<int64_t>(hop));
+        for (int32_t i = 0; i < nFft; ++i) {
+            const double w = static_cast<double>(win[static_cast<size_t>(i)]);
+            accum[base + static_cast<size_t>(i)] += buf[static_cast<size_t>(i)].re * w;
+            denom[base + static_cast<size_t>(i)] += winSq[static_cast<size_t>(i)];
+        }
+    }
+
+    const int64_t trim = (center == JNI_TRUE) ? static_cast<int64_t>(half) : 0;
+    const int64_t startIdx = std::min(trim, fullLen);
+    const int64_t endIdx = std::max(startIdx, fullLen - trim);
+    const int64_t naturalLen = endIdx - startIdx;
+    const int64_t outLen = (targetLen > 0) ? static_cast<int64_t>(targetLen) : naturalLen;
+
+    std::vector<float> out(static_cast<size_t>(std::max<int64_t>(0, outLen)), 0.0f);
+    const int64_t copyLen = std::min(naturalLen, outLen);
+    for (int64_t i = 0; i < copyLen; ++i) {
+        const size_t idx = static_cast<size_t>(startIdx + i);
+        const double d = denom[idx];
+        out[static_cast<size_t>(i)] = (d > 1e-8) ? static_cast<float>(accum[idx] / d) : 0.0f;
+    }
+
+    jfloatArray res = env->NewFloatArray(static_cast<jsize>(out.size()));
+    if (!out.empty()) {
+        env->SetFloatArrayRegion(res, 0, static_cast<jsize>(out.size()), out.data());
+    }
+    return res;
+}
+
+/**
+ * Segments notes and extracts all 5 vocal expression curves from an external neural F0 track
+ * (e.g. SwiftF0 ONNX) combined with native multi-band spectral RMS from gAudioPool.
+ * Returns the EXACT same packed format as nativeAnalyzeAudioToVocal.
+ */
+JNIEXPORT jdoubleArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSegmentVocalFromExternalF0(
+    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jdouble bpm,
+    jdoubleArray f0MidiArr, jfloatArray confArr, jdouble frameDurSec, jboolean extractExpression) {
+    if (!f0MidiArr || !confArr) {
+        return packVocalAnalysisResult(env, VocalAnalysisCoreResult{});
+    }
+    const jsize nF0 = env->GetArrayLength(f0MidiArr);
+    const jsize nConf = env->GetArrayLength(confArr);
+    const size_t numFrames = static_cast<size_t>(std::min(nF0, nConf));
+    if (numFrames < 4) {
+        return packVocalAnalysisResult(env, VocalAnalysisCoreResult{});
+    }
+
+    const std::string key = jstringToStd(env, path);
+    const double safeBpm = std::clamp(bpm, 40.0, 240.0);
+    const double safeFrameDur = std::clamp(frameDurSec, 0.002, 0.100);
+    const double spanSec = std::max(durationSec, static_cast<double>(numFrames) * safeFrameDur + 0.1);
+
+    ExtractedVocalBands bands = extractVocalBands(key, offsetSec, spanSec);
+    if (bands.rawMono.size() < 256) {
+        return packVocalAnalysisResult(env, VocalAnalysisCoreResult{});
+    }
+
+    std::vector<double> rawF0Track(numFrames, -1.0);
+    std::vector<float> confVec(numFrames, 0.0f);
+    env->GetDoubleArrayRegion(f0MidiArr, 0, static_cast<jsize>(numFrames), rawF0Track.data());
+    env->GetFloatArrayRegion(confArr, 0, static_cast<jsize>(numFrames), confVec.data());
+
+    const double effSr = bands.effSr;
+    const size_t monoLen = bands.rawMono.size();
+    const size_t winLen = std::clamp<size_t>(static_cast<size_t>(std::lround(0.048 * effSr)), 256, 1536);
+    const size_t halfWin = winLen / 2;
+
+    VocalFrameFeatures feat;
+    feat.numFrames = numFrames;
+    feat.frameDurSec = safeFrameDur;
+    feat.frameRawRms.assign(numFrames, 0.0f);
+    feat.frameBpRms.assign(numFrames, 0.0f);
+    feat.frameZcr.assign(numFrames, 0.0f);
+    feat.frameHfRms.assign(numFrames, 0.0f);
+    feat.frameFormantRms.assign(numFrames, 0.0f);
+    feat.frameLowRms.assign(numFrames, 0.0f);
+
+    for (size_t f = 0; f < numFrames; ++f) {
+        const size_t center = std::min(
+            monoLen - 1,
+            static_cast<size_t>(std::llround((static_cast<double>(f) + 0.5) * safeFrameDur * effSr)));
+        const size_t lo = (center > halfWin) ? (center - halfWin) : 0;
+        const size_t hi = std::min(monoLen, lo + winLen);
+        const size_t count = std::max<size_t>(1, hi - lo);
+
+        double sumRaw = 0.0, sumBp = 0.0;
+        double sumHf = 0.0, sumFmt = 0.0, sumLow = 0.0;
+        for (size_t j = lo; j < hi; ++j) {
+            const float xr = bands.rawMono[j];
+            const float xb = bands.bpMono[j];
+            const float xh = bands.hfMono[j];
+            const float xf = bands.formantMono[j];
+            const float xl = bands.lowMono[j];
+            sumRaw += static_cast<double>(xr * xr);
+            sumBp += static_cast<double>(xb * xb);
+            sumHf += static_cast<double>(xh * xh);
+            sumFmt += static_cast<double>(xf * xf);
+            sumLow += static_cast<double>(xl * xl);
+        }
+        const double invC = 1.0 / static_cast<double>(count);
+        feat.frameRawRms[f] = static_cast<float>(std::sqrt(sumRaw * invC));
+        feat.frameBpRms[f] = static_cast<float>(std::sqrt(sumBp * invC));
+        feat.frameHfRms[f] = static_cast<float>(std::sqrt(sumHf * invC));
+        feat.frameFormantRms[f] = static_cast<float>(std::sqrt(sumFmt * invC));
+        feat.frameLowRms[f] = static_cast<float>(std::sqrt(sumLow * invC));
+    }
+    finalizeVocalFeaturePercentiles(feat);
+
+    // Map external neural confidence (0..1) into equivalent CMND aperiodicity (0..1)
+    std::vector<float> frameCmnd(numFrames, 1.0f);
+    for (size_t f = 0; f < numFrames; ++f) {
+        const float conf = std::clamp(confVec[f], 0.0f, 1.0f);
+        if (rawF0Track[f] >= 30.0 && rawF0Track[f] <= 96.0 && conf > 0.0f &&
+            feat.frameBpRms[f] >= feat.rmsGate * 0.55f) {
+            frameCmnd[f] = std::clamp((1.0f - conf) * 0.55f, 0.0f, 1.0f);
+        } else {
+            rawF0Track[f] = -1.0;
+            frameCmnd[f] = 1.0f;
+        }
+    }
+
+    const auto analyzed = runVocalPasses4To9(
+        feat, rawF0Track, frameCmnd, safeBpm, extractExpression == JNI_TRUE);
+    return packVocalAnalysisResult(env, analyzed);
+}
+
+/**
+ * Continuous Singing-to-MIDI Transcriber (Vibrato & Ornament Tolerant):
+ * Returns flat DoubleArray of quads: [startBeat, durationBeats, midiPitch, velocity, ...].
+ */
+JNIEXPORT jdoubleArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToMidi(
+    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jdouble bpm) {
+    const std::string key = jstringToStd(env, path);
+    const auto analyzed = runVocalAudioAnalysisInternal(key, offsetSec, durationSec, bpm, false);
+
+    std::vector<double> packed;
+    packed.reserve(analyzed.notes.size() * 4);
+    for (const auto& n : analyzed.notes) {
+        packed.push_back(n.startBeat);
+        packed.push_back(n.durationBeats);
+        packed.push_back(static_cast<double>(n.pitch));
+        packed.push_back(n.velocity);
+    }
+
+    jdoubleArray out = env->NewDoubleArray(static_cast<jsize>(packed.size()));
+    if (!packed.empty()) {
+        env->SetDoubleArrayRegion(out, 0, static_cast<jsize>(packed.size()), packed.data());
+    }
+    return out;
+}
+
+/**
+ * Full Singing-to-Vocal Analyzer returning notes + 5 vocal expression curves packed as:
+ * [noteCount, pbCount, dynCount, breCount, tenCount, vibCount,
+ *  ...notes(pitch, startBeat, durBeats, vel)...,
+ *  ...pb(beat, val)..., ...dyn(beat, val)..., ...bre(beat, val)..., ...ten(beat, val)..., ...vib(beat, val)...]
+ */
+JNIEXPORT jdoubleArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToVocal(
+    JNIEnv* env, jobject, jstring path, jdouble offsetSec, jdouble durationSec, jdouble bpm) {
+    const std::string key = jstringToStd(env, path);
+    const auto analyzed = runVocalAudioAnalysisInternal(key, offsetSec, durationSec, bpm, true);
+    return packVocalAnalysisResult(env, analyzed);
+}
+
+static jboolean bounceOfflineWavImpl(
+    JNIEnv* env, jlong handle, jstring outputPath,
+    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth) {
     auto h = fromHandle(handle);
     if (!h || !outputPath) return JNI_FALSE;
 
@@ -2413,6 +3479,8 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
     env->ReleaseStringUTFChars(outputPath, pathStr);
 
     const int32_t sr = std::clamp<int32_t>(sampleRate, 22050, 96000);
+    const uint16_t bitsPerSample = (bitDepth == 32) ? 32 : ((bitDepth == 24) ? 24 : 16);
+    const uint16_t audioFormat = (bitsPerSample == 32) ? 3 : 1; // 3 = IEEE Float, 1 = Linear PCM
     const double safeBpm = std::clamp(bpm, 40.0, 240.0);
     const double safeBeats = std::clamp(durationBeats, 1.0, 2400.0);
     const double durationSec = (safeBeats * 60.0) / safeBpm + 0.6; // +0.6s reverb tail
@@ -2431,9 +3499,9 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
     if (!out.is_open()) return JNI_FALSE;
 
     const uint16_t numChannels = 2;
-    const uint16_t bitsPerSample = 16;
-    const uint32_t byteRate = static_cast<uint32_t>(sr) * numChannels * (bitsPerSample / 8);
-    const uint16_t blockAlign = numChannels * (bitsPerSample / 8);
+    const uint16_t bytesPerSample = bitsPerSample / 8;
+    const uint16_t blockAlign = numChannels * bytesPerSample;
+    const uint32_t byteRate = static_cast<uint32_t>(sr) * blockAlign;
     const uint32_t dataBytes = static_cast<uint32_t>(totalFrames * blockAlign);
     const uint32_t riffSize = 36 + dataBytes;
 
@@ -2445,7 +3513,7 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
     out.write("WAVE", 4);
     out.write("fmt ", 4);
     writeU32(16);
-    writeU16(1); // PCM
+    writeU16(audioFormat);
     writeU16(numChannels);
     writeU32(static_cast<uint32_t>(sr));
     writeU32(byteRate);
@@ -2456,23 +3524,57 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
 
     constexpr int32_t kBlock = 512;
     std::vector<float> floatBuf(kBlock * 2);
-    std::vector<int16_t> pcmBuf(kBlock * 2);
+    std::vector<int16_t> pcm16Buf(kBlock * 2);
+    std::vector<uint8_t> pcm24Buf(kBlock * 2 * 3);
 
     int64_t remaining = totalFrames;
     while (remaining > 0) {
         const int32_t chunk = static_cast<int32_t>(std::min<int64_t>(remaining, kBlock));
         h->engine.renderInterleaved(floatBuf.data(), chunk);
-        for (int32_t i = 0; i < chunk * 2; ++i) {
-            const float s = std::clamp(floatBuf[static_cast<size_t>(i)], -1.0f, 1.0f);
-            pcmBuf[static_cast<size_t>(i)] = static_cast<int16_t>(std::lrintf(s * 32767.0f));
+        const int32_t sampleCount = chunk * 2;
+        if (bitsPerSample == 32) {
+            out.write(reinterpret_cast<const char*>(floatBuf.data()),
+                      static_cast<std::streamsize>(sampleCount) * 4);
+        } else if (bitsPerSample == 24) {
+            for (int32_t i = 0; i < sampleCount; ++i) {
+                const double s = std::clamp(static_cast<double>(floatBuf[static_cast<size_t>(i)]), -1.0, 1.0);
+                int32_t v = static_cast<int32_t>(std::llround(s * 8388607.0));
+                v = std::clamp(v, -8388608, 8388607);
+                const size_t o = static_cast<size_t>(i) * 3;
+                pcm24Buf[o]     = static_cast<uint8_t>(v & 0xFF);
+                pcm24Buf[o + 1] = static_cast<uint8_t>((v >> 8) & 0xFF);
+                pcm24Buf[o + 2] = static_cast<uint8_t>((v >> 16) & 0xFF);
+            }
+            out.write(reinterpret_cast<const char*>(pcm24Buf.data()),
+                      static_cast<std::streamsize>(sampleCount) * 3);
+        } else {
+            for (int32_t i = 0; i < sampleCount; ++i) {
+                const float s = std::clamp(floatBuf[static_cast<size_t>(i)], -1.0f, 1.0f);
+                pcm16Buf[static_cast<size_t>(i)] = static_cast<int16_t>(std::lrintf(s * 32767.0f));
+            }
+            out.write(reinterpret_cast<const char*>(pcm16Buf.data()),
+                      static_cast<std::streamsize>(sampleCount) * 2);
         }
-        out.write(reinterpret_cast<const char*>(pcmBuf.data()), static_cast<std::streamsize>(chunk) * 4);
         remaining -= chunk;
     }
 
     h->engine.stop();
     out.flush();
     return out.good() ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
+    JNIEnv* env, jobject, jlong handle, jstring outputPath,
+    jdouble bpm, jdouble durationBeats, jint sampleRate) {
+    return bounceOfflineWavImpl(env, handle, outputPath, bpm, durationBeats, sampleRate, 16);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWavEx(
+    JNIEnv* env, jobject, jlong handle, jstring outputPath,
+    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth) {
+    return bounceOfflineWavImpl(env, handle, outputPath, bpm, durationBeats, sampleRate, bitDepth);
 }
 
 } // extern "C"

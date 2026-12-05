@@ -125,8 +125,12 @@ class DiffSingerOnnxEngine {
 
     private fun createSafeSessionOptions(): OrtSession.SessionOptions = OrtSession.SessionOptions().apply {
         // BASIC_OPT prevents ORT aggressive Loop/Subgraph graph-fusion crashes on DiffSinger diffusion models.
+        // Disable CPU arena & memory-pattern retention so ORT returns intermediate diffusion/vocoder
+        // tensor buffers immediately after each run() instead of hoarding hundreds of MBs of native PSS!
         // 2 intra-op threads keeps Oboe real-time audio & UI smooth during concurrent playback + rendering!
         setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+        setCPUArenaAllocator(false)
+        setMemoryPatternOptimization(false)
         setIntraOpNumThreads(2)
         setInterOpNumThreads(1)
     }
@@ -742,7 +746,8 @@ class DiffSingerOnnxEngine {
                     val left = FloatArray(resampled.size) { i ->
                         tanh((resampled[i] * normGain).toDouble()).toFloat()
                     }
-                    val right = left.copyOf()
+                    // Share mono buffer reference instead of duplicating RAM!
+                    val right = left
 
                     if (isCancelled()) return DiffSingerRenderOutcome.Cancelled
                     reportStage("完成", 1.0f)
@@ -1197,7 +1202,7 @@ class DiffSingerOnnxEngine {
 
     private fun sampleCurve(pts: List<Pair<Double, Float>>, beat: Double): Float? {
         if (pts.isEmpty()) return null
-        if (beat <= pts.first().first) return pts.first().second
+        if (beat < pts.first().first - 1e-6) return null
         if (beat >= pts.last().first) return pts.last().second
         for (i in 1 until pts.size) {
             val a = pts[i - 1]

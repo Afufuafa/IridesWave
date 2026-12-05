@@ -15,7 +15,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
@@ -107,6 +106,7 @@ import kotlin.math.round
 import kotlin.math.roundToInt
 
 private enum class PianoRollMode {
+    HAND,       // 1-finger or 2-finger drag = Smooth H/V Pan (never selects/edits notes)
     EDIT,       // 1-finger drag empty = Marquee Box Select; drag note = Move/Resize; 2-finger = Pan
     PENCIL,     // 1-finger drag = Draw note length; tap note = Delete; 2-finger = Pan
     VELOCITY,   // Edit base, vertical drag on note edits Velocity/Loudness (locks pitch!); 2-finger = Pan
@@ -173,6 +173,7 @@ fun PianoRollEditor(
     onUpdateNoteClipboard: ((List<MidiNoteModel>) -> Unit)? = null,
     onAuditionChordDown: ((List<Int>) -> Unit)? = null,
     onAuditionChordUp: ((List<Int>) -> Unit)? = null,
+    isMultiTouchSuppressed: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -192,8 +193,8 @@ fun PianoRollEditor(
         return
     }
 
-    val minPitch = 24
-    val maxPitch = 96
+    val minPitch = 0
+    val maxPitch = 127
 
     var mode by remember { mutableStateOf(PianoRollMode.EDIT) }
     var envSubMode by remember { mutableStateOf(EnvelopeSubMode.POINTS) }
@@ -234,10 +235,21 @@ fun PianoRollEditor(
         }
     }
 
+    fun defaultEnvValue(param: EnvelopeParamType): Float = 0.5f
+
     fun formatEnvValueLabel(param: EnvelopeParamType, v: Float): String = when (param) {
         EnvelopeParamType.PITCH_BEND -> {
             val st = (v - 0.5f) * 24f
             if (st >= 0f) "+%.1f st".format(st) else "%.1f st".format(st)
+        }
+        EnvelopeParamType.CLIP_GAIN -> "${(v * 200f).toInt()}%"
+        EnvelopeParamType.PAN -> {
+            val p100 = ((v * 2f - 1f) * 100f).toInt()
+            when {
+                p100 < -1 -> "L${-p100}"
+                p100 > 1 -> "R$p100"
+                else -> "C"
+            }
         }
         EnvelopeParamType.VOCAL_GENDER -> {
             val g = v * 2f - 1f
@@ -364,7 +376,8 @@ fun PianoRollEditor(
     val rowHeightDp = rowHeightDpFloat.dp
     val keyAxisWidth = if (foldMode == PianoFoldMode.ALL) 48.dp else 54.dp
     val rulerHeight = 28.dp
-    val safeVelHeightDp = velocityLaneHeightDp.coerceIn(28f, 180f)
+    var draggingVelHeightDp by remember { mutableStateOf<Float?>(null) }
+    val safeVelHeightDp = (draggingVelHeightDp ?: velocityLaneHeightDp).coerceIn(28f, 180f)
 
     // Infinite Song-Timeline Expansion (decoupled from playheadBeat to avoid 60Hz recomposition!)
     val contentMaxBeat = remember(clip, sameTrackOtherClips, ghostNotesSongTimeline) {
@@ -504,6 +517,19 @@ fun PianoRollEditor(
             typeface = android.graphics.Typeface.DEFAULT_BOLD
         }
     }
+    val keyAxisBoldTypeface = remember {
+        android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+    }
+    val keyAxisNormalTypeface = remember {
+        android.graphics.Typeface.MONOSPACE
+    }
+    val keyAxisLabelPaint = remember(keyAxisBoldTypeface) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            textAlign = android.graphics.Paint.Align.RIGHT
+            typeface = keyAxisBoldTypeface
+        }
+    }
 
     // Auto-heal any legacy clip notes that share duplicate or 0L IDs so single-note selection & lyric edits always work!
     LaunchedEffect(clip.id, clip.notes) {
@@ -578,23 +604,26 @@ fun PianoRollEditor(
 
     fun sampleEnvPointsLinear(pts: List<EnvelopePoint>, relBeat: Double, defaultVal: Float = 0.5f): Float {
         if (pts.isEmpty()) return defaultVal
-        if (relBeat <= pts.first().beat) return pts.first().value
-        if (relBeat >= pts.last().beat) return pts.last().value
+        if (relBeat < pts.first().beat - 1e-6) return defaultVal
+        if (pts.size == 1 || relBeat >= pts.last().beat) return pts.last().value
         for (i in 1 until pts.size) {
             val a = pts[i - 1]
             val b = pts[i]
-            if (relBeat >= a.beat && relBeat <= b.beat) {
+            if (relBeat >= a.beat - 1e-6 && relBeat <= b.beat + 1e-6) {
+                if (i < pts.lastIndex && abs(relBeat - b.beat) <= 1e-6 && abs(pts[i + 1].beat - b.beat) <= 1e-6) {
+                    continue
+                }
                 val span = b.beat - a.beat
                 if (span <= 1e-6) return b.value
-                val t = ((relBeat - a.beat) / span).toFloat()
+                val t = ((relBeat - a.beat) / span).coerceIn(0.0, 1.0).toFloat()
                 return a.value + (b.value - a.value) * t
             }
         }
         return pts.last().value
     }
 
-    fun paintFreehandStroke(
-        working: MutableList<EnvelopePoint>,
+    fun recordFreehandSegment(
+        strokeSamples: MutableMap<Int, Float>,
         fromBeat: Double,
         fromVal: Float,
         toBeat: Double,
@@ -605,26 +634,60 @@ fun PianoRollEditor(
         val safeStep = stepBeats.coerceAtLeast(0.0625)
         val s0 = round(fromBeat.coerceIn(0.0, maxBeat) / safeStep).toInt()
         val s1 = round(toBeat.coerceIn(0.0, maxBeat) / safeStep).toInt()
-        val tol = safeStep * 0.45
         if (s0 == s1) {
-            val b = (s1 * safeStep).coerceIn(0.0, maxBeat)
-            working.removeAll { abs(it.beat - b) <= tol }
-            working.add(EnvelopePoint(b, toVal.coerceIn(0f, 1f)))
+            strokeSamples[s1] = toVal.coerceIn(0f, 1f)
         } else {
             val dir = if (s1 > s0) 1 else -1
             val total = abs(s1 - s0).coerceAtLeast(1)
             var s = s0
             while (true) {
                 val t = abs(s - s0).toFloat() / total.toFloat()
-                val b = (s * safeStep).coerceIn(0.0, maxBeat)
                 val v = (fromVal + (toVal - fromVal) * t).coerceIn(0f, 1f)
-                working.removeAll { abs(it.beat - b) <= tol }
-                working.add(EnvelopePoint(b, v))
+                strokeSamples[s] = v
                 if (s == s1) break
                 s += dir
             }
         }
-        working.sortBy { it.beat }
+    }
+
+    fun applyFreehandStrokePreservingPrior(
+        pointsSnapshotBeforeGesture: List<EnvelopePoint>,
+        strokeSamples: Map<Int, Float>,
+        stepBeats: Double,
+        maxBeat: Double,
+        defaultVal: Float
+    ): MutableList<EnvelopePoint> {
+        if (strokeSamples.isEmpty()) return pointsSnapshotBeforeGesture.toMutableList()
+        val safeStep = stepBeats.coerceAtLeast(0.0625)
+        val sortedStroke = strokeSamples.entries.sortedBy { it.key }
+        val strokeMinBeat = (sortedStroke.first().key * safeStep).coerceIn(0.0, maxBeat)
+        val strokeMaxBeat = (sortedStroke.last().key * safeStep).coerceIn(0.0, maxBeat)
+
+        val result = mutableListOf<EnvelopePoint>()
+        val priorPoints = pointsSnapshotBeforeGesture.filter { it.beat < strokeMinBeat - 1e-4 }
+        result.addAll(priorPoints)
+
+        if (priorPoints.isNotEmpty()) {
+            val hasNearPrior = priorPoints.any { it.beat >= strokeMinBeat - 0.005 && it.beat < strokeMinBeat }
+            if (!hasNearPrior && strokeMinBeat > 0.002) {
+                val priorVal = sampleEnvPointsLinear(
+                    pointsSnapshotBeforeGesture,
+                    (strokeMinBeat - 1e-4).coerceAtLeast(0.0),
+                    defaultVal
+                )
+                result.add(EnvelopePoint((strokeMinBeat - 0.002).coerceAtLeast(0.0), priorVal))
+            }
+        }
+
+        for ((stepIdx, value) in sortedStroke) {
+            val b = (stepIdx * safeStep).coerceIn(0.0, maxBeat)
+            result.add(EnvelopePoint(b, value.coerceIn(0f, 1f)))
+        }
+
+        val afterPoints = pointsSnapshotBeforeGesture.filter { it.beat > strokeMaxBeat + 1e-4 }
+        result.addAll(afterPoints)
+        result.sortBy { it.beat }
+        return result
     }
 
     val clipColor = Color(trackColorHex)
@@ -659,11 +722,13 @@ fun PianoRollEditor(
     val latestClipboard by rememberUpdatedState(activeClipboard)
     val latestUpdateClipboardCb by rememberUpdatedState(onUpdateNoteClipboard)
     val latestInfoHintCb by rememberUpdatedState(onInfoHint)
+    val multiTouchSuppressedCb by rememberUpdatedState(isMultiTouchSuppressed)
 
     var drawingNoteRel by remember { mutableStateOf<MidiNoteModel?>(null) }
     var marqueeRect by remember { mutableStateOf<Rect?>(null) }
     var activeVelocityHud by remember { mutableStateOf<Pair<Offset, Float>?>(null) }
     var activeEnvHud by remember { mutableStateOf<Float?>(null) }
+    var lastEnvMultiTouchEndMs by remember(clip.id) { mutableLongStateOf(0L) }
 
     fun saveClipboard(notes: List<MidiNoteModel>) {
         val cb = latestUpdateClipboardCb
@@ -794,7 +859,7 @@ fun PianoRollEditor(
             if (isCompactNarrow) showClipInspector = false
         }
         Column(modifier = Modifier.fillMaxSize()) {
-        // ================= TOP TOOLBAR: INSPECTOR · 4 MODES (EDIT/PENCIL/VEL/ENV) · FOLD · SNAP · WIDE ZOOM =================
+        // ================= TOP TOOLBAR: INSPECTOR · 5 MODES (HAND/EDIT/PENCIL/VEL/ENV) · FOLD · SNAP · WIDE ZOOM =================
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -818,7 +883,7 @@ fun PianoRollEditor(
                 Icon(Icons.Default.Tune, contentDescription = s.clipInspectorTitle, tint = fg, modifier = Modifier.size(14.dp))
             }
 
-            // 4-Mode Pill Switcher: Edit / Pencil / Velocity / Envelope!
+            // 5-Mode Pill Switcher: Hand / Edit / Pencil / Velocity / Envelope!
             Row(
                 modifier = Modifier
                     .height(26.dp)
@@ -827,6 +892,16 @@ fun PianoRollEditor(
                     .padding(2.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
+                IconToolButton(
+                    active = mode == PianoRollMode.HAND,
+                    activeColor = p.accentPrimary,
+                    width = 25.dp,
+                    height = 22.dp,
+                    cornerRadius = 11.dp,
+                    onClick = { mode = PianoRollMode.HAND; onInfoHint(s.modeHand) }
+                ) { fg ->
+                    Icon(Icons.Default.PanTool, contentDescription = s.modeHand, tint = fg, modifier = Modifier.size(13.dp))
+                }
                 IconToolButton(
                     active = mode == PianoRollMode.EDIT,
                     activeColor = p.accentPrimary,
@@ -1174,7 +1249,7 @@ fun PianoRollEditor(
 
             Spacer(Modifier.width(4.dp))
 
-            // Generous H/V Zoom Sliders with - / + Stepper Buttons!
+            // Unified H/V Zoom Sliders with Stepper Buttons matching ArrangementView
             Row(
                 modifier = Modifier
                     .height(26.dp)
@@ -1186,7 +1261,7 @@ fun PianoRollEditor(
             ) {
                 IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
                     beatWidthDp = (beatWidthDp - 12f).coerceIn(32f, 180f)
-                }) { fg -> Icon(Icons.Default.Remove, null, tint = fg, modifier = Modifier.size(12.dp)) }
+                }) { fg -> Icon(Icons.Default.ZoomOut, null, tint = fg, modifier = Modifier.size(13.dp)) }
 
                 StudioHorizontalSlider(
                     value = beatWidthDp,
@@ -1194,18 +1269,18 @@ fun PianoRollEditor(
                     accentColor = p.accentPrimary,
                     onValueChange = { beatWidthDp = it },
                     trackHeight = 5.dp,
-                    modifier = Modifier.width(96.dp)
+                    modifier = Modifier.width(68.dp)
                 )
 
                 IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
                     beatWidthDp = (beatWidthDp + 12f).coerceIn(32f, 180f)
-                }) { fg -> Icon(Icons.Default.Add, null, tint = fg, modifier = Modifier.size(12.dp)) }
+                }) { fg -> Icon(Icons.Default.ZoomIn, null, tint = fg, modifier = Modifier.size(13.dp)) }
 
                 Box(modifier = Modifier.width(1.dp).height(12.dp).background(p.borderHairline))
 
                 IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
                     rowHeightDpFloat = (rowHeightDpFloat - 2f).coerceIn(12f, 36f)
-                }) { fg -> Icon(Icons.Default.Remove, null, tint = fg, modifier = Modifier.size(12.dp)) }
+                }) { fg -> Icon(Icons.Default.UnfoldLess, null, tint = fg, modifier = Modifier.size(13.dp)) }
 
                 StudioHorizontalSlider(
                     value = rowHeightDpFloat,
@@ -1213,12 +1288,12 @@ fun PianoRollEditor(
                     accentColor = p.accentSecondary,
                     onValueChange = { rowHeightDpFloat = it },
                     trackHeight = 5.dp,
-                    modifier = Modifier.width(78.dp)
+                    modifier = Modifier.width(68.dp)
                 )
 
                 IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
                     rowHeightDpFloat = (rowHeightDpFloat + 2f).coerceIn(12f, 36f)
-                }) { fg -> Icon(Icons.Default.Add, null, tint = fg, modifier = Modifier.size(12.dp)) }
+                }) { fg -> Icon(Icons.Default.UnfoldMore, null, tint = fg, modifier = Modifier.size(13.dp)) }
             }
 
             IconToolButton(
@@ -1252,7 +1327,7 @@ fun PianoRollEditor(
                 )
             }
 
-            if (selectedNoteIds.isNotEmpty() && mode != PianoRollMode.ENVELOPE) {
+            if (selectedNoteIds.isNotEmpty() && mode != PianoRollMode.ENVELOPE && mode != PianoRollMode.HAND) {
                 IconToolButton(
                     width = 24.dp,
                     height = 24.dp,
@@ -1357,7 +1432,7 @@ fun PianoRollEditor(
                             val voicing = suggestion.midiVoicing(60)
                             val newNotes = voicing.map { pitch ->
                                 MidiNoteModel(
-                                    pitch = pitch.coerceIn(24, 96),
+                                    pitch = pitch.coerceIn(minPitch, maxPitch),
                                     startBeat = snappedBeat,
                                     durationBeats = dur,
                                     velocity = 0.82f
@@ -1730,130 +1805,154 @@ fun PianoRollEditor(
                                         size = Size(w, rowPx)
                                     )
                                 }
-                            }
 
-                            // Layer 2: Crisp key labels & black-key nubs above glow canvas
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                for (pitch in visiblePitches) {
-                                    val black = isBlackPitch(pitch)
+                                // Crisp C & Scale Root pitch labels drawn at exact float row centers (zero pixel drift!)
+                                keyAxisLabelPaint.typeface = keyAxisBoldTypeface
+                                keyAxisLabelPaint.textSize = (if (rowHeightDpFloat >= 16f) 8.5.sp else 7.sp).toPx()
+                                val fm = keyAxisLabelPaint.fontMetrics
+                                val textCenterOffset = -(fm.ascent + fm.descent) * 0.5f
+                                val labelX = w - 4.dp.toPx()
+                                val whiteTextArgb = Color.White.toArgb()
+                                val lightTextArgb = Color(0xFFE5E7EB).toArgb()
+                                val darkTextArgb = Color(0xFF14161D).toArgb()
+                                for (rowIdx in visiblePitches.indices) {
+                                    val pitch = visiblePitches[rowIdx]
                                     val isC = (pitch % 12 == 0)
                                     val isRoot = clip.scaleEnabled && ((pitch % 12) == safeScaleRoot)
-                                    val isPressed = (pressedAxisPitch == pitch)
-                                    Row(
-                                        modifier = Modifier
-                                            .fillMaxWidth()
-                                            .height(rowHeightDp)
-                                            .padding(end = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.End
-                                    ) {
-                                        if (isC || isRoot) {
-                                            Text(
-                                                text = pitchLabel(pitch),
-                                                color = when {
-                                                    isPressed -> Color.White
-                                                    black -> Color(0xFFE5E7EB)
-                                                    else -> Color(0xFF14161D)
-                                                },
-                                                fontFamily = FontFamily.Monospace,
-                                                fontSize = if (rowHeightDpFloat >= 16f) 8.5.sp else 7.sp,
-                                                fontWeight = FontWeight.Bold
-                                            )
-                                        } else if (black && !isPressed) {
-                                            Box(
-                                                modifier = Modifier
-                                                    .width(24.dp)
-                                                    .height((rowHeightDpFloat * 0.52f).dp)
-                                                    .clip(RoundedCornerShape(topEnd = 3.dp, bottomEnd = 3.dp))
-                                                    .background(Color(0xFF121216))
-                                            )
+                                    if (isC || isRoot) {
+                                        val isPressed = (pressedPitch == pitch)
+                                        val black = isBlackPitch(pitch)
+                                        keyAxisLabelPaint.color = when {
+                                            isPressed -> whiteTextArgb
+                                            black -> lightTextArgb
+                                            else -> darkTextArgb
                                         }
+                                        val baselineY = rowIdx * rowPx + rowPx * 0.5f + textCenterOffset
+                                        drawContext.canvas.nativeCanvas.drawText(
+                                            pitchLabel(pitch),
+                                            labelX,
+                                            baselineY,
+                                            keyAxisLabelPaint
+                                        )
                                     }
                                 }
                             }
                         } else {
-                            // Folded SCALE / USED_NOTES mode: smooth per-row animated glow alpha
-                            Column(modifier = Modifier.fillMaxWidth()) {
-                                for (pitch in visiblePitches) {
-                                    key(pitch) {
-                                        val black = isBlackPitch(pitch)
-                                        val isC = (pitch % 12 == 0)
-                                        val isRoot = clip.scaleEnabled && ((pitch % 12) == safeScaleRoot)
-                                        val inScale = clip.scaleEnabled && clip.scaleType.containsPitch(pitch, safeScaleRoot)
-                                        val isPressed = (pressedAxisPitch == pitch)
-                                        val rowGlowAlpha by animateFloatAsState(
-                                            targetValue = if (clip.scaleEnabled && inScale && !isPressed) 1f else 0f,
-                                            animationSpec = pianoGlowAlphaSpec,
-                                            label = "foldedKeyGlowAlpha_$pitch"
-                                        )
-                                        val rowRootFrac by animateFloatAsState(
-                                            targetValue = if (isRoot) 1f else 0f,
-                                            animationSpec = pianoGlowAlphaSpec,
-                                            label = "foldedKeyRootFrac_$pitch"
-                                        )
-                                        Box(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .height(rowHeightDp)
-                                                .background(
-                                                    when {
-                                                        isPressed -> clipColor.copy(alpha = 0.88f)
-                                                        black -> Color(0xFF26262C)
-                                                        else -> Color(0xFFEAECEF)
-                                                    }
-                                                )
-                                                .border(0.4.dp, Color(0xFF1A1A20).copy(alpha = 0.35f))
-                                        ) {
-                                            if (rowGlowAlpha > 0.01f && !isPressed) {
-                                                val widthFrac = 0.56f + (0.78f - 0.56f) * rowRootFrac
-                                                val startAlpha = (0.56f + (0.94f - 0.56f) * rowRootFrac) * rowGlowAlpha
-                                                val midAlpha = (0.20f + (0.46f - 0.20f) * rowRootFrac) * rowGlowAlpha
-                                                val bandDp = (5.5f + (9f - 5.5f) * rowRootFrac).dp
-                                                val bandAlpha = (0.68f + (0.98f - 0.68f) * rowRootFrac) * rowGlowAlpha
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxHeight()
-                                                        .fillMaxWidth(widthFrac)
-                                                        .align(Alignment.CenterStart)
-                                                        .background(
-                                                            Brush.horizontalGradient(
-                                                                colors = listOf(
-                                                                    clipColor.copy(alpha = startAlpha),
-                                                                    clipColor.copy(alpha = midAlpha),
-                                                                    Color.Transparent
-                                                                )
-                                                            )
-                                                        )
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .fillMaxHeight()
-                                                        .width(bandDp)
-                                                        .align(Alignment.CenterStart)
-                                                        .background(clipColor.copy(alpha = bandAlpha))
-                                                )
-                                            }
+                            // Folded SCALE / USED_NOTES mode: exact float Canvas rows + smooth per-pitch-class glow!
+                            val foldedPcGlows = List(12) { pc ->
+                                val isRoot = clip.scaleEnabled && (pc == safeScaleRoot)
+                                val inScale = clip.scaleEnabled && clip.scaleType.containsPitch(pc, safeScaleRoot)
+                                val glowAlpha by animateFloatAsState(
+                                    targetValue = if (inScale) 1f else 0f,
+                                    animationSpec = pianoGlowAlphaSpec,
+                                    label = "foldedKeyGlowAlpha_$pc"
+                                )
+                                val rootFrac by animateFloatAsState(
+                                    targetValue = if (isRoot) 1f else 0f,
+                                    animationSpec = pianoGlowAlphaSpec,
+                                    label = "foldedKeyRootFrac_$pc"
+                                )
+                                glowAlpha to rootFrac
+                            }
 
-                                            Row(
-                                                modifier = Modifier.fillMaxSize().padding(end = 4.dp),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.End
-                                            ) {
-                                                Text(
-                                                    text = pitchLabel(pitch),
-                                                    color = when {
-                                                        isPressed -> Color.White
-                                                        black -> Color(0xFFE5E7EB)
-                                                        else -> Color(0xFF14161D)
-                                                    },
-                                                    fontFamily = FontFamily.Monospace,
-                                                    fontSize = if (rowHeightDpFloat >= 16f) 8.5.sp else 7.sp,
-                                                    fontWeight = if (isC || isRoot) FontWeight.Bold else FontWeight.Medium
-                                                )
-                                            }
+                            Canvas(
+                                modifier = Modifier
+                                    .width(keyAxisWidth)
+                                    .height(gridHeightDp)
+                            ) {
+                                val w = size.width
+                                val h = size.height
+                                if (w <= 0f || h <= 0f) return@Canvas
+
+                                val borderCol = Color(0xFF1A1A20).copy(alpha = 0.35f)
+                                val borderStroke = 0.4.dp.toPx()
+                                val pressedPitch = pressedAxisPitch
+                                val labelX = w - 4.dp.toPx()
+                                val labelSizePx = (if (rowHeightDpFloat >= 16f) 8.5.sp else 7.sp).toPx()
+                                val whiteTextArgb = Color.White.toArgb()
+                                val lightTextArgb = Color(0xFFE5E7EB).toArgb()
+                                val darkTextArgb = Color(0xFF14161D).toArgb()
+
+                                keyAxisLabelPaint.textSize = labelSizePx
+
+                                for (rowIdx in visiblePitches.indices) {
+                                    val pitch = visiblePitches[rowIdx]
+                                    val pc = ((pitch % 12) + 12) % 12
+                                    val black = isBlackPitch(pitch)
+                                    val isC = (pc == 0)
+                                    val isRoot = clip.scaleEnabled && (pc == safeScaleRoot)
+                                    val isPressed = (pressedPitch == pitch)
+                                    val topY = rowIdx * rowPx
+
+                                    drawRect(
+                                        color = when {
+                                            isPressed -> clipColor.copy(alpha = 0.88f)
+                                            black -> Color(0xFF26262C)
+                                            else -> Color(0xFFEAECEF)
+                                        },
+                                        topLeft = Offset(0f, topY),
+                                        size = Size(w, rowPx)
+                                    )
+
+                                    if (!isPressed) {
+                                        val (rowGlowAlpha, rowRootFrac) = foldedPcGlows[pc]
+                                        if (rowGlowAlpha > 0.01f) {
+                                            val widthFrac = 0.56f + (0.78f - 0.56f) * rowRootFrac
+                                            val washW = (w * widthFrac).coerceAtLeast(1f)
+                                            val startAlpha = (0.56f + (0.94f - 0.56f) * rowRootFrac) * rowGlowAlpha
+                                            val midAlpha = (0.20f + (0.46f - 0.20f) * rowRootFrac) * rowGlowAlpha
+                                            val bandW = (5.5f + (9f - 5.5f) * rowRootFrac).dp.toPx()
+                                            val bandAlpha = (0.68f + (0.98f - 0.68f) * rowRootFrac) * rowGlowAlpha
+                                            drawRect(
+                                                brush = Brush.horizontalGradient(
+                                                    colors = listOf(
+                                                        clipColor.copy(alpha = startAlpha),
+                                                        clipColor.copy(alpha = midAlpha),
+                                                        Color.Transparent
+                                                    ),
+                                                    startX = 0f,
+                                                    endX = washW
+                                                ),
+                                                topLeft = Offset(0f, topY),
+                                                size = Size(washW, rowPx)
+                                            )
+                                            drawRect(
+                                                color = clipColor.copy(alpha = bandAlpha),
+                                                topLeft = Offset(0f, topY),
+                                                size = Size(bandW, rowPx)
+                                            )
                                         }
                                     }
+
+                                    drawLine(
+                                        color = borderCol,
+                                        start = Offset(0f, topY),
+                                        end = Offset(w, topY),
+                                        strokeWidth = borderStroke
+                                    )
+
+                                    keyAxisLabelPaint.typeface = if (isC || isRoot) keyAxisBoldTypeface else keyAxisNormalTypeface
+                                    keyAxisLabelPaint.color = when {
+                                        isPressed -> whiteTextArgb
+                                        black -> lightTextArgb
+                                        else -> darkTextArgb
+                                    }
+                                    val fm = keyAxisLabelPaint.fontMetrics
+                                    val baselineY = topY + rowPx * 0.5f - (fm.ascent + fm.descent) * 0.5f
+                                    drawContext.canvas.nativeCanvas.drawText(
+                                        pitchLabel(pitch),
+                                        labelX,
+                                        baselineY,
+                                        keyAxisLabelPaint
+                                    )
                                 }
+
+                                drawLine(
+                                    color = borderCol,
+                                    start = Offset(w - borderStroke * 0.5f, 0f),
+                                    end = Offset(w - borderStroke * 0.5f, h),
+                                    strokeWidth = borderStroke
+                                )
                             }
                         }
                     }
@@ -1872,9 +1971,13 @@ fun PianoRollEditor(
                         var lastEmptyTapMs by remember(clip.id) { mutableLongStateOf(0L) }
                         var lastEmptyTapPos by remember(clip.id) { mutableStateOf(Offset.Zero) }
                         var lastEnvTapMs by remember(clip.id) { mutableLongStateOf(0L) }
-                        var lastEnvMultiTouchEndMs by remember(clip.id) { mutableLongStateOf(0L) }
                         LaunchedEffect(mode) {
                             lastEmptyTapMs = 0L
+                            marqueeRect = null
+                            activeVelocityHud = null
+                            activeEnvHud = null
+                            drawingNoteRel = null
+                            noteContextMenuNote = null
                         }
 
                         Box(
@@ -1892,6 +1995,7 @@ fun PianoRollEditor(
                                         awaitPointerEventScope {
                                             while (true) {
                                                 val event = awaitPointerEvent(PointerEventPass.Initial)
+                                                if (currentMode == PianoRollMode.HAND) continue
                                                 if (event.type == PointerEventType.Press && event.buttons.isSecondaryPressed) {
                                                     val pos = event.changes.firstOrNull()?.position ?: continue
                                                     val c = latestClip
@@ -1911,12 +2015,69 @@ fun PianoRollEditor(
                                             }
                                         }
                                     }
-                                    // Unified Multi-Touch Gesture Engine (EDIT / PENCIL / VELOCITY / ENVELOPE + 2-Finger Pan)
+                                    // Unified Multi-Touch Gesture Engine (HAND / EDIT / PENCIL / VELOCITY / ENVELOPE + 2-Finger Pan)
                                     .pointerInput(clip.id, beatPx, rowPx, visiblePitches, viewportWidthPx, viewportHeightPx) {
                                         awaitEachGesture {
                                             val firstDown = awaitFirstDown(requireUnconsumed = false)
                                             val downPos = firstDown.position
                                             firstDown.consume()
+
+                                            val modeNow = currentMode
+
+                                            // ================= HAND / PAN MODE GESTURE =================
+                                            if (modeNow == PianoRollMode.HAND) {
+                                                isPianoTwoFingerPanning = true
+                                                var remX = 0f
+                                                var remY = 0f
+                                                try {
+                                                    while (true) {
+                                                        val event = awaitPointerEvent()
+                                                        val pressed = event.changes.filter { it.pressed }
+                                                        if (pressed.isEmpty()) {
+                                                            event.changes.forEach { it.consume() }
+                                                            break
+                                                        }
+                                                        var sumDx = 0f
+                                                        var sumDy = 0f
+                                                        var movedCount = 0
+                                                        for (ch in pressed) {
+                                                            if (ch.previousPressed) {
+                                                                val d = ch.positionChange()
+                                                                sumDx += d.x
+                                                                sumDy += d.y
+                                                                movedCount++
+                                                            }
+                                                            ch.consume()
+                                                        }
+                                                        if (movedCount > 0) {
+                                                            remX += sumDx / movedCount
+                                                            remY += sumDy / movedCount
+                                                            val stepX = remX.toInt()
+                                                            val stepY = remY.toInt()
+                                                            if (stepX != 0 || stepY != 0) {
+                                                                remX -= stepX
+                                                                remY -= stepY
+                                                                scope.launch {
+                                                                    if (stepX != 0) {
+                                                                        isProgrammaticPianoScroll = true
+                                                                        try {
+                                                                            horizontalScroll.scrollTo((horizontalScroll.value - stepX).coerceIn(0, horizontalScroll.maxValue))
+                                                                        } finally {
+                                                                            isProgrammaticPianoScroll = false
+                                                                        }
+                                                                    }
+                                                                    if (stepY != 0) {
+                                                                        verticalScroll.scrollTo((verticalScroll.value - stepY).coerceIn(0, verticalScroll.maxValue))
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } finally {
+                                                    isPianoTwoFingerPanning = false
+                                                }
+                                                return@awaitEachGesture
+                                            }
 
                                             val c0 = latestClip
                                             val pitches = latestVisiblePitches
@@ -1952,35 +2113,41 @@ fun PianoRollEditor(
                                                 return topY + (1f - v.coerceIn(0f, 1f)) * usableH
                                             }
 
-                                            val modeNow = currentMode
-
                                             // ================= ENVELOPE MODE GESTURE =================
                                             if (modeNow == PianoRollMode.ENVELOPE) {
                                                 val envParam = latestEnvParam
                                                 val subMode = latestEnvSubMode
                                                 val drawStep = freehandStepBeats(currentGridSnap)
                                                 val downUptimeMs = SystemClock.uptimeMillis()
-                                                val multiTouchDisambiguationMs = 85L
+                                                val multiTouchDisambiguationMs = 150L
                                                 val envTouchSlop = viewConfiguration.touchSlop
-                                                val inMultiTouchCooldown = (downUptimeMs - lastEnvMultiTouchEndMs) < 200L
+                                                val inMultiTouchCooldown = (downUptimeMs - lastEnvMultiTouchEndMs) < 380L
+                                                val envDefaultVal = defaultEnvValue(envParam)
                                                 val pointsSnapshotBeforeGesture: List<EnvelopePoint> =
                                                     (c0.envelopes.firstOrNull { it.param == envParam }?.points ?: emptyList())
                                                         .sortedBy { it.beat }
                                                         .toList()
                                                 var workingPoints = pointsSnapshotBeforeGesture.toMutableList()
+                                                val strokeSamples = mutableMapOf<Int, Float>()
                                                 var hadGestureCommitted = false
                                                 var isTwoFingerPan = currentEvent.changes.count { it.pressed } >= 2
+                                                val initiallySuppressed = isTwoFingerPan || inMultiTouchCooldown || multiTouchSuppressedCb()
                                                 if (isTwoFingerPan) {
                                                     isPianoTwoFingerPanning = true
+                                                    lastEnvMultiTouchEndMs = downUptimeMs
+                                                } else if (multiTouchSuppressedCb()) {
+                                                    isTwoFingerPan = true
+                                                    lastEnvMultiTouchEndMs = downUptimeMs
                                                 }
                                                 var moved = false
                                                 var drawStarted = false
                                                 var checkpointPushed = false
                                                 var draggedPtIndex = -1
+                                                var maxTravelPx = 0f
                                                 var lastDrawnBeat = startRelBeat.coerceIn(0.0, clipLen)
                                                 var lastDrawnVal = yToEnvValForParam(envParam, lastDrawnBeat, downPos.y)
 
-                                                if (subMode == EnvelopeSubMode.POINTS && !isTwoFingerPan && !inMultiTouchCooldown) {
+                                                if (subMode == EnvelopeSubMode.POINTS && !initiallySuppressed) {
                                                     val hitRadiusPx = 22.dp.toPx()
                                                     draggedPtIndex = workingPoints.indexOfFirst { pt ->
                                                         val px = ((c0.startBeat + pt.beat) * beatPx).toFloat()
@@ -1994,13 +2161,18 @@ fun PianoRollEditor(
                                                         val event = awaitPointerEvent()
                                                         val pressed = event.changes.filter { it.pressed }
                                                         if (pressed.isEmpty()) {
+                                                            event.changes.forEach { chUp ->
+                                                                val d = (chUp.position - downPos).getDistance()
+                                                                if (d > maxTravelPx) maxTravelPx = d
+                                                            }
                                                             if (isTwoFingerPan) {
                                                                 isPianoTwoFingerPanning = false
                                                                 lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
-                                                            } else if (!inMultiTouchCooldown && insideActiveClip) {
+                                                            } else if (!initiallySuppressed && !inMultiTouchCooldown && !multiTouchSuppressedCb() && insideActiveClip) {
                                                                 if (subMode == EnvelopeSubMode.POINTS && !moved) {
-                                                                    val now = System.currentTimeMillis()
-                                                                    if (draggedPtIndex >= 0) {
+                                                                    val tapDurationMs = SystemClock.uptimeMillis() - downUptimeMs
+                                                                    if (draggedPtIndex >= 0 && maxTravelPx <= envTouchSlop) {
+                                                                        val now = System.currentTimeMillis()
                                                                         if (now - lastEnvTapMs < 320L) {
                                                                             // Double-tap existing point -> Delete!
                                                                             lastEnvTapMs = 0L
@@ -2010,7 +2182,7 @@ fun PianoRollEditor(
                                                                         } else {
                                                                             lastEnvTapMs = now
                                                                         }
-                                                                    } else {
+                                                                    } else if (draggedPtIndex < 0 && tapDurationMs in 25L..450L && maxTravelPx <= envTouchSlop) {
                                                                         // Tap empty -> Add new breakpoint node!
                                                                         editStartCb()
                                                                         val snappedB = snapRelBeat(startRelBeat, clipLen)
@@ -2018,56 +2190,60 @@ fun PianoRollEditor(
                                                                         workingPoints.add(EnvelopePoint(snappedB, nv))
                                                                         updateEnvelopePoints(envParam, workingPoints)
                                                                     }
-                                                                } else if (subMode == EnvelopeSubMode.DRAW && !drawStarted) {
-                                                                    // Quick intentional single-finger tap in Draw mode (no 2nd finger ever landed)
-                                                                    editStartCb()
-                                                                    val qB0 = (round(startRelBeat.coerceIn(0.0, clipLen) / drawStep) * drawStep).coerceIn(0.0, clipLen)
-                                                                    val v0 = yToEnvValForParam(envParam, qB0, downPos.y)
-                                                                    paintFreehandStroke(workingPoints, qB0, v0, qB0, v0, drawStep, clipLen)
-                                                                    updateEnvelopePoints(envParam, workingPoints)
                                                                 }
                                                             }
                                                             activeEnvHud = null
                                                             break
                                                         }
 
-                                                        if (pressed.size >= 2) {
+                                                        if (pressed.size >= 2 || multiTouchSuppressedCb()) {
                                                             if (!isTwoFingerPan) {
                                                                 isTwoFingerPan = true
-                                                                isPianoTwoFingerPanning = true
+                                                                if (pressed.size >= 2) {
+                                                                    isPianoTwoFingerPanning = true
+                                                                }
+                                                                lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
                                                                 // Cancel any in-flight point creation/drag/freehand stroke and rollback
                                                                 if (hadGestureCommitted) {
                                                                     workingPoints = pointsSnapshotBeforeGesture.toMutableList()
                                                                     updateEnvelopePoints(envParam, pointsSnapshotBeforeGesture)
                                                                     hadGestureCommitted = false
                                                                 }
+                                                                strokeSamples.clear()
                                                                 draggedPtIndex = -1
                                                                 moved = false
                                                                 drawStarted = false
                                                                 activeEnvHud = null
+                                                            } else {
+                                                                lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
                                                             }
-                                                            var sumDx = 0f; var sumDy = 0f
-                                                            for (ch in pressed) {
-                                                                val d = ch.positionChange()
-                                                                sumDx += d.x; sumDy += d.y
-                                                                ch.consume()
-                                                            }
-                                                            val avgDx = sumDx / pressed.size
-                                                            val avgDy = sumDy / pressed.size
-                                                            if (abs(avgDx) > 0.2f || abs(avgDy) > 0.2f) {
-                                                                scope.launch {
-                                                                    isProgrammaticPianoScroll = true
-                                                                    try {
-                                                                        horizontalScroll.scrollTo((horizontalScroll.value - avgDx.toInt()).coerceIn(0, horizontalScroll.maxValue))
-                                                                    } finally {
-                                                                        isProgrammaticPianoScroll = false
-                                                                    }
-                                                                    verticalScroll.scrollTo((verticalScroll.value - avgDy.toInt()).coerceIn(0, verticalScroll.maxValue))
+                                                            if (pressed.size >= 2) {
+                                                                isPianoTwoFingerPanning = true
+                                                                var sumDx = 0f; var sumDy = 0f
+                                                                for (ch in pressed) {
+                                                                    val d = ch.positionChange()
+                                                                    sumDx += d.x; sumDy += d.y
+                                                                    ch.consume()
                                                                 }
+                                                                val avgDx = sumDx / pressed.size
+                                                                val avgDy = sumDy / pressed.size
+                                                                if (abs(avgDx) > 0.2f || abs(avgDy) > 0.2f) {
+                                                                    scope.launch {
+                                                                        isProgrammaticPianoScroll = true
+                                                                        try {
+                                                                            horizontalScroll.scrollTo((horizontalScroll.value - avgDx.toInt()).coerceIn(0, horizontalScroll.maxValue))
+                                                                        } finally {
+                                                                            isProgrammaticPianoScroll = false
+                                                                        }
+                                                                        verticalScroll.scrollTo((verticalScroll.value - avgDy.toInt()).coerceIn(0, verticalScroll.maxValue))
+                                                                    }
+                                                                }
+                                                            } else {
+                                                                pressed.forEach { it.consume() }
                                                             }
                                                             continue
                                                         }
-                                                        if (isTwoFingerPan || inMultiTouchCooldown) {
+                                                        if (isTwoFingerPan || initiallySuppressed || inMultiTouchCooldown) {
                                                             pressed.forEach { it.consume() }
                                                             continue
                                                         }
@@ -2076,9 +2252,12 @@ fun PianoRollEditor(
                                                         val curPos = ch.position
                                                         val elapsedMs = SystemClock.uptimeMillis() - downUptimeMs
                                                         val travelPx = (curPos - downPos).getDistance()
+                                                        if (travelPx > maxTravelPx) maxTravelPx = travelPx
+                                                        val disambiguated = (elapsedMs >= multiTouchDisambiguationMs && travelPx > 6f) ||
+                                                            (elapsedMs >= 75L && travelPx > envTouchSlop * 1.45f)
 
                                                         if (subMode == EnvelopeSubMode.POINTS) {
-                                                            if (!moved && (travelPx > envTouchSlop || (elapsedMs >= multiTouchDisambiguationMs && travelPx > 4f))) {
+                                                            if (!moved && disambiguated) {
                                                                 if (draggedPtIndex >= 0 || insideActiveClip) {
                                                                     moved = true
                                                                     if (!checkpointPushed) {
@@ -2103,7 +2282,6 @@ fun PianoRollEditor(
                                                                 updateEnvelopePoints(envParam, workingPoints)
                                                             }
                                                         } else if (subMode == EnvelopeSubMode.DRAW && insideActiveClip) {
-                                                            val disambiguated = travelPx > envTouchSlop || elapsedMs >= multiTouchDisambiguationMs
                                                             if (!drawStarted && disambiguated) {
                                                                 drawStarted = true
                                                                 moved = true
@@ -2115,7 +2293,7 @@ fun PianoRollEditor(
                                                                 val v0 = yToEnvValForParam(envParam, qB0, downPos.y)
                                                                 lastDrawnBeat = qB0
                                                                 lastDrawnVal = v0
-                                                                paintFreehandStroke(workingPoints, qB0, v0, qB0, v0, drawStep, clipLen)
+                                                                recordFreehandSegment(strokeSamples, qB0, v0, qB0, v0, drawStep, clipLen)
                                                             }
                                                             if (drawStarted) {
                                                                 ch.consume()
@@ -2123,14 +2301,21 @@ fun PianoRollEditor(
                                                                 val qRelB = (round(relB / drawStep) * drawStep).coerceIn(0.0, clipLen)
                                                                 val nv = yToEnvValForParam(envParam, qRelB, curPos.y)
                                                                 activeEnvHud = nv
-                                                                paintFreehandStroke(
-                                                                    working = workingPoints,
+                                                                recordFreehandSegment(
+                                                                    strokeSamples = strokeSamples,
                                                                     fromBeat = lastDrawnBeat,
                                                                     fromVal = lastDrawnVal,
                                                                     toBeat = qRelB,
                                                                     toVal = nv,
                                                                     stepBeats = drawStep,
                                                                     maxBeat = clipLen
+                                                                )
+                                                                workingPoints = applyFreehandStrokePreservingPrior(
+                                                                    pointsSnapshotBeforeGesture = pointsSnapshotBeforeGesture,
+                                                                    strokeSamples = strokeSamples,
+                                                                    stepBeats = drawStep,
+                                                                    maxBeat = clipLen,
+                                                                    defaultVal = envDefaultVal
                                                                 )
                                                                 lastDrawnBeat = qRelB
                                                                 lastDrawnVal = nv
@@ -2752,9 +2937,22 @@ fun PianoRollEditor(
                                         traceBeats.add(n.startBeat.coerceIn(minNoteBeat, maxNoteBeat))
                                         traceBeats.add((n.startBeat + n.durationBeats).coerceIn(minNoteBeat, maxNoteBeat))
                                     }
-                                    for (pt in pitchBendPts) {
+                                    if (pitchBendPts.isNotEmpty() && pitchBendPts.first().beat > 0.002) {
+                                        val preFirst = (pitchBendPts.first().beat - 0.002).coerceAtLeast(0.0)
+                                        if (preFirst in minNoteBeat..maxNoteBeat) {
+                                            traceBeats.add(preFirst)
+                                        }
+                                    }
+                                    for (i in pitchBendPts.indices) {
+                                        val pt = pitchBendPts[i]
                                         if (pt.beat in minNoteBeat..maxNoteBeat) {
                                             traceBeats.add(pt.beat)
+                                        }
+                                        if (i > 0 && abs(pt.beat - pitchBendPts[i - 1].beat) < 0.005) {
+                                            val preStep = (pitchBendPts[i - 1].beat - 0.002).coerceAtLeast(0.0)
+                                            if (preStep in minNoteBeat..maxNoteBeat) {
+                                                traceBeats.add(preStep)
+                                            }
                                         }
                                     }
 
@@ -2804,8 +3002,15 @@ fun PianoRollEditor(
                                             sampleBeats.add(n.startBeat.coerceIn(0.0, clipLenLocal))
                                             sampleBeats.add((n.startBeat + n.durationBeats).coerceIn(0.0, clipLenLocal))
                                         }
-                                        for (pt in sortedEnvPts) {
+                                        if (sortedEnvPts.isNotEmpty() && sortedEnvPts.first().beat > 0.002) {
+                                            sampleBeats.add((sortedEnvPts.first().beat - 0.002).coerceIn(0.0, clipLenLocal))
+                                        }
+                                        for (i in sortedEnvPts.indices) {
+                                            val pt = sortedEnvPts[i]
                                             sampleBeats.add(pt.beat.coerceIn(0.0, clipLenLocal))
+                                            if (i > 0 && abs(pt.beat - sortedEnvPts[i - 1].beat) < 0.005) {
+                                                sampleBeats.add((sortedEnvPts[i - 1].beat - 0.002).coerceIn(0.0, clipLenLocal))
+                                            }
                                         }
 
                                         // 6a. Subtle dashed unbent reference pitch contour running through note centers
@@ -2884,13 +3089,30 @@ fun PianoRollEditor(
 
                                         if (activeEnvPoints.isNotEmpty()) {
                                             val sortedPts = activeEnvPoints.sortedBy { it.beat }
+                                            val baseLineY = valToY(defaultEnvValue(selectedEnvParam))
+                                            val firstPtX = ((clip.startBeat + sortedPts.first().beat) * beatPx).toFloat().coerceIn(activeStartX, activeEndX)
+                                            val firstPtY = valToY(sortedPts.first().value)
+
+                                            if (firstPtX > activeStartX + 0.5f) {
+                                                drawLine(
+                                                    color = curveCol.copy(alpha = 0.42f),
+                                                    start = Offset(activeStartX, baseLineY),
+                                                    end = Offset(firstPtX, baseLineY),
+                                                    strokeWidth = 1.5.dp.toPx(),
+                                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f), 0f)
+                                                )
+                                            }
+
                                             val linePath = Path()
                                             val fillPath = Path()
-                                            val firstX = activeStartX
-                                            val firstY = valToY(sortedPts.first().value)
-                                            linePath.moveTo(firstX, firstY)
-                                            fillPath.moveTo(firstX, bottomY)
-                                            fillPath.lineTo(firstX, firstY)
+                                            if (firstPtX > activeStartX + 0.5f) {
+                                                linePath.moveTo(firstPtX, baseLineY)
+                                                linePath.lineTo(firstPtX, firstPtY)
+                                            } else {
+                                                linePath.moveTo(firstPtX, firstPtY)
+                                            }
+                                            fillPath.moveTo(firstPtX, bottomY)
+                                            fillPath.lineTo(firstPtX, firstPtY)
 
                                             for (pt in sortedPts) {
                                                 val px = ((clip.startBeat + pt.beat) * beatPx).toFloat()
@@ -2943,35 +3165,45 @@ fun PianoRollEditor(
                                 }
 
                                 // 7. Marquee Selection Box
-                                marqueeRect?.let { r ->
-                                    drawRoundRect(p.accentPrimary.copy(alpha = 0.16f), Offset(r.left, r.top), Size(r.width, r.height), CornerRadius(4.dp.toPx()))
-                                    drawRoundRect(p.accentPrimary.copy(alpha = 0.90f), Offset(r.left, r.top), Size(r.width, r.height), CornerRadius(4.dp.toPx()), Stroke(1.2.dp.toPx()))
+                                if (mode != PianoRollMode.HAND && mode != PianoRollMode.ENVELOPE) {
+                                    marqueeRect?.let { r ->
+                                        drawRoundRect(p.accentPrimary.copy(alpha = 0.16f), Offset(r.left, r.top), Size(r.width, r.height), CornerRadius(4.dp.toPx()))
+                                        drawRoundRect(p.accentPrimary.copy(alpha = 0.90f), Offset(r.left, r.top), Size(r.width, r.height), CornerRadius(4.dp.toPx()), Stroke(1.2.dp.toPx()))
+                                    }
                                 }
+                            }
 
-                                // 8. True Song-Timeline Playhead (Draw-phase vsync read -> 120fps smooth!)
+                            // 8. Dedicated 120fps Playhead Overlay Canvas (isolated from heavy grid/notes/vocal waveform Canvas!)
+                            Canvas(
+                                modifier = Modifier
+                                    .width(gridWidthDp)
+                                    .height(gridHeightDp)
+                            ) {
                                 val playX = (playheadBeatProvider() * beatPx).toFloat().coerceIn(0f, size.width)
                                 drawLine(p.playheadLine, Offset(playX, 0f), Offset(playX, size.height), strokeWidth = 1.6.dp.toPx())
                             }
                         }
 
                         // Velocity drag HUD badge (viewport-aligned)
-                        activeVelocityHud?.let { (_, vel) ->
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(10.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(p.bgElevated.copy(alpha = 0.94f))
-                                    .glassBorder(RoundedCornerShape(10.dp))
-                                    .padding(horizontal = 10.dp, vertical = 4.dp)
-                            ) {
-                                Text(
-                                    text = "VEL ${(vel * 127).toInt()} (${(vel * 100).toInt()}%)",
-                                    color = p.accentAmber,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
+                        if (mode != PianoRollMode.HAND) {
+                            activeVelocityHud?.let { (_, vel) ->
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(10.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(p.bgElevated.copy(alpha = 0.94f))
+                                        .glassBorder(RoundedCornerShape(10.dp))
+                                        .padding(horizontal = 10.dp, vertical = 4.dp)
+                                ) {
+                                    Text(
+                                        text = "VEL ${(vel * 127).toInt()} (${(vel * 100).toInt()}%)",
+                                        color = p.accentAmber,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
                             }
                         }
 
@@ -3281,9 +3513,20 @@ fun PianoRollEditor(
                 } else {
                     // Draggable Splitter above Velocity Lane (only in Velocity/Edit/Pencil modes!)
                     HorizontalResizeSplitter(
+                        onDragStart = {
+                            draggingVelHeightDp = currentVelHeight
+                        },
                         onDragDeltaPx = { deltaPx ->
                             val deltaDp = with(density) { (-deltaPx).toDp().value }
-                            velResizeCb((currentVelHeight + deltaDp).coerceIn(28f, 180f))
+                            val base = draggingVelHeightDp ?: currentVelHeight
+                            draggingVelHeightDp = (base + deltaDp).coerceIn(28f, 180f)
+                        },
+                        onDragEnd = {
+                            val finalH = draggingVelHeightDp
+                            if (finalH != null) {
+                                velResizeCb(finalH.coerceIn(28f, 180f))
+                            }
+                            draggingVelHeightDp = null
                         }
                     )
 
@@ -3423,59 +3666,177 @@ fun PianoRollEditor(
                                         .width(gridWidthDp)
                                         .fillMaxHeight()
                                         .pointerInput(clip.id, beatPx) {
-                                            var lastBottomBeat = 0.0
-                                            var lastBottomVal = 0.5f
-                                            var bottomWorking = mutableListOf<EnvelopePoint>()
+                                            awaitEachGesture {
+                                                val down = awaitFirstDown(requireUnconsumed = false)
+                                                val param = bottomEnvParamNow
+                                                val downPos = down.position
+                                                val downUptimeMs = SystemClock.uptimeMillis()
+                                                val multiTouchDisambiguationMs = 150L
+                                                val laneTouchSlop = viewConfiguration.touchSlop
+                                                val inMultiTouchCooldown = (downUptimeMs - lastEnvMultiTouchEndMs) < 380L
+                                                var isMultiTouch = currentEvent.changes.count { it.pressed } >= 2 || multiTouchSuppressedCb()
+                                                val initiallySuppressed = isMultiTouch || inMultiTouchCooldown
+                                                if (isMultiTouch) {
+                                                    lastEnvMultiTouchEndMs = downUptimeMs
+                                                }
 
-                                            detectDragGestures(
-                                                onDragStart = { startOffset ->
-                                                    editStartCb()
-                                                    val param = bottomEnvParamNow
-                                                    if (param != null) {
-                                                        val c = latestClip
-                                                        val maxBeat = c.lengthBeats.coerceAtLeast(0.25)
-                                                        val step = freehandStepBeats(currentGridSnap)
-                                                        val rawBeat = ((startOffset.x / beatPx).toDouble() - c.startBeat).coerceIn(0.0, maxBeat)
-                                                        val qBeat = (round(rawBeat / step) * step).coerceIn(0.0, maxBeat)
-                                                        val nv = (1f - (startOffset.y / size.height.coerceAtLeast(1))).coerceIn(0f, 1f)
-                                                        bottomWorking = c.envelopes.firstOrNull { it.param == param }?.points.orEmpty()
+                                                if (param != null) {
+                                                    val c0 = latestClip
+                                                    val envDefaultVal = defaultEnvValue(param)
+                                                    val pointsSnapshotBeforeGesture: List<EnvelopePoint> =
+                                                        (c0.envelopes.firstOrNull { it.param == param }?.points ?: emptyList())
                                                             .sortedBy { it.beat }
-                                                            .toMutableList()
-                                                        paintFreehandStroke(bottomWorking, qBeat, nv, qBeat, nv, step, maxBeat)
-                                                        lastBottomBeat = qBeat
-                                                        lastBottomVal = nv
-                                                        updateEnvelopePoints(param, bottomWorking)
-                                                        activeBottomEnvHud = nv
+                                                            .toList()
+                                                    val strokeSamples = mutableMapOf<Int, Float>()
+                                                    var drawStarted = false
+                                                    var hadGestureCommitted = false
+                                                    var checkpointPushed = false
+                                                    var lastBottomBeat = 0.0
+                                                    var lastBottomVal = envDefaultVal
+
+                                                    try {
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val pressed = event.changes.filter { it.pressed }
+                                                            if (pressed.isEmpty()) {
+                                                                if (isMultiTouch) {
+                                                                    lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
+                                                                }
+                                                                activeBottomEnvHud = null
+                                                                break
+                                                            }
+
+                                                            if (pressed.size >= 2 || multiTouchSuppressedCb()) {
+                                                                if (!isMultiTouch) {
+                                                                    isMultiTouch = true
+                                                                    if (hadGestureCommitted) {
+                                                                        updateEnvelopePoints(param, pointsSnapshotBeforeGesture)
+                                                                        hadGestureCommitted = false
+                                                                    }
+                                                                    strokeSamples.clear()
+                                                                    drawStarted = false
+                                                                    activeBottomEnvHud = null
+                                                                }
+                                                                lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
+                                                                pressed.forEach { it.consume() }
+                                                                continue
+                                                            }
+                                                            if (isMultiTouch || initiallySuppressed || inMultiTouchCooldown) {
+                                                                pressed.forEach { it.consume() }
+                                                                continue
+                                                            }
+
+                                                            val ch = pressed.first()
+                                                            val curPos = ch.position
+                                                            val elapsedMs = SystemClock.uptimeMillis() - downUptimeMs
+                                                            val travelPx = (curPos - downPos).getDistance()
+                                                            val disambiguated = (elapsedMs >= multiTouchDisambiguationMs && travelPx > 6f) ||
+                                                                (elapsedMs >= 75L && travelPx > laneTouchSlop * 1.45f)
+
+                                                            val c = latestClip
+                                                            val maxBeat = c.lengthBeats.coerceAtLeast(0.25)
+                                                            val step = freehandStepBeats(currentGridSnap)
+
+                                                            if (!drawStarted && disambiguated) {
+                                                                drawStarted = true
+                                                                if (!checkpointPushed) {
+                                                                    editStartCb()
+                                                                    checkpointPushed = true
+                                                                }
+                                                                val rawBeat0 = ((downPos.x / beatPx).toDouble() - c.startBeat).coerceIn(0.0, maxBeat)
+                                                                val qBeat0 = (round(rawBeat0 / step) * step).coerceIn(0.0, maxBeat)
+                                                                val nv0 = (1f - (downPos.y / size.height.coerceAtLeast(1))).coerceIn(0f, 1f)
+                                                                lastBottomBeat = qBeat0
+                                                                lastBottomVal = nv0
+                                                                recordFreehandSegment(strokeSamples, qBeat0, nv0, qBeat0, nv0, step, maxBeat)
+                                                            }
+
+                                                            if (drawStarted) {
+                                                                ch.consume()
+                                                                val rawBeat = ((curPos.x / beatPx).toDouble() - c.startBeat).coerceIn(0.0, maxBeat)
+                                                                val qBeat = (round(rawBeat / step) * step).coerceIn(0.0, maxBeat)
+                                                                val nv = (1f - (curPos.y / size.height.coerceAtLeast(1))).coerceIn(0f, 1f)
+                                                                recordFreehandSegment(strokeSamples, lastBottomBeat, lastBottomVal, qBeat, nv, step, maxBeat)
+                                                                val bottomWorking = applyFreehandStrokePreservingPrior(
+                                                                    pointsSnapshotBeforeGesture = pointsSnapshotBeforeGesture,
+                                                                    strokeSamples = strokeSamples,
+                                                                    stepBeats = step,
+                                                                    maxBeat = maxBeat,
+                                                                    defaultVal = envDefaultVal
+                                                                )
+                                                                lastBottomBeat = qBeat
+                                                                lastBottomVal = nv
+                                                                hadGestureCommitted = true
+                                                                updateEnvelopePoints(param, bottomWorking)
+                                                                activeBottomEnvHud = nv
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        if (isMultiTouch) {
+                                                            lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
+                                                        }
+                                                        activeBottomEnvHud = null
                                                     }
-                                                },
-                                                onDragEnd = { activeBottomEnvHud = null },
-                                                onDragCancel = { activeBottomEnvHud = null },
-                                                onDrag = { change, _ ->
-                                                    change.consume()
-                                                    val param = bottomEnvParamNow
-                                                    if (param != null) {
-                                                        val c = latestClip
-                                                        val maxBeat = c.lengthBeats.coerceAtLeast(0.25)
-                                                        val step = freehandStepBeats(currentGridSnap)
-                                                        val rawBeat = ((change.position.x / beatPx).toDouble() - c.startBeat).coerceIn(0.0, maxBeat)
-                                                        val qBeat = (round(rawBeat / step) * step).coerceIn(0.0, maxBeat)
-                                                        val nv = (1f - (change.position.y / size.height.coerceAtLeast(1))).coerceIn(0f, 1f)
-                                                        paintFreehandStroke(bottomWorking, lastBottomBeat, lastBottomVal, qBeat, nv, step, maxBeat)
-                                                        lastBottomBeat = qBeat
-                                                        lastBottomVal = nv
-                                                        updateEnvelopePoints(param, bottomWorking)
-                                                        activeBottomEnvHud = nv
-                                                    } else {
-                                                        val c = latestClip
-                                                        val relBeat = (change.position.x / beatPx).toDouble() - c.startBeat
-                                                        val newVel = (1f - (change.position.y / size.height.coerceAtLeast(1))).coerceIn(0.05f, 1.0f)
-                                                        val nearest = c.notes.minByOrNull { abs(it.startBeat - relBeat) }
-                                                        if (nearest != null && abs(nearest.startBeat - relBeat) <= 0.6) {
-                                                            notesCallback(c.notes.map { if (it.id == nearest.id) it.copy(velocity = newVel) else it })
+                                                } else {
+                                                    val notesSnapshotBeforeGesture = latestClip.notes
+                                                    var checkpointPushed = false
+                                                    var velDragStarted = false
+                                                    var hadVelCommitted = false
+                                                    try {
+                                                        while (true) {
+                                                            val event = awaitPointerEvent()
+                                                            val pressed = event.changes.filter { it.pressed }
+                                                            if (pressed.isEmpty()) {
+                                                                if (isMultiTouch) {
+                                                                    lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
+                                                                }
+                                                                break
+                                                            }
+                                                            if (pressed.size >= 2 || multiTouchSuppressedCb()) {
+                                                                if (!isMultiTouch) {
+                                                                    isMultiTouch = true
+                                                                    if (hadVelCommitted) {
+                                                                        notesCallback(notesSnapshotBeforeGesture)
+                                                                        hadVelCommitted = false
+                                                                    }
+                                                                }
+                                                                lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
+                                                                pressed.forEach { it.consume() }
+                                                                continue
+                                                            }
+                                                            if (isMultiTouch || initiallySuppressed || inMultiTouchCooldown) {
+                                                                pressed.forEach { it.consume() }
+                                                                continue
+                                                            }
+                                                            val ch = pressed.first()
+                                                            val curPos = ch.position
+                                                            val travelPx = (curPos - downPos).getDistance()
+                                                            if (!velDragStarted && travelPx > laneTouchSlop * 0.45f) {
+                                                                velDragStarted = true
+                                                            }
+                                                            if (velDragStarted) {
+                                                                ch.consume()
+                                                                val c = latestClip
+                                                                val relBeat = (curPos.x / beatPx).toDouble() - c.startBeat
+                                                                val newVel = (1f - (curPos.y / size.height.coerceAtLeast(1))).coerceIn(0.05f, 1.0f)
+                                                                val nearest = c.notes.minByOrNull { abs(it.startBeat - relBeat) }
+                                                                if (nearest != null && abs(nearest.startBeat - relBeat) <= 0.6) {
+                                                                    if (!checkpointPushed) {
+                                                                        editStartCb()
+                                                                        checkpointPushed = true
+                                                                    }
+                                                                    hadVelCommitted = true
+                                                                    notesCallback(c.notes.map { if (it.id == nearest.id) it.copy(velocity = newVel) else it })
+                                                                }
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        if (isMultiTouch) {
+                                                            lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
                                                         }
                                                     }
                                                 }
-                                            )
+                                            }
                                         }
                                 ) {
                                     val totalSteps = ceil(totalSongBeats / clipBeatStep).toInt()
@@ -3533,13 +3894,31 @@ fun PianoRollEditor(
                                         )
 
                                         if (bottomEnvPoints.isNotEmpty()) {
+                                            val baseLineY = valToY(defaultEnvValue(activeParam))
+                                            val firstPtX = ((clip.startBeat + bottomEnvPoints.first().beat) * beatPx).toFloat().coerceIn(activeStartX, activeEndX)
+                                            val firstPtY = valToY(bottomEnvPoints.first().value)
+
+                                            if (firstPtX > activeStartX + 0.5f) {
+                                                drawLine(
+                                                    color = laneAccentColor.copy(alpha = 0.42f),
+                                                    start = Offset(activeStartX, baseLineY),
+                                                    end = Offset(firstPtX, baseLineY),
+                                                    strokeWidth = 1.3.dp.toPx(),
+                                                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f), 0f)
+                                                )
+                                            }
+
                                             val linePath = Path()
                                             val fillPath = Path()
                                             val baseY = if (activeParam == EnvelopeParamType.VOCAL_GENDER || activeParam == EnvelopeParamType.PITCH_BEND || activeParam == EnvelopeParamType.PAN) midY else (size.height - padY)
-                                            val firstY = valToY(bottomEnvPoints.first().value)
-                                            linePath.moveTo(activeStartX, firstY)
-                                            fillPath.moveTo(activeStartX, baseY)
-                                            fillPath.lineTo(activeStartX, firstY)
+                                            if (firstPtX > activeStartX + 0.5f) {
+                                                linePath.moveTo(firstPtX, baseLineY)
+                                                linePath.lineTo(firstPtX, firstPtY)
+                                            } else {
+                                                linePath.moveTo(firstPtX, firstPtY)
+                                            }
+                                            fillPath.moveTo(firstPtX, baseY)
+                                            fillPath.lineTo(firstPtX, firstPtY)
 
                                             for (pt in bottomEnvPoints) {
                                                 val px = ((clip.startBeat + pt.beat) * beatPx).toFloat()

@@ -2474,4 +2474,152 @@ class DawModelsTest {
         )
         assertTrue("Expected vowel continuation 'i i_c4' or 'i_c4' in $contCands", contCands.any { it.contains("i") })
     }
+
+    @Test
+    fun dev2ClipLeftTrimPreservesAbsoluteBeatsAndSettingsFoldersMetadataRoundtrip() {
+        // 1. Left-edge clip trim inward & outward must keep notes/envelopes at exact absolute timeline beats
+        val origClip = MidiClipModel(
+            id = "trim_test",
+            name = "Lead",
+            colorHex = 0xFF879ED1,
+            startBeat = 4.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 8.0,
+            looping = false,
+            notes = listOf(
+                MidiNoteModel(id = 1L, pitch = 60, startBeat = 1.0, durationBeats = 1.0, velocity = 0.8f), // abs 5.0
+                MidiNoteModel(id = 2L, pitch = 64, startBeat = 3.0, durationBeats = 2.0, velocity = 0.9f)  // abs 7.0
+            ),
+            envelopes = listOf(
+                ClipEnvelopeLane(
+                    param = EnvelopeParamType.PITCH_BEND,
+                    points = listOf(EnvelopePoint(beat = 2.0, value = 0.75f)) // abs 6.0
+                )
+            ),
+            audioFilePath = "samples/take.wav",
+            audioOffsetSec = 1.0,
+            audioDurationSec = 10.0,
+            fadeInBeats = 0.5,
+            fadeOutBeats = 0.5
+        )
+        // Trim left edge inward from beat 4.0 -> beat 6.0 (shift +2 beats at 120 BPM = +1.0s audio offset)
+        val trimmedIn = ClipArrangementOps.resizeClipBounds(origClip, newStartBeat = 6.0, newLengthBeats = 6.0, bpm = 120.0)
+        assertEquals(6.0, trimmedIn.startBeat, 1e-6)
+        assertEquals(6.0, trimmedIn.lengthBeats, 1e-6)
+        assertEquals(2.0, trimmedIn.audioOffsetSec, 1e-6)
+        // Note 1 (abs 5.0..6.0) is cleanly clipped out; Note 2 (abs 7.0..9.0) stays at abs 7.0 (local 1.0)
+        assertEquals(1, trimmedIn.notes.size)
+        assertEquals(7.0, trimmedIn.startBeat + trimmedIn.notes[0].startBeat, 1e-6)
+        assertEquals(6.0, trimmedIn.startBeat + trimmedIn.envelopes[0].points[0].beat, 1e-6)
+
+        // Extend left edge outward from beat 4.0 -> beat 2.0 (shift -2 beats at 120 BPM = -1.0s audio offset)
+        val extendedOut = ClipArrangementOps.resizeClipBounds(origClip, newStartBeat = 2.0, newLengthBeats = 10.0, bpm = 120.0)
+        assertEquals(2.0, extendedOut.startBeat, 1e-6)
+        assertEquals(10.0, extendedOut.lengthBeats, 1e-6)
+        assertEquals(0.0, extendedOut.audioOffsetSec, 1e-6)
+        assertEquals(5.0, extendedOut.startBeat + extendedOut.notes[0].startBeat, 1e-6)
+        assertEquals(7.0, extendedOut.startBeat + extendedOut.notes[1].startBeat, 1e-6)
+        assertEquals(6.0, extendedOut.startBeat + extendedOut.envelopes[0].points[0].beat, 1e-6)
+
+        // 2. Hierarchical ProjectFolder (parentId) encode/decode roundtrip
+        val rootFld = ProjectFolder(id = "f_root", name = "Demos", colorHex = 0xFF879ED1, parentId = null)
+        val subFld = ProjectFolder(id = "f_sub", name = "Vocaloid", colorHex = 0xFFD492B4, parentId = "f_root")
+        val encodedFlds = ProjectSerializer.encodeFolders(listOf(rootFld, subFld), mapOf("Song.irides" to "f_sub"))
+        val (decFlds, decAssigns) = ProjectSerializer.decodeFolders(encodedFlds)
+        assertEquals(2, decFlds.size)
+        assertEquals(null, decFlds[0].parentId)
+        assertEquals("f_root", decFlds[1].parentId)
+        assertEquals("f_sub", decAssigns["Song.irides"])
+
+        // 3. New DawSettingsModel fields roundtrip (Studio startup, .irsp snapshot toggle, default metadata, Library favorites/colors/audio folders)
+        val settings = DawSettingsModel(
+            launchDirectlyToStudio = false,
+            lastOpenedProjectFileName = "MyTrack.irides",
+            includeSnapshotsInIrsp = false,
+            defaultExportArtist = "光波测试艺术家",
+            defaultExportAlbum = "Irides Demo EP",
+            defaultExportCopyright = "© 2026 IridesWave",
+            resourceFavorites = setOf("synth_supersaw", "prj_MyTrack.irides"),
+            resourceCustomColors = mapOf("synth_supersaw" to 0xFFF43F5EL, "audio_kick.wav" to 0xFF10B981L),
+            audioFolders = listOf(rootFld, subFld),
+            audioFolderAssignments = mapOf("kick.wav" to "f_sub")
+        )
+        val rtSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(false, rtSettings.launchDirectlyToStudio)
+        assertEquals("MyTrack.irides", rtSettings.lastOpenedProjectFileName)
+        assertEquals(false, rtSettings.includeSnapshotsInIrsp)
+        assertEquals("光波测试艺术家", rtSettings.defaultExportArtist)
+        assertEquals("Irides Demo EP", rtSettings.defaultExportAlbum)
+        assertEquals("© 2026 IridesWave", rtSettings.defaultExportCopyright)
+        assertEquals(setOf("synth_supersaw", "prj_MyTrack.irides"), rtSettings.resourceFavorites)
+        assertEquals(0xFFF43F5EL, rtSettings.resourceCustomColors["synth_supersaw"])
+        assertEquals(2, rtSettings.audioFolders.size)
+        assertEquals("f_root", rtSettings.audioFolders[1].parentId)
+        assertEquals("f_sub", rtSettings.audioFolderAssignments["kick.wav"])
+
+        // 4. MIDI export embeds UTF-8 metadata cleanly
+        val midiProj = DemoProjectFactory.createStarterSession()
+        val midiBytes = MidiFileExporter.encodeProjectToMidi(
+            midiProj,
+            AudioExportMetadata(
+                title = "星光序曲",
+                artist = "IridesWave",
+                copyright = "GPLv3"
+            )
+        )
+        assertTrue(midiBytes.size > 64)
+        assertEquals("MThd", String(midiBytes, 0, 4, Charsets.US_ASCII))
+        val midiUtf8 = String(midiBytes, Charsets.UTF_8)
+        assertTrue("Expected UTF-8 title in MIDI", midiUtf8.contains("星光序曲"))
+        assertTrue("Expected copyright in MIDI", midiUtf8.contains("GPLv3"))
+    }
+
+    @Test
+    fun `dev4 envelope forward-only sampling, AAP parameter roundtrip, and categorized ONNX catalog`() {
+        // 1. Control points only affect the curve from the point onward; prior beats return null
+        val lane = ClipEnvelopeLane(
+            param = EnvelopeParamType.FILTER_CUTOFF,
+            points = listOf(
+                EnvelopePoint(beat = 2.0, value = 0.25f),
+                EnvelopePoint(beat = 4.0, value = 0.75f)
+            )
+        )
+        assertEquals(null, lane.sampleAt(0.0))
+        assertEquals(null, lane.sampleAt(1.99))
+        assertEquals(0.25f, lane.sampleAt(2.0)!!, 1e-4f)
+        assertEquals(0.50f, lane.sampleAt(3.0)!!, 1e-4f)
+        assertEquals(0.75f, lane.sampleAt(4.0)!!, 1e-4f)
+        assertEquals(0.75f, lane.sampleAt(8.0)!!, 1e-4f)
+
+        // 2. REMOTE_AAP_PLUGIN parameters preserve custom param descriptors on save/load
+        val aapDev = DeviceModel(
+            slotIndex = 0,
+            pluginId = "urn:example:aap:synth",
+            packageName = "org.example.aap",
+            displayName = "Example AAP Synth",
+            isInstrument = true,
+            hasNativeGui = true,
+            backend = DeviceBackend.REMOTE_AAP_PLUGIN,
+            parameters = listOf(
+                ParameterModel(id = 7, name = "Cutoff", group = "AAP", minValue = 20f, maxValue = 20000f, value = 1200f)
+            )
+        )
+        val proj = DawProjectModel(
+            name = "AapParamRoundtrip",
+            tracks = listOf(TrackModel(index = 0, name = "AAP", colorHex = 0xFF38BDF8L, devices = listOf(aapDev)))
+        )
+        val rtProj = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        val rtDev = rtProj.tracks[0].devices[0]
+        assertEquals(DeviceBackend.REMOTE_AAP_PLUGIN, rtDev.backend)
+        assertEquals(true, rtDev.hasNativeGui)
+        assertEquals(1, rtDev.parameters.size)
+        assertEquals(7, rtDev.parameters[0].id)
+        assertEquals("Cutoff", rtDev.parameters[0].name)
+        assertEquals(1200f, rtDev.parameters[0].value, 1e-2f)
+
+        // 3. All 4 RecognitionModelCategory tabs have catalog models
+        for (cat in RecognitionModelCategory.entries) {
+            assertTrue("Expected models for $cat", RecognitionModelCatalog.modelsForCategory(cat).isNotEmpty())
+        }
+    }
 }

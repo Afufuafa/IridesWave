@@ -61,4 +61,5 @@ dependencies {
     implementation(libs.libcxx.provider)
     implementation(libs.jump3r)
     implementation(libs.onnxruntime.android)
+    implementation("org.apache.commons:commons-compress:1.27.1")
 }

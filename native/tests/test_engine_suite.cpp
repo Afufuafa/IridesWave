@@ -610,6 +610,89 @@ static void testAudioClipFadesAndCrossfade() {
               << ", midE=" << midEnergy << ", lateE=" << lateEnergy << ")\n";
 }
 
+void testOrdinaryParameterAutomationEnvelopes() {
+    DawEngine engine;
+    engine.prepare(48000.0, 256);
+    engine.setBpm(120.0); // 2 beats/sec -> 24000 samples/beat
+    engine.setLoopEnabled(false);
+
+    int32_t t0 = engine.addTrack("AutoTest", 0xFF38BDF8u);
+    auto* trk = engine.getTrack(t0);
+    EXPECT_TRUE(trk != nullptr);
+    trk->setVolume(1.0f);
+    trk->setPan(0.0f);
+
+    // 1. Unit check: sampleLane MUST return false before the first point ("before point is untouched")
+    auto autoSet = std::make_shared<TrackAutomationSet>();
+    autoSet->lanes[TrackAutomationSet::kClipGain] = {
+        {1.0, 0.0f}, // mute from beat 1.0..2.0
+        {2.0, 0.0f},
+        {2.05, 1.0f} // 2.0x boost from beat 2.05 onward
+    };
+    autoSet->lanes[TrackAutomationSet::kPan] = {
+        {1.0, 1.0f} // hard right from beat 1.0 onward
+    };
+    autoSet->lanes[TrackAutomationSet::kFilterCutoff] = {
+        {1.0, 0.05f} // dark lowpass from beat 1.0 onward
+    };
+
+    float sampled = -1.0f;
+    EXPECT_TRUE(!autoSet->sampleLane(TrackAutomationSet::kClipGain, 0.0, sampled));
+    EXPECT_TRUE(!autoSet->sampleLane(TrackAutomationSet::kClipGain, 0.99, sampled));
+    EXPECT_TRUE(autoSet->sampleLane(TrackAutomationSet::kClipGain, 1.0, sampled) && std::fabs(sampled - 0.0f) < 1e-4f);
+    EXPECT_TRUE(autoSet->sampleLane(TrackAutomationSet::kClipGain, 2.5, sampled) && std::fabs(sampled - 1.0f) < 1e-4f);
+
+    // 2. End-to-end audio verification: steady 440Hz + 4400Hz stereo tone across 3 beats
+    auto pcm = std::make_shared<std::vector<int16_t>>(48000 * 2, 0);
+    for (size_t i = 0; i < pcm->size(); ++i) {
+        const double s = 0.35 * std::sin(2.0 * 3.1415926535 * 440.0 * static_cast<double>(i) / 48000.0)
+                       + 0.35 * std::sin(2.0 * 3.1415926535 * 4400.0 * static_cast<double>(i) / 48000.0);
+        (*pcm)[i] = static_cast<int16_t>(s * 24000.0);
+    }
+    auto clips = std::make_shared<std::vector<AudioClipData>>();
+    AudioClipData ac;
+    ac.startBeat = 0.0;
+    ac.lengthBeats = 3.0;
+    ac.sampleRate = 48000.0;
+    ac.gain = 1.0f;
+    ac.left = pcm;
+    ac.right = pcm;
+    clips->push_back(ac);
+    trk->setAudioClips(clips);
+
+    // Verify CLIP_GAIN & PAN automation: beat 0.2..0.8 (untouched, balanced L==R, audible),
+    // beat 1.3..1.8 (muted by CLIP_GAIN=0), beat 2.3..2.8 (boosted & panned hard right: R >> L)
+    auto gainPanAuto = std::make_shared<TrackAutomationSet>();
+    gainPanAuto->lanes[TrackAutomationSet::kClipGain] = {{1.0, 0.0f}, {2.0, 0.0f}, {2.05, 1.0f}};
+    gainPanAuto->lanes[TrackAutomationSet::kPan] = {{2.0, 1.0f}};
+    trk->setTrackAutomation(gainPanAuto);
+
+    engine.play();
+    std::vector<float> buf(256 * 2, 0.0f);
+    double e0L = 0.0, e0R = 0.0;
+    double eMuted = 0.0;
+    double e2L = 0.0, e2R = 0.0;
+
+    for (int b = 0; b < 280; ++b) {
+        engine.renderInterleaved(buf.data(), 256);
+        const double beat = (static_cast<double>(b) * 256.0) / 24000.0;
+        double sL = 0.0, sR = 0.0;
+        for (int i = 0; i < 256; ++i) {
+            sL += static_cast<double>(buf[i * 2]) * buf[i * 2];
+            sR += static_cast<double>(buf[i * 2 + 1]) * buf[i * 2 + 1];
+        }
+        if (beat >= 0.25 && beat <= 0.75) { e0L += sL; e0R += sR; }
+        else if (beat >= 1.30 && beat <= 1.80) { eMuted += sL + sR; }
+        else if (beat >= 2.30 && beat <= 2.80) { e2L += sL; e2R += sR; }
+    }
+
+    EXPECT_TRUE(e0L > 1.0 && e0R > 1.0 && std::fabs(e0L - e0R) < e0L * 0.05);
+    EXPECT_TRUE(eMuted < (e0L + e0R) * 0.02);
+    EXPECT_TRUE(e2R > e0R * 1.4 && e2L < e2R * 0.05);
+    std::cout << "[PASS] OrdinaryParameterAutomationEnvelopes (e0L=" << e0L
+              << ", eMuted=" << eMuted << ", e2L=" << e2L << ", e2R=" << e2R << ")\n";
+}
+
 int main() {
     std::cout << "=== IridesWave Core Engine Verification Suite ===\n";
     testLockFreeRingBuffer();
@@ -622,6 +705,7 @@ int main() {
     testConcurrentAudioRenderAndControlSwaps();
     testLoopWrapMultiBpmAndBlockSizes();
     testAudioClipFadesAndCrossfade();
+    testOrdinaryParameterAutomationEnvelopes();
 
     if (gFailures == 0) {
         std::cout << "=== ALL TESTS PASSED (0 failures) ===\n";

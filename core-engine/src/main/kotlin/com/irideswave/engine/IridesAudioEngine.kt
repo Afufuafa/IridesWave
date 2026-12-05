@@ -1,7 +1,11 @@
 package com.irideswave.engine
 
 import android.content.Context
+import android.util.Log
 import com.irideswave.model.AudioEngineStats
+import com.irideswave.model.AudioProcessAlgorithm
+import com.irideswave.model.AudioToMidiAlgorithm
+import com.irideswave.model.AudioToVocalPitchAlgorithm
 import com.irideswave.model.ClipArrangementOps
 import com.irideswave.model.ClipEnvelopeLane
 import com.irideswave.model.CountInSoundType
@@ -15,6 +19,7 @@ import com.irideswave.model.DiscoveredLanPlugin
 import com.irideswave.model.EnvelopeParamType
 import com.irideswave.model.EnvelopePoint
 import com.irideswave.model.InstalledDiffSingerVocoder
+import com.irideswave.model.InstalledRecognitionModel
 import com.irideswave.model.LanBridgeServerInfo
 import com.irideswave.model.MidiClipModel
 import com.irideswave.model.MidiNoteModel
@@ -22,10 +27,15 @@ import com.irideswave.model.OpenUtauBuiltinVoicebanks
 import com.irideswave.model.OpenUtauPhonemizer
 import com.irideswave.model.OpenUtauVoicebank
 import com.irideswave.model.ParameterModel
+import com.irideswave.model.RecognitionDownloadProgress
+import com.irideswave.model.RecognitionModelCatalog
+import com.irideswave.model.RecognitionModelKind
+import com.irideswave.model.RecognitionModelSpec
 import com.irideswave.model.TrackModel
 import com.irideswave.model.VocalBackendKind
 import com.irideswave.model.VocalDownloadItem
 import com.irideswave.model.VocalDownloadProgress
+import com.irideswave.model.VocalLyricsAlgorithm
 import com.irideswave.model.VocalPhraseSegmenter
 import com.irideswave.model.VocalSegmentSpec
 import com.irideswave.model.VocalSynthFingerprintParams
@@ -46,6 +56,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
@@ -148,6 +159,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
 
     val clapHost = ClapHostManager(context) { path -> nativeScanClapFile(path) }
     val vocalManager = OpenUtauVoicebankManager(context)
+    val recognitionManager = AudioRecognitionManager(appContext)
 
     private val _telemetry = MutableStateFlow(TransportTelemetry())
     val telemetry: StateFlow<TransportTelemetry> = _telemetry.asStateFlow()
@@ -200,6 +212,15 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private val _vocalDownloadProgress = MutableStateFlow<VocalDownloadProgress?>(null)
     val vocalDownloadProgress: StateFlow<VocalDownloadProgress?> = _vocalDownloadProgress.asStateFlow()
 
+    private val _installedRecognitionModels = MutableStateFlow<List<InstalledRecognitionModel>>(emptyList())
+    val installedRecognitionModels: StateFlow<List<InstalledRecognitionModel>> = _installedRecognitionModels.asStateFlow()
+
+    private val _recognitionDownloadProgress = MutableStateFlow<RecognitionDownloadProgress?>(null)
+    val recognitionDownloadProgress: StateFlow<RecognitionDownloadProgress?> = _recognitionDownloadProgress.asStateFlow()
+
+    private val _lastRecognitionDiagnostic = MutableStateFlow<String?>(null)
+    val lastRecognitionDiagnostic: StateFlow<String?> = _lastRecognitionDiagnostic.asStateFlow()
+
     @Volatile
     private var diffSingerSteps: Int = 10
 
@@ -210,6 +231,19 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private val vocalRenderJobs = ConcurrentHashMap<Int, Job>()
     private val vocalRenderCancelFlags = ConcurrentHashMap<Int, AtomicBoolean>()
     private val vocalTrackMountedSignature = ConcurrentHashMap<Int, String>()
+    private var onnxIdleReleaseJob: Job? = null
+
+    private fun scheduleOnnxIdleRelease(delayMs: Long = 8_000L) {
+        onnxIdleReleaseJob?.cancel()
+        onnxIdleReleaseJob = scope.launch(Dispatchers.IO) {
+            delay(delayMs)
+            if (!isClosed && vocalRenderCancelFlags.isEmpty() && vocalRenderJobs.values.none { it.isActive }) {
+                if (vocalManager.closeOnnxSessionsIfIdle()) {
+                    nativePurgeAllocator()
+                }
+            }
+        }
+    }
 
     fun cancelVocalRenderJob(trackIdx: Int) {
         vocalRenderCancelFlags.remove(trackIdx)?.set(true)
@@ -370,6 +404,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private fun refreshVocalBusyMessageIfIdle() {
         if (vocalRenderCancelFlags.isEmpty() || vocalRenderJobs.values.none { it.isActive }) {
             _vocalBusyMessage.value = null
+            // Release heavy DiffSinger ONNX sessions & purge native allocator shortly after rendering finishes
+            // so post-render playback stays lean and never triggers Android LMK / GC stutters!
+            scheduleOnnxIdleRelease(delayMs = 8_000L)
         }
     }
 
@@ -385,6 +422,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         installAndroidIcuHanziPinyinResolver()
         scanClapPlugins()
         scanVocalVoicebanks()
+        scanRecognitionModels()
     }
 
     /**
@@ -522,22 +560,24 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         audioCache[buffer.filePath] = buffer
     }
 
-    fun decodeAndCacheAudio(file: File): DecodedAudioBuffer? {
-        return getOrDecodeAudio(file.absolutePath)
+    fun decodeAndCacheAudio(file: File, onProgress: ((Float) -> Unit)? = null): DecodedAudioBuffer? {
+        return getOrDecodeAudio(file.absolutePath, onProgress)
     }
 
-    fun getOrDecodeAudio(path: String): DecodedAudioBuffer? {
+    fun getOrDecodeAudio(path: String, onProgress: ((Float) -> Unit)? = null): DecodedAudioBuffer? {
         val fastCached = audioCache[path]
         if (fastCached != null && nativeAudioPoolHas(path)) {
+            onProgress?.invoke(1f)
             return fastCached
         }
         val lock = decodeLocks.computeIfAbsent(path) { Any() }
         synchronized(lock) {
             val cached = audioCache[path]
             if (cached != null && nativeAudioPoolHas(path)) {
+                onProgress?.invoke(1f)
                 return cached
             }
-            val decoded = AudioFileImporter.decodeFile(File(path), nativePcmSink) ?: return null
+            val decoded = AudioFileImporter.decodeFile(File(path), nativePcmSink, onProgress) ?: return null
             audioCache[path] = decoded
             return decoded
         }
@@ -838,7 +878,28 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 }
             }
             DeviceBackend.REMOTE_AAP_PLUGIN -> {
-                // Remote AAP plugins are attached asynchronously via mountRemoteAapPlugin
+                // Re-attach saved AAP v0.12.2 plugins asynchronously when loading into live engine
+                if (!offlineSync && handle == nativeHandle) {
+                    val capturedGen = engineGeneration.get()
+                    scope.launch(Dispatchers.IO) {
+                        if (isClosed || capturedGen != engineGeneration.get()) return@launch
+                        val plugin = DiscoveredAapPlugin(
+                            pluginId = dev.pluginId,
+                            packageName = dev.packageName,
+                            displayName = dev.displayName,
+                            developer = "",
+                            isInstrument = dev.isInstrument,
+                            hasGui = dev.hasNativeGui
+                        )
+                        val mounted = mountRemoteAapPlugin(trackIdx, slotIdx, plugin)
+                        if (mounted != null && !isClosed && capturedGen == engineGeneration.get()) {
+                            dev.parameters.forEach { p ->
+                                nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                            }
+                            nativeSetDeviceBypass(handle, trackIdx, slotIdx, dev.bypassed)
+                        }
+                    }
+                }
             }
         }
         nativeSetDeviceBypass(handle, trackIdx, slotIdx, dev.bypassed)
@@ -1093,6 +1154,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         }
 
         // Cancel any superseded job for this track before scheduling incremental segment rendering
+        onnxIdleReleaseJob?.cancel()
         vocalRenderCancelFlags.remove(trackIdx)?.set(true)
         vocalRenderJobs.remove(trackIdx)?.cancel()
 
@@ -1338,6 +1400,78 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         return ok
     }
 
+    fun scanRecognitionModels() {
+        scope.launch(Dispatchers.IO) {
+            _installedRecognitionModels.value = recognitionManager.scanInstalledModels()
+        }
+    }
+
+    suspend fun downloadRecognitionModel(spec: RecognitionModelSpec): Result<InstalledRecognitionModel> {
+        if (_recognitionDownloadProgress.value != null) {
+            return Result.failure(IllegalStateException("Another recognition model download is in progress"))
+        }
+        _recognitionDownloadProgress.value = RecognitionDownloadProgress(
+            modelId = spec.id,
+            title = spec.titleZh,
+            downloadedBytes = 0L,
+            totalBytes = -1L,
+            statusText = "准备下载…"
+        )
+        return try {
+            val res = recognitionManager.downloadModel(spec) { prog ->
+                _recognitionDownloadProgress.value = prog
+            }
+            _installedRecognitionModels.value = recognitionManager.scanInstalledModels()
+            res
+        } finally {
+            _recognitionDownloadProgress.value = null
+        }
+    }
+
+    suspend fun downloadCustomRecognitionUrl(
+        url: String,
+        kind: RecognitionModelKind
+    ): Result<InstalledRecognitionModel> {
+        if (_recognitionDownloadProgress.value != null) {
+            return Result.failure(IllegalStateException("Another recognition model download is in progress"))
+        }
+        val spec = com.irideswave.model.RecognitionModelCatalog.specForKind(kind)
+        _recognitionDownloadProgress.value = RecognitionDownloadProgress(
+            modelId = spec.id,
+            title = spec.titleZh,
+            downloadedBytes = 0L,
+            totalBytes = -1L,
+            statusText = "准备下载自定义链接…"
+        )
+        return try {
+            val res = recognitionManager.downloadCustomUrl(url, kind) { prog ->
+                _recognitionDownloadProgress.value = prog
+            }
+            _installedRecognitionModels.value = recognitionManager.scanInstalledModels()
+            res
+        } finally {
+            _recognitionDownloadProgress.value = null
+        }
+    }
+
+    suspend fun importRecognitionModelFile(
+        inputStream: InputStream,
+        fileName: String,
+        kind: RecognitionModelKind
+    ): Result<InstalledRecognitionModel> {
+        val res = recognitionManager.importLocalFile(inputStream, fileName, kind)
+        _installedRecognitionModels.value = recognitionManager.scanInstalledModels()
+        return res
+    }
+
+    fun deleteRecognitionModel(id: String): Boolean {
+        val ok = recognitionManager.deleteModel(id)
+        if (ok) {
+            _installedRecognitionModels.value = recognitionManager.scanInstalledModels()
+        }
+        return ok
+    }
+
     /**
      * In-place lock-free update of a single track's (or Group track's children's) FX/device chain!
      * Never calls clearTracks() and NEVER re-uploads heavy audio PCM buffers -> zero glitch, zero OOM!
@@ -1455,11 +1589,66 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         )
         if (!fastOk) {
             syncTrackClipsToHandle(nativeHandle, trackIndex, clips)
+        } else {
+            syncTrackOrdinaryAutomationToHandle(nativeHandle, trackIndex, clips.filterNot { it.muted })
         }
     }
 
     suspend fun syncTrackClipsAsync(trackIndex: Int, clips: List<MidiClipModel>) = withContext(Dispatchers.IO) {
         syncTrackClipsToHandle(nativeHandle, trackIndex, clips)
+    }
+
+    private fun syncTrackOrdinaryAutomationToHandle(
+        handle: Long,
+        trackIndex: Int,
+        activeClips: List<MidiClipModel>
+    ) {
+        val ordinaryParams = listOf(
+            EnvelopeParamType.CLIP_GAIN,
+            EnvelopeParamType.PAN,
+            EnvelopeParamType.FILTER_CUTOFF,
+            EnvelopeParamType.FILTER_RESO,
+            EnvelopeParamType.WAVETABLE_MORPH,
+            EnvelopeParamType.SEND_DELAY,
+            EnvelopeParamType.SEND_REVERB
+        )
+        val ordLaneCounts = IntArray(ordinaryParams.size)
+        val ordBeats = mutableListOf<Double>()
+        val ordVals = mutableListOf<Float>()
+        ordinaryParams.forEachIndexed { laneIdx, pType ->
+            val lanePts = mutableListOf<Pair<Double, Float>>()
+            for (clip in activeClips.sortedBy { it.startBeat }) {
+                val env = clip.envelopes.firstOrNull { it.param == pType } ?: continue
+                if (env.points.isEmpty()) continue
+                val loopLen = clip.loopLengthBeats.coerceAtLeast(0.25)
+                val reps = if (clip.looping && clip.lengthBeats > loopLen + 1e-4) {
+                    kotlin.math.ceil(clip.lengthBeats / loopLen).toInt().coerceIn(1, 64)
+                } else 1
+                val sortedPts = env.points.sortedBy { it.beat }
+                for (r in 0 until reps) {
+                    val repOff = r * loopLen
+                    for (pt in sortedPts) {
+                        val localB = repOff + pt.beat
+                        if (localB <= clip.lengthBeats + 1e-4) {
+                            lanePts.add((clip.startBeat + localB.coerceIn(0.0, clip.lengthBeats)) to pt.value.coerceIn(0f, 1f))
+                        }
+                    }
+                }
+            }
+            lanePts.sortBy { it.first }
+            ordLaneCounts[laneIdx] = lanePts.size
+            lanePts.forEach { (b, v) ->
+                ordBeats.add(b)
+                ordVals.add(v)
+            }
+        }
+        nativeSetTrackAutomation(
+            handle,
+            trackIndex,
+            ordLaneCounts,
+            ordBeats.toDoubleArray(),
+            ordVals.toFloatArray()
+        )
     }
 
     private fun syncTrackClipsToHandle(handle: Long, trackIndex: Int, clips: List<MidiClipModel>) {
@@ -1499,17 +1688,26 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             notePitches, noteStarts, noteDurations, noteVelocities
         )
 
-        // 1b. Sync Pitch Bend Automation Envelopes across all active MIDI clips on this track
+        // 1b. Sync Pitch Bend Automation Envelopes across all active MIDI clips on this track (unrolled across loops)
         val pitchPoints = mutableListOf<Pair<Double, Float>>()
         for (clip in midiClips.sortedBy { it.startBeat }) {
             val env = clip.envelopes.firstOrNull { it.param == EnvelopeParamType.PITCH_BEND } ?: continue
             if (env.points.isEmpty()) continue
+            val loopLen = clip.loopLengthBeats.coerceAtLeast(0.25)
+            val reps = if (clip.looping && clip.lengthBeats > loopLen + 1e-4) {
+                kotlin.math.ceil(clip.lengthBeats / loopLen).toInt().coerceIn(1, 64)
+            } else 1
             val sortedPts = env.points.sortedBy { it.beat }
-            // Reset to 0 just before clip and after clip if needed
-            for (pt in sortedPts) {
-                val songBeat = clip.startBeat + pt.beat.coerceIn(0.0, clip.lengthBeats)
-                val bipolar = ((pt.value.coerceIn(0f, 1f) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                pitchPoints.add(songBeat to bipolar)
+            for (r in 0 until reps) {
+                val repOff = r * loopLen
+                for (pt in sortedPts) {
+                    val localB = repOff + pt.beat
+                    if (localB <= clip.lengthBeats + 1e-4) {
+                        val songBeat = clip.startBeat + localB.coerceIn(0.0, clip.lengthBeats)
+                        val bipolar = ((pt.value.coerceIn(0f, 1f) - 0.5f) * 2f).coerceIn(-1f, 1f)
+                        pitchPoints.add(songBeat to bipolar)
+                    }
+                }
             }
         }
         if (pitchPoints.isEmpty()) {
@@ -1523,6 +1721,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 FloatArray(sorted.size) { sorted[it].second }
             )
         }
+
+        // 1c. Sync ALL 7 Ordinary Parameter Automation Envelopes (Clip Gain, Pan, Cutoff, Reso, Morph, Delay/Reverb Sends)
+        syncTrackOrdinaryAutomationToHandle(handle, trackIndex, activeClips)
 
         // 2. Sync Audio clips via zero-copy Native C++ Audio Pool (no Java heap float arrays!)
         if (audioClips.isEmpty()) {
@@ -1612,28 +1813,12 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         notes
     }
 
-    /**
-     * Analyzes a singing Audio Clip with continuous vibrato/ornament-tolerant YIN + Viterbi note
-     * segmentation and optionally extracts 5 vocal expression automation lanes:
-     * PITCH_BEND, VOCAL_DYNAMICS, VOCAL_BREATH, VOCAL_TENSION, and VOCAL_VIBRATO.
-     */
-    suspend fun analyzeAudioClipToVocal(
+    private fun unpackVocalAnalysis(
+        packed: DoubleArray,
         clip: MidiClipModel,
-        bpm: Double,
-        extractExpression: Boolean = true
-    ): VocalAudioAnalysisResult = withContext(Dispatchers.IO) {
-        val path = clip.audioFilePath ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
-        if (!nativeAudioPoolHas(path)) {
-            getOrDecodeAudio(path) ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
-        }
-        val effectiveBpm = if (clip.flexEnabled) {
-            clip.flexOriginalBpm.coerceIn(40.0, 240.0)
-        } else {
-            bpm.coerceIn(40.0, 240.0)
-        }
-        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
-        val packed = nativeAnalyzeAudioToVocal(path, clip.audioOffsetSec, clipDurationSec, effectiveBpm)
-        if (packed.size < 6) return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        extractExpression: Boolean
+    ): VocalAudioAnalysisResult {
+        if (packed.size < 6) return VocalAudioAnalysisResult(emptyList(), emptyList())
 
         val noteCount = packed[0].toInt().coerceAtLeast(0)
         val pbCount = packed[1].toInt().coerceAtLeast(0)
@@ -1663,7 +1848,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         }
 
         if (!extractExpression) {
-            return@withContext VocalAudioAnalysisResult(notes = notes, envelopes = emptyList())
+            return VocalAudioAnalysisResult(notes = notes, envelopes = emptyList())
         }
 
         fun unpackLane(param: EnvelopeParamType, count: Int): ClipEnvelopeLane? {
@@ -1686,7 +1871,560 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         unpackLane(EnvelopeParamType.VOCAL_TENSION, tenCount)?.let { lanes.add(it) }
         unpackLane(EnvelopeParamType.VOCAL_VIBRATO, vibCount)?.let { lanes.add(it) }
 
-        VocalAudioAnalysisResult(notes = notes, envelopes = lanes)
+        return VocalAudioAnalysisResult(notes = notes, envelopes = lanes)
+    }
+
+    /**
+     * Analyzes an Audio Clip to MIDI using the selected algorithm:
+     *  - BUILTIN_YIN_VITERBI: C++ DSP monophonic YIN + Viterbi with legato & octave guards
+     *  - ONNX_BASIC_PITCH: Local Spotify Basic Pitch 225KB polyphonic chord/instrument transcriber
+     *  - ONNX_SWIFT_F0 / ONNX_CREPE_TINY / ONNX_PESTO / ONNX_FCPE: Local neural F0 + C++ legato segmentation
+     */
+    suspend fun analyzeAudioClipToMidiWithAlgorithm(
+        clip: MidiClipModel,
+        projectBpm: Double,
+        algorithm: AudioToMidiAlgorithm,
+        onProgress: ((Float) -> Unit)? = null
+    ): List<MidiNoteModel> = withContext(Dispatchers.IO) {
+        _lastRecognitionDiagnostic.value = null
+        val path = clip.audioFilePath ?: run {
+            _lastRecognitionDiagnostic.value = "音频文件路径缺失 / Missing audio file path"
+            return@withContext emptyList()
+        }
+        onProgress?.invoke(0.02f)
+        if (!nativeAudioPoolHas(path)) {
+            getOrDecodeAudio(path) { p -> onProgress?.invoke(0.02f + p * 0.13f) }
+                ?: run {
+                    _lastRecognitionDiagnostic.value = "音频解码失败 / Failed to decode audio file"
+                    return@withContext emptyList()
+                }
+        }
+        onProgress?.invoke(0.15f)
+        val effectiveBpm = if (clip.flexEnabled) {
+            clip.flexOriginalBpm.coerceIn(40.0, 240.0)
+        } else {
+            projectBpm.coerceIn(40.0, 240.0)
+        }
+        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
+        val pitchShift = if (clip.flexEnabled) clip.flexPitchSemitones.toInt() else 0
+
+        Log.i("IridesAudioEngine", "Audio-to-MIDI start: algo=$algorithm, dur=${"%.2f".format(clipDurationSec)}s, bpm=$effectiveBpm")
+
+        when (algorithm) {
+            AudioToMidiAlgorithm.ONNX_BASIC_PITCH -> {
+                if (recognitionManager.isModelInstalled(RecognitionModelKind.MIDI_BASIC_PITCH)) {
+                    val mono22k = nativeReadMonoFloatSegment(path, clip.audioOffsetSec, clipDurationSec, 22050)
+                    if (mono22k.isNotEmpty()) {
+                        val rawNotes = recognitionManager.runBasicPitch(
+                            mono22k = mono22k,
+                            bpm = effectiveBpm,
+                            maxClipBeats = clip.lengthBeats
+                        ) { p -> onProgress?.invoke(0.18f + p * 0.80f) }
+                        if (rawNotes.isEmpty()) {
+                            val msg = "音频音量过低或未检测到有效音符 / Basic Pitch produced 0 notes"
+                            Log.w("IridesAudioEngine", msg)
+                            _lastRecognitionDiagnostic.value = msg
+                        } else {
+                            Log.i("IridesAudioEngine", "Audio-to-MIDI BasicPitch produced ${rawNotes.size} notes")
+                        }
+                        onProgress?.invoke(1.0f)
+                        return@withContext if (pitchShift == 0) {
+                            rawNotes
+                        } else {
+                            rawNotes.map { it.copy(pitch = (it.pitch + pitchShift).coerceIn(21, 108)) }
+                        }
+                    } else {
+                        Log.w("IridesAudioEngine", "Audio-to-MIDI BasicPitch: empty 22kHz segment, falling back to YIN")
+                    }
+                } else {
+                    Log.w("IridesAudioEngine", "Audio-to-MIDI BasicPitch model not installed, falling back to YIN")
+                }
+            }
+            AudioToMidiAlgorithm.ONNX_SWIFT_F0,
+            AudioToMidiAlgorithm.ONNX_CREPE_TINY,
+            AudioToMidiAlgorithm.ONNX_PESTO,
+            AudioToMidiAlgorithm.ONNX_FCPE -> {
+                val reqKind = algorithm.requiredModelKind
+                val modelLabel = when (algorithm) {
+                    AudioToMidiAlgorithm.ONNX_SWIFT_F0 -> "SwiftF0"
+                    AudioToMidiAlgorithm.ONNX_CREPE_TINY -> "CREPE-Tiny"
+                    AudioToMidiAlgorithm.ONNX_PESTO -> "PESTO"
+                    AudioToMidiAlgorithm.ONNX_FCPE -> "FCPE"
+                    else -> algorithm.name
+                }
+                if (reqKind != null && recognitionManager.isModelInstalled(reqKind)) {
+                    val mono16k = nativeReadMonoFloatSegment(path, clip.audioOffsetSec, clipDurationSec, 16000)
+                    if (mono16k.isNotEmpty()) {
+                        val f0 = runOnnxPitchModel(reqKind, mono16k) { p ->
+                            onProgress?.invoke(0.18f + p * 0.68f)
+                        }
+                        if (f0 != null) {
+                            val voiced = f0.voicedCount
+                            if (voiced == 0) {
+                                val msg = "音频音量过低或无人声 / $modelLabel 0 voiced frames"
+                                Log.w("IridesAudioEngine", "Audio-to-MIDI: $msg")
+                                _lastRecognitionDiagnostic.value = msg
+                                onProgress?.invoke(1.0f)
+                                return@withContext emptyList()
+                            }
+                            val packed = nativeSegmentVocalFromExternalF0(
+                                path, clip.audioOffsetSec, clipDurationSec, effectiveBpm,
+                                f0.f0Midi, f0.confidence, f0.frameDurSec, false
+                            )
+                            val res = unpackVocalAnalysis(packed, clip, extractExpression = false)
+                            Log.i("IridesAudioEngine", "Audio-to-MIDI $modelLabel: voiced=$voiced/${f0.f0Midi.size}, notes=${res.notes.size}")
+                            if (res.notes.isEmpty()) {
+                                _lastRecognitionDiagnostic.value = "有效音高片段过短或能量不足 / $modelLabel voiced=$voiced -> 0 notes"
+                            }
+                            onProgress?.invoke(1.0f)
+                            return@withContext res.notes
+                        } else {
+                            val msg = "$modelLabel 推理异常，已自动回退至内置 YIN / $modelLabel runtime error, fell back to YIN"
+                            Log.w("IridesAudioEngine", "Audio-to-MIDI: $msg")
+                            _lastRecognitionDiagnostic.value = msg
+                        }
+                    } else {
+                        Log.w("IridesAudioEngine", "Audio-to-MIDI $modelLabel: empty 16kHz segment, falling back to YIN")
+                    }
+                } else {
+                    Log.w("IridesAudioEngine", "Audio-to-MIDI $modelLabel not installed, falling back to YIN")
+                }
+            }
+            AudioToMidiAlgorithm.BUILTIN_YIN_VITERBI -> Unit
+        }
+
+        onProgress?.invoke(0.35f)
+        val fallbackNotes = analyzeAudioClipToMidi(clip, projectBpm)
+        Log.i("IridesAudioEngine", "Audio-to-MIDI YIN produced ${fallbackNotes.size} notes")
+        if (fallbackNotes.isEmpty() && _lastRecognitionDiagnostic.value == null) {
+            _lastRecognitionDiagnostic.value = "音频音量过低或未检测到明确音高 / Built-in YIN produced 0 notes"
+        }
+        onProgress?.invoke(1.0f)
+        fallbackNotes
+    }
+
+    /**
+     * Analyzes a singing Audio Clip with selectable pitch backend (Built-in YIN, SwiftF0, CREPE-Tiny,
+     * PESTO, or FCPE), C++ multi-band legato segmentation + 5 vocal expression curves, and optional
+     * local offline lyrics recognition (SenseVoice-Small or Paraformer-ZH).
+     */
+    suspend fun analyzeAudioClipToVocalWithAlgorithm(
+        clip: MidiClipModel,
+        bpm: Double,
+        pitchAlgorithm: AudioToVocalPitchAlgorithm,
+        lyricsAlgorithm: VocalLyricsAlgorithm,
+        extractExpression: Boolean,
+        languageHint: String = "auto",
+        onProgress: ((Float) -> Unit)? = null
+    ): VocalAudioAnalysisResult = withContext(Dispatchers.IO) {
+        _lastRecognitionDiagnostic.value = null
+        val path = clip.audioFilePath ?: run {
+            _lastRecognitionDiagnostic.value = "音频文件路径缺失 / Missing audio file path"
+            return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        }
+        onProgress?.invoke(0.02f)
+        if (!nativeAudioPoolHas(path)) {
+            getOrDecodeAudio(path) { p -> onProgress?.invoke(0.02f + p * 0.08f) }
+                ?: run {
+                    _lastRecognitionDiagnostic.value = "音频解码失败 / Failed to decode audio file"
+                    return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+                }
+        }
+        onProgress?.invoke(0.10f)
+
+        val effectiveBpm = if (clip.flexEnabled) {
+            clip.flexOriginalBpm.coerceIn(40.0, 240.0)
+        } else {
+            bpm.coerceIn(40.0, 240.0)
+        }
+        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
+
+        val pitchModelKind = pitchAlgorithm.requiredModelKind
+        val useOnnxPitch = pitchModelKind != null && recognitionManager.isModelInstalled(pitchModelKind)
+        val useSenseVoice = lyricsAlgorithm == VocalLyricsAlgorithm.LOCAL_SENSEVOICE_ONNX &&
+            recognitionManager.isModelInstalled(RecognitionModelKind.LYRICS_SENSEVOICE)
+        val useParaformer = lyricsAlgorithm == VocalLyricsAlgorithm.LOCAL_PARAFORMER_ZH_ONNX &&
+            recognitionManager.isModelInstalled(RecognitionModelKind.LYRICS_PARAFORMER_ZH)
+        val useLocalLyrics = useSenseVoice || useParaformer
+
+        Log.i(
+            "IridesAudioEngine",
+            "Audio-to-Vocal start: pitchAlgo=$pitchAlgorithm (installed=$useOnnxPitch), lyricsAlgo=$lyricsAlgorithm (local=$useLocalLyrics), dur=${"%.2f".format(clipDurationSec)}s"
+        )
+
+        val mono16k: FloatArray? = if (useOnnxPitch || useLocalLyrics) {
+            nativeReadMonoFloatSegment(path, clip.audioOffsetSec, clipDurationSec, 16000)
+                .takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+
+        val pitchEndProg = if (useLocalLyrics) 0.58f else 0.96f
+        var analysis: VocalAudioAnalysisResult? = null
+
+        if (useOnnxPitch && mono16k != null) {
+            val modelLabel = when (pitchModelKind) {
+                RecognitionModelKind.PITCH_SWIFT_F0 -> "SwiftF0"
+                RecognitionModelKind.PITCH_CREPE_TINY -> "CREPE-Tiny"
+                RecognitionModelKind.PITCH_PESTO -> "PESTO"
+                RecognitionModelKind.PITCH_FCPE -> "FCPE"
+                else -> pitchModelKind.name
+            }
+            val f0 = runOnnxPitchModel(pitchModelKind, mono16k) { p ->
+                onProgress?.invoke(0.12f + p * (pitchEndProg - 0.16f))
+            }
+            if (f0 != null) {
+                val voiced = f0.voicedCount
+                if (voiced == 0) {
+                    val msg = "音频音量过低或无人声 / $modelLabel 0 voiced frames"
+                    Log.w("IridesAudioEngine", "Audio-to-Vocal: $msg")
+                    _lastRecognitionDiagnostic.value = msg
+                    analysis = VocalAudioAnalysisResult(emptyList(), emptyList())
+                } else {
+                    val packed = nativeSegmentVocalFromExternalF0(
+                        path, clip.audioOffsetSec, clipDurationSec, effectiveBpm,
+                        f0.f0Midi, f0.confidence, f0.frameDurSec, extractExpression
+                    )
+                    analysis = unpackVocalAnalysis(packed, clip, extractExpression)
+                    Log.i("IridesAudioEngine", "Audio-to-Vocal $modelLabel: voiced=$voiced/${f0.f0Midi.size}, notes=${analysis.notes.size}")
+                    if (analysis.notes.isEmpty()) {
+                        _lastRecognitionDiagnostic.value = "有效人声片段过短或能量不足 / $modelLabel voiced=$voiced -> 0 notes"
+                    }
+                }
+            } else {
+                val msg = "$modelLabel 推理异常，已自动回退至内置 YIN / $modelLabel runtime error, fell back to YIN"
+                Log.w("IridesAudioEngine", "Audio-to-Vocal: $msg")
+                _lastRecognitionDiagnostic.value = msg
+            }
+        }
+
+        if (analysis == null) {
+            val packed = nativeAnalyzeAudioToVocal(path, clip.audioOffsetSec, clipDurationSec, effectiveBpm)
+            analysis = unpackVocalAnalysis(packed, clip, extractExpression)
+            Log.i("IridesAudioEngine", "Audio-to-Vocal YIN produced ${analysis.notes.size} notes")
+            if (analysis.notes.isEmpty() && _lastRecognitionDiagnostic.value == null) {
+                _lastRecognitionDiagnostic.value = "音频音量过低或无人声 / Built-in YIN produced 0 notes"
+            }
+        }
+        onProgress?.invoke(pitchEndProg)
+
+        var finalNotes = analysis.notes
+        if (useLocalLyrics && mono16k != null && finalNotes.isNotEmpty()) {
+            finalNotes = if (useParaformer) {
+                recognitionManager.transcribeLyricsParaformer(
+                    mono16k = mono16k,
+                    notes = finalNotes,
+                    bpm = effectiveBpm
+                ) { p ->
+                    onProgress?.invoke(pitchEndProg + p * (0.98f - pitchEndProg))
+                }
+            } else {
+                recognitionManager.transcribeLyricsLocal(
+                    mono16k = mono16k,
+                    notes = finalNotes,
+                    bpm = effectiveBpm,
+                    languageHint = languageHint
+                ) { p ->
+                    onProgress?.invoke(pitchEndProg + p * (0.98f - pitchEndProg))
+                }
+            }
+        } else if (lyricsAlgorithm == VocalLyricsAlgorithm.NONE && finalNotes.isNotEmpty()) {
+            finalNotes = finalNotes.map { n ->
+                if (n.lyric.isBlank()) n.copy(lyric = "a") else n
+            }
+        }
+
+        onProgress?.invoke(1.0f)
+        analysis.copy(notes = finalNotes)
+    }
+
+    private suspend fun runOnnxPitchModel(
+        kind: RecognitionModelKind,
+        mono16k: FloatArray,
+        onProgress: ((Float) -> Unit)? = null
+    ): SwiftF0Output? = when (kind) {
+        RecognitionModelKind.PITCH_SWIFT_F0 -> recognitionManager.runSwiftF0(mono16k, onProgress = onProgress)
+        RecognitionModelKind.PITCH_CREPE_TINY -> recognitionManager.runCrepeTiny(mono16k, onProgress = onProgress)
+        RecognitionModelKind.PITCH_PESTO -> recognitionManager.runPesto(mono16k, onProgress = onProgress)
+        RecognitionModelKind.PITCH_FCPE -> recognitionManager.runFcpe(mono16k, onProgress = onProgress)
+        else -> null
+    }
+
+    /**
+     * Runs an on-device neural audio processor (Denoise, De-reverb, or Vocal Extraction) on an
+     * audio clip, writes a clean stereo 16-bit PCM WAV file to [outputWavFile], decodes & caches it
+     * into [audioCache] and the native PCM pool, and returns [Result.success] with [outputWavFile].
+     */
+    suspend fun processAudioClipWithAlgorithm(
+        clip: MidiClipModel,
+        bpm: Double,
+        algorithm: AudioProcessAlgorithm,
+        outputWavFile: File,
+        onProgress: ((Float) -> Unit)? = null
+    ): Result<File> = withContext(Dispatchers.IO) {
+        _lastRecognitionDiagnostic.value = null
+        val path = clip.audioFilePath
+        if (path.isNullOrBlank()) {
+            val err = "音频文件路径缺失 / Missing audio file path"
+            _lastRecognitionDiagnostic.value = err
+            return@withContext Result.failure(IllegalArgumentException(err))
+        }
+        val spec = RecognitionModelCatalog.specForKind(algorithm.requiredModelKind)
+        if (!recognitionManager.isModelInstalled(algorithm.requiredModelKind)) {
+            val err = "模型未安装: ${spec.titleZh} / Model not installed: ${spec.titleEn}"
+            _lastRecognitionDiagnostic.value = err
+            return@withContext Result.failure(IllegalStateException(err))
+        }
+
+        onProgress?.invoke(0.02f)
+        if (!nativeAudioPoolHas(path)) {
+            getOrDecodeAudio(path) { p -> onProgress?.invoke(0.02f + p * 0.08f) }
+                ?: run {
+                    val err = "音频解码失败 / Failed to decode source audio"
+                    _lastRecognitionDiagnostic.value = err
+                    return@withContext Result.failure(IllegalStateException(err))
+                }
+        }
+        onProgress?.invoke(0.10f)
+
+        val effectiveBpm = if (clip.flexEnabled) {
+            clip.flexOriginalBpm.coerceIn(40.0, 240.0)
+        } else {
+            bpm.coerceIn(40.0, 240.0)
+        }
+        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
+        Log.i("IridesAudioEngine", "AudioProcess start: algo=$algorithm, dur=${"%.2f".format(clipDurationSec)}s, out=${outputWavFile.name}")
+
+        try {
+            val outSampleRate: Int
+            val stereoInterleaved: FloatArray
+
+            when (algorithm) {
+                AudioProcessAlgorithm.DENOISE_GTCRN -> {
+                    val mono16k = nativeReadMonoFloatSegment(path, clip.audioOffsetSec, clipDurationSec, 16000)
+                    if (mono16k.isEmpty()) {
+                        val err = "读取音频片段失败 / Empty 16kHz audio segment"
+                        _lastRecognitionDiagnostic.value = err
+                        return@withContext Result.failure(IllegalStateException(err))
+                    }
+                    val denoised16k = recognitionManager.runGtcrnDenoise(
+                        mono16k = mono16k,
+                        stftFn = ::nativeComputeStft,
+                        istftFn = ::nativeComputeIstft
+                    ) { p -> onProgress?.invoke(0.12f + p * 0.78f) }
+                        ?: run {
+                            val err = "GTCRN 去噪推理失败 / GTCRN denoise inference failed"
+                            _lastRecognitionDiagnostic.value = err
+                            return@withContext Result.failure(IllegalStateException(err))
+                        }
+                    outSampleRate = 48000
+                    stereoInterleaved = upsampleMonoToStereoInterleaved(denoised16k, 16000, 48000)
+                }
+                AudioProcessAlgorithm.DENOISE_DPDFNET48 -> {
+                    val mono48k = nativeReadMonoFloatSegment(path, clip.audioOffsetSec, clipDurationSec, 48000)
+                    if (mono48k.isEmpty()) {
+                        val err = "读取音频片段失败 / Empty 48kHz audio segment"
+                        _lastRecognitionDiagnostic.value = err
+                        return@withContext Result.failure(IllegalStateException(err))
+                    }
+                    val denoised48k = recognitionManager.runDpdfNet48Denoise(
+                        mono48k = mono48k,
+                        stftFn = ::nativeComputeStft,
+                        istftFn = ::nativeComputeIstft
+                    ) { p -> onProgress?.invoke(0.12f + p * 0.78f) }
+                        ?: run {
+                            val err = "DPDFNet2 48kHz 去噪推理失败 / DPDFNet2 48kHz denoise inference failed"
+                            _lastRecognitionDiagnostic.value = err
+                            return@withContext Result.failure(IllegalStateException(err))
+                        }
+                    outSampleRate = 48000
+                    stereoInterleaved = monoToStereoInterleaved(denoised48k)
+                }
+                AudioProcessAlgorithm.DEREVERB_MDX_HQ,
+                AudioProcessAlgorithm.VOCAL_EXTRACT_KUIELAB,
+                AudioProcessAlgorithm.VOCAL_EXTRACT_KIM2 -> {
+                    val stereo44k = nativeReadStereoFloatSegment(path, clip.audioOffsetSec, clipDurationSec, 44100)
+                    if (stereo44k.size < 2048) {
+                        val err = "读取立体声音频片段失败 / Empty 44.1kHz stereo segment"
+                        _lastRecognitionDiagnostic.value = err
+                        return@withContext Result.failure(IllegalStateException(err))
+                    }
+                    val nFft: Int
+                    val compensate: Float
+                    val invertToResidual: Boolean
+                    when (algorithm) {
+                        AudioProcessAlgorithm.DEREVERB_MDX_HQ -> {
+                            nFft = 6144
+                            compensate = 1.035f
+                            invertToResidual = true
+                        }
+                        AudioProcessAlgorithm.VOCAL_EXTRACT_KUIELAB -> {
+                            nFft = 6144
+                            compensate = 1.035f
+                            invertToResidual = false
+                        }
+                        AudioProcessAlgorithm.VOCAL_EXTRACT_KIM2 -> {
+                            nFft = 7680
+                            compensate = 1.009f
+                            invertToResidual = false
+                        }
+                        else -> {
+                            nFft = 6144
+                            compensate = 1.035f
+                            invertToResidual = false
+                        }
+                    }
+                    val processed = recognitionManager.runMdxNetProcess(
+                        stereoInterleaved44k = stereo44k,
+                        spec = spec,
+                        nFft = nFft,
+                        compensate = compensate,
+                        invertToResidual = invertToResidual,
+                        stftFn = ::nativeComputeStft,
+                        istftFn = ::nativeComputeIstft
+                    ) { p -> onProgress?.invoke(0.12f + p * 0.78f) }
+                        ?: run {
+                            val err = "${spec.titleZh} 处理失败 / ${spec.titleEn} processing failed"
+                            _lastRecognitionDiagnostic.value = err
+                            return@withContext Result.failure(IllegalStateException(err))
+                        }
+                    outSampleRate = 44100
+                    stereoInterleaved = processed
+                }
+            }
+
+            onProgress?.invoke(0.92f)
+            outputWavFile.parentFile?.mkdirs()
+            writeStereoPcm16Wav(outputWavFile, stereoInterleaved, outSampleRate)
+
+            // Evict any prior cache entry at outputWavFile path and decode into native pool + audioCache
+            removeCachedAudio(outputWavFile.absolutePath)
+            val decoded = decodeAndCacheAudio(outputWavFile)
+            if (decoded == null) {
+                val err = "已写出 WAV 但解码缓存失败 / Failed to decode processed WAV"
+                _lastRecognitionDiagnostic.value = err
+                return@withContext Result.failure(IllegalStateException(err))
+            }
+
+            onProgress?.invoke(1.0f)
+            Log.i("IridesAudioEngine", "AudioProcess complete: algo=$algorithm, sr=$outSampleRate, frames=${stereoInterleaved.size / 2}, file=${outputWavFile.absolutePath}")
+            Result.success(outputWavFile)
+        } catch (t: Throwable) {
+            val err = "音频处理异常: ${t.message ?: t.javaClass.simpleName}"
+            Log.e("IridesAudioEngine", "AudioProcess failed ($algorithm): ${t.message}", t)
+            _lastRecognitionDiagnostic.value = err
+            Result.failure(t)
+        }
+    }
+
+    private fun monoToStereoInterleaved(mono: FloatArray): FloatArray {
+        val out = FloatArray(mono.size * 2)
+        for (i in mono.indices) {
+            val v = mono[i]
+            out[i * 2] = v
+            out[i * 2 + 1] = v
+        }
+        return out
+    }
+
+    private fun upsampleMonoToStereoInterleaved(mono: FloatArray, srcSr: Int, dstSr: Int): FloatArray {
+        if (mono.isEmpty()) return FloatArray(0)
+        if (srcSr == dstSr) return monoToStereoInterleaved(mono)
+        val outFrames = ((mono.size.toDouble() * dstSr.toDouble()) / srcSr.toDouble()).roundToInt().coerceAtLeast(1)
+        val out = FloatArray(outFrames * 2)
+        val ratio = srcSr.toDouble() / dstSr.toDouble()
+        val lastIdx = mono.lastIndex
+        for (i in 0 until outFrames) {
+            val pos = i * ratio
+            val i0 = pos.toInt().coerceIn(0, lastIdx)
+            val i1 = (i0 + 1).coerceAtMost(lastIdx)
+            val frac = (pos - i0).toFloat()
+            val v = mono[i0] * (1f - frac) + mono[i1] * frac
+            out[i * 2] = v
+            out[i * 2 + 1] = v
+        }
+        return out
+    }
+
+    private fun writeStereoPcm16Wav(file: File, stereoInterleaved: FloatArray, sampleRate: Int) {
+        val numFrames = stereoInterleaved.size / 2
+        val numChannels = 2
+        val bitsPerSample = 16
+        val byteRate = sampleRate * numChannels * (bitsPerSample / 8)
+        val blockAlign = numChannels * (bitsPerSample / 8)
+        val dataBytes = numFrames * blockAlign
+        val riffSize = 36 + dataBytes
+
+        fun writeLeInt(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+            buf[off + 2] = ((v ushr 16) and 0xFF).toByte()
+            buf[off + 3] = ((v ushr 24) and 0xFF).toByte()
+        }
+
+        fun writeLeShort(buf: ByteArray, off: Int, v: Int) {
+            buf[off] = (v and 0xFF).toByte()
+            buf[off + 1] = ((v ushr 8) and 0xFF).toByte()
+        }
+
+        val header = ByteArray(44)
+        header[0] = 'R'.code.toByte(); header[1] = 'I'.code.toByte(); header[2] = 'F'.code.toByte(); header[3] = 'F'.code.toByte()
+        writeLeInt(header, 4, riffSize)
+        header[8] = 'W'.code.toByte(); header[9] = 'A'.code.toByte(); header[10] = 'V'.code.toByte(); header[11] = 'E'.code.toByte()
+        header[12] = 'f'.code.toByte(); header[13] = 'm'.code.toByte(); header[14] = 't'.code.toByte(); header[15] = ' '.code.toByte()
+        writeLeInt(header, 16, 16)
+        writeLeShort(header, 20, 1) // PCM
+        writeLeShort(header, 22, numChannels)
+        writeLeInt(header, 24, sampleRate)
+        writeLeInt(header, 28, byteRate)
+        writeLeShort(header, 32, blockAlign)
+        writeLeShort(header, 34, bitsPerSample)
+        header[36] = 'd'.code.toByte(); header[37] = 'a'.code.toByte(); header[38] = 't'.code.toByte(); header[39] = 'a'.code.toByte()
+        writeLeInt(header, 40, dataBytes)
+
+        file.outputStream().buffered(65536).use { out ->
+            out.write(header)
+            val chunkSamples = 16384
+            val byteChunk = ByteArray(chunkSamples * 2)
+            var idx = 0
+            val totalSamples = numFrames * 2
+            while (idx < totalSamples) {
+                val n = minOf(chunkSamples, totalSamples - idx)
+                for (k in 0 until n) {
+                    val s = stereoInterleaved[idx + k].coerceIn(-1f, 1f)
+                    val q = (s * 32767f).roundToInt().coerceIn(-32768, 32767)
+                    byteChunk[k * 2] = (q and 0xFF).toByte()
+                    byteChunk[k * 2 + 1] = ((q ushr 8) and 0xFF).toByte()
+                }
+                out.write(byteChunk, 0, n * 2)
+                idx += n
+            }
+            out.flush()
+        }
+    }
+
+    /**
+     * Analyzes a singing Audio Clip with continuous vibrato/ornament-tolerant YIN + Viterbi note
+     * segmentation and optionally extracts 5 vocal expression automation lanes:
+     * PITCH_BEND, VOCAL_DYNAMICS, VOCAL_BREATH, VOCAL_TENSION, and VOCAL_VIBRATO.
+     */
+    suspend fun analyzeAudioClipToVocal(
+        clip: MidiClipModel,
+        bpm: Double,
+        extractExpression: Boolean = true
+    ): VocalAudioAnalysisResult = withContext(Dispatchers.IO) {
+        val path = clip.audioFilePath ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        if (!nativeAudioPoolHas(path)) {
+            getOrDecodeAudio(path) ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        }
+        val effectiveBpm = if (clip.flexEnabled) {
+            clip.flexOriginalBpm.coerceIn(40.0, 240.0)
+        } else {
+            bpm.coerceIn(40.0, 240.0)
+        }
+        val clipDurationSec = (clip.lengthBeats * 60.0 / effectiveBpm).coerceAtLeast(0.25)
+        val packed = nativeAnalyzeAudioToVocal(path, clip.audioOffsetSec, clipDurationSec, effectiveBpm)
+        unpackVocalAnalysis(packed, clip, extractExpression)
     }
 
     /**
@@ -1731,14 +2469,15 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     }
 
     /**
-     * Renders any DawProjectModel offline into a 16-bit stereo WAV file using an isolated
-     * temporary C++ DawEngine instance — never disturbs live Oboe playback!
+     * Renders any DawProjectModel offline into a stereo WAV file (16 / 24-bit PCM or 32-bit float)
+     * using an isolated temporary C++ DawEngine instance — never disturbs live Oboe playback!
      */
     suspend fun renderProjectToWav(
         project: DawProjectModel,
         outputFile: File,
         maxBeatsCap: Double = 2400.0,
-        sampleRate: Int = 48000
+        sampleRate: Int = 48000,
+        bitDepth: Int = 16
     ): Boolean = withContext(Dispatchers.IO) {
         val durationBeats = ClipArrangementOps.computeProjectLengthBeats(project)
             .coerceIn(4.0, maxBeatsCap)
@@ -1746,30 +2485,48 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         try {
             outputFile.parentFile?.mkdirs()
             loadProjectIntoHandle(offlineHandle, project, offlineSync = true)
-            nativeBounceOfflineWav(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate)
+            nativeBounceOfflineWavEx(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate, bitDepth)
         } finally {
             nativeDestroy(offlineHandle)
         }
     }
 
     /**
-     * Renders any DawProjectModel (or isolated single-track project) to WAV / MP3 / M4A / FLAC.
+     * Renders any DawProjectModel (or isolated single-track project) to WAV / MP3 / M4A / FLAC
+     * with full sample-rate, bit-depth / bitrate, M4A codec (AAC-LC / HE-AAC / ALAC), and UTF-8 metadata support.
      */
     suspend fun renderProjectToFormat(
         project: DawProjectModel,
         outputFile: File,
         format: AudioExportFormat,
         maxBeatsCap: Double = 2400.0,
-        sampleRate: Int = 48000
+        config: com.irideswave.model.AudioExportConfig = com.irideswave.model.AudioExportConfig()
     ): Boolean = withContext(Dispatchers.IO) {
-        if (format == AudioExportFormat.WAV) {
-            return@withContext renderProjectToWav(project, outputFile, maxBeatsCap, sampleRate)
+        val effectiveSr = when (format) {
+            AudioExportFormat.MP3 -> config.sampleRate.coerceIn(22050, 48000)
+            AudioExportFormat.M4A -> if (config.m4aCodec == com.irideswave.model.M4aAudioCodec.ALAC) {
+                config.sampleRate.coerceIn(44100, 96000)
+            } else {
+                config.sampleRate.coerceIn(22050, 48000)
+            }
+            AudioExportFormat.WAV, AudioExportFormat.FLAC -> config.sampleRate.coerceIn(22050, 96000)
+        }
+        val effectiveBitDepth = when (format) {
+            AudioExportFormat.WAV -> if (config.bitDepth in listOf(16, 24, 32)) config.bitDepth else 16
+            AudioExportFormat.FLAC -> if (config.bitDepth == 24) 24 else 16
+            AudioExportFormat.M4A -> if (config.m4aCodec == com.irideswave.model.M4aAudioCodec.ALAC && config.bitDepth == 24) 24 else 16
+            AudioExportFormat.MP3 -> 16
         }
         val tempWav = File(outputFile.parentFile ?: appContext.cacheDir, ".bounce_tmp_${System.nanoTime()}.wav")
         try {
-            val rendered = renderProjectToWav(project, tempWav, maxBeatsCap, sampleRate)
+            val rendered = renderProjectToWav(project, tempWav, maxBeatsCap, effectiveSr, effectiveBitDepth)
             if (!rendered) return@withContext false
-            AudioFormatExporter.transcodeWav(tempWav, outputFile, format)
+            AudioFormatExporter.transcodeWav(
+                tempWav,
+                outputFile,
+                format,
+                config.copy(sampleRate = effectiveSr, bitDepth = effectiveBitDepth)
+            )
         } finally {
             tempWav.delete()
         }
@@ -1855,14 +2612,30 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         return if (us < 0) -1 else (us / 1000).coerceAtLeast(1)
     }
 
+    fun getRemoteAapGuiTarget(trackIndex: Int, deviceSlot: Int): AapHostManager.AapGuiTarget? =
+        aapHost.getGuiTarget(trackIndex, deviceSlot)
+
+    fun launchRemoteAapActivityGui(
+        launchContext: Context,
+        trackIndex: Int,
+        deviceSlot: Int,
+        allowFallbackMainActivity: Boolean = false
+    ): Boolean = aapHost.launchActivityGui(launchContext, trackIndex, deviceSlot, allowFallbackMainActivity)
+
+    fun readRemoteAapParameters(trackIndex: Int, deviceSlot: Int): List<ParameterModel> =
+        aapHost.readParametersForSlot(trackIndex, deviceSlot)
+
+    fun openRemoteAapGui(trackIndex: Int, deviceSlot: Int): Boolean =
+        aapHost.openPluginGui(trackIndex, deviceSlot)
+
     suspend fun mountRemoteAapPlugin(
         trackIndex: Int,
         deviceSlot: Int,
         plugin: DiscoveredAapPlugin
-    ): Boolean {
+    ): List<ParameterModel>? {
         val sr = nativeGetSampleRate(nativeHandle)
-        val bound = aapHost.instantiateForSlot(trackIndex, deviceSlot, plugin.pluginId, sr) ?: return false
-        return nativeAttachRemoteAapPlugin(
+        val bound = aapHost.instantiateForSlot(trackIndex, deviceSlot, plugin.pluginId, sr) ?: return null
+        val rows = nativeAttachRemoteAapPlugin(
             nativeHandle,
             trackIndex,
             deviceSlot,
@@ -1871,7 +2644,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             plugin.displayName,
             bound.instance.instanceId,
             plugin.isInstrument
-        )
+        ) ?: return null
+        val nativeParams = parseNativeParamDescriptors(rows)
+        return if (nativeParams.isNotEmpty()) nativeParams else aapHost.readParameters(bound)
     }
 
     fun play() = nativePlay(nativeHandle)
@@ -1914,6 +2689,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     override fun close() {
         isClosed = true
         engineGeneration.incrementAndGet()
+        onnxIdleReleaseJob?.cancel()
         cancelAllVocalRenderJobs()
         telemetryJob?.cancel()
         scope.cancel()
@@ -1950,7 +2726,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         handle: Long, trackIndex: Int, deviceSlot: Int,
         clientPtr: Long, pluginId: String, displayName: String,
         instanceId: Int, isInstrument: Boolean
-    ): Boolean
+    ): Array<String>?
     private external fun nativeScanClapFile(filePath: String): Array<String>
     private external fun nativeAttachClapPlugin(
         handle: Long, trackIndex: Int, deviceSlot: Int,
@@ -2028,13 +2804,37 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeEstimateAudioBpm(path: String, offsetSec: Double, durationSec: Double): Double
     private external fun nativeAnalyzeAudioToMidi(path: String, offsetSec: Double, durationSec: Double, bpm: Double): DoubleArray
     private external fun nativeAnalyzeAudioToVocal(path: String, offsetSec: Double, durationSec: Double, bpm: Double): DoubleArray
+    private external fun nativeReadMonoFloatSegment(
+        path: String, offsetSec: Double, durationSec: Double, targetSampleRate: Int
+    ): FloatArray
+    private external fun nativeReadStereoFloatSegment(
+        path: String, offsetSec: Double, durationSec: Double, targetSampleRate: Int
+    ): FloatArray
+    private external fun nativeComputeStft(
+        samples: FloatArray, nFft: Int, hop: Int, windowType: Int, center: Boolean
+    ): FloatArray
+    private external fun nativeComputeIstft(
+        specInterleaved: FloatArray, numFrames: Int, nFft: Int, hop: Int,
+        windowType: Int, center: Boolean, targetLen: Int
+    ): FloatArray
+    private external fun nativeSegmentVocalFromExternalF0(
+        path: String, offsetSec: Double, durationSec: Double, bpm: Double,
+        f0MidiArr: DoubleArray, confArr: FloatArray, frameDurSec: Double, extractExpression: Boolean
+    ): DoubleArray
     private external fun nativeSetTrackPitchEnvelope(
         handle: Long, trackIndex: Int,
         songBeats: DoubleArray, bipolarBends: FloatArray
     )
+    private external fun nativeSetTrackAutomation(
+        handle: Long, trackIndex: Int,
+        laneCounts: IntArray, songBeats: DoubleArray, values: FloatArray
+    )
     private external fun nativeSetMetronomeSound(handle: Long, soundType: Int)
     private external fun nativeBounceOfflineWav(
         handle: Long, outputPath: String, bpm: Double, durationBeats: Double, sampleRate: Int
+    ): Boolean
+    private external fun nativeBounceOfflineWavEx(
+        handle: Long, outputPath: String, bpm: Double, durationBeats: Double, sampleRate: Int, bitDepth: Int
     ): Boolean
     private external fun nativePlay(handle: Long)
     private external fun nativeStop(handle: Long)

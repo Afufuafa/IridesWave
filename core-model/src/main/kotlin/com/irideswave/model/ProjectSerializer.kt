@@ -17,7 +17,7 @@ data class ProjectDecodeReport(
 object ProjectSerializer {
 
     const val CURRENT_SCHEMA_VERSION = 5
-    const val APP_VERSION_TAG = "0.4.3dev1"
+    const val APP_VERSION_TAG = "0.4.3"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
@@ -173,7 +173,9 @@ object ProjectSerializer {
                 append("\"bypassed\":${d.bypassed},")
                 if (d.hasNativeGui) append("\"hasNativeGui\":true,")
                 append("\"backend\":${jsonStr(d.backend.name)},")
-                val persistMeta = d.backend == DeviceBackend.LOCAL_CLAP_PLUGIN || d.backend == DeviceBackend.REMOTE_LAN_BRIDGE
+                val persistMeta = d.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                    d.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                    d.backend == DeviceBackend.REMOTE_AAP_PLUGIN
                 append("\"params\":[")
                 d.parameters.forEachIndexed { pi, p ->
                     if (pi > 0) append(",")
@@ -418,7 +420,11 @@ object ProjectSerializer {
                 val backendName = dm["backend"] as? String ?: DeviceBackend.BUILTIN_WAVETABLE_AAP.name
                 val backend = runCatching { DeviceBackend.valueOf(backendName) }
                     .getOrDefault(DeviceBackend.BUILTIN_WAVETABLE_AAP)
-                val baseParams = if (backend == DeviceBackend.LOCAL_CLAP_PLUGIN || backend == DeviceBackend.REMOTE_LAN_BRIDGE) {
+                val baseParams = if (
+                    backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                    backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                    backend == DeviceBackend.REMOTE_AAP_PLUGIN
+                ) {
                     paramsRaw.mapNotNull { arr ->
                         if (arr.size < 2) null else ParameterModel(
                             id = arr[0].asInt(0),
@@ -532,7 +538,9 @@ object ProjectSerializer {
         append("{\"folders\":[")
         folders.forEachIndexed { idx, f ->
             if (idx > 0) append(",")
-            append("{\"id\":${jsonStr(f.id)},\"name\":${jsonStr(f.name)},\"colorHex\":${f.colorHex}}")
+            append("{\"id\":${jsonStr(f.id)},\"name\":${jsonStr(f.name)},\"colorHex\":${f.colorHex}")
+            if (!f.parentId.isNullOrBlank()) append(",\"parentId\":${jsonStr(f.parentId)}")
+            append("}")
         }
         append("],\"assignments\":{")
         var first = true
@@ -551,7 +559,8 @@ object ProjectSerializer {
         val folders = fRaw.mapNotNull { fm ->
             val id = fm["id"] as? String ?: return@mapNotNull null
             val name = fm["name"] as? String ?: "Folder"
-            ProjectFolder(id = id, name = name, colorHex = fm["colorHex"].asLong(0xFF879ED1))
+            val parentId = (fm["parentId"] as? String)?.takeIf { it.isNotBlank() }
+            ProjectFolder(id = id, name = name, colorHex = fm["colorHex"].asLong(0xFF879ED1), parentId = parentId)
         }
         val aRaw = root["assignments"] as? Map<String, Any?> ?: emptyMap()
         val assigns = LinkedHashMap<String, String>()
@@ -648,6 +657,12 @@ object ProjectSerializer {
         append("\"maxProjectSnapshots\":${s.maxProjectSnapshots},")
         append("\"autoSaveEnabled\":${s.autoSaveEnabled},")
         append("\"autoSaveIntervalSec\":${s.autoSaveIntervalSec},")
+        append("\"launchDirectlyToStudio\":${s.launchDirectlyToStudio},")
+        if (s.lastOpenedProjectFileName.isNotBlank()) append("\"lastOpenedProjectFileName\":${jsonStr(s.lastOpenedProjectFileName)},")
+        append("\"includeSnapshotsInIrsp\":${s.includeSnapshotsInIrsp},")
+        if (s.defaultExportArtist.isNotBlank()) append("\"defaultExportArtist\":${jsonStr(s.defaultExportArtist)},")
+        if (s.defaultExportAlbum.isNotBlank()) append("\"defaultExportAlbum\":${jsonStr(s.defaultExportAlbum)},")
+        if (s.defaultExportCopyright.isNotBlank()) append("\"defaultExportCopyright\":${jsonStr(s.defaultExportCopyright)},")
         append("\"waveformStyle\":${jsonStr(s.waveformStyle.name)},")
         append("\"waveformDetail\":${jsonStr(s.waveformDetail.name)},")
         append("\"resourceGroups\":[")
@@ -657,6 +672,29 @@ object ProjectSerializer {
         s.resourceGroupAssignments.forEach { (k, v) ->
             if (!firstRg) append(",")
             firstRg = false
+            append("${jsonStr(k)}:${jsonStr(v)}")
+        }
+        append("},\"resourceFavorites\":[")
+        s.resourceFavorites.forEachIndexed { fi, fav -> if (fi > 0) append(","); append(jsonStr(fav)) }
+        append("],\"resourceCustomColors\":{")
+        var firstRc = true
+        s.resourceCustomColors.forEach { (k, col) ->
+            if (!firstRc) append(",")
+            firstRc = false
+            append("${jsonStr(k)}:$col")
+        }
+        append("},\"audioFolders\":[")
+        s.audioFolders.forEachIndexed { afi, af ->
+            if (afi > 0) append(",")
+            append("{\"id\":${jsonStr(af.id)},\"name\":${jsonStr(af.name)},\"colorHex\":${af.colorHex}")
+            if (!af.parentId.isNullOrBlank()) append(",\"parentId\":${jsonStr(af.parentId)}")
+            append("}")
+        }
+        append("],\"audioFolderAssignments\":{")
+        var firstAf = true
+        s.audioFolderAssignments.forEach { (k, v) ->
+            if (!firstAf) append(",")
+            firstAf = false
             append("${jsonStr(k)}:${jsonStr(v)}")
         }
         append("},\"pluginNotes\":{")
@@ -790,11 +828,40 @@ object ProjectSerializer {
             maxProjectSnapshots = m["maxProjectSnapshots"].asInt(20).coerceIn(5, 100),
             autoSaveEnabled = m["autoSaveEnabled"].asBool(true),
             autoSaveIntervalSec = m["autoSaveIntervalSec"].asInt(60).coerceIn(15, 1800),
+            launchDirectlyToStudio = m["launchDirectlyToStudio"].asBool(true),
+            lastOpenedProjectFileName = (m["lastOpenedProjectFileName"] as? String)?.trim() ?: "",
+            includeSnapshotsInIrsp = m["includeSnapshotsInIrsp"].asBool(true),
+            defaultExportArtist = (m["defaultExportArtist"] as? String)?.trim() ?: "",
+            defaultExportAlbum = (m["defaultExportAlbum"] as? String)?.trim() ?: "",
+            defaultExportCopyright = (m["defaultExportCopyright"] as? String)?.trim() ?: "",
             waveformStyle = runCatching { WaveformStyle.valueOf(m["waveformStyle"] as String) }.getOrDefault(WaveformStyle.IRIDES_GLOW),
             waveformDetail = runCatching { WaveformDetail.valueOf(m["waveformDetail"] as String) }.getOrDefault(WaveformDetail.HIGH),
             resourceGroups = (m["resourceGroups"] as? List<*>)?.mapNotNull { it as? String }?.ifEmpty { null }
                 ?: listOf("Favorites", "Leads & Pads", "FX Rack"),
             resourceGroupAssignments = (m["resourceGroupAssignments"] as? Map<*, *>)
+                ?.entries
+                ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
+                ?.toMap()
+                ?: emptyMap(),
+            resourceFavorites = (m["resourceFavorites"] as? List<*>)
+                ?.mapNotNull { (it as? String)?.takeIf { s -> s.isNotBlank() } }
+                ?.toSet()
+                ?: emptySet(),
+            resourceCustomColors = (m["resourceCustomColors"] as? Map<*, *>)
+                ?.entries
+                ?.mapNotNull { (k, v) -> if (k is String && v is Number) k to v.toLong() else null }
+                ?.toMap()
+                ?: emptyMap(),
+            audioFolders = (m["audioFolders"] as? List<*>)
+                ?.mapNotNull { item ->
+                    val fm = item as? Map<*, *> ?: return@mapNotNull null
+                    val id = fm["id"] as? String ?: return@mapNotNull null
+                    val name = fm["name"] as? String ?: "Folder"
+                    val parentId = (fm["parentId"] as? String)?.takeIf { it.isNotBlank() }
+                    ProjectFolder(id = id, name = name, colorHex = fm["colorHex"].asLong(0xFF879ED1), parentId = parentId)
+                }
+                ?: emptyList(),
+            audioFolderAssignments = (m["audioFolderAssignments"] as? Map<*, *>)
                 ?.entries
                 ?.mapNotNull { (k, v) -> if (k is String && v is String) k to v else null }
                 ?.toMap()

@@ -59,6 +59,8 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -122,6 +124,9 @@ fun ArrangementView(
     trackMetersProvider: () -> List<TrackPeakStereo> = { trackMeters },
     recordingPreviews: List<ActiveRecordingPreview> = emptyList(),
     vocalClipRenderProgress: Map<Pair<Int, String>, Float> = emptyMap(),
+    clipLoadingProgress: Map<Pair<Int, String>, Float> = emptyMap(),
+    missingAudioClipKeys: Set<Pair<Int, String>> = emptySet(),
+    onClearAllBrokenClips: () -> Unit = {},
     trackHeightMode: TrackHeightMode,
     trackHeightDp: Float = trackHeightMode.rowDp.toFloat(),
     layout: WorkspaceLayoutConfig,
@@ -160,6 +165,7 @@ fun ArrangementView(
     onToggleClipsMuted: (Set<Pair<Int, String>>) -> Unit,
     onMergeClips: (Set<Pair<Int, String>>) -> Unit,
     onConvertAudioClipsToMidi: (Set<Pair<Int, String>>) -> Unit = {},
+    onProcessAudioClips: (Set<Pair<Int, String>>) -> Unit = {},
     onRenderMidiClipsToAudio: (Set<Pair<Int, String>>) -> Unit = {},
     clipNotePreviewColorMode: ClipNotePreviewColorMode = ClipNotePreviewColorMode.FOLLOW_CLIP,
     onConvertMidiClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
@@ -188,6 +194,7 @@ fun ArrangementView(
     onChangeTrackColor: (Int, Long) -> Unit,
     onChangeTracksColorBatch: (Set<Int>, Long) -> Unit = { _, _ -> },
     onExportTrack: (Int) -> Unit,
+    onExportTrackMidi: (Int) -> Unit = {},
     onExportTracksBatch: (Set<Int>) -> Unit = {},
     onToggleMuteTracksBatch: (Set<Int>) -> Unit = {},
     onResetTrackMixer: (Int) -> Unit,
@@ -392,12 +399,15 @@ fun ArrangementView(
     ) {
         val isCompactPortrait = maxWidth < 580.dp
         val maxHeaderForScreen = if (isCompactPortrait) (maxWidth.value * 0.43f).coerceAtLeast(116f) else 420f
-        val expandedHeaderWidth = layout.trackHeaderWidthDp.coerceIn(116f, maxHeaderForScreen.coerceAtLeast(116f)).dp
-        val headerWidth by animateDpAsState(
+        var draggingHeaderWidthDp by remember { mutableStateOf<Float?>(null) }
+        val expandedHeaderWidth = (draggingHeaderWidthDp ?: layout.trackHeaderWidthDp)
+            .coerceIn(116f, maxHeaderForScreen.coerceAtLeast(116f)).dp
+        val animatedHeaderWidth by animateDpAsState(
             targetValue = if (isHeaderCollapsed) 40.dp else expandedHeaderWidth,
             animationSpec = tween(durationMillis = 220),
             label = "TrackHeaderWidth"
         )
+        val headerWidth = if (draggingHeaderWidthDp != null && !isHeaderCollapsed) expandedHeaderWidth else animatedHeaderWidth
 
         Column(modifier = Modifier.fillMaxSize()) {
         // ================= SLEEK SUB-TOOLBAR (34dp, SCROLLABLE ON PHONES!) =================
@@ -464,6 +474,9 @@ fun ArrangementView(
                         }
                         IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToVocal(checkedClipKeys) }) { _ ->
                             Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuAudioToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                        }
+                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onProcessAudioClips(checkedClipKeys) }) { _ ->
+                            Icon(Icons.Default.AutoFixHigh, contentDescription = s.menuAudioProcess, tint = p.accentPlay, modifier = Modifier.size(12.dp))
                         }
                     }
                     IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(checkedClipKeys) }) { _ ->
@@ -622,17 +635,25 @@ fun ArrangementView(
                 }
             }
 
-            // Timeline Zoom Slider
+            // Timeline Horizontal Zoom Slider (unified width & clickable step icons with Vertical Zoom)
             Row(
                 modifier = Modifier
                     .height(24.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(p.bgSurface)
-                    .padding(horizontal = 7.dp),
+                    .padding(horizontal = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Icon(Icons.Default.ZoomOut, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(11.dp))
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .clickable { beatWidthDp = (beatWidthDp - 8f).coerceIn(18f, 88f) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.ZoomOut, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                }
                 StudioHorizontalSlider(
                     value = beatWidthDp,
                     valueRange = 18f..88f,
@@ -641,45 +662,63 @@ fun ArrangementView(
                     trackHeight = 4.dp,
                     modifier = Modifier.width(64.dp)
                 )
-                Icon(Icons.Default.ZoomIn, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(11.dp))
+                Box(
+                    modifier = Modifier
+                        .size(18.dp)
+                        .clip(CircleShape)
+                        .clickable { beatWidthDp = (beatWidthDp + 8f).coerceIn(18f, 88f) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.ZoomIn, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                }
             }
 
-            // Track Row Height Quick Slider (24dp single-strip overview .. 150dp detailed)
+            // Track Row Height Vertical Zoom Slider (identical length & stepper ergonomics)
             Row(
                 modifier = Modifier
                     .height(24.dp)
                     .clip(RoundedCornerShape(12.dp))
                     .background(p.bgSurface)
-                    .padding(horizontal = 6.dp),
+                    .padding(horizontal = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(3.dp)
             ) {
-                Icon(
-                    Icons.Default.UnfoldLess,
-                    contentDescription = s.settingsTrackHeight,
-                    tint = if (isMicroRow) p.accentPrimary else p.textMuted,
+                Box(
                     modifier = Modifier
-                        .size(13.dp)
+                        .size(18.dp)
                         .clip(CircleShape)
-                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp - 16f).coerceIn(24f, 150f)) }
-                )
+                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp - 16f).coerceIn(24f, 150f)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.UnfoldLess,
+                        contentDescription = s.settingsTrackHeight,
+                        tint = if (isMicroRow) p.accentPrimary else p.textMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
                 StudioHorizontalSlider(
                     value = clampedTrackHeightDp,
                     valueRange = 24f..150f,
                     accentColor = p.accentSecondary,
                     onValueChange = { onChangeTrackHeightDp(it.coerceIn(24f, 150f)) },
                     trackHeight = 4.dp,
-                    modifier = Modifier.width(52.dp)
+                    modifier = Modifier.width(64.dp)
                 )
-                Icon(
-                    Icons.Default.UnfoldMore,
-                    contentDescription = s.settingsTrackHeight,
-                    tint = p.textMuted,
+                Box(
                     modifier = Modifier
-                        .size(13.dp)
+                        .size(18.dp)
                         .clip(CircleShape)
-                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp + 16f).coerceIn(24f, 150f)) }
-                )
+                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp + 16f).coerceIn(24f, 150f)) },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        Icons.Default.UnfoldMore,
+                        contentDescription = s.settingsTrackHeight,
+                        tint = p.textMuted,
+                        modifier = Modifier.size(13.dp)
+                    )
+                }
             }
         }
 
@@ -931,6 +970,7 @@ fun ArrangementView(
                                         if (isMultiTrackMenuMode) onExportTracksBatch(checkedTrackIndices)
                                         else onExportTrack(track.index)
                                     },
+                                    onExportTrackMidi = { onExportTrackMidi(track.index) },
                                     onResetMixer = { onResetTrackMixer(track.index) },
                                     onDelete = {
                                         if (isMultiTrackMenuMode) onDeleteTracksBatch(checkedTrackIndices)
@@ -1012,9 +1052,20 @@ fun ArrangementView(
 
             if (!isHeaderCollapsed) {
                 VerticalResizeSplitter(
+                    onDragStart = {
+                        draggingHeaderWidthDp = layout.trackHeaderWidthDp.coerceIn(116f, maxHeaderForScreen.coerceAtLeast(116f))
+                    },
                     onDragDeltaPx = { deltaPx ->
                         val deltaDp = with(density) { deltaPx.toDp().value }
-                        onResizeTrackHeaderDp((layout.trackHeaderWidthDp + deltaDp).coerceIn(140f, 420f))
+                        val base = draggingHeaderWidthDp ?: layout.trackHeaderWidthDp
+                        draggingHeaderWidthDp = (base + deltaDp).coerceIn(116f, maxHeaderForScreen.coerceAtLeast(140f))
+                    },
+                    onDragEnd = {
+                        val finalW = draggingHeaderWidthDp
+                        draggingHeaderWidthDp = null
+                        if (finalW != null) {
+                            onResizeTrackHeaderDp(finalW.coerceIn(116f, 420f))
+                        }
                     }
                 )
             } else {
@@ -1136,6 +1187,8 @@ fun ArrangementView(
                                     beatStep = beatStep,
                                     beatWidthDp = beatWidthDp,
                                     beatPx = beatPx,
+                                    viewportScrollXPx = horizontalScroll.value.toFloat(),
+                                    viewportWidthPx = timelineViewportWidthPx.toFloat(),
                                     rowHeight = rowHeight,
                                     isTrackSelected = track.index == selectedTrackIndex,
                                     isResourceDropLane = resourceDropTrackIndex == track.index,
@@ -1154,6 +1207,9 @@ fun ArrangementView(
                                     onOpenContextMenu = { clipId -> contextMenuClipKey = track.index to clipId },
                                     recordingPreview = recordingPreviews.firstOrNull { it.trackIndex == track.index },
                                     vocalClipRenderProgress = vocalClipRenderProgress,
+                                    clipLoadingProgress = clipLoadingProgress,
+                                    missingAudioClipKeys = missingAudioClipKeys,
+                                    onClearAllBrokenClips = onClearAllBrokenClips,
                                     onSelectClip = { clipId -> onSelectClip(track.index, clipId) },
                                     onToggleClipChecked = { clipId -> onToggleClipChecked(track.index, clipId) },
                                     onOpenPianoRoll = { clipId -> onOpenPianoRoll(track.index, clipId) },
@@ -1175,6 +1231,7 @@ fun ArrangementView(
                                     onToggleClipsMuted = onToggleClipsMuted,
                                     onMergeClips = onMergeClips,
                                     onConvertAudioClipsToMidi = onConvertAudioClipsToMidi,
+                                    onProcessAudioClips = onProcessAudioClips,
                                     onRenderMidiClipsToAudio = onRenderMidiClipsToAudio,
                                     onConvertMidiClipsToVocal = onConvertMidiClipsToVocal,
                                     onConvertAudioClipsToVocal = onConvertAudioClipsToVocal,
@@ -1524,6 +1581,7 @@ private fun TrackHeaderRow(
     onDuplicate: () -> Unit,
     onAddClipAtPlayhead: () -> Unit,
     onExportTrack: () -> Unit,
+    onExportTrackMidi: () -> Unit = {},
     onResetMixer: () -> Unit,
     onDelete: () -> Unit
 ) {
@@ -2182,6 +2240,21 @@ private fun TrackHeaderRow(
                         leadingIcon = { Icon(Icons.Default.IosShare, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
                         onClick = { menuExpanded = false; onExportTrack() }
                     )
+                    if (!track.isAudioTrack) {
+                        val isZhMenu = s.cancel == "取消"
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (isZhMenu) "导出音轨 MIDI (.mid)" else "Export Track MIDI (.mid)",
+                                    color = p.accentSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.Medium
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Default.MusicNote, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                            onClick = { menuExpanded = false; onExportTrackMidi() }
+                        )
+                    }
                 }
                 DropdownMenuItem(
                     text = { Text(s.menuResetMixer, color = p.textPrimary, fontSize = 12.sp) },
@@ -2627,6 +2700,8 @@ private fun TrackTimelineLane(
     beatStep: Double,
     beatWidthDp: Float,
     beatPx: Float,
+    viewportScrollXPx: Float = 0f,
+    viewportWidthPx: Float = 0f,
     rowHeight: Dp,
     isTrackSelected: Boolean,
     isResourceDropLane: Boolean,
@@ -2645,6 +2720,9 @@ private fun TrackTimelineLane(
     onOpenContextMenu: (String) -> Unit,
     recordingPreview: ActiveRecordingPreview?,
     vocalClipRenderProgress: Map<Pair<Int, String>, Float> = emptyMap(),
+    clipLoadingProgress: Map<Pair<Int, String>, Float> = emptyMap(),
+    missingAudioClipKeys: Set<Pair<Int, String>> = emptySet(),
+    onClearAllBrokenClips: () -> Unit = {},
     onSelectClip: (String) -> Unit,
     onToggleClipChecked: (String) -> Unit,
     onOpenPianoRoll: (String) -> Unit,
@@ -2659,6 +2737,7 @@ private fun TrackTimelineLane(
     onToggleClipsMuted: (Set<Pair<Int, String>>) -> Unit,
     onMergeClips: (Set<Pair<Int, String>>) -> Unit,
     onConvertAudioClipsToMidi: (Set<Pair<Int, String>>) -> Unit,
+    onProcessAudioClips: (Set<Pair<Int, String>>) -> Unit = {},
     onRenderMidiClipsToAudio: (Set<Pair<Int, String>>) -> Unit,
     onConvertMidiClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
     onConvertAudioClipsToVocal: (Set<Pair<Int, String>>) -> Unit = {},
@@ -2797,6 +2876,8 @@ private fun TrackTimelineLane(
                 bpm = bpm,
                 beatWidthDp = beatWidthDp,
                 beatPx = beatPx,
+                viewportScrollXPx = viewportScrollXPx,
+                viewportWidthPx = viewportWidthPx,
                 rowHeight = rowHeight,
                 waveformStyle = waveformStyle,
                 waveformDetail = waveformDetail,
@@ -2804,7 +2885,9 @@ private fun TrackTimelineLane(
                 isVocalTrack = track.isVocalTrack,
                 showLyricsOnMidiClips = showLyricsOnMidiClips,
                 hasClipClipboard = hasClipClipboard,
-                vocalRenderProgress = vocalClipRenderProgress[thisKey],
+                vocalRenderProgress = clipLoadingProgress[thisKey] ?: vocalClipRenderProgress[thisKey],
+                isMissingMedia = thisKey in missingAudioClipKeys,
+                onClearAllBrokenClips = onClearAllBrokenClips,
                 isSelected = (clip.id == selectedClipId),
                 isChecked = isChecked,
                 isBeingDragged = isBeingDragged,
@@ -2832,12 +2915,14 @@ private fun TrackTimelineLane(
                 onToggleMuted = { onToggleClipsMuted(menuTargetKeys) },
                 onMerge = { onMergeClips(menuTargetKeys) },
                 canConvertAudioToMidi = if (menuTargetKeys.size > 1) hasSelectedAudioClips else (track.isAudioTrack || clip.isAudioClip),
+                canProcessAudio = if (menuTargetKeys.size > 1) hasSelectedAudioClips else (track.isAudioTrack || clip.isAudioClip),
                 canRenderMidiToAudio = if (menuTargetKeys.size > 1) hasSelectedMidiClips else (track.isMidiTrack && !clip.isAudioClip),
                 canConvertMidiToVocal = if (menuTargetKeys.size > 1) hasSelectedMidiClips else (track.isMidiTrack && !clip.isAudioClip),
                 canConvertAudioToVocal = if (menuTargetKeys.size > 1) hasSelectedAudioClips else (track.isAudioTrack || clip.isAudioClip),
                 canExportVocalToAudio = if (menuTargetKeys.size > 1) hasSelectedVocalClips else (track.isVocalTrack && !clip.isAudioClip),
                 canExportVocalToMidi = if (menuTargetKeys.size > 1) hasSelectedVocalClips else (track.isVocalTrack && !clip.isAudioClip),
                 onConvertAudioToMidi = { onConvertAudioClipsToMidi(menuTargetKeys) },
+                onProcessAudio = { onProcessAudioClips(menuTargetKeys) },
                 onRenderMidiToAudio = { onRenderMidiClipsToAudio(menuTargetKeys) },
                 onConvertMidiToVocal = { onConvertMidiClipsToVocal(menuTargetKeys) },
                 onConvertAudioToVocal = { onConvertAudioClipsToVocal(menuTargetKeys) },
@@ -3003,6 +3088,8 @@ private fun ArrangementClipBox(
     bpm: Double = 120.0,
     beatWidthDp: Float,
     beatPx: Float,
+    viewportScrollXPx: Float = 0f,
+    viewportWidthPx: Float = 0f,
     rowHeight: Dp,
     waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
     waveformDetail: WaveformDetail = WaveformDetail.HIGH,
@@ -3011,6 +3098,8 @@ private fun ArrangementClipBox(
     showLyricsOnMidiClips: Boolean = true,
     hasClipClipboard: Boolean = false,
     vocalRenderProgress: Float? = null,
+    isMissingMedia: Boolean = false,
+    onClearAllBrokenClips: () -> Unit = {},
     isSelected: Boolean,
     isChecked: Boolean,
     isBeingDragged: Boolean,
@@ -3032,12 +3121,14 @@ private fun ArrangementClipBox(
     onToggleMuted: () -> Unit,
     onMerge: () -> Unit,
     canConvertAudioToMidi: Boolean = false,
+    canProcessAudio: Boolean = false,
     canRenderMidiToAudio: Boolean = false,
     canConvertMidiToVocal: Boolean = false,
     canConvertAudioToVocal: Boolean = false,
     canExportVocalToAudio: Boolean = false,
     canExportVocalToMidi: Boolean = false,
     onConvertAudioToMidi: () -> Unit = {},
+    onProcessAudio: () -> Unit = {},
     onRenderMidiToAudio: () -> Unit = {},
     onConvertMidiToVocal: () -> Unit = {},
     onConvertAudioToVocal: () -> Unit = {},
@@ -3105,7 +3196,12 @@ private fun ArrangementClipBox(
 
     var lastTapMs by remember(clip.id) { mutableLongStateOf(0L) }
 
-    val isVocalRendering = vocalRenderProgress != null && vocalRenderProgress < 0.999f && !clip.muted && !clip.isAudioClip
+    val isVocalRendering = vocalRenderProgress != null && vocalRenderProgress < 0.999f && !clip.muted
+    val showMissingWarning = isMissingMedia && !isVocalRendering
+    // Distinct deep crimson / scarlet warning palette — unmistakable from normal Morandi coral/red clips
+    val missingCrimson = if (p.isLight) Color(0xFF9E0B18L) else Color(0xFFD91628L)
+    val missingCrimsonBgTop = if (p.isLight) Color(0xFFB50E1EL) else Color(0xFF9E0A17L)
+    val missingCrimsonBgBottom = if (p.isLight) Color(0xFF7D0712L) else Color(0xFF5E050DL)
     val smoothVocalProgress by animateFloatAsState(
         targetValue = (vocalRenderProgress ?: 1f).coerceIn(0f, 1f),
         animationSpec = tween(durationMillis = 180),
@@ -3134,6 +3230,12 @@ private fun ArrangementClipBox(
                     when {
                         isVocalRendering -> Brush.verticalGradient(
                             colors = listOf(unrenderedGrayTop, unrenderedGrayBottom)
+                        )
+                        showMissingWarning -> Brush.verticalGradient(
+                            colors = listOf(
+                                missingCrimsonBgTop.copy(alpha = if (isMicroRow) 0.78f else 0.42f),
+                                missingCrimsonBgBottom.copy(alpha = if (isMicroRow) 0.62f else 0.24f)
+                            )
                         )
                         isMicroRow && isChecked -> Brush.verticalGradient(
                             colors = listOf(
@@ -3164,11 +3266,13 @@ private fun ArrangementClipBox(
                 .border(
                     width = when {
                         isChecked -> 1.8.dp
+                        showMissingWarning -> 1.6.dp
                         isSelected -> 1.4.dp
                         else -> 0.75.dp
                     },
                     color = when {
                         isChecked -> p.accentPrimary
+                        showMissingWarning -> missingCrimson
                         isVocalRendering -> clipColor.copy(alpha = 0.65f)
                         isSelected -> if (p.isLight) p.textPrimary.copy(alpha = 0.75f) else Color.White.copy(alpha = 0.90f)
                         else -> clipColor.copy(alpha = (0.65f * gainHeaderAlphaBoost).coerceIn(0.28f, 0.95f))
@@ -3299,12 +3403,18 @@ private fun ArrangementClipBox(
                             Icon(Icons.Default.GraphicEq, contentDescription = null, tint = headerFg, modifier = Modifier.size(10.dp))
                         } else if (isVocalTrack) {
                             Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = headerFg, modifier = Modifier.size(10.dp))
+                        } else {
+                            Icon(Icons.Default.Piano, contentDescription = null, tint = headerFg, modifier = Modifier.size(10.dp))
                         }
                         Text(
                             text = clip.name,
                             color = headerFg,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(
+                                fontSize = 9.sp,
+                                lineHeight = 10.sp,
+                                fontWeight = FontWeight.Bold,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                            ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
@@ -3315,13 +3425,34 @@ private fun ArrangementClipBox(
                             Text(
                                 text = "$pct%",
                                 color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
+                                style = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 8.sp,
+                                    lineHeight = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                ),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
                                     .background(Color(0xFF1A1E28).copy(alpha = 0.72f))
-                                    .padding(horizontal = 3.5.dp, vertical = 0.5.dp)
+                                    .padding(horizontal = 3.5.dp, vertical = 1.dp)
+                            )
+                        } else if (showMissingWarning && wDp >= 78.dp) {
+                            Spacer(Modifier.weight(1f))
+                            Text(
+                                text = s.clipMissingMediaBadge,
+                                color = Color.White,
+                                style = TextStyle(
+                                    fontSize = 7.5.sp,
+                                    lineHeight = 8.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                ),
+                                maxLines = 1,
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(missingCrimson.copy(alpha = 0.94f))
+                                    .padding(horizontal = 3.5.dp, vertical = 1.dp)
                             )
                         }
                     }
@@ -3332,8 +3463,10 @@ private fun ArrangementClipBox(
                             .fillMaxWidth()
                             .height(19.dp)
                             .background(
-                                if (isVocalRendering) Color(0xFF7B818F).copy(alpha = 0.85f)
-                                else clipColor.copy(alpha = ((if (isSelected || isChecked) 0.94f else 0.78f) * gainHeaderAlphaBoost).coerceIn(0.38f, 1.0f))
+                                when {
+                                    isVocalRendering -> Color(0xFF7B818F).copy(alpha = 0.85f)
+                                    else -> clipColor.copy(alpha = ((if (isSelected || isChecked) 0.94f else 0.78f) * gainHeaderAlphaBoost).coerceIn(0.38f, 1.0f))
+                                }
                             )
                             .padding(horizontal = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -3352,12 +3485,18 @@ private fun ArrangementClipBox(
                             Icon(Icons.Default.GraphicEq, contentDescription = null, tint = headerFg, modifier = Modifier.size(11.dp))
                         } else if (isVocalTrack) {
                             Icon(Icons.Default.RecordVoiceOver, contentDescription = null, tint = headerFg, modifier = Modifier.size(11.dp))
+                        } else {
+                            Icon(Icons.Default.Piano, contentDescription = null, tint = headerFg, modifier = Modifier.size(11.dp))
                         }
                         Text(
                             text = clip.name,
                             color = headerFg,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(
+                                fontSize = 9.5.sp,
+                                lineHeight = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                platformStyle = PlatformTextStyle(includeFontPadding = false)
+                            ),
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
@@ -3368,13 +3507,17 @@ private fun ArrangementClipBox(
                             Text(
                                 text = "$pct%",
                                 color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 8.5.sp,
-                                fontWeight = FontWeight.Bold,
+                                style = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 8.5.sp,
+                                    lineHeight = 9.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                ),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(4.dp))
                                     .background(Color(0xFF1A1E28).copy(alpha = 0.72f))
-                                    .padding(horizontal = 4.dp, vertical = 0.5.dp)
+                                    .padding(horizontal = 4.dp, vertical = 1.dp)
                             )
                         } else if (!clip.muted && kotlin.math.abs(clipGainDb) >= 0.45f) {
                             Spacer(Modifier.weight(1f))
@@ -3382,32 +3525,92 @@ private fun ArrangementClipBox(
                             Text(
                                 text = gainTag,
                                 color = headerFg.copy(alpha = 0.82f),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 8.sp,
-                                fontWeight = FontWeight.Bold,
+                                style = TextStyle(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 8.sp,
+                                    lineHeight = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                ),
                                 maxLines = 1
                             )
                         }
                     }
 
-                    ClipContentPreviewCanvas(
-                        clip = clip,
-                        bpm = bpm,
-                        waveformStyle = waveformStyle,
-                        waveformDetail = waveformDetail,
-                        clipNotePreviewColorMode = clipNotePreviewColorMode,
-                        showLyrics = isVocalTrack || showLyricsOnMidiClips,
-                        modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 3.dp)
-                    )
+                    if (showMissingWarning) {
+                        val densityLocal = LocalDensity.current
+                        val clipLeftPx = with(densityLocal) { xDp.toPx() }
+                        val clipWidthPx = with(densityLocal) { wDp.toPx() }
+                        val clipRightPx = clipLeftPx + clipWidthPx
+                        val visLeftPx = if (viewportWidthPx > 1f) max(clipLeftPx, viewportScrollXPx) else clipLeftPx
+                        val visRightPx = if (viewportWidthPx > 1f) minOf(clipRightPx, viewportScrollXPx + viewportWidthPx) else clipRightPx
+                        val visSpanPx = (visRightPx - visLeftPx).coerceAtLeast(0f)
+                        val visOffsetDp = with(densityLocal) { (visLeftPx - clipLeftPx).coerceAtLeast(0f).toDp() }
+                        val visWidthDp = with(densityLocal) { (if (visSpanPx > 1f) visSpanPx else clipWidthPx).toDp() }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(vertical = 3.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .offset(x = visOffsetDp)
+                                    .width(visWidthDp)
+                                    .fillMaxHeight()
+                                    .padding(horizontal = 6.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(missingCrimson.copy(alpha = if (p.isLight) 0.16f else 0.30f))
+                                        .border(0.85.dp, missingCrimson.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                ) {
+                                    Icon(Icons.Default.WarningAmber, contentDescription = null, tint = missingCrimson, modifier = Modifier.size(12.dp))
+                                    Text(
+                                        text = s.clipMissingMediaBadge,
+                                        color = if (p.isLight) missingCrimson else Color(0xFFFF6B78L),
+                                        style = TextStyle(
+                                            fontSize = 9.5.sp,
+                                            lineHeight = 11.sp,
+                                            fontWeight = FontWeight.Bold,
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                        ),
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        }
+                    } else {
+                        ClipContentPreviewCanvas(
+                            clip = clip,
+                            bpm = bpm,
+                            waveformStyle = waveformStyle,
+                            waveformDetail = waveformDetail,
+                            clipNotePreviewColorMode = clipNotePreviewColorMode,
+                            showLyrics = isVocalTrack || showLyricsOnMidiClips,
+                            modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 3.dp)
+                        )
+                    }
                 }
             }
 
-            val handleHeight = if (isMicroRow) clipHeight else (clipHeight - 19.dp).coerceAtLeast(14.dp)
+            val supportsFadeHandles = !isMicroRow && (clip.isAudioClip || isVocalTrack) && !clip.muted
+            val reserveTopForFade = supportsFadeHandles && clipHeight >= 52.dp
+            val handleHeight = when {
+                isMicroRow -> clipHeight
+                reserveTopForFade -> (clipHeight - 39.dp).coerceAtLeast(14.dp)
+                else -> (clipHeight - 19.dp).coerceAtLeast(14.dp)
+            }
             val handlePillH = if (isMicroRow) {
                 (clipHeight - 6.dp).coerceIn(8.dp, 14.dp)
             } else {
                 val maxPill = (handleHeight - 6.dp).coerceAtLeast(8.dp)
-                (if (isSelected) 24.dp else 14.dp).coerceAtMost(maxPill)
+                (if (isSelected) 22.dp else 13.dp).coerceAtMost(maxPill)
             }
 
             // LEFT EDGE TRIM HANDLE (eager capture + locks horizontalScroll so it ALWAYS drags smoothly!)
@@ -3515,25 +3718,34 @@ private fun ArrangementClipBox(
             }
 
             // TOP-LEFT & TOP-RIGHT FADE HANDLES (Audio & Vocal clips, non-micro rows)
-            val supportsFadeHandles = !isMicroRow && (clip.isAudioClip || isVocalTrack) && !clip.muted
+            // Distinct high-contrast corner triangle badges right below the clip header bar,
+            // with generous 24x22dp touch targets isolated from left/right edge trim handles!
             if (supportsFadeHandles) {
-                val fadeInOffsetDp = (clip.fadeInBeats.coerceIn(0.0, clip.lengthBeats) * beatWidthDp).dp
-                val fadeOutOffsetDp = (clip.fadeOutBeats.coerceIn(0.0, clip.lengthBeats) * beatWidthDp).dp
-                val fadeHandleAlpha = if (isSelected || clip.fadeInBeats > 0.01) 0.92f else 0.42f
-                val fadeOutHandleAlpha = if (isSelected || clip.fadeOutBeats > 0.01) 0.92f else 0.42f
+                var draggingFadeIn by remember(clip.id) { mutableStateOf(false) }
+                var draggingFadeOut by remember(clip.id) { mutableStateOf(false) }
+                val maxFadeHandleOffsetDp = (wDp - 14.dp).coerceAtLeast(0.dp)
+                val fadeInOffsetDp = ((clip.fadeInBeats.coerceIn(0.0, clip.lengthBeats) * beatWidthDp).dp)
+                    .coerceIn(0.dp, maxFadeHandleOffsetDp)
+                val fadeOutOffsetDp = ((clip.fadeOutBeats.coerceIn(0.0, clip.lengthBeats) * beatWidthDp).dp)
+                    .coerceIn(0.dp, maxFadeHandleOffsetDp)
+                val fadeInActive = draggingFadeIn || clip.fadeInBeats > 0.01
+                val fadeOutActive = draggingFadeOut || clip.fadeOutBeats > 0.01
+                val fadeInFill = if (fadeInActive) p.accentAmber else Color.White.copy(alpha = if (isSelected) 0.96f else 0.80f)
+                val fadeOutFill = if (fadeOutActive) p.accentAmber else Color.White.copy(alpha = if (isSelected) 0.96f else 0.80f)
 
-                // Fade-In Handle
+                // Fade-In Handle (top-left below header)
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopStart)
-                        .offset(x = fadeInOffsetDp, y = 17.dp)
-                        .size(18.dp)
+                        .offset(x = fadeInOffsetDp, y = 19.dp)
+                        .size(width = 24.dp, height = 22.dp)
                         .pointerInput(clip.id, beatPx) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 down.consume()
                                 latestTap()
                                 latestResizeActive(true)
+                                draggingFadeIn = true
                                 var accumPx = 0f
                                 val origFadeIn = latestClip.fadeInBeats
                                 val origFadeOut = latestClip.fadeOutBeats
@@ -3558,34 +3770,38 @@ private fun ArrangementClipBox(
                                         }
                                     }
                                 } finally {
+                                    draggingFadeIn = false
                                     latestResizeActive(false)
                                 }
                             }
                         },
                     contentAlignment = Alignment.TopStart
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(start = 2.dp, top = 2.dp)
-                            .size(8.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = fadeHandleAlpha))
-                            .border(0.75.dp, Color(0xFF14161D).copy(alpha = 0.75f), RoundedCornerShape(2.dp))
-                    )
+                    Canvas(modifier = Modifier.padding(start = 1.dp, top = 1.dp).size(12.dp)) {
+                        val tri = Path().apply {
+                            moveTo(0f, 0f)
+                            lineTo(size.width, 0f)
+                            lineTo(0f, size.height)
+                            close()
+                        }
+                        drawPath(tri, color = fadeInFill)
+                        drawPath(tri, color = Color(0xFF101218).copy(alpha = 0.85f), style = Stroke(width = 1.1.dp.toPx()))
+                    }
                 }
 
-                // Fade-Out Handle
+                // Fade-Out Handle (top-right below header)
                 Box(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
-                        .offset(x = -fadeOutOffsetDp, y = 17.dp)
-                        .size(18.dp)
+                        .offset(x = -fadeOutOffsetDp, y = 19.dp)
+                        .size(width = 24.dp, height = 22.dp)
                         .pointerInput(clip.id, beatPx) {
                             awaitEachGesture {
                                 val down = awaitFirstDown(requireUnconsumed = false)
                                 down.consume()
                                 latestTap()
                                 latestResizeActive(true)
+                                draggingFadeOut = true
                                 var accumPx = 0f
                                 val origFadeIn = latestClip.fadeInBeats
                                 val origFadeOut = latestClip.fadeOutBeats
@@ -3610,20 +3826,37 @@ private fun ArrangementClipBox(
                                         }
                                     }
                                 } finally {
+                                    draggingFadeOut = false
                                     latestResizeActive(false)
                                 }
                             }
                         },
                     contentAlignment = Alignment.TopEnd
                 ) {
+                    Canvas(modifier = Modifier.padding(end = 1.dp, top = 1.dp).size(12.dp)) {
+                        val tri = Path().apply {
+                            moveTo(0f, 0f)
+                            lineTo(size.width, 0f)
+                            lineTo(size.width, size.height)
+                            close()
+                        }
+                        drawPath(tri, color = fadeOutFill)
+                        drawPath(tri, color = Color(0xFF101218).copy(alpha = 0.85f), style = Stroke(width = 1.1.dp.toPx()))
+                    }
+                }
+
+                if (draggingFadeIn || draggingFadeOut) {
+                    val label = if (draggingFadeIn) "IN %.2fb".format(clip.fadeInBeats) else "OUT %.2fb".format(clip.fadeOutBeats)
                     Box(
                         modifier = Modifier
-                            .padding(end = 2.dp, top = 2.dp)
-                            .size(8.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = fadeOutHandleAlpha))
-                            .border(0.75.dp, Color(0xFF14161D).copy(alpha = 0.75f), RoundedCornerShape(2.dp))
-                    )
+                            .align(Alignment.BottomCenter)
+                            .padding(bottom = 3.dp)
+                            .clip(RoundedCornerShape(5.dp))
+                            .background(Color(0xFF101218).copy(alpha = 0.85f))
+                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                    ) {
+                        Text(label, color = p.accentAmber, fontFamily = FontFamily.Monospace, fontSize = 8.5.sp, fontWeight = FontWeight.Bold)
+                    }
                 }
             }
         }
@@ -3763,6 +3996,13 @@ private fun ArrangementClipBox(
                     onClick = { onDismissMenu(); onConvertAudioToVocal() }
                 )
             }
+            if (canProcessAudio) {
+                DropdownMenuItem(
+                    text = { Text(s.menuAudioProcess, color = p.accentPlay, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.AutoFixHigh, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onProcessAudio() }
+                )
+            }
             if (canRenderMidiToAudio) {
                 DropdownMenuItem(
                     text = { Text(s.menuMidiToAudio, color = p.accentPlay, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
@@ -3836,6 +4076,13 @@ private fun ArrangementClipBox(
                 }
             }
             HorizontalDivider(color = p.borderHairline)
+            if (isMissingMedia) {
+                DropdownMenuItem(
+                    text = { Text(s.menuClearAllBrokenClips, color = p.accentAmber, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) },
+                    leadingIcon = { Icon(Icons.Default.CleaningServices, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                    onClick = { onDismissMenu(); onClearAllBrokenClips() }
+                )
+            }
             DropdownMenuItem(
                 text = { Text(s.menuDelete, color = p.accentArm, fontSize = 12.sp, fontWeight = FontWeight.Medium) },
                 leadingIcon = { Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(16.dp)) },

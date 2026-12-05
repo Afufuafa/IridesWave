@@ -3,7 +3,9 @@
 #include <aap/core/host/plugin-host.h>
 #include <aap/core/host/plugin-instance.h>
 #include <aap/ext/midi.h>
+#include <atomic>
 #include <string>
+#include <vector>
 #include "irideswave/core/LockFreeRingBuffer.h"
 #include "irideswave/dsp/AudioNode.h"
 
@@ -40,7 +42,13 @@ public:
     void release() override;
 
     IRIDES_RT_SAFE void process(StereoBufferView& audio, const ProcessContext& ctx) noexcept override;
-    IRIDES_RT_SAFE void setParameter(int32_t paramId, float normalizedValue) noexcept override;
+
+    int32_t getParameterCount() const noexcept override {
+        return static_cast<int32_t>(paramDescs_.size());
+    }
+    ParameterDescriptor getParameterDescriptor(int32_t index) const override;
+    IRIDES_RT_SAFE void setParameter(int32_t paramId, float value) noexcept override;
+    IRIDES_RT_SAFE float getParameter(int32_t paramId) const noexcept override;
 
 private:
     struct ParamMsg {
@@ -48,7 +56,17 @@ private:
         float normValue;
     };
 
+    struct CachedAapParam {
+        int32_t id{0};
+        std::string name;
+        float minValue{0.0f};
+        float maxValue{1.0f};
+        float defaultValue{0.0f};
+        float currentValue{0.0f};
+    };
+
     static constexpr int64_t kProcessTimeoutNs = 50'000'000LL; // 50ms IPC watchdog
+    static constexpr int32_t kMaxExposedParams = 48;
 
     aap::PluginInstance* instance_{nullptr};
     std::string pluginId_;
@@ -61,6 +79,8 @@ private:
     int32_t inPorts_[2]{-1, -1};
     int32_t outCount_{0};
     int32_t outPorts_[2]{-1, -1};
+
+    std::vector<CachedAapParam> paramDescs_;
 
     uint32_t umpScratch_[512]{};
     LockFreeRingBuffer<ParamMsg, 64> pendingParams_;

@@ -225,7 +225,7 @@ class OpenUtauVoicebankManager(context: Context) {
                     bpm = bpm,
                     sampleRate = sr,
                     left = left,
-                    right = left.copyOf(),
+                    right = left,
                     engineSummary = "Disk Cache"
                 )
             }.onFailure {
@@ -307,13 +307,15 @@ class OpenUtauVoicebankManager(context: Context) {
         val right: FloatArray,
         val engineSummary: String
     ) {
-        val approxBytes: Long get() = (left.size.toLong() + right.size.toLong()) * 4L
+        val approxBytes: Long
+            get() = if (left === right) left.size.toLong() * 4L
+            else (left.size.toLong() + right.size.toLong()) * 4L
     }
 
     private val segmentCacheLock = Any()
     private val segmentCache = LinkedHashMap<String, CachedSegmentPcm>(64, 0.75f, true)
     private var segmentCacheBytes: Long = 0L
-    private val maxSegmentCacheBytes: Long = 48L * 1024L * 1024L
+    private val maxSegmentCacheBytes: Long = 24L * 1024L * 1024L
 
     fun getCachedSegment(segment: VocalSegmentSpec): RenderedVocalPhraseResult? {
         val memHit = synchronized(segmentCacheLock) {
@@ -1189,7 +1191,7 @@ class OpenUtauVoicebankManager(context: Context) {
 
         if (renderedCount == 0) return null
         val left = FloatArray(totalFrames) { kotlin.math.tanh(outMono[it].toDouble()).toFloat() }
-        val right = left.copyOf()
+        val right = left
         return RenderedVocalPhraseResult(
             startBeat = firstBeat,
             bpm = safeBpm,
@@ -1532,7 +1534,7 @@ class OpenUtauVoicebankManager(context: Context) {
 
     private fun sampleUtauCurve(pts: List<Pair<Double, Float>>, beat: Double): Float? {
         if (pts.isEmpty()) return null
-        if (beat <= pts.first().first) return pts.first().second
+        if (beat < pts.first().first - 1e-6) return null
         if (beat >= pts.last().first) return pts.last().second
         var lo = 0
         var hi = pts.lastIndex

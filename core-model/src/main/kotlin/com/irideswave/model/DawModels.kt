@@ -226,7 +226,7 @@ data class ClipEnvelopeLane(
     fun sampleAt(beat: Double): Float? {
         if (points.isEmpty()) return null
         val sorted = points.sortedBy { it.beat }
-        if (beat <= sorted.first().beat) return sorted.first().value
+        if (beat < sorted.first().beat - 1e-6) return null
         if (beat >= sorted.last().beat) return sorted.last().value
         for (i in 0 until sorted.lastIndex) {
             val a = sorted[i]
@@ -829,10 +829,20 @@ data class DawSettingsModel(
     val maxProjectSnapshots: Int = 20,        // Git-style persistent project snapshots cap (5..100)
     val autoSaveEnabled: Boolean = true,
     val autoSaveIntervalSec: Int = 60,
+    val launchDirectlyToStudio: Boolean = true,
+    val lastOpenedProjectFileName: String = "",
+    val includeSnapshotsInIrsp: Boolean = true,
+    val defaultExportArtist: String = "",
+    val defaultExportAlbum: String = "",
+    val defaultExportCopyright: String = "",
     val waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
     val waveformDetail: WaveformDetail = WaveformDetail.HIGH,
     val resourceGroups: List<String> = listOf("Favorites", "Leads & Pads", "FX Rack"),
     val resourceGroupAssignments: Map<String, String> = emptyMap(),
+    val resourceFavorites: Set<String> = emptySet(),
+    val resourceCustomColors: Map<String, Long> = emptyMap(),
+    val audioFolders: List<ProjectFolder> = emptyList(),
+    val audioFolderAssignments: Map<String, String> = emptyMap(),
     val pluginNotes: Map<String, String> = emptyMap(),
     val lanBridgeHost: String = "",
     val lanBridgePort: Int = 24860,
@@ -1158,7 +1168,53 @@ data class DiscoveredLanPlugin(
 data class ProjectFolder(
     val id: String,
     val name: String,
-    val colorHex: Long = 0xFF879ED1
+    val colorHex: Long = 0xFF879ED1,
+    val parentId: String? = null
+)
+
+enum class M4aAudioCodec(val label: String) {
+    AAC_LC("AAC-LC"),
+    HE_AAC("HE-AAC"),
+    ALAC("ALAC")
+}
+
+data class AudioExportMetadata(
+    val title: String = "",
+    val artist: String = "",
+    val album: String = "",
+    val year: String = "",
+    val genre: String = "",
+    val bpm: Int = 0,
+    val copyright: String = "",
+    val comment: String = ""
+)
+
+data class AudioExportConfig(
+    val sampleRate: Int = 48000,
+    val bitDepth: Int = 16,
+    val bitrateKbps: Int = 320,
+    val m4aCodec: M4aAudioCodec = M4aAudioCodec.AAC_LC,
+    val metadata: AudioExportMetadata = AudioExportMetadata()
+)
+
+data class ProjectFolderEntry(
+    val relativePath: String,
+    val displayName: String,
+    val isDirectory: Boolean,
+    val sizeBytes: Long,
+    val itemCount: Int = 0
+)
+
+data class ProjectStructureSnapshot(
+    val projectDirName: String,
+    val totalSizeBytes: Long,
+    val projectFileBytes: Long,
+    val sampleFiles: List<ProjectFolderEntry>,
+    val externalAudioPaths: List<String>,
+    val snapshotCount: Int,
+    val snapshotTotalBytes: Long,
+    val hasPreviewAudio: Boolean,
+    val previewBytes: Long
 )
 
 data class ProjectSnapshotMeta(
@@ -1187,6 +1243,7 @@ data class SavedProjectMeta(
 )
 
 enum class ResourceCategory {
+    PROJECTS,
     INSTRUMENTS,
     EFFECTS,
     AAP_PLUGINS,

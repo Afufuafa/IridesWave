@@ -901,6 +901,61 @@ private fun AudioClipInspectorSidebar(
             }
         }
 
+        // 2a. Clip Fade In / Fade Out Controls (synced live with Arrangement clip fade handles!)
+        run {
+            val isZhFade = s.flexSyncTitle.any { it.code >= 0x4E00 }
+            val maxFadeIn = (clip.lengthBeats - clip.fadeOutBeats).coerceAtLeast(0.25).toFloat()
+            val maxFadeOut = (clip.lengthBeats - clip.fadeInBeats).coerceAtLeast(0.25).toFloat()
+            AudioInspectorCard(
+                title = if (isZhFade) "淡入 / 淡出" else "Fade In / Out",
+                trailing = {
+                    if (clip.fadeInBeats > 0.01 || clip.fadeOutBeats > 0.01) {
+                        Text(
+                            text = if (isZhFade) "清零" else "Reset",
+                            color = p.accentAmber,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(6.dp))
+                                .clickable { onCommitClip(clip.copy(fadeInBeats = 0.0, fadeOutBeats = 0.0)) }
+                                .padding(horizontal = 4.dp, vertical = 1.dp)
+                        )
+                    }
+                }
+            ) {
+                StudioCompactSlider(
+                    icon = Icons.Default.Gradient,
+                    label = if (isZhFade) "淡入" else "Fade In",
+                    value = clip.fadeInBeats.toFloat().coerceIn(0f, maxFadeIn),
+                    valueRange = 0f..maxFadeIn,
+                    step = 0.25f,
+                    valueText = "%.2fb".format(clip.fadeInBeats),
+                    accentColor = p.accentAmber,
+                    defaultValue = 0f,
+                    onValueChange = { v ->
+                        val fin = v.toDouble().coerceIn(0.0, (clip.lengthBeats - clip.fadeOutBeats).coerceAtLeast(0.0))
+                        onCommitClip(clip.copy(fadeInBeats = fin))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+                StudioCompactSlider(
+                    icon = Icons.Default.Gradient,
+                    label = if (isZhFade) "淡出" else "Fade Out",
+                    value = clip.fadeOutBeats.toFloat().coerceIn(0f, maxFadeOut),
+                    valueRange = 0f..maxFadeOut,
+                    step = 0.25f,
+                    valueText = "%.2fb".format(clip.fadeOutBeats),
+                    accentColor = p.accentAmber,
+                    defaultValue = 0f,
+                    onValueChange = { v ->
+                        val fout = v.toDouble().coerceIn(0.0, (clip.lengthBeats - clip.fadeInBeats).coerceAtLeast(0.0))
+                        onCommitClip(clip.copy(fadeOutBeats = fout))
+                    },
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        }
+
         // 2b. FlexSync Elastic Time-Stretch, BPM Sync & Pitch-Shift Card
         AudioInspectorCard(
             title = s.flexSyncTitle,
@@ -944,10 +999,7 @@ private fun AudioClipInspectorSidebar(
                         ) {
                             rowModes.forEach { m ->
                                 val sel = clip.flexMode == m
-                                val modeLabel = when (m) {
-                                    FlexSyncMode.VOCAL_STUDIO -> if (isZh) "人声精修" else "Vocal Studio"
-                                    else -> s.flexModeName(m)
-                                }
+                                val modeLabel = s.flexModeName(m)
                                 Row(
                                     modifier = Modifier
                                         .weight(1f)
@@ -959,15 +1011,6 @@ private fun AudioClipInspectorSidebar(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
                                 ) {
-                                    if (m == FlexSyncMode.VOCAL_STUDIO) {
-                                        Icon(
-                                            Icons.Default.Mic,
-                                            contentDescription = null,
-                                            tint = if (sel) p.accentAmber else p.textSecondary,
-                                            modifier = Modifier.size(11.dp)
-                                        )
-                                        Spacer(Modifier.width(3.dp))
-                                    }
                                     Text(
                                         text = modeLabel,
                                         color = if (sel) p.accentAmber else p.textSecondary,

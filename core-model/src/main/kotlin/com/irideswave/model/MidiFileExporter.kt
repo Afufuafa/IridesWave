@@ -12,9 +12,12 @@ object MidiFileExporter {
 
     private const val PPQ = 480
 
-    fun encodeProjectToMidi(project: DawProjectModel): ByteArray {
+    fun encodeProjectToMidi(
+        project: DawProjectModel,
+        metadata: AudioExportMetadata = AudioExportMetadata()
+    ): ByteArray {
         val midiTracks = project.tracks.mapIndexed { idx, track ->
-            buildMidiTrackChunk(track, idx, includeTempo = (idx == 0), bpm = project.bpm)
+            buildMidiTrackChunk(track, idx, includeTempo = (idx == 0), bpm = project.bpm, metadata = if (idx == 0) metadata else null)
         }
         val out = ByteArrayOutputStream()
         // MThd Header
@@ -25,7 +28,7 @@ object MidiFileExporter {
         writeInt16BE(out, PPQ)
 
         if (midiTracks.isEmpty()) {
-            out.write(buildEmptyTrackChunk(project.bpm))
+            out.write(buildEmptyTrackChunk(project.bpm, metadata))
         } else {
             midiTracks.forEach { out.write(it) }
         }
@@ -34,11 +37,22 @@ object MidiFileExporter {
 
     private data class RawMidiEvent(val tick: Long, val order: Int, val bytes: ByteArray)
 
+    private fun buildTextMetaEvent(metaType: Int, text: String): ByteArray {
+        val raw = text.toByteArray(Charsets.UTF_8).take(240).toByteArray()
+        return ByteArrayOutputStream().apply {
+            write(0xFF)
+            write(metaType and 0x7F)
+            writeVarLen(this, raw.size.toLong())
+            write(raw)
+        }.toByteArray()
+    }
+
     private fun buildMidiTrackChunk(
         track: TrackModel,
         channelIndex: Int,
         includeTempo: Boolean,
-        bpm: Double
+        bpm: Double,
+        metadata: AudioExportMetadata? = null
     ): ByteArray {
         val ch = (channelIndex % 16) and 0x0F
         val events = mutableListOf<RawMidiEvent>()
@@ -56,6 +70,23 @@ object MidiFileExporter {
                     )
                 )
             )
+            if (metadata != null) {
+                if (metadata.title.isNotBlank()) {
+                    events.add(RawMidiEvent(0L, 0, buildTextMetaEvent(0x01, "Title: ${metadata.title.trim()}")))
+                }
+                if (metadata.artist.isNotBlank()) {
+                    events.add(RawMidiEvent(0L, 0, buildTextMetaEvent(0x01, "Artist: ${metadata.artist.trim()}")))
+                }
+                if (metadata.album.isNotBlank()) {
+                    events.add(RawMidiEvent(0L, 0, buildTextMetaEvent(0x01, "Album: ${metadata.album.trim()}")))
+                }
+                if (metadata.copyright.isNotBlank()) {
+                    events.add(RawMidiEvent(0L, 0, buildTextMetaEvent(0x02, metadata.copyright.trim())))
+                }
+                if (metadata.comment.isNotBlank()) {
+                    events.add(RawMidiEvent(0L, 0, buildTextMetaEvent(0x01, metadata.comment.trim())))
+                }
+            }
         }
 
         // Track name meta-event
@@ -101,9 +132,9 @@ object MidiFileExporter {
         return chunk.toByteArray()
     }
 
-    private fun buildEmptyTrackChunk(bpm: Double): ByteArray {
+    private fun buildEmptyTrackChunk(bpm: Double, metadata: AudioExportMetadata? = null): ByteArray {
         val dummy = TrackModel(index = 0, name = "Master", colorHex = 0xFF879ED1)
-        return buildMidiTrackChunk(dummy, 0, includeTempo = true, bpm = bpm)
+        return buildMidiTrackChunk(dummy, 0, includeTempo = true, bpm = bpm, metadata = metadata)
     }
 
     private fun writeInt32BE(out: ByteArrayOutputStream, v: Int) {

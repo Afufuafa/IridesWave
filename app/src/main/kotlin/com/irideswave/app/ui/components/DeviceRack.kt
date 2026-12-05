@@ -397,7 +397,9 @@ fun DeviceRack(
                                 onParamChange = { id, v -> onParameterChange(inst.slotIndex, id, v) }
                             )
                         }
-                        inst.backend == DeviceBackend.LOCAL_CLAP_PLUGIN || inst.backend == DeviceBackend.REMOTE_LAN_BRIDGE -> {
+                        inst.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                            inst.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                            inst.backend == DeviceBackend.REMOTE_AAP_PLUGIN -> {
                             DynamicExternalPluginCard(
                                 device = inst,
                                 language = language,
@@ -571,7 +573,9 @@ fun DeviceRack(
                                     onRemove = { onRemoveDevice(device.slotIndex) }
                                 )
                             }
-                            device.backend == DeviceBackend.LOCAL_CLAP_PLUGIN || device.backend == DeviceBackend.REMOTE_LAN_BRIDGE -> {
+                            device.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                                device.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                                device.backend == DeviceBackend.REMOTE_AAP_PLUGIN -> {
                                 DynamicExternalPluginCard(
                                     device = device,
                                     language = language,
@@ -2615,7 +2619,12 @@ private fun DynamicExternalPluginCard(
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
     val isLan = device.backend == DeviceBackend.REMOTE_LAN_BRIDGE
-    val accent = if (isLan) Color(0xFFD4A276L) else Color(0xFF7FA8B4L)
+    val isAap = device.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+    val accent = when {
+        isLan -> Color(0xFFD4A276L)
+        isAap -> p.accentPrimary
+        else -> Color(0xFF7FA8B4L)
+    }
     val shape = RoundedCornerShape(16.dp)
     val cardWidth = if (device.parameters.size > 4) 360.dp else 260.dp
 
@@ -2667,6 +2676,33 @@ private fun DynamicExternalPluginCard(
                             fontWeight = FontWeight.SemiBold
                         )
                     }
+                } else if (isAap) {
+                    if (device.hasNativeGui) {
+                        Box(
+                            modifier = Modifier
+                                .height(21.dp)
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(accent.copy(alpha = 0.20f))
+                                .clickable { onOpenRemoteGui() }
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (isZh) "插件界面" else "GUI",
+                                color = accent,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "AAP 0.12",
+                            color = accent,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
                 } else {
                     Text(
                         text = "CLAP 1.2",
@@ -2694,10 +2730,10 @@ private fun DynamicExternalPluginCard(
                 contentAlignment = Alignment.Center
             ) {
                 Text(
-                    text = if (isLan) {
-                        if (isZh) "已桥接至电脑 · ${device.sourcePath}" else "Bridged to PC · ${device.sourcePath}"
-                    } else {
-                        "CLAP v1.2 · ${device.pluginId}"
+                    text = when {
+                        isLan -> if (isZh) "已桥接至电脑 · ${device.sourcePath}" else "Bridged to PC · ${device.sourcePath}"
+                        isAap -> if (isZh) "AAP 0.12.2 运行中 · ${device.packageName.ifBlank { device.pluginId }}" else "AAP 0.12.2 Active · ${device.packageName.ifBlank { device.pluginId }}"
+                        else -> "CLAP v1.2 · ${device.pluginId}"
                     },
                     color = p.textMuted,
                     fontSize = 10.sp
@@ -2715,7 +2751,7 @@ private fun DynamicExternalPluginCard(
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                device.parameters.take(24).forEach { pm ->
+                device.parameters.take(48).forEach { pm ->
                     StudioKnob(
                         pm.name.take(10),
                         pm.value,

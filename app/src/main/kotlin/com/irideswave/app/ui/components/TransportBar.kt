@@ -766,78 +766,102 @@ fun TransportBar(
                 }
             }
 
-            StudioDropdownMenu(
+            StudioAnchoredPopover(
                 expanded = metroMenuOpen,
-                onDismissRequest = { metroMenuOpen = false }
+                onDismissRequest = { metroMenuOpen = false },
+                width = 268.dp,
+                anchorYOffsetDp = 40.dp
             ) {
-                Column(
-                    modifier = Modifier
-                        .width(238.dp)
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text(
-                        text = s.metronomeSettingsTitle,
-                        color = p.textPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(s.countInSoundLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            CountInSoundType.entries.forEach { st ->
-                                val sel = countInSoundType == st
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(26.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (sel) p.accentAmber else p.bgSurface)
-                                        .clickable {
-                                            onCountInSoundTypeChange(st)
-                                            CountInSoundPlayer.playBeatTone(st, true)
-                                        },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = s.countInSoundName(st),
-                                        color = if (sel) p.onAccent else p.textSecondary,
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
-                                }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(p.accentAmber)
+                        )
+                        Text(
+                            text = s.metronomeSettingsTitle,
+                            color = p.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    IconToolButton(
+                        width = 22.dp,
+                        height = 22.dp,
+                        onClick = { metroMenuOpen = false }
+                    ) { fg ->
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = s.close,
+                            tint = fg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(s.countInSoundLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        CountInSoundType.entries.forEach { st ->
+                            val sel = countInSoundType == st
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.accentAmber else p.bgSurface)
+                                    .clickable {
+                                        onCountInSoundTypeChange(st)
+                                        CountInSoundPlayer.playBeatTone(st, true)
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = s.countInSoundName(st),
+                                    color = if (sel) p.onAccent else p.textSecondary,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 1
+                                )
                             }
                         }
                     }
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        Text(s.countInLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            listOf(0, 1, 2, 4, 8).forEach { beats ->
-                                val sel = countInBeats == beats
-                                Box(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(26.dp)
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(if (sel) p.accentPrimary else p.bgSurface)
-                                        .clickable { onCountInBeatsChange(beats) },
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = if (beats == 0) "OFF" else "$beats",
-                                        color = if (sel) p.onAccent else p.textSecondary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Text(s.countInLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        listOf(0, 1, 2, 4, 8).forEach { beats ->
+                            val sel = countInBeats == beats
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(26.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(if (sel) p.accentPrimary else p.bgSurface)
+                                    .clickable { onCountInBeatsChange(beats) },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (beats == 0) "OFF" else "$beats",
+                                    color = if (sel) p.onAccent else p.textSecondary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }

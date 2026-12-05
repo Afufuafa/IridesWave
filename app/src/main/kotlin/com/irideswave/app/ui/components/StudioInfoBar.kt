@@ -2,7 +2,7 @@ package com.irideswave.app.ui.components
 
 import android.app.ActivityManager
 import android.content.Context
-import android.os.Process
+import android.os.Debug
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -20,15 +20,53 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.roundToInt
+
+/**
+ * Reads true live process PSS (KB) directly in-process without Android 10+
+ * ActivityManager.getProcessMemoryInfo() throttling (which caches stale values for minutes).
+ */
+private fun readLiveProcessPssKb(): Int {
+    // 1. Fast path: /proc/self/smaps_rollup (Android 10+ kernels, <0.5ms, exact kernel PSS)
+    runCatching {
+        val rollup = File("/proc/self/smaps_rollup")
+        if (rollup.canRead()) {
+            rollup.bufferedReader().useLines { lines ->
+                for (line in lines) {
+                    if (line.startsWith("Pss:")) {
+                        val kb = line.substringAfter(':').trim().substringBefore(' ').toIntOrNull()
+                        if (kb != null && kb > 0) return kb
+                    }
+                }
+            }
+        }
+    }
+    // 2. Direct Debug.getMemoryInfo (unthrottled in-process PSS)
+    runCatching {
+        val dbg = Debug.MemoryInfo()
+        Debug.getMemoryInfo(dbg)
+        if (dbg.totalPss > 0) return dbg.totalPss
+    }
+    // 3. Fallback: JVM heap + native heap
+    val rt = Runtime.getRuntime()
+    val jvmKb = ((rt.totalMemory() - rt.freeMemory()) / 1024L).toInt().coerceAtLeast(0)
+    val nativeKb = (Debug.getNativeHeapAllocatedSize() / 1024L).toInt().coerceAtLeast(0)
+    return jvmKb + nativeKb
+}
 
 /**
  * Slim Ableton-style Bottom Info Bar:
@@ -64,24 +102,29 @@ fun StudioInfoBar(
 
     LaunchedEffect(context) {
         val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
-        val pids = intArrayOf(Process.myPid())
         val memInfo = ActivityManager.MemoryInfo()
         while (true) {
-            runCatching {
-                val pssKb = am?.getProcessMemoryInfo(pids)?.firstOrNull()?.totalPss ?: 0
-                if (pssKb > 0) {
-                    appPssMb = pssKb / 1024
-                } else {
-                    val rt = Runtime.getRuntime()
-                    appPssMb = ((rt.totalMemory() - rt.freeMemory()) / (1024L * 1024L)).toInt()
+            val (pssMb, availGb, totalGb) = withContext(Dispatchers.IO) {
+                var pss = 0
+                var avail = 0f
+                var total = 0f
+                runCatching {
+                    val pssKb = readLiveProcessPssKb()
+                    pss = (pssKb / 1024).coerceAtLeast(1)
+                    am?.getMemoryInfo(memInfo)
+                    if (memInfo.totalMem > 0L) {
+                        total = memInfo.totalMem / (1024f * 1024f * 1024f)
+                        avail = memInfo.availMem / (1024f * 1024f * 1024f)
+                    }
                 }
-                am?.getMemoryInfo(memInfo)
-                if (memInfo.totalMem > 0L) {
-                    sysTotalGb = memInfo.totalMem / (1024f * 1024f * 1024f)
-                    sysAvailGb = memInfo.availMem / (1024f * 1024f * 1024f)
-                }
+                Triple(pss, avail, total)
             }
-            delay(2500L)
+            if (pssMb > 0) appPssMb = pssMb
+            if (totalGb > 0f) {
+                sysTotalGb = totalGb
+                sysAvailGb = availGb
+            }
+            delay(2000L)
         }
     }
 
@@ -166,13 +209,26 @@ fun StudioInfoBar(
             else -> p.accentPlay
         }
 
+        val badgeTextStyle = remember {
+            TextStyle(
+                fontFamily = FontFamily.Monospace,
+                fontSize = 9.5.sp,
+                lineHeight = 10.sp,
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both
+                )
+            )
+        }
+
         Row(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Row(
                 modifier = Modifier
-                    .width(66.dp)
+                    .width(68.dp)
                     .height(20.dp)
                     .clip(chipShape)
                     .background(p.bgSurface.copy(alpha = if (p.isLight) 0.82f else 0.72f))
@@ -198,8 +254,7 @@ fun StudioInfoBar(
                 Text(
                     text = "${s.cpuLoadLabel} %2d%%".format(cpuInt),
                     color = if (safeCpuPct >= 55f) cpuColor else p.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.5.sp,
+                    style = badgeTextStyle,
                     fontWeight = if (safeCpuPct >= 55f) FontWeight.SemiBold else FontWeight.Medium,
                     maxLines = 1,
                     softWrap = false
@@ -238,9 +293,10 @@ fun StudioInfoBar(
                 Text(
                     text = memStr,
                     color = p.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Medium
+                    style = badgeTextStyle,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }

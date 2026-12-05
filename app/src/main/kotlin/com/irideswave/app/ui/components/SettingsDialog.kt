@@ -98,6 +98,9 @@ fun SettingsDialog(
     vocalVoicebanks: List<OpenUtauVoicebank> = emptyList(),
     installedVocoderCount: Int = 0,
     onOpenDiffSingerHub: () -> Unit = {},
+    installedRecognitionModelCount: Int = 0,
+    totalRecognitionModelCount: Int = 3,
+    onOpenRecognitionHub: () -> Unit = {},
     vocalCacheSummary: String = "",
     onClearVocalCache: () -> Unit = {},
     onTestRemoteVocalServer: (String, Int) -> Unit = { _, _ -> },
@@ -255,6 +258,9 @@ fun SettingsDialog(
                         vocalVoicebanks = vocalVoicebanks,
                         installedVocoderCount = installedVocoderCount,
                         onOpenDiffSingerHub = onOpenDiffSingerHub,
+                        installedRecognitionModelCount = installedRecognitionModelCount,
+                        totalRecognitionModelCount = totalRecognitionModelCount,
+                        onOpenRecognitionHub = onOpenRecognitionHub,
                         vocalCacheSummary = vocalCacheSummary,
                         onClearVocalCache = onClearVocalCache,
                         onTestRemoteVocalServer = onTestRemoteVocalServer,
@@ -386,6 +392,9 @@ fun SettingsDialog(
                         vocalVoicebanks = vocalVoicebanks,
                         installedVocoderCount = installedVocoderCount,
                         onOpenDiffSingerHub = onOpenDiffSingerHub,
+                        installedRecognitionModelCount = installedRecognitionModelCount,
+                        totalRecognitionModelCount = totalRecognitionModelCount,
+                        onOpenRecognitionHub = onOpenRecognitionHub,
                         vocalCacheSummary = vocalCacheSummary,
                         onClearVocalCache = onClearVocalCache,
                         onTestRemoteVocalServer = onTestRemoteVocalServer,
@@ -438,6 +447,9 @@ private fun SettingsCategoryContent(
     vocalVoicebanks: List<OpenUtauVoicebank>,
     installedVocoderCount: Int,
     onOpenDiffSingerHub: () -> Unit,
+    installedRecognitionModelCount: Int,
+    totalRecognitionModelCount: Int,
+    onOpenRecognitionHub: () -> Unit,
     vocalCacheSummary: String,
     onClearVocalCache: () -> Unit,
     onTestRemoteVocalServer: (String, Int) -> Unit,
@@ -491,20 +503,6 @@ private fun SettingsCategoryContent(
                                             }
                                             SegmentedChoice("English", settings.language == AppLanguage.EN, Modifier.weight(1f)) {
                                                 onUpdateSettings(settings.copy(language = AppLanguage.EN))
-                                            }
-                                        }
-                                    }
-
-                                    SettingsCard(title = s.settingsAnimationSpeed) {
-                                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
-                                            AnimationSpeed.entries.forEach { sp ->
-                                                SegmentedChoice(
-                                                    text = s.animSpeedName(sp),
-                                                    selected = settings.animationSpeed == sp,
-                                                    modifier = Modifier.weight(1f)
-                                                ) {
-                                                    onUpdateSettings(settings.copy(animationSpeed = sp))
-                                                }
                                             }
                                         }
                                     }
@@ -615,6 +613,46 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
+                                    }
+
+                                    SettingsCard(title = s.settingsStartupStudioTitle) {
+                                        SettingsSwitchRow(
+                                            label = s.settingsStartupStudioToggle,
+                                            checked = settings.launchDirectlyToStudio,
+                                            onCheckedChange = { on ->
+                                                onUpdateSettings(settings.copy(launchDirectlyToStudio = on))
+                                            }
+                                        )
+                                        SettingsSwitchRow(
+                                            label = s.settingsIrspIncludeSnapshots,
+                                            checked = settings.includeSnapshotsInIrsp,
+                                            onCheckedChange = { on ->
+                                                onUpdateSettings(settings.copy(includeSnapshotsInIrsp = on))
+                                            }
+                                        )
+                                    }
+
+                                    SettingsCard(title = s.settingsDefaultExportMetaTitle) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            SettingsCompactInputField(
+                                                label = s.exportMetaArtistField,
+                                                value = settings.defaultExportArtist,
+                                                onValueChange = { v -> onUpdateSettings(settings.copy(defaultExportArtist = v)) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                            SettingsCompactInputField(
+                                                label = s.exportMetaAlbumField,
+                                                value = settings.defaultExportAlbum,
+                                                onValueChange = { v -> onUpdateSettings(settings.copy(defaultExportAlbum = v)) },
+                                                modifier = Modifier.weight(1f)
+                                            )
+                                        }
+                                        SettingsCompactInputField(
+                                            label = s.exportMetaCopyrightField,
+                                            value = settings.defaultExportCopyright,
+                                            onValueChange = { v -> onUpdateSettings(settings.copy(defaultExportCopyright = v)) },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
                                     }
 
                                     SettingsCard(title = s.settingsStorageTitle) {
@@ -1236,6 +1274,20 @@ private fun SettingsCategoryContent(
                                                     latestDraftScaleRef[0] = sc
                                                     onDraftUiScaleChange(sc)
                                                     onUpdateSettings(settings.copy(uiScale = sc))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    SettingsCard(title = s.settingsAnimationSpeed) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(7.dp)) {
+                                            AnimationSpeed.entries.forEach { sp ->
+                                                SegmentedChoice(
+                                                    text = s.animSpeedName(sp),
+                                                    selected = settings.animationSpeed == sp,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(animationSpeed = sp))
                                                 }
                                             }
                                         }
@@ -1863,11 +1915,15 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.Extension,
                                         title = s.settingsPluginsGroupLocal,
-                                        accent = Color(0xFF7FA8B4L)
+                                        accent = Color(0xFF7FA8B4L),
+                                        badge = s.betaBadge
                                     )
 
                                     // 6A. Native Android ARM64 CLAP v1.2 Plugins
-                                    SettingsCard(title = if (isZh) "原生 CLAP v1.2 插件（Android ARM64）" else "Native CLAP v1.2 Plugins (ARM64)") {
+                                    SettingsCard(
+                                        title = if (isZh) "原生 CLAP v1.2 插件（Android ARM64）" else "Native CLAP v1.2 Plugins (ARM64)",
+                                        badge = s.betaBadge
+                                    ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1921,7 +1977,7 @@ private fun SettingsCategoryContent(
                                     }
 
                                     // 6B. Android Audio Plugin (AAP v0.12.2)
-                                    SettingsCard(title = s.settingsAapSection) {
+                                    SettingsCard(title = s.settingsAapSection, badge = s.betaBadge) {
                                         SettingsRow(label = s.settingsAapDiscovered(discoveredAapPlugins.size)) {
                                             ActionPill(text = s.aapRescan, accent = p.accentSecondary, onClick = onRescanAapPlugins)
                                         }
@@ -1978,11 +2034,15 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.Lan,
                                         title = s.settingsPluginsGroupStudioLink,
-                                        accent = Color(0xFFD4A276L)
+                                        accent = Color(0xFFD4A276L),
+                                        badge = s.betaBadge
                                     )
 
                                     // 6C. LAN / USB-C PC Plugin Bridge (IridesStudioLink)
-                                    SettingsCard(title = if (isZh) "电脑插件桥接（IridesStudioLink）" else "PC Plugin Bridge (IridesStudioLink)") {
+                                    SettingsCard(
+                                        title = if (isZh) "电脑插件桥接（IridesStudioLink）" else "PC Plugin Bridge (IridesStudioLink)",
+                                        badge = s.betaBadge
+                                    ) {
                                         var draftHost by remember(settings.lanBridgeHost) { mutableStateOf(settings.lanBridgeHost) }
                                         var draftPort by remember(settings.lanBridgePort) { mutableStateOf(settings.lanBridgePort.toString()) }
                                         val isUsbConnected = connectedLanServer?.host == "127.0.0.1"
@@ -2217,7 +2277,10 @@ private fun SettingsCategoryContent(
                                     }
 
                                     // 6D. Remote PC Vocal Render Server (IridesStudioLink — shares PC host)
-                                    SettingsCard(title = s.settingsRemoteVocalTitle) {
+                                    SettingsCard(
+                                        title = s.settingsRemoteVocalTitle,
+                                        badge = s.betaBadge
+                                    ) {
                                         var draftVocalHost by remember(settings.remoteVocalServerHost) { mutableStateOf(settings.remoteVocalServerHost) }
                                         var draftVocalPort by remember(settings.remoteVocalServerPort) { mutableStateOf(settings.remoteVocalServerPort.toString()) }
 
@@ -2346,11 +2409,15 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.RecordVoiceOver,
                                         title = s.settingsPluginsGroupVocal,
-                                        accent = Color(0xFFD492B4L)
+                                        accent = Color(0xFFD492B4L),
+                                        badge = s.betaBadge
                                     )
 
                                     // 6E. OpenUtau Dual-Backend Singing Engine (UTAU oto.ini + DiffSinger ONNX)
-                                    SettingsCard(title = if (isZh) "OpenUtau 歌声合成引擎（DiffSinger ONNX + UTAU）" else "OpenUtau Vocal Engine (DiffSinger ONNX + UTAU)") {
+                                    SettingsCard(
+                                        title = if (isZh) "OpenUtau 歌声合成引擎（DiffSinger ONNX + UTAU）" else "OpenUtau Vocal Engine (DiffSinger ONNX + UTAU)",
+                                        badge = s.betaBadge
+                                    ) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -2453,6 +2520,54 @@ private fun SettingsCategoryContent(
                                             checked = settings.audioToVocalSplitClips
                                         ) {
                                             onUpdateSettings(settings.copy(audioToVocalSplitClips = it))
+                                        }
+                                    }
+
+                                    // ===== GROUP 4: LOCAL AUDIO / VOCAL / LYRICS RECOGNITION (ONNX) =====
+                                    SettingsGroupBanner(
+                                        icon = Icons.Default.GraphicEq,
+                                        title = s.settingsPluginsGroupRecognition,
+                                        accent = Color(0xFF8AB4A8L),
+                                        badge = s.betaBadge
+                                    )
+
+                                    SettingsCard(
+                                        title = if (isZh) "本地神经网络识别模型（ONNX Runtime）" else "Local Neural Recognition Models (ONNX Runtime)",
+                                        badge = s.betaBadge
+                                    ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = if (isZh) {
+                                                        "已安装 $installedRecognitionModelCount / $totalRecognitionModelCount 个本地模型"
+                                                    } else {
+                                                        "$installedRecognitionModelCount / $totalRecognitionModelCount local model(s) installed"
+                                                    },
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Text(
+                                                    text = if (isZh) {
+                                                        "MIDI 转谱 · 人声基频 · 离线歌词 · 去噪 / 去混响 / 人声提取"
+                                                    } else {
+                                                        "MIDI · Vocal F0 · Offline Lyrics · Denoise / De-reverb / Vocals"
+                                                    },
+                                                    color = p.textMuted,
+                                                    fontSize = 10.sp,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis
+                                                )
+                                            }
+                                            ActionPill(
+                                                text = if (isZh) "下载/管理模型" else "Model Hub",
+                                                accent = Color(0xFF8AB4A8L),
+                                                onClick = onOpenRecognitionHub
+                                            )
                                         }
                                     }
                                 }
@@ -2567,12 +2682,20 @@ private fun SettingsCategoryContent(
                                             AboutInfoRow("DiffSinger 生态 (Apache-2.0)", "github.com/openvpi/DiffSinger")
                                             AboutInfoRow("OpenVPI 神经声码器 (按需下载)", "github.com/openvpi/vocoders")
                                             AboutInfoRow("ONNX Runtime (MIT)", "github.com/microsoft/onnxruntime")
+                                            AboutInfoRow("SwiftF0 (MIT)", "github.com/lars76/swift-f0")
+                                            AboutInfoRow("CREPE / PESTO / FCPE ONNX (MIT / LGPL)", "huggingface.co/Scicom-intl")
+                                            AboutInfoRow("Spotify Basic Pitch (Apache-2.0)", "github.com/spotify/basic-pitch")
+                                            AboutInfoRow("SenseVoice / Paraformer / GTCRN / DPDFNet (Apache-2.0)", "github.com/k2-fsa/sherpa-onnx")
+                                            AboutInfoRow("UVR MDX-Net Models (MIT)", "github.com/TRvlvr/model_repo")
+                                            AboutInfoRow("Apache Commons Compress (Apache-2.0)", "commons.apache.org/proper/commons-compress")
                                             AboutInfoRow("TinySoundFont (MIT)", "github.com/schellingb/TinySoundFont")
                                             AboutInfoRow("GeneralUser GS v2.0.3", "github.com/mrbumpy409/GeneralUser-GS")
                                             AboutInfoRow("Oboe (Apache-2.0)", "github.com/google/oboe")
                                             AboutInfoRow("AAP v0.12.2 (MIT)", "github.com/atsushieno/aap-core")
-                                            AboutInfoRow("Jump3r (LGPL v2.1+)", "github.com/Sciss/jump3r")
-                                            AboutInfoRow("Bridge 架构参考 (MIT)", "github.com/apohl79/audiogridder")
+                                            AboutInfoRow("Jump3r / LAME (LGPL v2.1+)", "github.com/Sciss/jump3r")
+                                            AboutInfoRow("Apple ALAC 规范 (Apache-2.0)", "github.com/macosforge/alac")
+                                            AboutInfoRow("IridesStudioLink · Bridge 架构参考 (MIT)", "github.com/apohl79/audiogridder")
+                                            AboutInfoRow("IridesStudioLink · VST3 SDK (GPLv3 / Dual)", "github.com/steinbergmedia/vst3sdk")
                                             AboutInfoRow("VST3 商标声明", "VST is a trademark of Steinberg Media Technologies GmbH")
                                         }
                                     }
@@ -2585,6 +2708,38 @@ private fun SettingsCategoryContent(
                                             accent = p.accentPrimary,
                                             onDismiss = { showChangelogModal = false }
                                         ) {
+                                            ChangelogEntryRow(
+                                                version = "v0.4.3",
+                                                notes = if (isZh) {
+                                                    "正式预览版（汇集 0.4.3dev1–dev4 全部升级）：① 完成 0.4 稳定化核心里程碑（T1–T17）——修复循环回绕无声、上线崩溃自动恢复与必达日志、Schema v5 工程兼容、单文件夹工程与 .irsp 自包含归档、SAF 自定义存储目录、专业多格式音频导出（WAV 16/24/32f、MP3、M4A AAC-LC/HE-AAC/ALAC、FLAC、MIDI + UTF-8 元数据）与 5 标签层级资源库（支持拖拽归类与预览进度条）；② 钢琴窗扩容至完整 MIDI 0–127、新增单指抓手模式与音符量化、平板键盘升级为 88 键、打通全部 7 项普通参数包络实时 DSP 生效且严格前向控制点语义、收严双指/三指防误触；③ 新增公共/私有音频引用审计与异步非阻塞加载，修复 SwiftF0 Float64 输出根因，扩展分类本地 ONNX 模型中心（转 MIDI / 歌声基频 / 离线歌词 / 降噪去混响人声提取）与「音频处理」工作流，升级自适应图标与浮层弹窗视觉；④ 【重要警示】本版本中 AAP（Android Audio Plugin）等第三方插件宿主功能仍处于极不稳定状态，使用过程中可能发生爆音、参数无响应、参数丢失/重置或闪退，请勿用于重要工程并务必提前导出 .irsp 备份。"
+                                                } else {
+                                                    "Milestone Release (consolidates 0.4.3dev1–dev4): 1) Completed 0.4 stabilization milestones (T1–T17): fixed loop-wrap silence, crash auto-recovery & persistent logs, Schema v5 compatibility, single-folder projects & .irsp archives, SAF custom storage, multi-format export (WAV 16/24/32f, MP3, M4A AAC-LC/HE-AAC/ALAC, FLAC, MIDI + UTF-8 metadata), and 5-tab hierarchical Library with drag-to-folder & seekable previews; 2) Full MIDI 0–127 Piano Roll with Hand/Pan mode & Quantize, 88-key touch piano, all 7 ordinary parameter automation envelopes live in C++17 DSP with forward-only breakpoints & strict multi-touch rejection; 3) Media usage audits, async non-blocking audio loading, SwiftF0 Float64 root-cause fix, categorized local ONNX model hub (MIDI / Vocal Pitch / Lyrics ASR / Audio Process denoise, de-reverb & vocal extraction), unzoomed adaptive launcher icon, and unified popovers; 4) [IMPORTANT WARNING] AAP and external plugin hosting remain EXTREMELY UNSTABLE in v0.4.3 — expect potential audio popping/crackling, unresponsive controls, parameter loss/reset, or crashes. Always back up via .irsp."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.3dev4",
+                                                notes = if (isZh) {
+                                                    "问题修复与神经音频扩展版：① 修复 SwiftF0 输出张量为 Float64 导致音频转 MIDI / 转歌声结果为空的严重缺陷，并补齐空结果诊断日志与异常回退；② 修复音轨界面水平缩放滑条左右图标点按无步进，统一音轨与钢琴窗水平/竖直缩放滑条长度及图标样式，并在钢琴窗选择模式前新增单指平移「抓手模式」；③ 收窄公共/私有音频删除警告弹窗、音频转换算法弹窗与模型下载中心宽度，优化更新日志按条换行排版，为主页和资源库工程删除增加确认弹窗，支持主页工程卡片长按唤起菜单，资源库工程与音频支持拖拽进入/移出文件夹及预览进度条调节；④ 修复 Clip 标题文字偏底改为垂直居中，失效音频改用深猩红警示色并移除标题栏警告徽标仅正文居中展示，正常静音操作改名为「禁用片段」避免混淆，补全 MIDI Clip 类型图标，并为 PC 伴侣桥接与远端歌声合成补齐 BETA 徽标；⑤ 扩充分类可下载 ONNX 模型库（MIDI：Basic Pitch / SwiftF0 / CREPE-Tiny / PESTO / FCPE；歌词：SenseVoice / Paraformer-ZH；音频处理：GTCRN 与 DPDFNet 48k 去噪、UVR MDX-Net 去混响与人声提取），音频片段右键新增「音频处理」入口；⑥ 修复桌面自适应图标被异常裁切放大的问题；重构 AAP v0.12.2 插件原生界面承载（基于 SurfaceControlViewHost 内嵌渲染并支持外部 Activity 回退与参数回写）；⑦ 打通除音高外的全部 7 项普通参数包络曲线实时生效（增益、声像、滤波截止/共振、波表形态、延迟/混响发送），修正控制点与手绘曲线仅影响控制点之后区段，并大幅收严双指/三指点击防误触；AI 助手模型选择改为按钮下方悬浮弹窗，节拍器长按设置统一为顶部锚定玻璃浮层。"
+                                                } else {
+                                                    "Bugfix & Neural Audio Expansion: 1) Fixed SwiftF0 empty MIDI/Vocal output caused by Float64 pitch tensor reading and added diagnostic logs; 2) Fixed Arrangement horizontal zoom +/- icon stepping, unified H/V zoom slider lengths & icons across Arrangement and Piano Roll, and added single-finger Hand/Pan mode before Select in Piano Roll; 3) Tightened dialog widths, added per-item changelog line breaks, added delete confirmation dialogs for Home & Library projects, added long-press context menu on Home project cards, and added Library drag-to-folder + seekable preview progress bars for projects & audio; 4) Vertically centered clip titles, switched missing-media warning to deep crimson (body-only centered), renamed mute clip action to Disable, added MIDI clip icon, and added BETA badges to PC Companion Bridge & Remote Vocal Synthesis; 5) Expanded categorized downloadable ONNX models (CREPE-Tiny, PESTO, FCPE, Paraformer-ZH, GTCRN/DPDFNet48 Denoise, UVR MDX-Net De-reverb & Vocal Extraction) with new 'Audio Process' clip menu action; 6) Fixed zoomed/cropped adaptive launcher icon and implemented embedded AAP v0.12.2 native GUI hosting via SurfaceControlViewHost with external Activity fallback; 7) Wired all 7 ordinary parameter automation envelopes (Gain, Pan, Cutoff, Resonance, Morph, Delay/Reverb Sends) into C++17 real-time DSP, ensured breakpoints/freehand strokes never alter preceding curve segments, tightened 2/3-finger tap rejection, converted AI model picker to a floating popup below the button, and unified the Metronome popover style."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.3dev3",
+                                                notes = if (isZh) {
+                                                    "媒体安全、钢琴窗重构与本地神经识别版：① 音频导入与转 MIDI/转歌声全部异步非阻塞化，立即呈现轨道与片段框并以底部向上填充动画展示进度，崩溃自动恢复大工程改为后台异步加载带进度条；② 公共音频删除前自动扫描全部工程占用（支持打包进工程再删除/强制删除），工程私有素材删除支持自动按哈希匹配公共库重链或联动清除引用片段，失效片段显示红框警示并提供右键「清除所有失效的 clip」；资源库切换未保存工程复用「保存并切换」确认弹窗；③ 钢琴窗扩容至完整 MIDI 0–127（C-1–G9）、修复缩放后黑键与 C 标签漂移并移除多余小黑块、彻底消除轨道与面板宽度拖拽延迟；平板钢琴扩展为 88 键（A0–C8）并支持范围条平滑连续滑动；④ 音频转歌声修复乐句连贯性与音色跳变八度误判，新增 SwiftF0 / Spotify Basic Pitch / SenseVoice-Small 本地 ONNX 识别模型管理中心与转换算法选择弹窗，FlexSync 歌声模式精简为纯文字「歌声」，设置页动画速度移入主题页并为插件/歌声/识别功能加上 BETA 徽标；⑤ 无裁切替换全套应用图标并将 GitHub 默认 README 设为简体中文且置顶 Beta 风险提示。"
+                                                } else {
+                                                    "Media Safety, Piano Roll Overhaul & Local Neural Recognition: 1) Made audio import & Audio-to-MIDI/Vocal non-blocking with immediate clip placeholders and bottom-to-top fill animation, plus async crash-recovery loading with progress bar; 2) Added cross-project usage audit before deleting public audio (Pack into projects & delete / Force delete), private sample hash-matching relink & optional clip cleanup, missing-media clip badges + 'Clear All Broken Clips' menu action, and 'Save & Switch' confirmation when switching unsaved projects; 3) Expanded Piano Roll to full MIDI 0–127 (C-1..G9), fixed zoomed vertical drift and removed redundant mini black-key overlays, eliminated track/splitter drag lag, and expanded TabletKeyboard to 88 keys (A0–C8) with smooth animated range slider; 4) Fixed Audio-to-Vocal legato continuity & octave flips, added local ONNX Recognition Model Hub (SwiftF0, Basic Pitch, SenseVoice-Small) & conversion algorithm picker, simplified FlexSync Vocal label, moved Animation Speed into Theme settings, and added BETA badges; 5) Replaced uncropped app icons and updated bilingual READMEs with prominent Beta warning."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.3dev2",
+                                                notes = if (isZh) {
+                                                    "架构升级与问题修复版：① 工程全面升级为单文件夹架构（projects/<工程名>/ 含 project.irides、samples/、snapshots/、preview.wav），以自包含 .irsp 压缩包替代 .iridespkg（设置页可开关是否打包历史快照）；② 重构「文件与导出」浮层，新增格式说明框、明确区分导出文件与分享、新增采样率/位深(16/24/32f)/码率/M4A 编码器(AAC-LC/HE-AAC/ALAC)与 UTF-8 元数据写入，并内置当前工程文件结构管理器与 Collect All；③ 资源库升级为「工程/乐器/效果/插件/音频」横向 5 标签页，支持层级文件夹（与主页双向同步）、收藏星标与右侧收藏筛选、自定义颜色与多选操作，默认启动直入创作室；④ 完整接入 AAP v0.12.2 实时参数控制与原生界面；⑤ 替换全新应用图标，修复歌声渲染后卡顿与高内存占用、底栏 RAM 不刷新与文字不居中、平板钢琴控制栏与关闭键失灵、全屏底栏回弹、片段左裁音符位移、淡入淡出角标难拖拽、关于页裁切，并优化归零优先循环起点与轨道直出 MIDI。"
+                                                } else {
+                                                    "Architecture Upgrade & Polish: 1) Single-folder project layout (projects/<Name>/ with project.irides, samples/, snapshots/, preview.wav) and self-contained .irsp ZIP archives (configurable snapshot bundling in Settings); 2) Redesigned File & Export popover with format explanations, Export to File vs Share, configurable Sample Rate, Bit Depth (16/24/32-bit float), Bitrate, M4A codecs (AAC-LC / HE-AAC / ALAC), UTF-8 metadata, and live Project File Structure manager with Collect All; 3) Upgraded Library to 5 horizontal tabs (Projects / Synths / FX / Plugins / Audio) with synced hierarchical folders, Favorites + filter, per-item custom colors, multi-select, and default direct-to-Studio startup; 4) Wired AAP v0.12.2 parameters and native GUI; 5) Updated app icon, fixed vocal stutter/RAM spike, StudioInfoBar RAM refresh & centering, TabletKeyboard controls/close, fullscreen dock overshoot, left-edge clip trim note shift, fade handle visibility, About text clipping, loop-first Return-to-Start, and direct track MIDI export."
+                                                }
+                                            )
                                             ChangelogEntryRow(
                                                 version = "v0.4.3dev1",
                                                 notes = if (isZh) {
@@ -2881,31 +3036,59 @@ private fun GestureActionDropdownRow(
 @Composable
 private fun AboutInfoRow(label: String, value: String) {
     val p = LocalStudioPalette.current
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(10.dp))
-            .background(p.bgSurface.copy(alpha = 0.72f))
-            .padding(horizontal = 11.dp, vertical = 7.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.SpaceBetween
-    ) {
-        Text(
-            text = label,
-            color = p.textSecondary,
-            fontSize = 11.sp,
-            modifier = Modifier.padding(end = 10.dp)
-        )
-        Text(
-            text = value,
-            color = p.textPrimary,
-            fontFamily = FontFamily.Monospace,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.Medium,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f, fill = false)
-        )
+    val stackVertically = label.length + value.length > 36 || value.length > 28
+    if (stackVertically) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(p.bgSurface.copy(alpha = 0.72f))
+                .padding(horizontal = 11.dp, vertical = 7.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = label,
+                color = p.textSecondary,
+                fontSize = 11.sp,
+                softWrap = true
+            )
+            Text(
+                text = value,
+                color = p.textPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                softWrap = true
+            )
+        }
+    } else {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(RoundedCornerShape(10.dp))
+                .background(p.bgSurface.copy(alpha = 0.72f))
+                .padding(horizontal = 11.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = label,
+                color = p.textSecondary,
+                fontSize = 11.sp,
+                softWrap = true,
+                modifier = Modifier.padding(end = 10.dp)
+            )
+            Text(
+                text = value,
+                color = p.textPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.Medium,
+                softWrap = true,
+                textAlign = androidx.compose.ui.text.style.TextAlign.End,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+        }
     }
 }
 
@@ -3121,7 +3304,32 @@ private fun CategoryNavItem(
 }
 
 @Composable
-private fun SettingsGroupBanner(icon: ImageVector, title: String, accent: Color) {
+private fun SettingsBetaPill(label: String, accent: Color) {
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(accent.copy(alpha = 0.16f))
+            .border(0.6.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+            .padding(horizontal = 5.dp, vertical = 1.dp)
+    ) {
+        Text(
+            text = label,
+            color = accent,
+            fontSize = 8.5.sp,
+            fontFamily = FontFamily.Monospace,
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.5.sp
+        )
+    }
+}
+
+@Composable
+private fun SettingsGroupBanner(
+    icon: ImageVector,
+    title: String,
+    accent: Color,
+    badge: String? = null
+) {
     val p = LocalStudioPalette.current
     Row(
         modifier = Modifier
@@ -3139,6 +3347,9 @@ private fun SettingsGroupBanner(icon: ImageVector, title: String, accent: Color)
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
+        if (!badge.isNullOrBlank()) {
+            SettingsBetaPill(label = badge, accent = p.accentAmber)
+        }
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -3149,7 +3360,11 @@ private fun SettingsGroupBanner(icon: ImageVector, title: String, accent: Color)
 }
 
 @Composable
-private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
+private fun SettingsCard(
+    title: String,
+    badge: String? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
     val p = LocalStudioPalette.current
     val shape = RoundedCornerShape(p.scaledRadius(15.dp))
     Column(
@@ -3161,8 +3376,48 @@ private fun SettingsCard(title: String, content: @Composable ColumnScope.() -> U
             .padding(12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        Text(title, color = p.textSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(title, color = p.textSecondary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+            if (!badge.isNullOrBlank()) {
+                SettingsBetaPill(label = badge, accent = p.accentAmber)
+            }
+        }
         content()
+    }
+}
+
+@Composable
+private fun SettingsCompactInputField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Text(label, color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(34.dp)
+                .clip(RoundedCornerShape(p.scaledRadius(10.dp)))
+                .background(p.bgSurface)
+                .border(0.7.dp, p.borderHairline, RoundedCornerShape(p.scaledRadius(10.dp)))
+                .padding(horizontal = 10.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                textStyle = TextStyle(color = p.textPrimary, fontSize = 11.5.sp),
+                cursorBrush = SolidColor(p.accentPrimary),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
     }
 }
 
@@ -3259,29 +3514,63 @@ private fun StatBadge(label: String, value: String, modifier: Modifier = Modifie
     }
 }
 
+private fun formatChangelogNotes(raw: String): String {
+    if (raw.contains('\n')) return raw
+    return raw
+        .replace(Regex("([：:])\\s*(?=[①②③④⑤⑥⑦⑧⑨⑩]|1\\))"), "$1\n")
+        .replace(Regex("[；;]\\s*(?=[①②③④⑤⑥⑦⑧⑨⑩]|\\d+\\))"), "；\n")
+        .replace(Regex(";\\s+(?=\\d+\\))"), ";\n")
+}
+
 @Composable
 private fun ChangelogEntryRow(version: String, notes: String) {
     val p = LocalStudioPalette.current
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.Top
+    val formatted = remember(notes) { formatChangelogNotes(notes) }
+    val lines = remember(formatted) { formatted.split('\n').map { it.trim() }.filter { it.isNotEmpty() } }
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(12.dp))
+            .background(p.bgSurface.copy(alpha = 0.52f))
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(5.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
-                .background(p.accentPrimary.copy(alpha = 0.14f))
-                .padding(horizontal = 6.dp, vertical = 2.dp)
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
         ) {
-            Text(version, color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(p.accentPrimary.copy(alpha = 0.16f))
+                    .padding(horizontal = 6.dp, vertical = 2.dp)
+            ) {
+                Text(version, color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
+            }
+            if (lines.isNotEmpty() && (lines.first().endsWith("：") || lines.first().endsWith(":"))) {
+                Text(
+                    text = lines.first().trimEnd('：', ':'),
+                    color = p.textPrimary,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
         }
-        Text(
-            text = notes,
-            color = p.textSecondary,
-            fontSize = 10.5.sp,
-            lineHeight = 14.5.sp,
-            modifier = Modifier.weight(1f)
-        )
+        val bodyLines = if (lines.isNotEmpty() && (lines.first().endsWith("：") || lines.first().endsWith(":"))) {
+            lines.drop(1)
+        } else lines
+        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            bodyLines.forEach { line ->
+                Text(
+                    text = line,
+                    color = p.textSecondary,
+                    fontSize = 10.5.sp,
+                    lineHeight = 15.sp
+                )
+            }
+        }
     }
 }
 

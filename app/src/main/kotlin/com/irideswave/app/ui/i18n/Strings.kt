@@ -225,10 +225,13 @@ interface AppStrings {
     val flexAddAnchorHint: String
     val flexClearAnchors: String
     val menuAudioToMidi: String
+    val menuAudioProcess: String
     val menuMidiToAudio: String
     val convertingAudioToMidi: String
+    val processingAudioLabel: String
     val renderingMidiToAudio: String
     val audioToMidiDoneToast: (Int) -> String
+    val audioProcessDoneToast: (Int) -> String
     val midiToAudioDoneToast: (Int) -> String
     val chordSectionTitle: String
     val chordListening: String
@@ -253,6 +256,7 @@ interface AppStrings {
     val remoteAapRunning: String
     // Piano Roll & Bottom Keyboard
     val pianoRollNoClip: String
+    val modeHand: String
     val modeEdit: String
     val modePencil: String
     val velocityLane: String
@@ -577,6 +581,43 @@ interface AppStrings {
     val settingsPluginsGroupLocal: String
     val settingsPluginsGroupStudioLink: String
     val settingsPluginsGroupVocal: String
+    val exportToFileAction: String
+    val exportAudioParamsTitle: String
+    val exportSampleRateLabel: String
+    val exportBitDepthLabel: String
+    val exportBitrateLabel: String
+    val exportM4aCodecLabel: String
+    val exportMetadataTitle: String
+    val exportMetaTitleField: String
+    val exportMetaArtistField: String
+    val exportMetaAlbumField: String
+    val exportMetaYearField: String
+    val exportMetaGenreField: String
+    val exportMetaBpmField: String
+    val exportMetaCopyrightField: String
+    val exportMetaCommentField: String
+    val projectStructureTitle: String
+    val projectStructureExternalWarning: (Int) -> String
+    val projectStructureSelfContained: String
+    val settingsStartupStudioTitle: String
+    val settingsStartupStudioToggle: String
+    val settingsIrspIncludeSnapshots: String
+    val settingsDefaultExportMetaTitle: String
+    val libraryTitle: String
+    val libraryFavoritesFilter: String
+    val libraryChangeColor: String
+    val libraryNewFolder: String
+    val libraryMoveToFolder: String
+    val libraryAllItems: String
+    // v0.4.3dev3 Media Audits, Broken Clips, Save&Switch, Async Recovery, Local Recognition & Beta
+    val clipMissingMediaBadge: String
+    val menuClearAllBrokenClips: String
+    val clearedBrokenClipsToast: (Int) -> String
+    val unsavedSaveSwitch: String
+    val unsavedDiscardSwitch: String
+    val recoveryLoadingTitle: String
+    val settingsPluginsGroupRecognition: String
+    val betaBadge: String
 }
 
 object ZhStrings : AppStrings {
@@ -603,10 +644,11 @@ object ZhStrings : AppStrings {
     override val homeEmptySearch: String = "无匹配作品"
     override val homeRenameProject: String = "重命名"
     override val backToHome: String = "作品"
-    override val resourceBrowser: String = "资源库"
-    override val browserSearchHint: String = "筛选资源"
+    override val resourceBrowser: String = "素材与工程库"
+    override val browserSearchHint: String = "搜索当前分类"
     override val browserCategoryName: (ResourceCategory) -> String = { cat ->
         when (cat) {
+            ResourceCategory.PROJECTS -> "工程"
             ResourceCategory.INSTRUMENTS -> "乐器"
             ResourceCategory.EFFECTS -> "效果"
             ResourceCategory.AAP_PLUGINS -> "插件"
@@ -707,7 +749,7 @@ object ZhStrings : AppStrings {
     override val menuOpenPianoRoll: String = "钢琴窗"
     override val menuClipLength: String = "长度"
     override val menuMergeClips: String = "合并片段"
-    override val menuDeactivateClip: String = "失效片段"
+    override val menuDeactivateClip: String = "禁用片段"
     override val menuActivateClip: String = "启用片段"
     override val menuSelectedCount: (Int) -> String = { "已选 $it 项" }
     override val renameTrackTitle: String = "重命名音轨"
@@ -803,7 +845,7 @@ object ZhStrings : AppStrings {
         when (m) {
             FlexSyncMode.BEAT_SLICE -> "节奏"
             FlexSyncMode.TONAL_SMOOTH -> "旋律"
-            FlexSyncMode.VOCAL_STUDIO -> "人声精修"
+            FlexSyncMode.VOCAL_STUDIO -> "歌声"
             FlexSyncMode.REPITCH -> "变速"
         }
     }
@@ -811,10 +853,13 @@ object ZhStrings : AppStrings {
     override val flexAddAnchorHint: String = "双击波形添加锚点 · 拖动对齐节拍"
     override val flexClearAnchors: String = "清除锚点"
     override val menuAudioToMidi: String = "音频转 MIDI（新建音轨）"
+    override val menuAudioProcess: String = "音频处理（去噪 / 去混响 / 提取人声）"
     override val menuMidiToAudio: String = "MIDI 渲染音频（新建音轨）"
     override val convertingAudioToMidi: String = "正在识别音高并转换 MIDI…"
+    override val processingAudioLabel: String = "正在进行神经音频处理…"
     override val renderingMidiToAudio: String = "正在将 MIDI 渲染为音频…"
     override val audioToMidiDoneToast: (Int) -> String = { "已转换 $it 个音频片段为 MIDI 新轨" }
+    override val audioProcessDoneToast: (Int) -> String = { "已完成 $it 个音频片段处理并输出至新轨" }
     override val midiToAudioDoneToast: (Int) -> String = { "已将 $it 个 MIDI 片段输出至音频新轨" }
     override val chordSectionTitle: String = "和弦与和声推荐"
     override val chordListening: String = "播放或选中音符识别"
@@ -838,6 +883,7 @@ object ZhStrings : AppStrings {
     override val paramChorus: String = "合唱"
     override val remoteAapRunning: String = "AAP 运行中"
     override val pianoRollNoClip: String = "未选中片段"
+    override val modeHand: String = "抓手"
     override val modeEdit: String = "编辑"
     override val modePencil: String = "画笔"
     override val velocityLane: String = "VEL"
@@ -1262,9 +1308,9 @@ object ZhStrings : AppStrings {
     override val recoveryDialogBody: (String) -> String = { name -> "检测到上次会话（$name）异常中断，已为您自动保存最新编辑快照。是否立即恢复？" }
     override val recoveryRestoreAction: String = "恢复上次编辑"
     override val recoveryDiscardAction: String = "放弃恢复"
-    override val fileCollectAll: String = "打包所有音频 (Collect All)"
-    override val fileCollectAllDone: (Int) -> String = { n -> "已归集 $n 个音频文件至工程媒体目录" }
-    override val fileExportPackage: String = "导出工程包 (.iridespkg)"
+    override val fileCollectAll: String = "归集所有音频 (Collect All)"
+    override val fileCollectAllDone: (Int) -> String = { n -> "已归集 $n 个音频文件至工程 samples/" }
+    override val fileExportPackage: String = "导出工程包 (.irsp)"
     override val settingsStorageTitle: String = "工程与资源存储位置"
     override val settingsStorageCurrent: String = "当前目录"
     override val settingsStorageDefaultDesc: String = "应用内部安全目录（默认）"
@@ -1278,6 +1324,42 @@ object ZhStrings : AppStrings {
     override val settingsPluginsGroupLocal: String = "本机插件 (CLAP / AAP)"
     override val settingsPluginsGroupStudioLink: String = "PC 伴侣 IridesStudioLink (桥接与远端歌声)"
     override val settingsPluginsGroupVocal: String = "本地歌声合成引擎 (OpenUtau / DiffSinger)"
+    override val exportToFileAction: String = "导出到文件"
+    override val exportAudioParamsTitle: String = "音频参数"
+    override val exportSampleRateLabel: String = "采样率"
+    override val exportBitDepthLabel: String = "位深"
+    override val exportBitrateLabel: String = "比特率"
+    override val exportM4aCodecLabel: String = "编码器"
+    override val exportMetadataTitle: String = "音频元数据 (UTF-8)"
+    override val exportMetaTitleField: String = "标题"
+    override val exportMetaArtistField: String = "艺术家"
+    override val exportMetaAlbumField: String = "专辑"
+    override val exportMetaYearField: String = "年份"
+    override val exportMetaGenreField: String = "流派"
+    override val exportMetaBpmField: String = "BPM"
+    override val exportMetaCopyrightField: String = "版权信息"
+    override val exportMetaCommentField: String = "备注"
+    override val projectStructureTitle: String = "当前工程文件结构"
+    override val projectStructureExternalWarning: (Int) -> String = { n -> "有 $n 个音频仍引用自公共库，建议点击归集" }
+    override val projectStructureSelfContained: String = "所有音频已归集在工程 samples/ 内"
+    override val settingsStartupStudioTitle: String = "启动行为与工程包"
+    override val settingsStartupStudioToggle: String = "启动时直接进入创作室（恢复上次工程）"
+    override val settingsIrspIncludeSnapshots: String = "导出 .irsp 工程包时包含历史快照"
+    override val settingsDefaultExportMetaTitle: String = "默认导出元数据"
+    override val libraryTitle: String = "资源库"
+    override val libraryFavoritesFilter: String = "仅看收藏"
+    override val libraryChangeColor: String = "自定义颜色"
+    override val libraryNewFolder: String = "新建文件夹"
+    override val libraryMoveToFolder: String = "移至文件夹"
+    override val libraryAllItems: String = "全部"
+    override val clipMissingMediaBadge: String = "素材丢失"
+    override val menuClearAllBrokenClips: String = "清除所有失效的 clip"
+    override val clearedBrokenClipsToast: (Int) -> String = { n -> "已清除 $n 个失效的音频片段" }
+    override val unsavedSaveSwitch: String = "保存并切换"
+    override val unsavedDiscardSwitch: String = "不保存切换"
+    override val recoveryLoadingTitle: String = "正在恢复未保存工程…"
+    override val settingsPluginsGroupRecognition: String = "本地音频 / 歌声与歌词识别引擎"
+    override val betaBadge: String = "BETA"
 }
 
 object EnStrings : AppStrings {
@@ -1304,10 +1386,11 @@ object EnStrings : AppStrings {
     override val homeEmptySearch: String = "No results"
     override val homeRenameProject: String = "Rename"
     override val backToHome: String = "Projects"
-    override val resourceBrowser: String = "Browser"
-    override val browserSearchHint: String = "Filter"
+    override val resourceBrowser: String = "Library"
+    override val browserSearchHint: String = "Search tab"
     override val browserCategoryName: (ResourceCategory) -> String = { cat ->
         when (cat) {
+            ResourceCategory.PROJECTS -> "Projects"
             ResourceCategory.INSTRUMENTS -> "Synths"
             ResourceCategory.EFFECTS -> "FX"
             ResourceCategory.AAP_PLUGINS -> "Plugins"
@@ -1408,8 +1491,8 @@ object EnStrings : AppStrings {
     override val menuOpenPianoRoll: String = "Piano Roll"
     override val menuClipLength: String = "Length"
     override val menuMergeClips: String = "Merge Clips"
-    override val menuDeactivateClip: String = "Deactivate"
-    override val menuActivateClip: String = "Activate"
+    override val menuDeactivateClip: String = "Disable"
+    override val menuActivateClip: String = "Enable"
     override val menuSelectedCount: (Int) -> String = { "$it selected" }
     override val renameTrackTitle: String = "Rename Track"
     override val renameClipTitle: String = "Rename Clip"
@@ -1504,7 +1587,7 @@ object EnStrings : AppStrings {
         when (m) {
             FlexSyncMode.BEAT_SLICE -> "Beats"
             FlexSyncMode.TONAL_SMOOTH -> "Tonal"
-            FlexSyncMode.VOCAL_STUDIO -> "Vocal HQ"
+            FlexSyncMode.VOCAL_STUDIO -> "Vocal"
             FlexSyncMode.REPITCH -> "Repitch"
         }
     }
@@ -1512,10 +1595,13 @@ object EnStrings : AppStrings {
     override val flexAddAnchorHint: String = "Double-tap wave to pin anchor · Drag to align"
     override val flexClearAnchors: String = "Clear Pins"
     override val menuAudioToMidi: String = "Audio to MIDI (New Track)"
+    override val menuAudioProcess: String = "Audio Process (Denoise / De-reverb / Vocals)"
     override val menuMidiToAudio: String = "Render MIDI to Audio (New Track)"
     override val convertingAudioToMidi: String = "Analyzing pitch to MIDI…"
+    override val processingAudioLabel: String = "Processing audio with neural model…"
     override val renderingMidiToAudio: String = "Rendering MIDI to Audio…"
     override val audioToMidiDoneToast: (Int) -> String = { "Converted $it audio clip(s) to new MIDI track" }
+    override val audioProcessDoneToast: (Int) -> String = { "Processed $it audio clip(s) to new Audio track" }
     override val midiToAudioDoneToast: (Int) -> String = { "Rendered $it MIDI clip(s) to new Audio track" }
     override val chordSectionTitle: String = "Chord & Harmony"
     override val chordListening: String = "Play or select notes"
@@ -1539,6 +1625,7 @@ object EnStrings : AppStrings {
     override val paramChorus: String = "Chorus"
     override val remoteAapRunning: String = "AAP Active"
     override val pianoRollNoClip: String = "No clip selected"
+    override val modeHand: String = "Hand"
     override val modeEdit: String = "Edit"
     override val modePencil: String = "Draw"
     override val velocityLane: String = "VEL"
@@ -1963,9 +2050,9 @@ object EnStrings : AppStrings {
     override val recoveryDialogBody: (String) -> String = { name -> "IridesWave closed unexpectedly during \"$name\". Restore your latest automatic recovery snapshot?" }
     override val recoveryRestoreAction: String = "Restore Session"
     override val recoveryDiscardAction: String = "Discard"
-    override val fileCollectAll: String = "Collect All & Save"
-    override val fileCollectAllDone: (Int) -> String = { n -> "Collected $n audio files into project media/" }
-    override val fileExportPackage: String = "Export Package (.iridespkg)"
+    override val fileCollectAll: String = "Collect All Audio"
+    override val fileCollectAllDone: (Int) -> String = { n -> "Collected $n audio files into project samples/" }
+    override val fileExportPackage: String = "Export Package (.irsp)"
     override val settingsStorageTitle: String = "Project & Asset Storage"
     override val settingsStorageCurrent: String = "Active Location"
     override val settingsStorageDefaultDesc: String = "App Private Storage (Default)"
@@ -1979,6 +2066,42 @@ object EnStrings : AppStrings {
     override val settingsPluginsGroupLocal: String = "Local Plugins (CLAP / AAP)"
     override val settingsPluginsGroupStudioLink: String = "PC Companion IridesStudioLink (Bridge & Remote Vocal)"
     override val settingsPluginsGroupVocal: String = "Local Vocal Engine (OpenUtau / DiffSinger)"
+    override val exportToFileAction: String = "Export to File"
+    override val exportAudioParamsTitle: String = "Audio Format Settings"
+    override val exportSampleRateLabel: String = "Sample Rate"
+    override val exportBitDepthLabel: String = "Bit Depth"
+    override val exportBitrateLabel: String = "Bitrate"
+    override val exportM4aCodecLabel: String = "Codec"
+    override val exportMetadataTitle: String = "Audio Metadata (UTF-8)"
+    override val exportMetaTitleField: String = "Title"
+    override val exportMetaArtistField: String = "Artist"
+    override val exportMetaAlbumField: String = "Album"
+    override val exportMetaYearField: String = "Year"
+    override val exportMetaGenreField: String = "Genre"
+    override val exportMetaBpmField: String = "BPM"
+    override val exportMetaCopyrightField: String = "Copyright"
+    override val exportMetaCommentField: String = "Comment"
+    override val projectStructureTitle: String = "Current Project File Structure"
+    override val projectStructureExternalWarning: (Int) -> String = { n -> "$n audio clip(s) still point outside project samples/" }
+    override val projectStructureSelfContained: String = "All audio clips are collected inside project samples/"
+    override val settingsStartupStudioTitle: String = "Startup & Project Archive"
+    override val settingsStartupStudioToggle: String = "Launch directly into Studio (restore last project)"
+    override val settingsIrspIncludeSnapshots: String = "Include history snapshots in .irsp archives"
+    override val settingsDefaultExportMetaTitle: String = "Default Export Metadata"
+    override val libraryTitle: String = "Library"
+    override val libraryFavoritesFilter: String = "Favorites"
+    override val libraryChangeColor: String = "Custom Color"
+    override val libraryNewFolder: String = "New Folder"
+    override val libraryMoveToFolder: String = "Move to Folder"
+    override val libraryAllItems: String = "All"
+    override val clipMissingMediaBadge: String = "Missing"
+    override val menuClearAllBrokenClips: String = "Clear All Broken Clips"
+    override val clearedBrokenClipsToast: (Int) -> String = { n -> "Cleared $n broken audio clip(s)" }
+    override val unsavedSaveSwitch: String = "Save & Switch"
+    override val unsavedDiscardSwitch: String = "Discard & Switch"
+    override val recoveryLoadingTitle: String = "Restoring Unsaved Project…"
+    override val settingsPluginsGroupRecognition: String = "Local Audio / Vocal & Lyrics Recognition"
+    override val betaBadge: String = "BETA"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

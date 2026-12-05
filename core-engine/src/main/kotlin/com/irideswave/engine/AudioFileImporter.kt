@@ -62,16 +62,20 @@ object AudioFileImporter {
         return (sampleRate / 160).coerceIn(128, 384)
     }
 
-    fun decodeFile(file: File, sink: NativePcmSink? = null): DecodedAudioBuffer? {
+    fun decodeFile(
+        file: File,
+        sink: NativePcmSink? = null,
+        onProgress: ((Float) -> Unit)? = null
+    ): DecodedAudioBuffer? {
         if (!file.exists() || !file.isFile || file.length() < 16L) return null
         if (isRiffWaveFile(file)) {
-            val wavRes = runCatching { decodeWavDirectly(file, sink) }
+            val wavRes = runCatching { decodeWavDirectly(file, sink, onProgress) }
                 .onFailure { Log.w(TAG, "Direct WAV decode fallback to MediaCodec for ${file.name}: ${it.message}") }
                 .getOrNull()
             if (wavRes != null) return wavRes
         }
         return runCatching {
-            decodeWithMediaCodec(file, sink)
+            decodeWithMediaCodec(file, sink, onProgress)
         }.onFailure {
             Log.e(TAG, "Failed decoding audio ${file.name}: ${it.message}")
         }.getOrNull()
@@ -93,7 +97,11 @@ object AudioFileImporter {
     /**
      * Bit-exact streaming RIFF/WAVE decoder supporting PCM (8/16/24/32-bit) & IEEE Float (32/64-bit).
      */
-    private fun decodeWavDirectly(file: File, sink: NativePcmSink?): DecodedAudioBuffer? {
+    private fun decodeWavDirectly(
+        file: File,
+        sink: NativePcmSink?,
+        onProgress: ((Float) -> Unit)? = null
+    ): DecodedAudioBuffer? {
         var sessionId = 0L
         var committed = false
         try {
@@ -194,6 +202,8 @@ object AudioFileImporter {
                 val ioFramesPerRead = (65536 / blockAlign).coerceAtLeast(256)
                 val ioBuf = ByteArray(ioFramesPerRead * blockAlign)
                 var bytesRemaining = dataBytes
+                var lastReportedProgress = -1f
+                onProgress?.invoke(0f)
 
                 fun sampleAt(buf: ByteArray, off: Int): Short {
                     return when {
@@ -273,6 +283,13 @@ object AudioFileImporter {
                             blockCounter = 0
                         }
                     }
+                    if (onProgress != null && totalAvailableFrames > 0) {
+                        val frac = (totalFrames.toFloat() / totalAvailableFrames.toFloat()).coerceIn(0f, 0.98f)
+                        if (frac - lastReportedProgress >= 0.025f) {
+                            lastReportedProgress = frac
+                            onProgress.invoke(frac)
+                        }
+                    }
                 }
                 flushChunk()
                 if (blockCounter > 0) finePeaks.add(blockPeak / 32768.0f)
@@ -280,6 +297,7 @@ object AudioFileImporter {
 
                 sink?.finish(sessionId, file.absolutePath, sampleRate)
                 committed = true
+                onProgress?.invoke(1f)
 
                 val durationSec = totalFrames.toDouble() / sampleRate.coerceAtLeast(1)
                 val highResBuckets = computeAdaptivePeakBuckets(durationSec)
@@ -299,7 +317,11 @@ object AudioFileImporter {
         }
     }
 
-    private fun decodeWithMediaCodec(file: File, sink: NativePcmSink?): DecodedAudioBuffer? {
+    private fun decodeWithMediaCodec(
+        file: File,
+        sink: NativePcmSink?,
+        onProgress: ((Float) -> Unit)? = null
+    ): DecodedAudioBuffer? {
         val extractor = MediaExtractor()
         extractor.setDataSource(file.absolutePath)
 
@@ -378,6 +400,8 @@ object AudioFileImporter {
         var sawInputEos = false
         var sawOutputEos = false
         var idleRounds = 0
+        var lastReportedProgress = -1f
+        onProgress?.invoke(0f)
 
         try {
             while (!sawOutputEos && totalFrames < MAX_DECODE_FRAMES && idleRounds < 600) {
@@ -438,6 +462,19 @@ object AudioFileImporter {
                                     pushFrame(sL, sR)
                                 }
                             }
+                            if (onProgress != null) {
+                                val frac = when {
+                                    durationUs > 0L && bufferInfo.presentationTimeUs > 0L ->
+                                        (bufferInfo.presentationTimeUs.toDouble() / durationUs.toDouble()).toFloat()
+                                    estimatedFrames > 0 ->
+                                        (totalFrames.toFloat() / estimatedFrames.toFloat())
+                                    else -> 0f
+                                }.coerceIn(0f, 0.98f)
+                                if (frac - lastReportedProgress >= 0.025f) {
+                                    lastReportedProgress = frac
+                                    onProgress.invoke(frac)
+                                }
+                            }
                             codec.releaseOutputBuffer(outIdx, false)
                             if ((bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
                                 sawOutputEos = true
@@ -476,6 +513,7 @@ object AudioFileImporter {
         if (totalFrames <= 0) return null
         sink?.finish(sessionId, file.absolutePath, sampleRate)
         committed = true
+        onProgress?.invoke(1f)
 
         val durationSec = totalFrames.toDouble() / sampleRate.coerceAtLeast(1)
         val highResBuckets = computeAdaptivePeakBuckets(durationSec)

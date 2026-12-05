@@ -10,6 +10,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -26,10 +27,12 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.DriveFileMove
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -143,6 +146,12 @@ fun HomeScreen(
     var rememberedOpenFolder by remember { mutableStateOf<ProjectFolder?>(null) }
     var selectionMode by remember { mutableStateOf(false) }
     var selectedFiles by remember { mutableStateOf<Set<String>>(emptySet()) }
+    LaunchedEffect(projects) {
+        val validNames = projects.map { it.fileName }.toSet()
+        if (selectedFiles.any { it !in validNames }) {
+            selectedFiles = selectedFiles.intersect(validNames)
+        }
+    }
 
     var renamingMeta by remember { mutableStateOf<SavedProjectMeta?>(null) }
     var showCreateFolderDialog by remember { mutableStateOf(false) }
@@ -170,13 +179,32 @@ fun HomeScreen(
     }
     if (activeOpenFolder != null) rememberedOpenFolder = activeOpenFolder
 
+    val openedSubFolders = remember(folders, openedFolderId) {
+        if (openedFolderId == null) emptyList()
+        else folders.filter { it.parentId == openedFolderId }
+    }
     val openedFolderProjects = remember(projects, openedFolderId) {
         if (openedFolderId == null) emptyList()
         else projects.filter { it.folderId == openedFolderId }
     }
 
+    // Helper: collect all descendant folder IDs (including self) for accurate folder card preview thumbnails
+    fun collectSubtreeProjects(rootId: String): List<SavedProjectMeta> {
+        val ids = HashSet<String>()
+        val queue = ArrayDeque<String>()
+        ids.add(rootId)
+        queue.add(rootId)
+        while (queue.isNotEmpty()) {
+            val cur = queue.removeFirst()
+            folders.forEach { f ->
+                if (f.parentId == cur && ids.add(f.id)) queue.add(f.id)
+            }
+        }
+        return projects.filter { it.folderId in ids }
+    }
+
     // Main Desktop Grid entries:
-    // - No search: Folders first, followed by unfiled root projects (projects inside folders stay inside their folder!)
+    // - No search: Root folders first, followed by unfiled root projects (subfolders open inside parent folder!)
     // - Searching: Flat filtered projects matching query
     val desktopEntries = remember(projects, folders, validFolderIds, searchQuery) {
         val q = searchQuery.trim().lowercase()
@@ -185,8 +213,8 @@ fun HomeScreen(
                 .map { DesktopGridEntry.ProjectEntry(it) }
         } else {
             val out = mutableListOf<DesktopGridEntry>()
-            folders.forEach { fld ->
-                out.add(DesktopGridEntry.FolderEntry(fld, projects.filter { it.folderId == fld.id }))
+            folders.filter { it.parentId == null || it.parentId !in validFolderIds }.forEach { fld ->
+                out.add(DesktopGridEntry.FolderEntry(fld, collectSubtreeProjects(fld.id)))
             }
             projects.filter { it.folderId == null || it.folderId !in validFolderIds }
                 .forEach { out.add(DesktopGridEntry.ProjectEntry(it)) }
@@ -647,7 +675,7 @@ fun HomeScreen(
                                 val isPlaying = previewPlayingFileName == meta.fileName
                                 val isLoading = previewLoadingFileName == meta.fileName
                                 val isSelected = meta.fileName in selectedFiles
-                                val isDraggingThis = meta.fileName in draggingFileNames
+                                val isDraggingThis = meta.fileName in draggingFileNames && dragTotalDist > 18f
 
                                 ProjectGalleryCard(
                                     meta = meta,
@@ -796,6 +824,11 @@ fun HomeScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
+                        if (fld.parentId != null && fld.parentId in validFolderIds) {
+                            IconToolButton(width = 30.dp, height = 30.dp, onClick = { openedFolderId = fld.parentId }) { fg ->
+                                Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+                            }
+                        }
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
@@ -813,7 +846,7 @@ fun HomeScreen(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Text(
-                                text = s.homeFolderCount(openedFolderProjects.size),
+                                text = s.homeFolderCount(openedSubFolders.size + openedFolderProjects.size),
                                 color = p.textMuted,
                                 fontSize = 11.sp
                             )
@@ -830,8 +863,8 @@ fun HomeScreen(
                     }
                 }
 
-                // Projects Grid inside Open Folder (long-press drag OUTSIDE overlay bounds pulls out to desktop!)
-                if (openedFolderProjects.isEmpty()) {
+                // Projects & Subfolders Grid inside Open Folder (long-press drag OUTSIDE overlay bounds pulls out to desktop!)
+                if (openedSubFolders.isEmpty() && openedFolderProjects.isEmpty()) {
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -849,6 +882,20 @@ fun HomeScreen(
                         verticalArrangement = Arrangement.spacedBy(14.dp),
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     ) {
+                        items(openedSubFolders, key = { "sub_${it.id}" }) { subFld ->
+                            FolderDesktopCard(
+                                folder = subFld,
+                                children = collectSubtreeProjects(subFld.id),
+                                isDropHover = hoveredFolderId == subFld.id,
+                                onBoundsInRoot = { rect -> folderCardBounds[subFld.id] = rect },
+                                onOpen = { openedFolderId = subFld.id },
+                                onRename = { renamingFolder = subFld },
+                                onDelete = {
+                                    folderCardBounds.remove(subFld.id)
+                                    onDeleteFolder(subFld.id)
+                                }
+                            )
+                        }
                         items(openedFolderProjects, key = { it.fileName }) { meta ->
                             val isPlaying = previewPlayingFileName == meta.fileName
                             val isLoading = previewLoadingFileName == meta.fileName
@@ -988,14 +1035,13 @@ fun HomeScreen(
                     Text(s.homeMoveToFolder, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
 
-                // Batch Delete
+                // Batch Delete (opens confirmation dialog in parent)
                 Row(
                     modifier = Modifier
                         .clip(RoundedCornerShape(12.dp))
                         .background(if (selectedFiles.isNotEmpty()) p.accentArm.copy(alpha = 0.18f) else p.bgSurface.copy(alpha = 0.4f))
                         .clickable(enabled = selectedFiles.isNotEmpty()) {
                             onDeleteProjects(selectedFiles)
-                            selectedFiles = emptySet()
                         }
                         .padding(horizontal = 12.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1213,6 +1259,7 @@ private fun FolderDesktopCard(
     val cardShape = RoundedCornerShape(20.dp)
     var menuExpanded by remember { mutableStateOf(false) }
 
+    val view = LocalView.current
     val hoverScale by animateFloatAsState(
         targetValue = if (isDropHover) 1.045f else 1.0f,
         animationSpec = tween(StudioMotion.durationMs(140, animSpeed)),
@@ -1223,6 +1270,26 @@ private fun FolderDesktopCard(
         modifier = Modifier
             .scale(hoverScale)
             .onGloballyPositioned { coords -> onBoundsInRoot(coords.boundsInRoot()) }
+            .pointerInput(folder.id) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                        if (ev.type == PointerEventType.Press && ev.buttons.isSecondaryPressed) {
+                            ev.changes.forEach { it.consume() }
+                            menuExpanded = true
+                        }
+                    }
+                }
+            }
+            .pointerInput(folder.id) {
+                detectTapGestures(
+                    onTap = { onOpen() },
+                    onLongPress = {
+                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                        menuExpanded = true
+                    }
+                )
+            }
     ) {
         Column(
             modifier = Modifier
@@ -1239,8 +1306,7 @@ private fun FolderDesktopCard(
                     color = if (isDropHover) p.accentPrimary else Color.Transparent,
                     shape = cardShape
                 )
-                .glassBorder(cardShape)
-                .clickable { onOpen() },
+                .glassBorder(cardShape),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // 2x2 Android-Launcher Miniature Preview Grid
@@ -1445,14 +1511,35 @@ private fun ProjectGalleryCard(
         modifier = Modifier
             .alpha(if (isBeingDragged) 0.35f else 1f)
             .onGloballyPositioned { coords -> cardRootOrigin = coords.positionInRoot() }
+            .pointerInput(meta.fileName) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Main)
+                        if (ev.type == PointerEventType.Press && ev.buttons.isSecondaryPressed) {
+                            ev.changes.forEach { it.consume() }
+                            menuExpanded = true
+                        }
+                    }
+                }
+            }
             .pointerInput(meta.fileName, selectionMode, isSelected) {
+                var localDragDist = 0f
                 detectDragGesturesAfterLongPress(
-                    onDragStart = { localOffset -> startCb(cardRootOrigin + localOffset) },
+                    onDragStart = { localOffset ->
+                        localDragDist = 0f
+                        startCb(cardRootOrigin + localOffset)
+                    },
                     onDrag = { change, dragAmount ->
                         change.consume()
+                        localDragDist += abs(dragAmount.x) + abs(dragAmount.y)
                         deltaCb(dragAmount)
                     },
-                    onDragEnd = { endCb() },
+                    onDragEnd = {
+                        endCb()
+                        if (localDragDist <= 22f) {
+                            menuExpanded = true
+                        }
+                    },
                     onDragCancel = { cancelCb() }
                 )
             }

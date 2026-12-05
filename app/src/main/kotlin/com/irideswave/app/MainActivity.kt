@@ -34,7 +34,12 @@ class MainActivity : ComponentActivity() {
             ensureDemoProjectSeeded()
         }
         val savedSettings = storage.loadSettings()
-        val starterProject = DemoProjectFactory.createStarterSession()
+        val initialBundle = if (savedSettings.launchDirectlyToStudio) {
+            val preferred = savedSettings.lastOpenedProjectFileName.takeIf { it.isNotBlank() }
+                ?.let { storage.loadProjectBundle(it) }
+            preferred ?: storage.listProjects().firstOrNull()?.let { storage.loadProjectBundle(it.fileName) }
+        } else null
+        val starterProject = initialBundle?.project ?: DemoProjectFactory.createStarterSession()
 
         audioEngine = IridesAudioEngine(applicationContext).apply {
             setBufferMultiplier(savedSettings.bufferMultiplier)

@@ -926,19 +926,28 @@ fun SegmentedLedMeter(
 @Composable
 fun HorizontalResizeSplitter(
     onDragDeltaPx: (Float) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDragStart: () -> Unit = {},
+    onDragEnd: () -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
     val cb by rememberUpdatedState(onDragDeltaPx)
+    val startCb by rememberUpdatedState(onDragStart)
+    val endCb by rememberUpdatedState(onDragEnd)
     Box(
         modifier = modifier
             .fillMaxWidth()
             .height(9.dp)
             .pointerInput(Unit) {
-                detectDragGestures { change, dragAmount ->
-                    change.consume()
-                    cb(dragAmount.y)
-                }
+                detectDragGestures(
+                    onDragStart = { startCb() },
+                    onDragEnd = { endCb() },
+                    onDragCancel = { endCb() },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        cb(dragAmount.y)
+                    }
+                )
             },
         contentAlignment = Alignment.Center
     ) {
@@ -955,19 +964,28 @@ fun HorizontalResizeSplitter(
 @Composable
 fun VerticalResizeSplitter(
     onDragDeltaPx: (Float) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDragStart: () -> Unit = {},
+    onDragEnd: () -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
     val cb by rememberUpdatedState(onDragDeltaPx)
+    val startCb by rememberUpdatedState(onDragStart)
+    val endCb by rememberUpdatedState(onDragEnd)
     Box(
         modifier = modifier
             .width(8.dp)
             .fillMaxHeight()
             .pointerInput(Unit) {
-                detectDragGestures { change, dragAmount ->
-                    change.consume()
-                    cb(dragAmount.x)
-                }
+                detectDragGestures(
+                    onDragStart = { startCb() },
+                    onDragEnd = { endCb() },
+                    onDragCancel = { endCb() },
+                    onDrag = { change, dragAmount ->
+                        change.consume()
+                        cb(dragAmount.x)
+                    }
+                )
             },
         contentAlignment = Alignment.Center
     ) {

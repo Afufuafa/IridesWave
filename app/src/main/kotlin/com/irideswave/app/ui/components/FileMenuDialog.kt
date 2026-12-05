@@ -8,19 +8,14 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.filled.NoteAdd
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.Icon
-import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -32,7 +27,6 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -46,13 +40,16 @@ import com.irideswave.app.ui.i18n.formatWorkDuration
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.model.AudioExportConfig
+import com.irideswave.model.AudioExportMetadata
 import com.irideswave.model.ClipArrangementOps
 import com.irideswave.model.DawProjectModel
+import com.irideswave.model.DawSettingsModel
+import com.irideswave.model.M4aAudioCodec
+import com.irideswave.model.ProjectStructureSnapshot
 import com.irideswave.model.SavedProjectMeta
 import com.irideswave.model.TrackModel
-import java.text.SimpleDateFormat
-import java.util.Date
-import java.util.Locale
+import java.util.Calendar
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -65,7 +62,10 @@ enum class ExportFormat(val extension: String, val mimeType: String, val shortLa
     AUDIO_M4A("m4a", "audio/mp4", "M4A"),
     AUDIO_FLAC("flac", "audio/flac", "FLAC"),
     MIDI_SMF("mid", "audio/midi", "MIDI"),
-    PROJECT_IRIDES("irides", "application/json", "IRIDES")
+    PROJECT_IRSP("irsp", "application/zip", "IRSP");
+
+    val isAudio: Boolean
+        get() = this == AUDIO_WAV || this == AUDIO_MP3 || this == AUDIO_M4A || this == AUDIO_FLAC
 }
 
 data class ExportRangeSpec(
@@ -75,38 +75,187 @@ data class ExportRangeSpec(
     val endBar: Int
 )
 
+private fun formatBytesCompact(bytes: Long): String {
+    val b = bytes.coerceAtLeast(0L)
+    return when {
+        b >= 1024L * 1024L -> "%.1f MB".format(b / (1024.0 * 1024.0))
+        b >= 1024L -> "%.1f KB".format(b / 1024.0)
+        else -> "$b B"
+    }
+}
+
+private fun formatDescriptionText(
+    format: ExportFormat,
+    config: AudioExportConfig,
+    includeSnapshotsInIrsp: Boolean,
+    isZh: Boolean
+): String = when (format) {
+    ExportFormat.AUDIO_WAV -> if (isZh) {
+        val depthStr = if (config.bitDepth == 32) "32-bit 浮点" else "${config.bitDepth}-bit PCM"
+        "无损非压缩标准母带音频（${config.sampleRate / 1000.0} kHz · $depthStr），支持 RIFF INFO + ID3v2 UTF-8 元数据，适合二次混音与专业后期。"
+    } else {
+        val depthStr = if (config.bitDepth == 32) "32-bit Float" else "${config.bitDepth}-bit PCM"
+        "Uncompressed studio master WAV (${config.sampleRate / 1000.0} kHz · $depthStr) with RIFF INFO + ID3v2 UTF-8 metadata."
+    }
+    ExportFormat.AUDIO_MP3 -> if (isZh) {
+        "高兼容性有损压缩音频（LAME ${config.bitrateKbps} kbps · ${config.sampleRate / 1000.0} kHz），内嵌 ID3v2.4 UTF-8 标签，体积小巧便于试听分享。"
+    } else {
+        "Universal lossy MP3 (LAME ${config.bitrateKbps} kbps · ${config.sampleRate / 1000.0} kHz) with UTF-8 ID3v2.4 tags for easy sharing."
+    }
+    ExportFormat.AUDIO_M4A -> when (config.m4aCodec) {
+        M4aAudioCodec.ALAC -> if (isZh) {
+            "Apple Lossless 无损音频（ALAC ${config.bitDepth}-bit · ${config.sampleRate / 1000.0} kHz），兼容苹果生态与现代播放器，内嵌 MP4 UTF-8 元数据。"
+        } else {
+            "Apple Lossless (ALAC ${config.bitDepth}-bit · ${config.sampleRate / 1000.0} kHz) in M4A container with UTF-8 MP4 metadata."
+        }
+        M4aAudioCodec.HE_AAC -> if (isZh) {
+            "高效压缩 HE-AAC 音频（${config.bitrateKbps} kbps · ${config.sampleRate / 1000.0} kHz），在极低码率下保持明亮高频，适合网络传输与语音小样。"
+        } else {
+            "High-Efficiency AAC (${config.bitrateKbps} kbps · ${config.sampleRate / 1000.0} kHz) optimized for compact streaming demos."
+        }
+        M4aAudioCodec.AAC_LC -> if (isZh) {
+            "现代通用 AAC-LC 音频（${config.bitrateKbps} kbps · ${config.sampleRate / 1000.0} kHz），同码率下音质优于 MP3，内嵌标准 MP4 UTF-8 标签。"
+        } else {
+            "Modern AAC-LC (${config.bitrateKbps} kbps · ${config.sampleRate / 1000.0} kHz) offering cleaner highs than MP3 with UTF-8 MP4 tags."
+        }
+    }
+    ExportFormat.AUDIO_FLAC -> if (isZh) {
+        "开源无损压缩音频（${config.bitDepth}-bit · ${config.sampleRate / 1000.0} kHz），音质与 WAV 完全一致且体积更小，内嵌 VORBIS_COMMENT UTF-8 标签。"
+    } else {
+        "Open-source lossless FLAC (${config.bitDepth}-bit · ${config.sampleRate / 1000.0} kHz) with bit-exact audio and UTF-8 VORBIS_COMMENT tags."
+    }
+    ExportFormat.MIDI_SMF -> if (isZh) {
+        "标准多轨 MIDI 工程文件（SMF Type 1 · 480 PPQ），仅导出音符、速度与 UTF-8 曲目信息，可在任意桌面/移动端宿主中重新编配。"
+    } else {
+        "Standard Multi-Track MIDI (SMF Type 1 · 480 PPQ) containing notes, tempo, and UTF-8 text metadata for cross-DAW exchange."
+    }
+    ExportFormat.PROJECT_IRSP -> if (isZh) {
+        val snapNote = if (includeSnapshotsInIrsp) "包含历史快照（可在设置中关闭）" else "不含历史快照（可在设置中开启）"
+        "IridesWave 自包含工程归档包（ZIP）：内含 project.irides、全部采样 samples/ 与试听音频，$snapNote，跨设备迁移不丢音频。"
+    } else {
+        val snapNote = if (includeSnapshotsInIrsp) "includes history snapshots (configurable in Settings)" else "excludes history snapshots (configurable in Settings)"
+        "Self-contained IridesWave Project Archive (ZIP): bundles project.irides, all samples/, and preview audio; $snapNote."
+    }
+}
+
+private fun allowedSampleRatesFor(format: ExportFormat, m4aCodec: M4aAudioCodec): List<Int> = when (format) {
+    ExportFormat.AUDIO_MP3 -> listOf(44100, 48000)
+    ExportFormat.AUDIO_M4A -> if (m4aCodec == M4aAudioCodec.ALAC) {
+        listOf(44100, 48000, 88200, 96000)
+    } else {
+        listOf(44100, 48000)
+    }
+    ExportFormat.AUDIO_WAV, ExportFormat.AUDIO_FLAC -> listOf(44100, 48000, 88200, 96000)
+    else -> listOf(48000)
+}
+
+private fun allowedBitDepthsFor(format: ExportFormat, m4aCodec: M4aAudioCodec): List<Int> = when (format) {
+    ExportFormat.AUDIO_WAV -> listOf(16, 24, 32)
+    ExportFormat.AUDIO_FLAC -> listOf(16, 24)
+    ExportFormat.AUDIO_M4A -> if (m4aCodec == M4aAudioCodec.ALAC) listOf(16, 24) else emptyList()
+    else -> emptyList()
+}
+
+private fun allowedBitratesFor(format: ExportFormat, m4aCodec: M4aAudioCodec): List<Int> = when (format) {
+    ExportFormat.AUDIO_MP3 -> listOf(128, 192, 256, 320)
+    ExportFormat.AUDIO_M4A -> when (m4aCodec) {
+        M4aAudioCodec.AAC_LC -> listOf(128, 192, 256, 320)
+        M4aAudioCodec.HE_AAC -> listOf(64, 96, 128)
+        M4aAudioCodec.ALAC -> emptyList()
+    }
+    else -> emptyList()
+}
+
+private fun formatSampleRateLabel(sr: Int): String = when (sr) {
+    44100 -> "44.1k"
+    48000 -> "48k"
+    88200 -> "88.2k"
+    96000 -> "96k"
+    else -> "${sr / 1000}k"
+}
+
 /**
- * ReveriePaint-inspired Top-Right Floating File / Export / Share / Creative Log Popover.
- *  - Unified entry/exit animation driven by StudioMotion & user AnimationSpeed.
- *  - Supports WAV, MP3 (320k LAME), M4A (AAC), FLAC (Lossless), MIDI, and .irides Project export (Save & Share).
- *  - Creative Log sits cleanly at the BOTTOM below all file & export actions.
+ * Top-Right Floating File / Export / Share / Project Structure / Creative Log Popover.
+ *  - Export formats: WAV / MP3 / M4A (AAC-LC, HE-AAC, ALAC) / FLAC / MIDI / IRSP (.irsp ZIP).
+ *  - Per-format explanation box + audio format parameter selectors + UTF-8 metadata editor.
+ *  - Current Project File Structure Manager + Collect All Audio button.
+ *  - Creative Log sits cleanly at the BOTTOM.
  */
 @Composable
 fun FileExportPopover(
     visible: Boolean,
     project: DawProjectModel,
-    savedProjects: List<SavedProjectMeta>,
+    settings: DawSettingsModel,
+    structure: ProjectStructureSnapshot?,
     onSaveLocalProject: (String) -> Unit,
-    onExportSaveFormat: (ExportFormat, ExportRangeSpec?) -> Unit,
-    onExportShareFormat: (ExportFormat, ExportRangeSpec?) -> Unit,
+    onExportSaveFormat: (ExportFormat, ExportRangeSpec?, AudioExportConfig) -> Unit,
+    onExportShareFormat: (ExportFormat, ExportRangeSpec?, AudioExportConfig) -> Unit,
     onSyncLoopRangeToTimeline: (Double, Double) -> Unit = { _, _ -> },
-    onImportAudio: () -> Unit,
-    onImportProjectFile: () -> Unit,
     onCollectAllMedia: () -> Unit = {},
-    onExportProjectPackage: () -> Unit = {},
-    onNewProject: () -> Unit,
-    onLoadProject: (String) -> Unit,
-    onDeleteProject: (String) -> Unit,
+    onDeleteProjectSample: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
+    val isZh = s.cancel == "取消"
     var nameInput by remember(project.name) { mutableStateOf(project.name) }
     var selectedFormat by remember { mutableStateOf(ExportFormat.AUDIO_WAV) }
     var useRangeExport by remember { mutableStateOf(false) }
+
+    // Audio encoding parameters & metadata state
+    var sampleRate by remember { mutableIntStateOf(48000) }
+    var bitDepth by remember { mutableIntStateOf(24) }
+    var bitrateKbps by remember { mutableIntStateOf(320) }
+    var m4aCodec by remember { mutableStateOf(M4aAudioCodec.AAC_LC) }
+
+    val defaultYear = remember { Calendar.getInstance().get(Calendar.YEAR).toString() }
+    var metaTitle by remember(project.name) { mutableStateOf(project.name) }
+    var metaArtist by remember(settings.defaultExportArtist) { mutableStateOf(settings.defaultExportArtist) }
+    var metaAlbum by remember(settings.defaultExportAlbum) { mutableStateOf(settings.defaultExportAlbum) }
+    var metaYear by remember { mutableStateOf(defaultYear) }
+    var metaGenre by remember { mutableStateOf("") }
+    var metaBpmText by remember(project.bpm) { mutableStateOf(project.bpm.roundToInt().toString()) }
+    var metaCopyright by remember(settings.defaultExportCopyright) { mutableStateOf(settings.defaultExportCopyright) }
+    var metaComment by remember { mutableStateOf("") }
+    var showMetadataEditor by remember { mutableStateOf(false) }
+    var showStructureTree by remember { mutableStateOf(true) }
+    var showSamplesList by remember { mutableStateOf(false) }
+
+    // Keep parameter selections valid whenever format or M4A codec changes
+    LaunchedEffect(selectedFormat, m4aCodec) {
+        val validSrs = allowedSampleRatesFor(selectedFormat, m4aCodec)
+        if (validSrs.isNotEmpty() && sampleRate !in validSrs) {
+            sampleRate = validSrs.lastOrNull { it <= 48000 } ?: validSrs.first()
+        }
+        val validDepths = allowedBitDepthsFor(selectedFormat, m4aCodec)
+        if (validDepths.isNotEmpty() && bitDepth !in validDepths) {
+            bitDepth = validDepths.firstOrNull { it == 24 } ?: validDepths.first()
+        }
+        val validRates = allowedBitratesFor(selectedFormat, m4aCodec)
+        if (validRates.isNotEmpty() && bitrateKbps !in validRates) {
+            bitrateKbps = if (m4aCodec == M4aAudioCodec.HE_AAC) 96 else validRates.last()
+        }
+    }
+
+    fun buildExportConfig(): AudioExportConfig = AudioExportConfig(
+        sampleRate = sampleRate,
+        bitDepth = bitDepth,
+        bitrateKbps = bitrateKbps,
+        m4aCodec = m4aCodec,
+        metadata = AudioExportMetadata(
+            title = metaTitle.trim().ifBlank { nameInput.trim().ifBlank { project.name } },
+            artist = metaArtist.trim(),
+            album = metaAlbum.trim(),
+            year = metaYear.trim(),
+            genre = metaGenre.trim(),
+            bpm = metaBpmText.toIntOrNull()?.coerceIn(20, 400) ?: project.bpm.roundToInt(),
+            copyright = metaCopyright.trim(),
+            comment = metaComment.trim()
+        )
+    )
+
     val beatsPerBar = project.beatsPerBar.coerceAtLeast(1.0)
-    // Skip computing project bar length on every edit while the popover is hidden
     var cachedSongTotalBars by remember { mutableIntStateOf(project.totalBars.coerceAtLeast(4)) }
     if (visible) {
         cachedSongTotalBars = remember(project.editCount, project.totalBars, beatsPerBar) {
@@ -123,12 +272,10 @@ fun FileExportPopover(
     var rangeEndBar by remember(visible, project.loopEndBeat) {
         mutableIntStateOf(ceil(project.loopEndBeat / beatsPerBar).toInt().coerceIn(rangeStartBar, songTotalBars))
     }
-    var showLocalList by remember { mutableStateOf(false) }
-    val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
     val cardShape = RoundedCornerShape(22.dp)
 
     fun currentExportRangeOrNull(): ExportRangeSpec? {
-        if (!useRangeExport) return null
+        if (!useRangeExport || selectedFormat == ExportFormat.PROJECT_IRSP) return null
         val sb = rangeStartBar.coerceIn(1, songTotalBars)
         val eb = rangeEndBar.coerceIn(sb, songTotalBars)
         return ExportRangeSpec(
@@ -140,7 +287,6 @@ fun FileExportPopover(
     }
 
     Box(modifier = Modifier.fillMaxSize()) {
-        // Dimmed click-outside scrim
         AnimatedVisibility(
             visible = visible,
             enter = StudioMotion.scrimEnter(animSpeed),
@@ -157,7 +303,6 @@ fun FileExportPopover(
             )
         }
 
-        // Animated Top-Right Floating Glass Card
         AnimatedVisibility(
             visible = visible,
             enter = StudioMotion.topRightPopoverEnter(animSpeed),
@@ -168,7 +313,7 @@ fun FileExportPopover(
         ) {
             Column(
                 modifier = Modifier
-                    .width(348.dp)
+                    .width(376.dp)
                     .shadow(26.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(cardShape)
                     .background(p.bgElevated.copy(alpha = 0.97f))
@@ -176,10 +321,10 @@ fun FileExportPopover(
                     .clickable(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() }
-                    ) { /* eat clicks inside popover */ }
+                    ) {}
                     .verticalScroll(rememberScrollState())
                     .padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(11.dp)
+                verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Header
                 Row(
@@ -193,7 +338,7 @@ fun FileExportPopover(
                     }
                 }
 
-                // 1. Project Name + Local Save (lightweight Morandi BasicTextField for zero-lag popover open!)
+                // 1. Project Name + Local Save
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -203,7 +348,7 @@ fun FileExportPopover(
                     Box(
                         modifier = Modifier
                             .weight(1f)
-                            .height(40.dp)
+                            .height(38.dp)
                             .clip(nameShape)
                             .background(p.bgPanel)
                             .border(0.8.dp, p.borderSubtle, nameShape)
@@ -222,47 +367,22 @@ fun FileExportPopover(
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
-                    Box(
+                    Row(
                         modifier = Modifier
-                            .height(40.dp)
+                            .height(38.dp)
                             .clip(RoundedCornerShape(12.dp))
                             .background(p.accentPrimary.copy(alpha = 0.18f))
                             .clickable { onSaveLocalProject(nameInput.trim().ifBlank { project.name }) }
-                            .padding(horizontal = 12.dp),
-                        contentAlignment = Alignment.Center
+                            .padding(horizontal = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        Icon(Icons.Default.Save, contentDescription = s.fileSave, tint = p.accentPrimary, modifier = Modifier.size(18.dp))
+                        Icon(Icons.Default.Save, contentDescription = s.fileSave, tint = p.accentPrimary, modifier = Modifier.size(16.dp))
+                        Text(s.exportSaveAction, color = p.accentPrimary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                     }
                 }
 
-                // 1b. Export Scope: Full Song vs Fragment Range (Numeric Bars + Visual Mini-Timeline!)
-                ExportRangeSelectorCard(
-                    project = project,
-                    useRangeExport = useRangeExport,
-                    startBar = rangeStartBar,
-                    endBar = rangeEndBar,
-                    totalSongBars = songTotalBars,
-                    onToggleUseRange = { useRangeExport = it },
-                    onChangeBars = { sb, eb ->
-                        val cStart = sb.coerceIn(1, songTotalBars)
-                        val cEnd = eb.coerceIn(cStart, songTotalBars)
-                        rangeStartBar = cStart
-                        rangeEndBar = cEnd
-                    },
-                    onPullFromTimelineLoop = {
-                        val sb = (floor(project.loopStartBeat / beatsPerBar).toInt() + 1).coerceIn(1, songTotalBars)
-                        val eb = ceil(project.loopEndBeat / beatsPerBar).toInt().coerceIn(sb, songTotalBars)
-                        rangeStartBar = sb
-                        rangeEndBar = eb
-                    },
-                    onPushToTimelineLoop = {
-                        val sb = rangeStartBar.coerceIn(1, songTotalBars)
-                        val eb = rangeEndBar.coerceIn(sb, songTotalBars)
-                        onSyncLoopRangeToTimeline((sb - 1) * beatsPerBar, eb * beatsPerBar)
-                    }
-                )
-
-                // 2. Multi-Format Export Selector (2 Rows x 3 Columns: WAV / MP3 / M4A + FLAC / MIDI / IRIDES)
+                // 2. Multi-Format Export Selector (WAV / MP3 / M4A + FLAC / MIDI / IRSP)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -281,7 +401,7 @@ fun FileExportPopover(
                         }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        listOf(ExportFormat.AUDIO_FLAC, ExportFormat.MIDI_SMF, ExportFormat.PROJECT_IRIDES).forEach { fmt ->
+                        listOf(ExportFormat.AUDIO_FLAC, ExportFormat.MIDI_SMF, ExportFormat.PROJECT_IRSP).forEach { fmt ->
                             FormatPill(
                                 label = fmt.shortLabel,
                                 selected = selectedFormat == fmt,
@@ -291,132 +411,151 @@ fun FileExportPopover(
                     }
                 }
 
-                // 3. ReveriePaint Dual Action CTA: Save + Share
+                // 2b. Per-Format Explanation Box
+                val currentCfg = buildExportConfig()
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(p.accentPrimary.copy(alpha = 0.08f))
+                        .border(0.6.dp, p.accentPrimary.copy(alpha = 0.22f), RoundedCornerShape(11.dp))
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                    verticalAlignment = Alignment.Top
+                ) {
+                    Icon(
+                        imageVector = if (selectedFormat == ExportFormat.PROJECT_IRSP) Icons.Default.FolderZip else Icons.Default.Info,
+                        contentDescription = null,
+                        tint = p.accentPrimary,
+                        modifier = Modifier.padding(top = 1.dp).size(14.dp)
+                    )
+                    Text(
+                        text = formatDescriptionText(selectedFormat, currentCfg, settings.includeSnapshotsInIrsp, isZh),
+                        color = p.textSecondary,
+                        fontSize = 10.sp,
+                        lineHeight = 14.sp
+                    )
+                }
+
+                // 2c. Export Scope: Full Song vs Bar Range (hidden for .irsp full project archive)
+                AnimatedVisibility(visible = selectedFormat != ExportFormat.PROJECT_IRSP) {
+                    ExportRangeSelectorCard(
+                        project = project,
+                        useRangeExport = useRangeExport,
+                        startBar = rangeStartBar,
+                        endBar = rangeEndBar,
+                        totalSongBars = songTotalBars,
+                        onToggleUseRange = { useRangeExport = it },
+                        onChangeBars = { sb, eb ->
+                            val cStart = sb.coerceIn(1, songTotalBars)
+                            val cEnd = eb.coerceIn(cStart, songTotalBars)
+                            rangeStartBar = cStart
+                            rangeEndBar = cEnd
+                        },
+                        onPullFromTimelineLoop = {
+                            val sb = (floor(project.loopStartBeat / beatsPerBar).toInt() + 1).coerceIn(1, songTotalBars)
+                            val eb = ceil(project.loopEndBeat / beatsPerBar).toInt().coerceIn(sb, songTotalBars)
+                            rangeStartBar = sb
+                            rangeEndBar = eb
+                        },
+                        onPushToTimelineLoop = {
+                            val sb = rangeStartBar.coerceIn(1, songTotalBars)
+                            val eb = rangeEndBar.coerceIn(sb, songTotalBars)
+                            onSyncLoopRangeToTimeline((sb - 1) * beatsPerBar, eb * beatsPerBar)
+                        }
+                    )
+                }
+
+                // 2d. Audio Format Parameters (M4A Codec / Sample Rate / Bit Depth or Bitrate)
+                AnimatedVisibility(visible = selectedFormat.isAudio) {
+                    AudioExportParamsCard(
+                        format = selectedFormat,
+                        sampleRate = sampleRate,
+                        bitDepth = bitDepth,
+                        bitrateKbps = bitrateKbps,
+                        m4aCodec = m4aCodec,
+                        onSampleRateChange = { sampleRate = it },
+                        onBitDepthChange = { bitDepth = it },
+                        onBitrateChange = { bitrateKbps = it },
+                        onM4aCodecChange = { m4aCodec = it }
+                    )
+                }
+
+                // 2e. Collapsible UTF-8 Metadata Card (for Audio & MIDI)
+                AnimatedVisibility(visible = selectedFormat != ExportFormat.PROJECT_IRSP) {
+                    AudioMetadataAccordionCard(
+                        expanded = showMetadataEditor,
+                        onToggleExpanded = { showMetadataEditor = !showMetadataEditor },
+                        title = metaTitle, onTitleChange = { metaTitle = it },
+                        artist = metaArtist, onArtistChange = { metaArtist = it },
+                        album = metaAlbum, onAlbumChange = { metaAlbum = it },
+                        year = metaYear, onYearChange = { metaYear = it },
+                        genre = metaGenre, onGenreChange = { metaGenre = it },
+                        bpmText = metaBpmText, onBpmChange = { metaBpmText = it },
+                        copyright = metaCopyright, onCopyrightChange = { metaCopyright = it },
+                        comment = metaComment, onCommentChange = { metaComment = it }
+                    )
+                }
+
+                // 3. Dual Action CTA: Export to File + Share
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.15f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(p.accentPrimary)
                             .clickable {
                                 val range = currentExportRangeOrNull()
+                                val cfg = buildExportConfig()
                                 onDismiss()
-                                onExportSaveFormat(selectedFormat, range)
+                                onExportSaveFormat(selectedFormat, range, cfg)
                             },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(Icons.Default.FileDownload, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(s.exportSaveAction, color = p.onAccent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(s.exportToFileAction, color = p.onAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
                     }
 
                     Row(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.85f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(p.bgSurface)
                             .glassBorder(RoundedCornerShape(14.dp))
                             .clickable {
                                 val range = currentExportRangeOrNull()
+                                val cfg = buildExportConfig()
                                 onDismiss()
-                                onExportShareFormat(selectedFormat, range)
+                                onExportShareFormat(selectedFormat, range, cfg)
                             },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(Icons.Default.Share, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(s.exportShareAction, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text(s.exportShareAction, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1)
                     }
                 }
 
-                // 4. Quick Import / New Strip
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    CompactActionTile(Icons.Default.AudioFile, s.fileImportAudio, p.accentPlay, Modifier.weight(1f)) {
-                        onDismiss(); onImportAudio()
-                    }
-                    CompactActionTile(Icons.Default.FileUpload, s.fileImportProject, p.accentSecondary, Modifier.weight(1f)) {
-                        onDismiss(); onImportProjectFile()
-                    }
-                    CompactActionTile(Icons.AutoMirrored.Filled.NoteAdd, s.fileNewProject, p.textSecondary, Modifier.weight(0.75f)) {
-                        onDismiss(); onNewProject()
-                    }
-                }
+                // 4. Current Project File Structure Manager + Collect All Audio
+                ProjectFileStructureCard(
+                    structure = structure,
+                    expanded = showStructureTree,
+                    samplesExpanded = showSamplesList,
+                    onToggleExpanded = { showStructureTree = !showStructureTree },
+                    onToggleSamples = { showSamplesList = !showSamplesList },
+                    onCollectAllMedia = onCollectAllMedia,
+                    onDeleteProjectSample = onDeleteProjectSample
+                )
 
-                // 4b. Collect All & Self-Contained .iridespkg Package Export (T5)
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    CompactActionTile(Icons.Default.Inventory2, s.fileCollectAll, p.accentAmber, Modifier.weight(1f)) {
-                        onDismiss(); onCollectAllMedia()
-                    }
-                    CompactActionTile(Icons.Default.FolderZip, s.fileExportPackage, p.accentPrimary, Modifier.weight(1f)) {
-                        onDismiss(); onExportProjectPackage()
-                    }
-                }
-
-                // 5. Toggleable Local Projects Accordion
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(p.bgPanel)
-                        .clickable { showLocalList = !showLocalList }
-                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Text("${s.fileSavedList} (${savedProjects.size})", color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
-                    Icon(
-                        if (showLocalList) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
-                        contentDescription = null,
-                        tint = p.textMuted,
-                        modifier = Modifier.size(16.dp)
-                    )
-                }
-
-                if (showLocalList) {
-                    Column(
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .heightIn(max = 156.dp)
-                            .verticalScroll(rememberScrollState())
-                    ) {
-                        savedProjects.take(24).forEach { meta ->
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(p.bgPanel)
-                                    .clickable { onLoadProject(meta.fileName); onDismiss() }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(meta.projectName, color = p.textPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                    Text(dateFmt.format(Date(meta.lastModifiedMs)), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp)
-                                }
-                                IconToolButton(width = 24.dp, height = 24.dp, onClick = { onDeleteProject(meta.fileName) }) { _ ->
-                                    Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(14.dp))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                // 6. Creative Log Card at the BOTTOM (Work Time + Edits + Stats)
+                // 5. Creative Log Card at the BOTTOM (Work Time + Edits + Stats)
                 val logShape = RoundedCornerShape(14.dp)
                 Column(
                     modifier = Modifier
@@ -470,6 +609,453 @@ fun FileExportPopover(
     }
 }
 
+@Composable
+private fun AudioExportParamsCard(
+    format: ExportFormat,
+    sampleRate: Int,
+    bitDepth: Int,
+    bitrateKbps: Int,
+    m4aCodec: M4aAudioCodec,
+    onSampleRateChange: (Int) -> Unit,
+    onBitDepthChange: (Int) -> Unit,
+    onBitrateChange: (Int) -> Unit,
+    onM4aCodecChange: (M4aAudioCodec) -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val sampleRates = allowedSampleRatesFor(format, m4aCodec)
+    val bitDepths = allowedBitDepthsFor(format, m4aCodec)
+    val bitrates = allowedBitratesFor(format, m4aCodec)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(13.dp))
+            .background(p.bgPanel)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (format == ExportFormat.AUDIO_M4A) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(s.exportM4aCodecLabel, color = p.textMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Medium)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    M4aAudioCodec.entries.forEach { codec ->
+                        FormatPill(
+                            label = codec.label,
+                            selected = m4aCodec == codec,
+                            modifier = Modifier.weight(1f)
+                        ) { onM4aCodecChange(codec) }
+                    }
+                }
+            }
+        }
+
+        if (sampleRates.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(s.exportSampleRateLabel, color = p.textMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Medium)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    sampleRates.forEach { sr ->
+                        FormatPill(
+                            label = formatSampleRateLabel(sr),
+                            selected = sampleRate == sr,
+                            modifier = Modifier.weight(1f)
+                        ) { onSampleRateChange(sr) }
+                    }
+                }
+            }
+        }
+
+        if (bitDepths.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(s.exportBitDepthLabel, color = p.textMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Medium)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    bitDepths.forEach { bd ->
+                        FormatPill(
+                            label = if (bd == 32) "32-bit Float" else "$bd-bit",
+                            selected = bitDepth == bd,
+                            modifier = Modifier.weight(1f)
+                        ) { onBitDepthChange(bd) }
+                    }
+                }
+            }
+        }
+
+        if (bitrates.isNotEmpty()) {
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(s.exportBitrateLabel, color = p.textMuted, fontSize = 9.5.sp, fontWeight = FontWeight.Medium)
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    bitrates.forEach { br ->
+                        FormatPill(
+                            label = "${br}k",
+                            selected = bitrateKbps == br,
+                            modifier = Modifier.weight(1f)
+                        ) { onBitrateChange(br) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AudioMetadataAccordionCard(
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    title: String, onTitleChange: (String) -> Unit,
+    artist: String, onArtistChange: (String) -> Unit,
+    album: String, onAlbumChange: (String) -> Unit,
+    year: String, onYearChange: (String) -> Unit,
+    genre: String, onGenreChange: (String) -> Unit,
+    bpmText: String, onBpmChange: (String) -> Unit,
+    copyright: String, onCopyrightChange: (String) -> Unit,
+    comment: String, onCommentChange: (String) -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(13.dp))
+            .background(p.bgPanel)
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onToggleExpanded() },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.Label, null, tint = p.accentSecondary, modifier = Modifier.size(13.dp))
+                Text(s.exportMetadataTitle, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+            }
+            Icon(
+                if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                contentDescription = null,
+                tint = p.textMuted,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactMetaField(s.exportMetaTitleField, title, onTitleChange, Modifier.weight(1f))
+                    CompactMetaField(s.exportMetaArtistField, artist, onArtistChange, Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactMetaField(s.exportMetaAlbumField, album, onAlbumChange, Modifier.weight(1f))
+                    CompactMetaField(s.exportMetaGenreField, genre, onGenreChange, Modifier.weight(1f))
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    CompactMetaField(s.exportMetaYearField, year, { onYearChange(it.filter { ch -> ch.isDigit() }.take(4)) }, Modifier.weight(0.9f), isNumeric = true)
+                    CompactMetaField(s.exportMetaBpmField, bpmText, { onBpmChange(it.filter { ch -> ch.isDigit() }.take(3)) }, Modifier.weight(0.8f), isNumeric = true)
+                    CompactMetaField(s.exportMetaCopyrightField, copyright, onCopyrightChange, Modifier.weight(1.3f))
+                }
+                CompactMetaField(s.exportMetaCommentField, comment, onCommentChange, Modifier.fillMaxWidth())
+            }
+        }
+    }
+}
+
+@Composable
+private fun CompactMetaField(
+    label: String,
+    value: String,
+    onValueChange: (String) -> Unit,
+    modifier: Modifier = Modifier,
+    isNumeric: Boolean = false
+) {
+    val p = LocalStudioPalette.current
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(2.dp)) {
+        Text(label, color = p.textMuted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(28.dp)
+                .clip(RoundedCornerShape(8.dp))
+                .background(p.bgSurface)
+                .border(0.6.dp, p.borderHairline, RoundedCornerShape(8.dp))
+                .padding(horizontal = 7.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            BasicTextField(
+                value = value,
+                onValueChange = onValueChange,
+                singleLine = true,
+                keyboardOptions = if (isNumeric) KeyboardOptions(keyboardType = KeyboardType.Number) else KeyboardOptions.Default,
+                textStyle = TextStyle(color = p.textPrimary, fontSize = 10.5.sp),
+                cursorBrush = SolidColor(p.accentPrimary),
+                modifier = Modifier.fillMaxWidth()
+            )
+        }
+    }
+}
+
+@Composable
+private fun ProjectFileStructureCard(
+    structure: ProjectStructureSnapshot?,
+    expanded: Boolean,
+    samplesExpanded: Boolean,
+    onToggleExpanded: () -> Unit,
+    onToggleSamples: () -> Unit,
+    onCollectAllMedia: () -> Unit,
+    onDeleteProjectSample: (String) -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val isZh = s.cancel == "取消"
+    val cardShape = RoundedCornerShape(14.dp)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape)
+            .padding(11.dp),
+        verticalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clickable { onToggleExpanded() },
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                Icon(Icons.Default.AccountTree, contentDescription = null, tint = p.accentAmber, modifier = Modifier.size(14.dp))
+                Text(s.projectStructureTitle, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+            }
+            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                if (structure != null) {
+                    Text(
+                        text = formatBytesCompact(structure.totalSizeBytes),
+                        color = p.textMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp
+                    )
+                }
+                Icon(
+                    if (expanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                    contentDescription = null,
+                    tint = p.textMuted,
+                    modifier = Modifier.size(16.dp)
+                )
+            }
+        }
+
+        AnimatedVisibility(visible = expanded) {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                val snap = structure
+                if (snap == null) {
+                    Text(
+                        text = if (isZh) "保存工程后即可查看单文件夹结构" else "Save project to inspect its single-folder structure",
+                        color = p.textMuted,
+                        fontSize = 10.sp
+                    )
+                } else {
+                    // Folder root header
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(p.bgSurface.copy(alpha = 0.65f))
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(Icons.Default.Folder, null, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = "projects/${snap.projectDirName}/",
+                            color = p.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 10.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    // Tree rows
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        StructureTreeRow(
+                            icon = Icons.Default.Description,
+                            tint = p.accentPrimary,
+                            name = "project.irides",
+                            trailing = if (snap.projectFileBytes > 0L) formatBytesCompact(snap.projectFileBytes) else (if (isZh) "未保存" else "Unsaved")
+                        )
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable(enabled = snap.sampleFiles.isNotEmpty()) { onToggleSamples() }
+                                .padding(vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Icon(Icons.Default.LibraryMusic, null, tint = p.accentPlay, modifier = Modifier.size(12.dp))
+                                Text(
+                                    text = "samples/ (${snap.sampleFiles.size})",
+                                    color = p.textPrimary,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 10.sp
+                                )
+                            }
+                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(
+                                    text = formatBytesCompact(snap.sampleFiles.sumOf { it.sizeBytes }),
+                                    color = p.textMuted,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 9.5.sp
+                                )
+                                if (snap.sampleFiles.isNotEmpty()) {
+                                    Icon(
+                                        if (samplesExpanded) Icons.Default.KeyboardArrowUp else Icons.Default.KeyboardArrowDown,
+                                        null,
+                                        tint = p.textMuted,
+                                        modifier = Modifier.size(13.dp)
+                                    )
+                                }
+                            }
+                        }
+
+                        if (samplesExpanded && snap.sampleFiles.isNotEmpty()) {
+                            Column(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 14.dp)
+                                    .heightIn(max = 110.dp)
+                                    .verticalScroll(rememberScrollState()),
+                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                            ) {
+                                snap.sampleFiles.forEach { entry ->
+                                    Row(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(p.bgSurface.copy(alpha = 0.5f))
+                                            .padding(horizontal = 7.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = entry.displayName,
+                                            color = p.textSecondary,
+                                            fontSize = 9.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Text(
+                                            text = formatBytesCompact(entry.sizeBytes),
+                                            color = p.textMuted,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.sp,
+                                            modifier = Modifier.padding(horizontal = 5.dp)
+                                        )
+                                        Icon(
+                                            Icons.Default.DeleteOutline,
+                                            contentDescription = null,
+                                            tint = p.accentArm.copy(alpha = 0.85f),
+                                            modifier = Modifier
+                                                .size(13.dp)
+                                                .clickable { onDeleteProjectSample(entry.relativePath) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        StructureTreeRow(
+                            icon = Icons.Default.History,
+                            tint = p.accentSecondary,
+                            name = "snapshots/ (${snap.snapshotCount})",
+                            trailing = formatBytesCompact(snap.snapshotTotalBytes)
+                        )
+                        StructureTreeRow(
+                            icon = Icons.Default.GraphicEq,
+                            tint = p.textMuted,
+                            name = "preview.wav",
+                            trailing = if (snap.hasPreviewAudio) formatBytesCompact(snap.previewBytes) else "—"
+                        )
+                    }
+
+                    // External audio status banner + Collect All CTA
+                    val extCount = snap.externalAudioPaths.size
+                    val statusTint = if (extCount > 0) p.accentAmber else p.accentPlay
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(statusTint.copy(alpha = 0.10f))
+                            .padding(horizontal = 8.dp, vertical = 5.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            if (extCount > 0) Icons.Default.WarningAmber else Icons.Default.CheckCircleOutline,
+                            contentDescription = null,
+                            tint = statusTint,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Text(
+                            text = if (extCount > 0) s.projectStructureExternalWarning(extCount) else s.projectStructureSelfContained,
+                            color = statusTint,
+                            fontSize = 9.5.sp,
+                            lineHeight = 13.sp,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(34.dp)
+                            .clip(RoundedCornerShape(10.dp))
+                            .background(p.accentAmber.copy(alpha = if (extCount > 0) 0.22f else 0.12f))
+                            .border(0.7.dp, p.accentAmber.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                            .clickable { onCollectAllMedia() }
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.Center
+                    ) {
+                        Icon(Icons.Default.Inventory2, contentDescription = null, tint = p.accentAmber, modifier = Modifier.size(14.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text(s.fileCollectAll, color = p.accentAmber, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StructureTreeRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    tint: Color,
+    name: String,
+    trailing: String
+) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier.fillMaxWidth().padding(vertical = 1.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Icon(icon, null, tint = tint, modifier = Modifier.size(12.dp))
+            Text(name, color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp)
+        }
+        Text(trailing, color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp)
+    }
+}
+
 /**
  * Animated Floating Modal for Single-Track OR Multi-Track Mix Export triggered from Track menus.
  */
@@ -477,18 +1063,58 @@ fun FileExportPopover(
 fun TrackExportOverlay(
     project: DawProjectModel,
     tracks: List<TrackModel>,
-    onExportSave: (List<TrackModel>, ExportFormat, ExportRangeSpec?) -> Unit,
-    onExportShare: (List<TrackModel>, ExportFormat, ExportRangeSpec?) -> Unit,
+    settings: DawSettingsModel,
+    onExportSave: (List<TrackModel>, ExportFormat, ExportRangeSpec?, AudioExportConfig) -> Unit,
+    onExportShare: (List<TrackModel>, ExportFormat, ExportRangeSpec?, AudioExportConfig) -> Unit,
     onSyncLoopRangeToTimeline: (Double, Double) -> Unit = { _, _ -> },
     onDismiss: () -> Unit
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
+    val isZh = s.cancel == "取消"
     var rememberedTracks by remember { mutableStateOf(tracks) }
     if (tracks.isNotEmpty()) rememberedTracks = tracks
     var selectedFormat by remember { mutableStateOf(ExportFormat.AUDIO_WAV) }
     var useRangeExport by remember { mutableStateOf(false) }
+
+    var sampleRate by remember { mutableIntStateOf(48000) }
+    var bitDepth by remember { mutableIntStateOf(24) }
+    var bitrateKbps by remember { mutableIntStateOf(320) }
+    var m4aCodec by remember { mutableStateOf(M4aAudioCodec.AAC_LC) }
+
+    LaunchedEffect(selectedFormat, m4aCodec) {
+        val validSrs = allowedSampleRatesFor(selectedFormat, m4aCodec)
+        if (validSrs.isNotEmpty() && sampleRate !in validSrs) {
+            sampleRate = validSrs.lastOrNull { it <= 48000 } ?: validSrs.first()
+        }
+        val validDepths = allowedBitDepthsFor(selectedFormat, m4aCodec)
+        if (validDepths.isNotEmpty() && bitDepth !in validDepths) {
+            bitDepth = validDepths.firstOrNull { it == 24 } ?: validDepths.first()
+        }
+        val validRates = allowedBitratesFor(selectedFormat, m4aCodec)
+        if (validRates.isNotEmpty() && bitrateKbps !in validRates) {
+            bitrateKbps = if (m4aCodec == M4aAudioCodec.HE_AAC) 96 else validRates.last()
+        }
+    }
+
+    fun buildTrackConfig(activeTracks: List<TrackModel>): AudioExportConfig {
+        val suffix = if (activeTracks.size == 1) activeTracks.first().name else "${activeTracks.size} Tracks"
+        return AudioExportConfig(
+            sampleRate = sampleRate,
+            bitDepth = bitDepth,
+            bitrateKbps = bitrateKbps,
+            m4aCodec = m4aCodec,
+            metadata = AudioExportMetadata(
+                title = "${project.name} - $suffix",
+                artist = settings.defaultExportArtist,
+                album = settings.defaultExportAlbum,
+                bpm = project.bpm.roundToInt(),
+                copyright = settings.defaultExportCopyright
+            )
+        )
+    }
+
     val beatsPerBar = project.beatsPerBar.coerceAtLeast(1.0)
     val songTotalBars = remember(project) {
         max(
@@ -545,7 +1171,8 @@ fun TrackExportOverlay(
             }
             Column(
                 modifier = Modifier
-                    .width(350.dp)
+                    .width(366.dp)
+                    .heightIn(max = 560.dp)
                     .shadow(26.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(cardShape)
                     .background(p.bgElevated.copy(alpha = 0.98f))
@@ -554,8 +1181,9 @@ fun TrackExportOverlay(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() }
                     ) {}
+                    .verticalScroll(rememberScrollState())
                     .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
+                verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -638,47 +1266,75 @@ fun TrackExportOverlay(
                     }
                 }
 
+                Text(
+                    text = formatDescriptionText(selectedFormat, buildTrackConfig(activeTracks), settings.includeSnapshotsInIrsp, isZh),
+                    color = p.textSecondary,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.accentPrimary.copy(alpha = 0.08f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+
+                AnimatedVisibility(visible = selectedFormat.isAudio) {
+                    AudioExportParamsCard(
+                        format = selectedFormat,
+                        sampleRate = sampleRate,
+                        bitDepth = bitDepth,
+                        bitrateKbps = bitrateKbps,
+                        m4aCodec = m4aCodec,
+                        onSampleRateChange = { sampleRate = it },
+                        onBitDepthChange = { bitDepth = it },
+                        onBitrateChange = { bitrateKbps = it },
+                        onM4aCodecChange = { m4aCodec = it }
+                    )
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.1f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(p.accentPrimary)
                             .clickable {
                                 val range = currentTrackExportRangeOrNull()
+                                val cfg = buildTrackConfig(activeTracks)
                                 onDismiss()
-                                onExportSave(activeTracks, selectedFormat, range)
+                                onExportSave(activeTracks, selectedFormat, range, cfg)
                             },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(Icons.Default.FileDownload, null, tint = p.onAccent, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(s.exportSaveAction, color = p.onAccent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(s.exportToFileAction, color = p.onAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
 
                     Row(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.9f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(p.bgSurface)
                             .glassBorder(RoundedCornerShape(14.dp))
                             .clickable {
                                 val range = currentTrackExportRangeOrNull()
+                                val cfg = buildTrackConfig(activeTracks)
                                 onDismiss()
-                                onExportShare(activeTracks, selectedFormat, range)
+                                onExportShare(activeTracks, selectedFormat, range, cfg)
                             },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(Icons.Default.Share, null, tint = p.textPrimary, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(s.exportShareAction, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text(s.exportShareAction, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -687,25 +1343,60 @@ fun TrackExportOverlay(
 }
 
 /**
- * Direct Home-Screen Project Export Dialog (WAV / MP3 / M4A / FLAC / MIDI / IRIDES)
- * so users can export or share any saved project without entering Studio!
+ * Direct Home-Screen Project Export Dialog (WAV / MP3 / M4A / FLAC / MIDI / IRSP)
  */
 @Composable
 fun HomeProjectExportDialog(
     projectMeta: SavedProjectMeta?,
-    onExportSave: (SavedProjectMeta, ExportFormat) -> Unit,
-    onExportShare: (SavedProjectMeta, ExportFormat) -> Unit,
+    settings: DawSettingsModel,
+    onExportSave: (SavedProjectMeta, ExportFormat, AudioExportConfig) -> Unit,
+    onExportShare: (SavedProjectMeta, ExportFormat, AudioExportConfig) -> Unit,
     onDismiss: () -> Unit
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
+    val isZh = s.cancel == "取消"
     var selectedFormat by remember { mutableStateOf(ExportFormat.AUDIO_WAV) }
+    var sampleRate by remember { mutableIntStateOf(48000) }
+    var bitDepth by remember { mutableIntStateOf(24) }
+    var bitrateKbps by remember { mutableIntStateOf(320) }
+    var m4aCodec by remember { mutableStateOf(M4aAudioCodec.AAC_LC) }
+
+    LaunchedEffect(selectedFormat, m4aCodec) {
+        val validSrs = allowedSampleRatesFor(selectedFormat, m4aCodec)
+        if (validSrs.isNotEmpty() && sampleRate !in validSrs) {
+            sampleRate = validSrs.lastOrNull { it <= 48000 } ?: validSrs.first()
+        }
+        val validDepths = allowedBitDepthsFor(selectedFormat, m4aCodec)
+        if (validDepths.isNotEmpty() && bitDepth !in validDepths) {
+            bitDepth = validDepths.firstOrNull { it == 24 } ?: validDepths.first()
+        }
+        val validRates = allowedBitratesFor(selectedFormat, m4aCodec)
+        if (validRates.isNotEmpty() && bitrateKbps !in validRates) {
+            bitrateKbps = if (m4aCodec == M4aAudioCodec.HE_AAC) 96 else validRates.last()
+        }
+    }
+
     var rememberedMeta by remember { mutableStateOf<SavedProjectMeta?>(null) }
     if (projectMeta != null) rememberedMeta = projectMeta
     val activeMeta = projectMeta ?: rememberedMeta
     val visible = projectMeta != null
     val cardShape = RoundedCornerShape(22.dp)
+
+    fun buildMetaConfig(meta: SavedProjectMeta): AudioExportConfig = AudioExportConfig(
+        sampleRate = sampleRate,
+        bitDepth = bitDepth,
+        bitrateKbps = bitrateKbps,
+        m4aCodec = m4aCodec,
+        metadata = AudioExportMetadata(
+            title = meta.projectName,
+            artist = settings.defaultExportArtist,
+            album = settings.defaultExportAlbum,
+            bpm = meta.bpm.roundToInt(),
+            copyright = settings.defaultExportCopyright
+        )
+    )
 
     Box(modifier = Modifier.fillMaxSize()) {
         AnimatedVisibility(
@@ -733,7 +1424,7 @@ fun HomeProjectExportDialog(
             if (activeMeta == null) return@AnimatedVisibility
             Column(
                 modifier = Modifier
-                    .widthIn(min = 280.dp, max = 356.dp)
+                    .widthIn(min = 300.dp, max = 376.dp)
                     .padding(horizontal = 16.dp)
                     .shadow(24.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(cardShape)
@@ -743,8 +1434,9 @@ fun HomeProjectExportDialog(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() }
                     ) {}
+                    .verticalScroll(rememberScrollState())
                     .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                verticalArrangement = Arrangement.spacedBy(11.dp)
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -772,7 +1464,7 @@ fun HomeProjectExportDialog(
                     }
                 }
 
-                // All 6 Formats: WAV / MP3 / M4A + FLAC / MIDI / IRIDES
+                // All 6 Formats: WAV / MP3 / M4A + FLAC / MIDI / IRSP
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -787,10 +1479,37 @@ fun HomeProjectExportDialog(
                         }
                     }
                     Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                        listOf(ExportFormat.AUDIO_FLAC, ExportFormat.MIDI_SMF, ExportFormat.PROJECT_IRIDES).forEach { fmt ->
+                        listOf(ExportFormat.AUDIO_FLAC, ExportFormat.MIDI_SMF, ExportFormat.PROJECT_IRSP).forEach { fmt ->
                             FormatPill(fmt.shortLabel, selectedFormat == fmt, Modifier.weight(1f)) { selectedFormat = fmt }
                         }
                     }
+                }
+
+                val curCfg = buildMetaConfig(activeMeta)
+                Text(
+                    text = formatDescriptionText(selectedFormat, curCfg, settings.includeSnapshotsInIrsp, isZh),
+                    color = p.textSecondary,
+                    fontSize = 10.sp,
+                    lineHeight = 14.sp,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .background(p.accentPrimary.copy(alpha = 0.08f))
+                        .padding(horizontal = 10.dp, vertical = 6.dp)
+                )
+
+                AnimatedVisibility(visible = selectedFormat.isAudio) {
+                    AudioExportParamsCard(
+                        format = selectedFormat,
+                        sampleRate = sampleRate,
+                        bitDepth = bitDepth,
+                        bitrateKbps = bitrateKbps,
+                        m4aCodec = m4aCodec,
+                        onSampleRateChange = { sampleRate = it },
+                        onBitDepthChange = { bitDepth = it },
+                        onBitrateChange = { bitrateKbps = it },
+                        onM4aCodecChange = { m4aCodec = it }
+                    )
                 }
 
                 Row(
@@ -799,39 +1518,41 @@ fun HomeProjectExportDialog(
                 ) {
                     Row(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(1.1f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(p.accentPrimary)
                             .clickable {
+                                val cfg = buildMetaConfig(activeMeta)
                                 onDismiss()
-                                onExportSave(activeMeta, selectedFormat)
+                                onExportSave(activeMeta, selectedFormat, cfg)
                             },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(Icons.Default.FileDownload, null, tint = p.onAccent, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(s.exportSaveAction, color = p.onAccent, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        Text(s.exportToFileAction, color = p.onAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
 
                     Row(
                         modifier = Modifier
-                            .weight(1f)
+                            .weight(0.9f)
                             .height(40.dp)
                             .clip(RoundedCornerShape(14.dp))
                             .background(p.bgSurface)
                             .glassBorder(RoundedCornerShape(14.dp))
                             .clickable {
+                                val cfg = buildMetaConfig(activeMeta)
                                 onDismiss()
-                                onExportShare(activeMeta, selectedFormat)
+                                onExportShare(activeMeta, selectedFormat, cfg)
                             },
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.Center
                     ) {
                         Icon(Icons.Default.Share, null, tint = p.textPrimary, modifier = Modifier.size(15.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text(s.exportShareAction, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium)
+                        Text(s.exportShareAction, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                     }
                 }
             }
@@ -873,35 +1594,10 @@ private fun FormatPill(
         Text(
             text = label,
             color = if (selected) p.textPrimary else p.textMuted,
-            fontSize = 10.5.sp,
+            fontSize = 10.sp,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1
         )
-    }
-}
-
-@Composable
-private fun CompactActionTile(
-    icon: ImageVector,
-    label: String,
-    tint: Color,
-    modifier: Modifier = Modifier,
-    onClick: () -> Unit
-) {
-    val p = LocalStudioPalette.current
-    Row(
-        modifier = modifier
-            .height(34.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(p.bgPanel)
-            .clickable { onClick() }
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.Center
-    ) {
-        Icon(icon, contentDescription = null, tint = tint, modifier = Modifier.size(14.dp))
-        Spacer(Modifier.width(4.dp))
-        Text(label, color = tint, fontSize = 10.5.sp, fontWeight = FontWeight.Medium, maxLines = 1)
     }
 }
 
@@ -942,7 +1638,6 @@ private fun ExportRangeSelectorCard(
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
-        // Mode Toggle: Full Song vs Selected Bar Range
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -965,7 +1660,6 @@ private fun ExportRangeSelectorCard(
 
         AnimatedVisibility(visible = useRangeExport) {
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                // Visual Mini-Timeline Strip with draggable Start / End handles and range body
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -974,7 +1668,7 @@ private fun ExportRangeSelectorCard(
                         .background(p.bgCanvas.copy(alpha = 0.92f))
                         .border(0.75.dp, p.borderHairline, RoundedCornerShape(10.dp))
                         .pointerInput(safeTotalBars) {
-                            var dragTarget = 0 // 0=none, 1=startHandle, 2=endHandle, 3=body
+                            var dragTarget = 0
                             var initStart = 1
                             var initEnd = 1
                             var accumDx = 0f
@@ -997,7 +1691,6 @@ private fun ExportRangeSelectorCard(
                                         distEnd <= hitTol -> 2
                                         touchX in startX..endX -> 3
                                         else -> {
-                                            // Jump closer edge to touch position
                                             val barAt = (floor((touchX / w) * safeTotalBars).toInt() + 1).coerceIn(1, safeTotalBars)
                                             if (abs(barAt - curS) <= abs(barAt - curE)) {
                                                 latestChangeBars(barAt.coerceAtMost(curE), curE)
@@ -1040,7 +1733,6 @@ private fun ExportRangeSelectorCard(
                         val h = size.height
                         val totalBeatsF = (safeTotalBars * beatsPerBar).toFloat().coerceAtLeast(1f)
 
-                        // Bar ticks
                         val barStep = when {
                             safeTotalBars <= 16 -> 1
                             safeTotalBars <= 48 -> 4
@@ -1056,7 +1748,6 @@ private fun ExportRangeSelectorCard(
                             )
                         }
 
-                        // Mini clip bars per track
                         val visibleTracks = project.tracks.filterNot { it.isGroupTrack }
                         val rowH = if (visibleTracks.isNotEmpty()) ((h - 10f) / visibleTracks.size).coerceIn(3f, 8f) else 4f
                         visibleTracks.forEachIndexed { idx, tr ->
@@ -1074,7 +1765,6 @@ private fun ExportRangeSelectorCard(
                             }
                         }
 
-                        // Highlighted selected export range
                         val selX0 = ((safeStart - 1).toFloat() / safeTotalBars) * w
                         val selX1 = (safeEnd.toFloat() / safeTotalBars) * w
                         drawRect(
@@ -1082,14 +1772,12 @@ private fun ExportRangeSelectorCard(
                             topLeft = Offset(selX0, 0f),
                             size = Size((selX1 - selX0).coerceAtLeast(3f), h)
                         )
-                        // Dimmed exterior regions
                         if (selX0 > 0f) {
                             drawRect(Color.Black.copy(alpha = 0.26f), Offset.Zero, Size(selX0, h))
                         }
                         if (selX1 < w) {
                             drawRect(Color.Black.copy(alpha = 0.26f), Offset(selX1, 0f), Size(w - selX1, h))
                         }
-                        // Crisp start / end drag handles
                         drawRect(p.accentPrimary, Offset(selX0, 0f), Size(3.dp.toPx(), h))
                         drawRect(p.accentPrimary, Offset((selX1 - 3.dp.toPx()).coerceAtLeast(selX0), 0f), Size(3.dp.toPx(), h))
                     }
@@ -1110,7 +1798,6 @@ private fun ExportRangeSelectorCard(
                     )
                 }
 
-                // Numeric Bar Input Steppers (Start Bar / End Bar)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1152,7 +1839,6 @@ private fun ExportRangeSelectorCard(
                     )
                 }
 
-                // Timeline Loop Bar 2-way sync actions
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(6.dp)

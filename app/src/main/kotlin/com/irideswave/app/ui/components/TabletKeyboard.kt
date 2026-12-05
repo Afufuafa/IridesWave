@@ -2,8 +2,11 @@ package com.irideswave.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.AnimationSpec
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -15,10 +18,10 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -42,6 +45,8 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
@@ -59,6 +64,7 @@ import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.model.AnimationSpeed
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.ChordHarmonyEngine
 import com.irideswave.model.DemoProjectFactory
@@ -71,6 +77,7 @@ import com.irideswave.model.SoundFontCatalog
 import com.irideswave.model.SoundFontPresetSpec
 import com.irideswave.model.SynthPresetCatalog
 import com.irideswave.model.SynthPresetSpec
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private data class PianoKeyGeom(
@@ -107,8 +114,33 @@ private fun hitTestPianoKey(
 }
 
 private val NOTE_NAMES_SHORT = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-private val WHITE_SEMITONES = intArrayOf(0, 2, 4, 5, 7, 9, 11)
-private val BLACK_AFTER_WHITE = intArrayOf(1, 3, -1, 6, 8, 10, -1)
+private const val PIANO_88_MIN_MIDI = 21  // A0
+private const val PIANO_88_MAX_MIDI = 108 // C8
+private val WHITE_PITCH_CLASSES = setOf(0, 2, 4, 5, 7, 9, 11)
+// Standard 88-key piano: 52 white keys from A0 (MIDI 21, idx 0) through C8 (MIDI 108, idx 51)
+// Key anchor indices: A0=0, B0=1, C1=2, C2=9, C3=16, C4=23, C5=30, C6=37, C7=44, C8=51
+private val PIANO_88_WHITE_MIDIS: IntArray = (PIANO_88_MIN_MIDI..PIANO_88_MAX_MIDI)
+    .filter { (it % 12) in WHITE_PITCH_CLASSES }
+    .toIntArray()
+
+private fun hasBlackKeyAfter(midi: Int): Boolean {
+    if (midi >= PIANO_88_MAX_MIDI) return false
+    return when (midi % 12) {
+        0, 2, 5, 7, 9 -> true
+        else -> false
+    }
+}
+
+private fun formatMidiNoteName(midi: Int): String {
+    val safe = midi.coerceIn(0, 127)
+    return "${NOTE_NAMES_SHORT[safe % 12]}${(safe / 12) - 1}"
+}
+
+private fun formatWhiteKeySpan(startWhiteIdx: Int, whiteKeys: Int): String {
+    val sIdx = startWhiteIdx.coerceIn(0, PIANO_88_WHITE_MIDIS.lastIndex)
+    val eIdx = (sIdx + whiteKeys - 1).coerceIn(sIdx, PIANO_88_WHITE_MIDIS.lastIndex)
+    return "${formatMidiNoteName(PIANO_88_WHITE_MIDIS[sIdx])}–${formatMidiNoteName(PIANO_88_WHITE_MIDIS[eIdx])}"
+}
 
 /**
  * Fixed Bottom-Anchored Slide-Up / Slide-Down Piano Sheet (ReveriePaint Glass Style):
@@ -156,8 +188,11 @@ fun BottomPianoSheet(
     val animSpeed = LocalAnimationSpeed.current
     val density = LocalDensity.current
 
-    var lowerOctave by remember { mutableIntStateOf(3) }
-    var upperOctave by remember { mutableIntStateOf(4) }
+    // 88-key white-key window indices (0 = A0 .. 51 = C8); default C3 (16) and C5 (30)
+    var lowerStartWhiteIdx by remember { mutableIntStateOf(16) }
+    var upperStartWhiteIdx by remember { mutableIntStateOf(30) }
+    var sheetWidthDp by remember { mutableStateOf(640.dp) }
+    var draggingHeightDp by remember { mutableStateOf<Float?>(null) }
     var sustainActive by remember { mutableStateOf(false) }
     var velocity by remember { mutableFloatStateOf(0.88f) }
     var showInstMenu by remember { mutableStateOf(false) }
@@ -190,13 +225,6 @@ fun BottomPianoSheet(
         else -> Color(activeTrackColor)
     }
 
-    fun formatOctaveSpan(startOctave: Int, whiteKeys: Int): String {
-        val endIdx = (whiteKeys - 1).coerceAtLeast(0)
-        val endOct = startOctave + (endIdx / 7)
-        val endNote = NOTE_NAMES_SHORT[WHITE_SEMITONES[endIdx % 7]]
-        return "C$startOctave–$endNote$endOct"
-    }
-
     // Scale guide follows clip's scaleEnable state automatically while remaining user-toggleable on piano toolbar!
     var scaleGuideOn by remember { mutableStateOf(clipScaleEnabled) }
     LaunchedEffect(clipScaleEnabled) {
@@ -206,10 +234,17 @@ fun BottomPianoSheet(
     var harmonyHintsOn by remember { mutableStateOf(true) }
 
     val effectiveMaxH = maxSheetHeightDp.coerceIn(180f, 760f)
-    val safeHeightDp = pianoHeightDp.coerceIn(120f, effectiveMaxH)
+    val safeHeightDp = (draggingHeightDp ?: pianoHeightDp).coerceIn(120f, effectiveMaxH)
     val safeWhiteKeys = whiteKeyCount.coerceIn(7, 28)
-    val lowerBaseMidi = (lowerOctave + 1) * 12
-    val upperBaseMidi = (upperOctave + 1) * 12
+    val effectiveWhiteKeys = if (sheetWidthDp < 460.dp) safeWhiteKeys.coerceAtMost(12) else safeWhiteKeys
+    val maxStartWhiteIdx = (PIANO_88_WHITE_MIDIS.size - effectiveWhiteKeys).coerceAtLeast(0)
+    val clampedLowerStartIdx = lowerStartWhiteIdx.coerceIn(0, maxStartWhiteIdx)
+    val clampedUpperStartIdx = upperStartWhiteIdx.coerceIn(0, maxStartWhiteIdx)
+
+    LaunchedEffect(maxStartWhiteIdx) {
+        lowerStartWhiteIdx = lowerStartWhiteIdx.coerceIn(0, maxStartWhiteIdx)
+        upperStartWhiteIdx = upperStartWhiteIdx.coerceIn(0, maxStartWhiteIdx)
+    }
 
     val touchPressedNotes = remember { mutableStateMapOf<Int, Int>() }
     val sustainedNotes = remember { mutableStateListOf<Int>() }
@@ -250,7 +285,7 @@ fun BottomPianoSheet(
         }
     }
 
-    DisposableEffect(lowerBaseMidi, upperBaseMidi, dualRow, activeTrackName) {
+    DisposableEffect(clampedLowerStartIdx, clampedUpperStartIdx, dualRow, activeTrackName) {
         onDispose {
             touchPressedNotes.keys.toList().forEach { pitch -> noteOffCb(pitch) }
             touchPressedNotes.clear()
@@ -342,25 +377,23 @@ fun BottomPianoSheet(
         modifier = modifier
             .fillMaxWidth()
             .height(safeHeightDp.dp)
+            .onSizeChanged { sz ->
+                if (sz.width > 0) {
+                    sheetWidthDp = with(density) { sz.width.toDp() }
+                }
+            }
             .onGloballyPositioned { coords -> onBoundsInRoot(coords.boundsInRoot()) }
             .shadow(26.dp, sheetShape, ambientColor = Color.Black, spotColor = Color.Black)
             .clip(sheetShape)
             .background(p.bgElevated.copy(alpha = 0.98f))
             .glassBorder(sheetShape)
-            // Absorb any unconsumed touch on sheet gaps/padding so multi-touch fingers never leak to Arrangement/PianoRoll behind!
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
-                        for (i in event.changes.indices) {
-                            val ch = event.changes[i]
-                            if (!ch.isConsumed && (ch.pressed || ch.previousPressed)) {
-                                ch.consume()
-                            }
-                        }
-                    }
-                }
-            }
+            // Block background click-through to Arrangement/PianoRoll behind the sheet WITHOUT consuming
+            // PointerEventPass.Main down events (which previously cancelled child clickable/close buttons!).
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = {}
+            )
     ) {
         // 1. Top Drag-to-Resize Handle Bar (120dp .. effectiveMaxH!)
         Box(
@@ -368,11 +401,31 @@ fun BottomPianoSheet(
                 .fillMaxWidth()
                 .height(14.dp)
                 .pointerInput(effectiveMaxH) {
-                    detectVerticalDragGestures { change, dragAmount ->
-                        change.consume()
-                        val deltaDp = with(density) { dragAmount.toDp().value }
-                        resizeCb((currentHeightDp - deltaDp).coerceIn(120f, effectiveMaxH))
-                    }
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            draggingHeightDp = currentHeightDp
+                        },
+                        onDragEnd = {
+                            val finalH = draggingHeightDp
+                            if (finalH != null) {
+                                resizeCb(finalH.coerceIn(120f, effectiveMaxH))
+                            }
+                            draggingHeightDp = null
+                        },
+                        onDragCancel = {
+                            val finalH = draggingHeightDp
+                            if (finalH != null) {
+                                resizeCb(finalH.coerceIn(120f, effectiveMaxH))
+                            }
+                            draggingHeightDp = null
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            val deltaDp = with(density) { dragAmount.toDp().value }
+                            val base = draggingHeightDp ?: currentHeightDp
+                            draggingHeightDp = (base - deltaDp).coerceIn(120f, effectiveMaxH)
+                        }
+                    )
                 },
             contentAlignment = Alignment.Center
         ) {
@@ -541,34 +594,41 @@ fun BottomPianoSheet(
 
                 AnimatedVisibility(visible = dualRow, enter = pillEnter, exit = pillExit) {
                     Row(horizontalArrangement = Arrangement.spacedBy(4.dp), verticalAlignment = Alignment.CenterVertically) {
-                        // Quick Split Preset: Left Hand C2 + Right Hand C4
+                        // Quick Split Preset: Left Hand C2 (idx 9) + Right Hand C4 (idx 23)
+                        val splitLowerTarget = 9.coerceAtMost(maxStartWhiteIdx)
+                        val splitUpperTarget = 23.coerceAtMost(maxStartWhiteIdx)
+                        val isSplitActive = clampedUpperStartIdx == splitUpperTarget && clampedLowerStartIdx == splitLowerTarget
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(if (upperOctave == 4 && lowerOctave == 2) p.accentPrimary.copy(alpha = 0.24f) else p.bgSurface)
-                                .clickable { upperOctave = 4; lowerOctave = 2 }
+                                .background(if (isSplitActive) p.accentPrimary.copy(alpha = 0.24f) else p.bgSurface)
+                                .clickable {
+                                    upperStartWhiteIdx = splitUpperTarget
+                                    lowerStartWhiteIdx = splitLowerTarget
+                                }
                                 .padding(horizontal = 7.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
                                 text = if (isZh) "分奏 C4/C2" else "Split C4/C2",
-                                color = if (upperOctave == 4 && lowerOctave == 2) p.accentPrimary else p.textSecondary,
+                                color = if (isSplitActive) p.accentPrimary else p.textSecondary,
                                 fontSize = 9.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
-                        // Quick Continuous Preset: Upper continues seamlessly above Lower
-                        val octSpan = (safeWhiteKeys / 7).coerceAtLeast(1)
-                        val isCont = upperOctave == (lowerOctave + octSpan).coerceAtMost(6)
+                        // Quick Continuous Preset: Upper continues seamlessly above Lower across full 88 keys
+                        val expectedChainUpper = (clampedLowerStartIdx + effectiveWhiteKeys).coerceAtMost(maxStartWhiteIdx)
+                        val isCont = clampedUpperStartIdx == expectedChainUpper && clampedUpperStartIdx != clampedLowerStartIdx
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(if (isCont) p.accentSecondary.copy(alpha = 0.24f) else p.bgSurface)
                                 .clickable {
-                                    lowerOctave = lowerOctave.coerceAtMost(6 - octSpan)
-                                    upperOctave = (lowerOctave + octSpan).coerceAtMost(6)
+                                    val nextLower = clampedLowerStartIdx.coerceAtMost((maxStartWhiteIdx - effectiveWhiteKeys).coerceAtLeast(0))
+                                    lowerStartWhiteIdx = nextLower
+                                    upperStartWhiteIdx = (nextLower + effectiveWhiteKeys).coerceAtMost(maxStartWhiteIdx)
                                 }
                                 .padding(horizontal = 7.dp),
                             contentAlignment = Alignment.Center
@@ -790,17 +850,17 @@ fun BottomPianoSheet(
             }
         }
 
-        // 2b. Intuitive Visual Octave Range Strip (shows exact C0–C7 span for Upper & Lower rows; tap to jump!)
+        // 2b. Intuitive Visual 88-Key Range Strip (A0..C8; continuous drag + smooth spring tap-to-jump!)
         PianoVisualRangeBar(
             dualRow = dualRow,
-            upperOctave = upperOctave,
-            lowerOctave = lowerOctave,
-            whiteKeyCount = safeWhiteKeys,
-            upperSpanLabel = formatOctaveSpan(upperOctave, safeWhiteKeys),
-            lowerSpanLabel = formatOctaveSpan(lowerOctave, safeWhiteKeys),
+            upperStartWhiteIdx = clampedUpperStartIdx,
+            lowerStartWhiteIdx = clampedLowerStartIdx,
+            whiteKeyCount = effectiveWhiteKeys,
+            upperSpanLabel = formatWhiteKeySpan(clampedUpperStartIdx, effectiveWhiteKeys),
+            lowerSpanLabel = formatWhiteKeySpan(clampedLowerStartIdx, effectiveWhiteKeys),
             isZh = isZh,
-            onChangeUpperOctave = { upperOctave = it.coerceIn(0, 6) },
-            onChangeLowerOctave = { lowerOctave = it.coerceIn(0, 6) }
+            onChangeUpperStartWhiteIdx = { upperStartWhiteIdx = it.coerceIn(0, maxStartWhiteIdx) },
+            onChangeLowerStartWhiteIdx = { lowerStartWhiteIdx = it.coerceIn(0, maxStartWhiteIdx) }
         )
 
         // 3. Single or Dual Stacked Polyphonic Multi-Touch Piano Rows with Smooth Vertical Split Transition!
@@ -816,13 +876,11 @@ fun BottomPianoSheet(
             val activeGap = gapDp * dualRowFraction
             val lowerH = (totalH - upperH - activeGap).coerceAtLeast(24.dp)
 
-            val effectiveWhiteKeys = if (maxWidth < 460.dp) safeWhiteKeys.coerceAtMost(12) else safeWhiteKeys
-
             Column(modifier = Modifier.fillMaxSize()) {
                 if (dualRowFraction > 0.01f) {
                     key("upper_keybed") {
                         PianoKeybedRow(
-                            baseMidi = upperBaseMidi,
+                            startWhiteIdx = clampedUpperStartIdx,
                             whiteKeyCount = effectiveWhiteKeys,
                             activeTrackColor = activeTrackColor,
                             showKeyLabels = showKeyLabels,
@@ -846,7 +904,7 @@ fun BottomPianoSheet(
                 }
                 key("lower_keybed") {
                     PianoKeybedRow(
-                        baseMidi = lowerBaseMidi,
+                        startWhiteIdx = clampedLowerStartIdx,
                         whiteKeyCount = effectiveWhiteKeys,
                         activeTrackColor = activeTrackColor,
                         showKeyLabels = showKeyLabels,
@@ -895,22 +953,22 @@ fun BottomPianoSheet(
 }
 
 /**
- * Spatial Visual 8-Octave Range Bar (C0..C7):
- *  - In Single-Row mode: displays 1 interactive octave track `[C3–E5]` with `-8va / +8va` & tap-to-jump.
+ * Spatial Visual 88-Key Piano Range Bar (A0..C8, 52 white keys):
+ *  - In Single-Row mode: displays 1 interactive mini 88-key track with `-8va / +8va`, continuous drag & tap-to-jump.
  *  - In Dual-Row mode: displays 2 stacked intuitive tracks (`⬆ 上排` above `⬇ 下排`), matching the physical
- *    top/bottom keybeds directly below! Tap anywhere on either mini keyboard lane to jump its octave immediately.
+ *    top/bottom keybeds directly below! Grab & slide the highlighted window or tap anywhere to glide smoothly.
  */
 @Composable
 private fun PianoVisualRangeBar(
     dualRow: Boolean,
-    upperOctave: Int,
-    lowerOctave: Int,
+    upperStartWhiteIdx: Int,
+    lowerStartWhiteIdx: Int,
     whiteKeyCount: Int,
     upperSpanLabel: String,
     lowerSpanLabel: String,
     isZh: Boolean,
-    onChangeUpperOctave: (Int) -> Unit,
-    onChangeLowerOctave: (Int) -> Unit
+    onChangeUpperStartWhiteIdx: (Int) -> Unit,
+    onChangeLowerStartWhiteIdx: (Int) -> Unit
 ) {
     val p = LocalStudioPalette.current
     Column(
@@ -926,38 +984,89 @@ private fun PianoVisualRangeBar(
             VisualOctaveLaneRow(
                 tag = if (isZh) "⬆ 上排" else "⬆ Top",
                 spanLabel = upperSpanLabel,
-                octave = upperOctave,
+                startWhiteIdx = upperStartWhiteIdx,
                 whiteKeyCount = whiteKeyCount,
                 accent = p.accentSecondary,
-                onChangeOctave = onChangeUpperOctave
+                onChangeStartWhiteIdx = onChangeUpperStartWhiteIdx
             )
         }
         VisualOctaveLaneRow(
             tag = if (dualRow) (if (isZh) "⬇ 下排" else "⬇ Low") else (if (isZh) "音域" else "Range"),
             spanLabel = lowerSpanLabel,
-            octave = lowerOctave,
+            startWhiteIdx = lowerStartWhiteIdx,
             whiteKeyCount = whiteKeyCount,
             accent = p.accentPrimary,
-            onChangeOctave = onChangeLowerOctave
+            onChangeStartWhiteIdx = onChangeLowerStartWhiteIdx
         )
     }
 }
+
+private val RANGE_BAR_OCTAVE_TICKS: List<Pair<Int, String>> = listOf(
+    0 to "A0",
+    2 to "C1",
+    9 to "C2",
+    16 to "C3",
+    23 to "C4",
+    30 to "C5",
+    37 to "C6",
+    44 to "C7",
+    51 to "C8"
+)
 
 @Composable
 private fun VisualOctaveLaneRow(
     tag: String,
     spanLabel: String,
-    octave: Int,
+    startWhiteIdx: Int,
     whiteKeyCount: Int,
     accent: Color,
-    onChangeOctave: (Int) -> Unit
+    onChangeStartWhiteIdx: (Int) -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val totalOctaves = 8f // C0 .. C7
-    val spanOctaves = (whiteKeyCount / 7f).coerceIn(1f, 4f)
+    val animSpeed = LocalAnimationSpeed.current
+    val totalWhiteKeys = PIANO_88_WHITE_MIDIS.size // 52
+    val safeWhiteCount = whiteKeyCount.coerceIn(1, totalWhiteKeys)
+    val maxStartIdx = (totalWhiteKeys - safeWhiteCount).coerceAtLeast(0)
+    val clampedStartIdx = startWhiteIdx.coerceIn(0, maxStartIdx)
+
+    val currentStartIdx by rememberUpdatedState(clampedStartIdx)
+    val currentMaxStartIdx by rememberUpdatedState(maxStartIdx)
+    val currentWhiteCount by rememberUpdatedState(safeWhiteCount)
+    val changeCb by rememberUpdatedState(onChangeStartWhiteIdx)
+
+    // Continuous finger-tracking position while dragging; null when idle so spring animation glides smoothly!
+    var dragStartWhiteFloat by remember { mutableStateOf<Float?>(null) }
+    val isDragging = dragStartWhiteFloat != null
+    val slideAnimSpec: AnimationSpec<Float> = remember(animSpeed, isDragging) {
+        when {
+            isDragging -> snap()
+            animSpeed == AnimationSpeed.OFF -> snap()
+            animSpeed == AnimationSpeed.SLOW -> spring(dampingRatio = 0.84f, stiffness = 240f)
+            animSpeed == AnimationSpeed.FAST -> spring(dampingRatio = 0.82f, stiffness = 700f)
+            else -> spring(dampingRatio = 0.82f, stiffness = 420f)
+        }
+    }
+    val displayedStartFloat by animateFloatAsState(
+        targetValue = (dragStartWhiteFloat ?: clampedStartIdx.toFloat()).coerceIn(0f, maxStartIdx.toFloat()),
+        animationSpec = slideAnimSpec,
+        label = "pianoRangeWindowSlide"
+    )
+
+    val tickBoldTypeface = remember {
+        android.graphics.Typeface.create(android.graphics.Typeface.MONOSPACE, android.graphics.Typeface.BOLD)
+    }
+    val tickNormalTypeface = remember {
+        android.graphics.Typeface.MONOSPACE
+    }
+    val tickLabelPaint = remember(tickNormalTypeface) {
+        android.graphics.Paint().apply {
+            isAntiAlias = true
+            typeface = tickNormalTypeface
+        }
+    }
 
     Row(
-        modifier = Modifier.fillMaxWidth().height(20.dp),
+        modifier = Modifier.fillMaxWidth().height(21.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -973,67 +1082,174 @@ private fun VisualOctaveLaneRow(
                 .size(19.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(p.bgSurface)
-                .clickable { onChangeOctave((octave - 1).coerceAtLeast(0)) },
+                .clickable { onChangeStartWhiteIdx((clampedStartIdx - 7).coerceAtLeast(0)) },
             contentAlignment = Alignment.Center
         ) {
             Icon(Icons.Default.ChevronLeft, null, tint = p.textSecondary, modifier = Modifier.size(13.dp))
         }
 
-        // Interactive Mini 8-Octave Piano Map: tap anywhere to center/start the row at that octave!
+        // Interactive Mini 88-Key Piano Map: continuous horizontal drag OR smooth tap-to-jump!
         Box(
             modifier = Modifier
                 .weight(1f)
-                .height(16.dp)
+                .height(18.dp)
                 .clip(RoundedCornerShape(5.dp))
                 .background(p.bgDeepest)
-                .pointerInput(octave, whiteKeyCount) {
-                    detectTapGestures { offset ->
-                        val frac = (offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 0.999f)
-                        val tappedOct = (frac * totalOctaves - spanOctaves * 0.35f).roundToInt().coerceIn(0, 6)
-                        onChangeOctave(tappedOct)
+                .pointerInput(Unit) {
+                    val touchSlopPx = 4.dp.toPx()
+                    val grabSlopPx = 6.dp.toPx()
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        val barW = size.width.toFloat().coerceAtLeast(1f)
+                        val whiteW = barW / PIANO_88_WHITE_MIDIS.size.toFloat()
+                        val maxStart = currentMaxStartIdx
+                        val visibleCount = currentWhiteCount
+                        val startIdx0 = currentStartIdx
+                        val winLeftPx = startIdx0 * whiteW
+                        val winRightPx = (startIdx0 + visibleCount) * whiteW
+                        val grabbedWindow = down.position.x in (winLeftPx - grabSlopPx)..(winRightPx + grabSlopPx)
+                        val grabOffsetKeys = (down.position.x / whiteW) - startIdx0.toFloat()
+
+                        var movedBeyondSlop = false
+                        var lastEmitted = startIdx0
+
+                        try {
+                            while (true) {
+                                val event = awaitPointerEvent(PointerEventPass.Main)
+                                val change = event.changes.firstOrNull { it.id == down.id }
+                                    ?: event.changes.firstOrNull()
+                                if (change == null || !change.pressed) {
+                                    if (change != null && change.previousPressed) {
+                                        change.consume()
+                                    }
+                                    if (!movedBeyondSlop && !grabbedWindow) {
+                                        val target = (down.position.x / whiteW - visibleCount * 0.5f)
+                                            .roundToInt()
+                                            .coerceIn(0, maxStart)
+                                        if (target != startIdx0) {
+                                            changeCb(target)
+                                        }
+                                    }
+                                    break
+                                }
+                                val dx = change.position.x - down.position.x
+                                if (!movedBeyondSlop && abs(dx) >= touchSlopPx) {
+                                    movedBeyondSlop = true
+                                }
+                                if (movedBeyondSlop) {
+                                    change.consume()
+                                    val nextFloat = if (grabbedWindow) {
+                                        (change.position.x / whiteW - grabOffsetKeys).coerceIn(0f, maxStart.toFloat())
+                                    } else {
+                                        (change.position.x / whiteW - visibleCount * 0.5f).coerceIn(0f, maxStart.toFloat())
+                                    }
+                                    dragStartWhiteFloat = nextFloat
+                                    val snapped = nextFloat.roundToInt().coerceIn(0, maxStart)
+                                    if (snapped != lastEmitted) {
+                                        lastEmitted = snapped
+                                        changeCb(snapped)
+                                    }
+                                }
+                            }
+                        } finally {
+                            dragStartWhiteFloat = null
+                        }
                     }
                 }
         ) {
             Canvas(modifier = Modifier.fillMaxSize()) {
-                val octW = size.width / totalOctaves
-                // Subtle octave dividers (C0..C7)
-                for (o in 1..7) {
-                    val x = o * octW
+                val w = size.width
+                val h = size.height
+                if (w <= 1f || h <= 1f) return@Canvas
+
+                val whiteW = w / totalWhiteKeys.toFloat()
+                val blackW = whiteW * 0.56f
+                val blackH = h * 0.46f
+
+                // 1. Subtle mini 88-key white key backdrop & dividers
+                val whiteKeyFill = if (p.isLight) Color(0xFFFFFFFF).copy(alpha = 0.58f) else Color(0xFFFFFFFF).copy(alpha = 0.08f)
+                val whiteDivCol = p.borderHairline.copy(alpha = if (p.isLight) 0.55f else 0.36f)
+                val octaveDivCol = p.borderHairline.copy(alpha = if (p.isLight) 0.92f else 0.78f)
+                val blackKeyCol = if (p.isLight) Color(0xFF1E222E).copy(alpha = 0.48f) else Color(0xFF07080C).copy(alpha = 0.76f)
+
+                drawRect(color = whiteKeyFill, topLeft = Offset.Zero, size = Size(w, h))
+
+                for (i in 1 until totalWhiteKeys) {
+                    val x = i * whiteW
+                    val isCStart = (PIANO_88_WHITE_MIDIS[i] % 12) == 0
                     drawLine(
-                        color = p.borderHairline,
+                        color = if (isCStart) octaveDivCol else whiteDivCol,
                         start = Offset(x, 0f),
-                        end = Offset(x, size.height),
-                        strokeWidth = 1f
+                        end = Offset(x, h),
+                        strokeWidth = if (isCStart) 1.dp.toPx() else 0.45.dp.toPx()
                     )
                 }
-                // Highlighted active playable window
-                val winX = (octave * octW).coerceIn(0f, size.width - octW)
-                val winW = (spanOctaves * octW).coerceAtMost(size.width - winX)
+
+                // 2. Subtle mini black keys along the top half
+                for (i in 0 until totalWhiteKeys) {
+                    val midi = PIANO_88_WHITE_MIDIS[i]
+                    if (hasBlackKeyAfter(midi)) {
+                        val bx = (i + 1) * whiteW - blackW * 0.5f
+                        drawRoundRect(
+                            color = blackKeyCol,
+                            topLeft = Offset(bx, 0f),
+                            size = Size(blackW, blackH),
+                            cornerRadius = CornerRadius(1.dp.toPx())
+                        )
+                    }
+                }
+
+                // 3. Highlighted active playable viewport window (smoothly animated / 1:1 dragged)
+                val winX = (displayedStartFloat * whiteW).coerceIn(0f, (w - whiteW).coerceAtLeast(0f))
+                val winW = (safeWhiteCount * whiteW).coerceAtMost(w - winX).coerceAtLeast(whiteW)
+                val padY = 0.8.dp.toPx()
+                val winCorner = CornerRadius(4.dp.toPx())
                 drawRoundRect(
-                    color = accent.copy(alpha = 0.34f),
-                    topLeft = Offset(winX, 1.dp.toPx()),
-                    size = Size(winW, size.height - 2.dp.toPx()),
-                    cornerRadius = CornerRadius(4.dp.toPx())
+                    color = accent.copy(alpha = if (isDragging) 0.44f else 0.34f),
+                    topLeft = Offset(winX, padY),
+                    size = Size(winW, h - padY * 2f),
+                    cornerRadius = winCorner
                 )
                 drawRoundRect(
                     color = accent,
-                    topLeft = Offset(winX, 1.dp.toPx()),
-                    size = Size(winW, size.height - 2.dp.toPx()),
-                    cornerRadius = CornerRadius(4.dp.toPx()),
-                    style = Stroke(width = 1.2.dp.toPx())
+                    topLeft = Offset(winX, padY),
+                    size = Size(winW, h - padY * 2f),
+                    cornerRadius = winCorner,
+                    style = Stroke(width = (if (isDragging) 1.5.dp else 1.2.dp).toPx())
                 )
-            }
-            Row(modifier = Modifier.fillMaxSize()) {
-                for (o in 0..7) {
-                    Box(modifier = Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
-                        Text(
-                            text = "C$o",
-                            color = if (o == octave) p.textPrimary else p.textMuted.copy(alpha = 0.72f),
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 7.5.sp,
-                            fontWeight = if (o == octave) FontWeight.Bold else FontWeight.Normal
-                        )
+
+                // 4. Crisp octave tick labels (A0, C1..C8) aligned to exact white-key positions
+                tickLabelPaint.textSize = 6.8.sp.toPx()
+                val activeTextArgb = p.textPrimary.toArgb()
+                val mutedTextArgb = p.textMuted.copy(alpha = 0.82f).toArgb()
+                val fm = tickLabelPaint.fontMetrics
+                val labelBaselineY = (h * 0.76f) - (fm.ascent + fm.descent) * 0.5f
+                val minPadPx = 2.dp.toPx()
+                val a0Width = tickLabelPaint.measureText("A0")
+                val showC1 = (2f * whiteW) >= (a0Width + 3.dp.toPx())
+
+                for ((tickIdx, label) in RANGE_BAR_OCTAVE_TICKS) {
+                    if (tickIdx == 2 && !showC1) continue
+                    val inWindow = tickIdx.toFloat() >= displayedStartFloat - 0.3f &&
+                        tickIdx.toFloat() < displayedStartFloat + safeWhiteCount - 0.2f
+                    tickLabelPaint.typeface = if (inWindow) tickBoldTypeface else tickNormalTypeface
+                    tickLabelPaint.color = if (inWindow) activeTextArgb else mutedTextArgb
+                    val x = when (tickIdx) {
+                        0 -> {
+                            tickLabelPaint.textAlign = android.graphics.Paint.Align.LEFT
+                            minPadPx
+                        }
+                        51 -> {
+                            tickLabelPaint.textAlign = android.graphics.Paint.Align.RIGHT
+                            w - minPadPx
+                        }
+                        else -> {
+                            tickLabelPaint.textAlign = android.graphics.Paint.Align.LEFT
+                            tickIdx * whiteW + 1.5.dp.toPx()
+                        }
                     }
+                    drawContext.canvas.nativeCanvas.drawText(label, x, labelBaselineY, tickLabelPaint)
                 }
             }
         }
@@ -1043,7 +1259,7 @@ private fun VisualOctaveLaneRow(
                 .size(19.dp)
                 .clip(RoundedCornerShape(6.dp))
                 .background(p.bgSurface)
-                .clickable { onChangeOctave((octave + 1).coerceAtMost(6)) },
+                .clickable { onChangeStartWhiteIdx((clampedStartIdx + 7).coerceAtMost(maxStartIdx)) },
             contentAlignment = Alignment.Center
         ) {
             Icon(Icons.Default.ChevronRight, null, tint = p.textSecondary, modifier = Modifier.size(13.dp))
@@ -1055,7 +1271,9 @@ private fun VisualOctaveLaneRow(
             fontFamily = FontFamily.Monospace,
             fontSize = 9.sp,
             fontWeight = FontWeight.SemiBold,
-            modifier = Modifier.width(48.dp)
+            maxLines = 1,
+            softWrap = false,
+            modifier = Modifier.width(52.dp)
         )
     }
 }
@@ -1105,7 +1323,7 @@ private fun OctaveStepperPill(
 
 @Composable
 private fun PianoKeybedRow(
-    baseMidi: Int,
+    startWhiteIdx: Int,
     whiteKeyCount: Int,
     activeTrackColor: Long,
     showKeyLabels: Boolean,
@@ -1131,23 +1349,23 @@ private fun PianoKeybedRow(
     val widthPx = rowSizePx.width.toFloat().coerceAtLeast(1f)
     val heightPx = rowSizePx.height.toFloat().coerceAtLeast(1f)
 
-    val (whiteKeys, blackKeys) = remember(baseMidi, whiteKeyCount, widthPx, heightPx) {
-        val whiteW = widthPx / whiteKeyCount.toFloat()
+    val (whiteKeys, blackKeys) = remember(startWhiteIdx, whiteKeyCount, widthPx, heightPx) {
+        val safeCount = whiteKeyCount.coerceIn(1, PIANO_88_WHITE_MIDIS.size)
+        val maxStart = (PIANO_88_WHITE_MIDIS.size - safeCount).coerceAtLeast(0)
+        val safeStart = startWhiteIdx.coerceIn(0, maxStart)
+        val whiteW = widthPx / safeCount.toFloat()
         val blackW = whiteW * 0.62f
         val blackH = heightPx * 0.60f
         val blackHitW = whiteW * 0.66f
         val blackHitH = heightPx * 0.62f
-        val whites = ArrayList<PianoKeyGeom>(whiteKeyCount)
-        val blacks = ArrayList<PianoKeyGeom>(whiteKeyCount)
-        for (i in 0 until whiteKeyCount) {
-            val octOffset = i / 7
-            val degree = i % 7
-            val pitch = (baseMidi + octOffset * 12 + WHITE_SEMITONES[degree]).coerceIn(0, 127)
+        val whites = ArrayList<PianoKeyGeom>(safeCount)
+        val blacks = ArrayList<PianoKeyGeom>(safeCount)
+        for (i in 0 until safeCount) {
+            val pitch = PIANO_88_WHITE_MIDIS[safeStart + i]
             val x = i * whiteW
             whites.add(PianoKeyGeom(pitch, false, Rect(x, 0f, x + whiteW, heightPx)))
-            val blackSemi = BLACK_AFTER_WHITE[degree]
-            if (blackSemi >= 0 && i < whiteKeyCount - 1) {
-                val bPitch = (baseMidi + octOffset * 12 + blackSemi).coerceIn(0, 127)
+            if (hasBlackKeyAfter(pitch) && i < safeCount - 1) {
+                val bPitch = (pitch + 1).coerceIn(PIANO_88_MIN_MIDI, PIANO_88_MAX_MIDI)
                 val bx = x + whiteW - blackW * 0.5f
                 val bhx = x + whiteW - blackHitW * 0.5f
                 blacks.add(
@@ -1201,8 +1419,8 @@ private fun PianoKeybedRow(
         }
     }
 
-    // Release any held fingers cleanly when octave/key-count changes or when this row unmounts
-    DisposableEffect(baseMidi, whiteKeyCount) {
+    // Release any held fingers cleanly when range/key-count changes or when this row unmounts
+    DisposableEffect(startWhiteIdx, whiteKeyCount) {
         onDispose {
             releaseAllLocal()
         }
@@ -1445,19 +1663,20 @@ private fun PianoKeybedRow(
                 Row(modifier = Modifier.fillMaxSize()) {
                     for (wk in whiteKeys) {
                         val isC = (wk.pitch % 12 == 0)
+                        val isA0 = (wk.pitch == PIANO_88_MIN_MIDI)
                         val isRoot = scaleHighlight && ((wk.pitch % 12) == scaleRoot)
                         val isPressed = allActiveNotes.contains(wk.pitch)
                         Box(modifier = Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.BottomCenter) {
                             Text(
-                                text = if (isC) "C${(wk.pitch / 12) - 1}" else NOTE_NAMES_SHORT[wk.pitch % 12],
+                                text = if (isC || isA0) formatMidiNoteName(wk.pitch) else NOTE_NAMES_SHORT[wk.pitch % 12],
                                 color = when {
                                     isPressed -> Color.White
-                                    isRoot || isC -> Color(0xFF14161D)
+                                    isRoot || isC || isA0 -> Color(0xFF14161D)
                                     else -> Color(0xFF6B707F)
                                 },
                                 fontFamily = FontFamily.Monospace,
-                                fontSize = if (isC || isRoot) 9.5.sp else 7.5.sp,
-                                fontWeight = if (isC || isRoot) FontWeight.Bold else FontWeight.Normal,
+                                fontSize = if (isC || isRoot || isA0) 9.5.sp else 7.5.sp,
+                                fontWeight = if (isC || isRoot || isA0) FontWeight.Bold else FontWeight.Normal,
                                 modifier = Modifier.padding(bottom = if (scaleHighlight) 9.dp else 5.dp)
                             )
                         }

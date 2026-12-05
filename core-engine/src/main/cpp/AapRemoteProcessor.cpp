@@ -57,6 +57,30 @@ AapRemoteProcessor::AapRemoteProcessor(aap::PluginInstance* instance,
             outPorts_[ch] = outBus->getPortIndex(ch);
         }
     }
+
+    // Snapshot exposed AAP v0.12.2 parameters (non-RT control thread during instantiation)
+    const int32_t totalParams = std::min(instance_->getNumParameters(), kMaxExposedParams);
+    paramDescs_.reserve(static_cast<size_t>(std::max(0, totalParams)));
+    for (int32_t i = 0; i < totalParams; ++i) {
+        const auto* pi = instance_->getParameter(i);
+        if (!pi) continue;
+        float minV = static_cast<float>(pi->getMinimumValue());
+        float maxV = static_cast<float>(pi->getMaximumValue());
+        if (!(maxV > minV)) {
+            minV = 0.0f;
+            maxV = 1.0f;
+        }
+        const float defV = std::clamp(static_cast<float>(pi->getDefaultValue()), minV, maxV);
+        const char* rawName = pi->getName();
+        CachedAapParam cp;
+        cp.id = pi->getId();
+        cp.name = (rawName && rawName[0] != '\0') ? std::string(rawName) : ("Param " + std::to_string(cp.id));
+        cp.minValue = minV;
+        cp.maxValue = maxV;
+        cp.defaultValue = defV;
+        cp.currentValue = defV;
+        paramDescs_.push_back(std::move(cp));
+    }
 }
 
 AapRemoteProcessor::~AapRemoteProcessor() {
@@ -75,8 +99,41 @@ void AapRemoteProcessor::release() {
     }
 }
 
-void AapRemoteProcessor::setParameter(int32_t paramId, float normalizedValue) noexcept {
-    pendingParams_.push(ParamMsg{paramId, std::clamp(normalizedValue, 0.0f, 1.0f)});
+ParameterDescriptor AapRemoteProcessor::getParameterDescriptor(int32_t index) const {
+    if (index < 0 || static_cast<size_t>(index) >= paramDescs_.size()) {
+        return {};
+    }
+    const auto& p = paramDescs_[static_cast<size_t>(index)];
+    return ParameterDescriptor{
+        p.id,
+        p.name.c_str(),
+        "AAP",
+        p.minValue,
+        p.maxValue,
+        p.defaultValue,
+        ""
+    };
+}
+
+void AapRemoteProcessor::setParameter(int32_t paramId, float value) noexcept {
+    float norm = std::clamp(value, 0.0f, 1.0f);
+    for (auto& p : paramDescs_) {
+        if (p.id == paramId) {
+            const float clamped = std::clamp(value, p.minValue, p.maxValue);
+            p.currentValue = clamped;
+            const float span = p.maxValue - p.minValue;
+            norm = (span > 1e-6f) ? std::clamp((clamped - p.minValue) / span, 0.0f, 1.0f) : 0.0f;
+            break;
+        }
+    }
+    pendingParams_.push(ParamMsg{paramId, norm});
+}
+
+float AapRemoteProcessor::getParameter(int32_t paramId) const noexcept {
+    for (const auto& p : paramDescs_) {
+        if (p.id == paramId) return p.currentValue;
+    }
+    return 0.0f;
 }
 
 void AapRemoteProcessor::process(StereoBufferView& audio, const ProcessContext& ctx) noexcept {

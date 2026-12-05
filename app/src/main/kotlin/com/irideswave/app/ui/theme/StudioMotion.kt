@@ -58,26 +58,20 @@ object StudioMotion {
 
     fun bottomDockEnter(speed: AnimationSpeed): EnterTransition {
         if (speed == AnimationSpeed.OFF) return EnterTransition.None
-        val ms = durationMs(260, speed)
-        val fadeMs = durationMs(200, speed)
+        val ms = durationMs(240, speed)
+        val fadeMs = durationMs(180, speed)
         return expandVertically(
             expandFrom = Alignment.Bottom,
-            animationSpec = tween(ms, easing = FastOutSlowInEasing)
-        ) + slideInVertically(
-            initialOffsetY = { it / 4 },
             animationSpec = tween(ms, easing = FastOutSlowInEasing)
         ) + fadeIn(animationSpec = tween(fadeMs, easing = FastOutSlowInEasing))
     }
 
     fun bottomDockExit(speed: AnimationSpeed): ExitTransition {
         if (speed == AnimationSpeed.OFF) return ExitTransition.None
-        val ms = durationMs(210, speed)
-        val fadeMs = durationMs(160, speed)
+        val ms = durationMs(200, speed)
+        val fadeMs = durationMs(150, speed)
         return shrinkVertically(
             shrinkTowards = Alignment.Bottom,
-            animationSpec = tween(ms, easing = FastOutSlowInEasing)
-        ) + slideOutVertically(
-            targetOffsetY = { it / 4 },
             animationSpec = tween(ms, easing = FastOutSlowInEasing)
         ) + fadeOut(animationSpec = tween(fadeMs, easing = FastOutSlowInEasing))
     }

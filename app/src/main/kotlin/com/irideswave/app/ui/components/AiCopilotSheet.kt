@@ -1,6 +1,7 @@
 package com.irideswave.app.ui.components
 
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.MutableTransitionState
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -33,6 +34,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -40,17 +42,23 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupProperties
 import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.AiApiConfig
 import com.irideswave.model.AiAskQuestion
 import com.irideswave.model.AiAttachmentKind
@@ -186,6 +194,8 @@ fun IridesAssistantPanel(
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
+    val animSpeed = LocalAnimationSpeed.current
+    val density = LocalDensity.current
     val isZh = language == AppLanguage.ZH_CN
     var promptText by remember { mutableStateOf("") }
     var showModelPicker by remember { mutableStateOf(false) }
@@ -367,37 +377,139 @@ fun IridesAssistantPanel(
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(p.bgSurface)
-                    .clickable { showModelPicker = !showModelPicker }
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(5.dp)
-            ) {
-                Box(
+            Box(modifier = Modifier.weight(1f)) {
+                Row(
                     modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(if (aiConfig.isConfigured) p.accentPlay else p.accentAmber)
-                )
-                Text(
-                    text = "${activeProvider?.displayName ?: "-"} · $activeModelLabel",
-                    color = p.textPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.5.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                Icon(
-                    if (showModelPicker) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = s.modelsPickerTitle,
-                    tint = p.textSecondary,
-                    modifier = Modifier.size(14.dp)
-                )
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(p.bgSurface)
+                        .clickable { showModelPicker = !showModelPicker }
+                        .padding(horizontal = 8.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(if (aiConfig.isConfigured) p.accentPlay else p.accentAmber)
+                    )
+                    Text(
+                        text = "${activeProvider?.displayName ?: "-"} · $activeModelLabel",
+                        color = p.textPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.5.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Icon(
+                        if (showModelPicker) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+                        contentDescription = s.modelsPickerTitle,
+                        tint = p.textSecondary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+
+                // Floating Grouped Model Picker Popover anchored directly beneath the Model Switcher
+                val modelPickerVisibleState = remember { MutableTransitionState(false) }
+                modelPickerVisibleState.targetState = showModelPicker
+                if (modelPickerVisibleState.currentState || modelPickerVisibleState.targetState) {
+                    val popupShape = RoundedCornerShape(16.dp)
+                    Popup(
+                        alignment = Alignment.TopStart,
+                        offset = IntOffset(0, with(density) { 34.dp.roundToPx() }),
+                        onDismissRequest = { showModelPicker = false },
+                        properties = PopupProperties(focusable = true)
+                    ) {
+                        androidx.compose.animation.AnimatedVisibility(
+                            visibleState = modelPickerVisibleState,
+                            enter = StudioMotion.topAnchoredPopoverEnter(animSpeed),
+                            exit = StudioMotion.topAnchoredPopoverExit(animSpeed)
+                        ) {
+                            Column(
+                                modifier = Modifier
+                                    .padding(top = 4.dp, start = 2.dp, end = 12.dp, bottom = 14.dp)
+                                    .widthIn(min = 240.dp, max = 340.dp)
+                                    .heightIn(max = 340.dp)
+                                    .shadow(20.dp, popupShape, ambientColor = Color.Black, spotColor = Color.Black)
+                                    .clip(popupShape)
+                                    .background(p.bgElevated.copy(alpha = 0.97f))
+                                    .glassBorder(popupShape)
+                                    .verticalScroll(rememberScrollState())
+                                    .padding(10.dp),
+                                verticalArrangement = Arrangement.spacedBy(7.dp)
+                            ) {
+                                aiConfig.providers.forEach { prov ->
+                                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (prov.isReady) p.accentPlay else p.accentAmber.copy(alpha = 0.7f))
+                                            )
+                                            Text(
+                                                text = "${prov.displayName} (${prov.protocol.shortBadge})",
+                                                color = p.textMuted,
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            prov.models.forEach { mId ->
+                                                val sel = aiConfig.activeProviderId == prov.id && aiConfig.resolvedModelId == mId
+                                                Box(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(7.dp))
+                                                        .background(if (sel) p.accentPrimary else p.bgSurface)
+                                                        .clickable {
+                                                            onSelectModel(prov.id, mId)
+                                                            showModelPicker = false
+                                                        }
+                                                        .padding(horizontal = 7.dp, vertical = 3.dp)
+                                                ) {
+                                                    Text(
+                                                        text = mId,
+                                                        color = if (sel) p.onAccent else p.textPrimary,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 9.sp,
+                                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal
+                                                    )
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .clip(RoundedCornerShape(7.dp))
+                                        .background(p.accentPrimary.copy(alpha = 0.14f))
+                                        .clickable {
+                                            showModelPicker = false
+                                            onOpenAiSettings()
+                                        }
+                                        .padding(vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.Center
+                                ) {
+                                    Icon(Icons.Default.Tune, null, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text(s.aiOpenSettingsBtn, color = p.accentPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // 1-Tap Thinking Budget Mode Pill (Eco / Balanced / Deep -> prevents runaway thinking costs!)
@@ -652,86 +764,6 @@ fun IridesAssistantPanel(
                     fontSize = 9.sp,
                     fontWeight = FontWeight.Medium
                 )
-            }
-        }
-
-        // Expandable Grouped Model Picker Panel (DSH style)
-        if (showModelPicker) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(p.bgCanvas)
-                    .glassBorder(RoundedCornerShape(11.dp), strokeWidth = 0.6.dp)
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                aiConfig.providers.forEach { prov ->
-                    Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(5.dp)
-                                    .clip(CircleShape)
-                                    .background(if (prov.isReady) p.accentPlay else p.accentAmber.copy(alpha = 0.7f))
-                            )
-                            Text(
-                                text = "${prov.displayName} (${prov.protocol.shortBadge})",
-                                color = p.textMuted,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            prov.models.forEach { mId ->
-                                val sel = aiConfig.activeProviderId == prov.id && aiConfig.resolvedModelId == mId
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(if (sel) p.accentPrimary else p.bgSurface)
-                                        .clickable {
-                                            onSelectModel(prov.id, mId)
-                                            showModelPicker = false
-                                        }
-                                        .padding(horizontal = 7.dp, vertical = 3.dp)
-                                ) {
-                                    Text(
-                                        text = mId,
-                                        color = if (sel) p.onAccent else p.textPrimary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 9.sp,
-                                        fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(p.accentPrimary.copy(alpha = 0.14f))
-                        .clickable {
-                            showModelPicker = false
-                            onOpenAiSettings()
-                        }
-                        .padding(vertical = 5.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center
-                ) {
-                    Icon(Icons.Default.Tune, null, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text(s.aiOpenSettingsBtn, color = p.accentPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                }
             }
         }
 

@@ -1,8 +1,31 @@
 #include "irideswave/engine/Track.h"
 #include <algorithm>
+#include <cctype>
 #include <cmath>
+#include <cstring>
 
 namespace irideswave {
+
+namespace {
+bool containsCaseInsensitive(const std::string& haystack, const char* needle) {
+    if (!needle || !*needle) return false;
+    const size_t nLen = std::strlen(needle);
+    if (haystack.size() < nLen) return false;
+    for (size_t i = 0; i + nLen <= haystack.size(); ++i) {
+        bool match = true;
+        for (size_t j = 0; j < nLen; ++j) {
+            const auto a = static_cast<unsigned char>(haystack[i + j]);
+            const auto b = static_cast<unsigned char>(needle[j]);
+            if (std::tolower(a) != std::tolower(b)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+} // namespace
 
 Track::Track(int32_t index) : index_(index) {
     for (auto& s : sendLevels_) {
@@ -22,6 +45,9 @@ void Track::prepare(double sampleRate, int32_t maxBlockFrames) {
 }
 
 void Track::reset() noexcept {
+    for (size_t k = 0; k < devAutoActive_.size(); ++k) {
+        restoreDeviceAutoOverride(k);
+    }
     for (auto& slot : devices_) {
         auto dev = std::atomic_load_explicit(&slot, std::memory_order_acquire);
         if (dev) {
@@ -29,6 +55,8 @@ void Track::reset() noexcept {
         }
     }
     lastAutoPitchBend_ = 0.0f;
+    autoSvfIc1L_ = autoSvfIc2L_ = 0.0f;
+    autoSvfIc1R_ = autoSvfIc2R_ = 0.0f;
     for (auto& ws : wsolaSlots_) {
         ws.reset();
     }
@@ -39,18 +67,127 @@ void Track::reset() noexcept {
     meterRmsR_.store(0.0f, std::memory_order_relaxed);
 }
 
+void Track::restoreDeviceAutoOverride(size_t autoIdx) noexcept {
+    if (autoIdx >= devAutoActive_.size() || !devAutoActive_[autoIdx]) return;
+    const int32_t s = devAutoSlot_[autoIdx];
+    const int32_t pId = devAutoParamId_[autoIdx];
+    if (s >= 0 && s < kMaxDevicesPerTrack && pId >= 0) {
+        auto dev = std::atomic_load_explicit(&devices_[static_cast<size_t>(s)], std::memory_order_acquire);
+        if (dev) {
+            dev->setParameter(pId, devAutoSavedBase_[autoIdx]);
+        }
+    }
+    devAutoActive_[autoIdx] = false;
+    devAutoSlot_[autoIdx] = -1;
+    devAutoParamId_[autoIdx] = -1;
+}
+
+void Track::setDeviceParameter(int32_t slotIndex, int32_t paramId, float value) noexcept {
+    if (slotIndex < 0 || slotIndex >= kMaxDevicesPerTrack) return;
+    auto dev = std::atomic_load_explicit(&devices_[static_cast<size_t>(slotIndex)], std::memory_order_acquire);
+    if (dev) {
+        dev->setParameter(paramId, value);
+    }
+    for (size_t k = 0; k < devAutoActive_.size(); ++k) {
+        if (devAutoActive_[k] && devAutoSlot_[k] == slotIndex && devAutoParamId_[k] == paramId) {
+            devAutoSavedBase_[k] = value;
+        }
+    }
+}
+
+void Track::refreshAutoTargets() {
+    auto targets = std::make_shared<DeviceAutoTargets>();
+    int cutoffPrio = 0;
+    int resoPrio = 0;
+    int morphPrio = 0;
+
+    auto setIfHigher = [](DeviceAutoTarget& dst, int& curPrio, int prio,
+                          int32_t slot, int32_t paramId, float mn, float mx) {
+        if (prio > curPrio) {
+            curPrio = prio;
+            dst.slot = slot;
+            dst.paramId = paramId;
+            dst.minVal = mn;
+            dst.maxVal = (mx > mn) ? mx : (mn + 1.0f);
+        }
+    };
+
+    for (int32_t s = 0; s < kMaxDevicesPerTrack; ++s) {
+        auto dev = std::atomic_load_explicit(&devices_[static_cast<size_t>(s)], std::memory_order_acquire);
+        if (!dev) continue;
+        const char* pidRaw = dev->getPluginId();
+        const std::string pid = pidRaw ? std::string(pidRaw) : std::string();
+
+        if (pid == "urn:irideswave:fx:studio-filter") {
+            setIfHigher(targets->cutoff, cutoffPrio, 100, s, 1, 0.0f, 1.0f);
+            setIfHigher(targets->reso, resoPrio, 100, s, 2, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:wavetable") {
+            setIfHigher(targets->cutoff, cutoffPrio, 90, s, 11, 0.0f, 1.0f);
+            setIfHigher(targets->reso, resoPrio, 90, s, 12, 0.0f, 1.0f);
+            setIfHigher(targets->morph, morphPrio, 100, s, 1, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:fm-synth") {
+            setIfHigher(targets->cutoff, cutoffPrio, 80, s, 4, 0.0f, 1.0f);
+            setIfHigher(targets->morph, morphPrio, 80, s, 2, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:sub-808") {
+            setIfHigher(targets->cutoff, cutoffPrio, 80, s, 4, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:grand-piano") {
+            setIfHigher(targets->cutoff, cutoffPrio, 70, s, 1, 0.0f, 1.0f);
+            setIfHigher(targets->reso, resoPrio, 70, s, 3, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:orchestra") {
+            setIfHigher(targets->cutoff, cutoffPrio, 70, s, 3, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:choir-pad") {
+            setIfHigher(targets->morph, morphPrio, 80, s, 1, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:guitar-pluck") {
+            setIfHigher(targets->cutoff, cutoffPrio, 70, s, 1, 0.0f, 1.0f);
+            setIfHigher(targets->morph, morphPrio, 65, s, 2, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:electric-piano") {
+            setIfHigher(targets->morph, morphPrio, 65, s, 1, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:ethnic-wind") {
+            setIfHigher(targets->cutoff, cutoffPrio, 70, s, 1, 0.0f, 1.0f);
+            setIfHigher(targets->reso, resoPrio, 70, s, 4, 0.0f, 1.0f);
+            setIfHigher(targets->morph, morphPrio, 65, s, 2, 0.0f, 1.0f);
+        } else if (pid == "urn:irideswave:instrument:soundfont-sampler") {
+            setIfHigher(targets->cutoff, cutoffPrio, 70, s, 2, 0.0f, 1.0f);
+        } else {
+            // Generic plugin parameter discovery (CLAP / AAP / Remote VST3)
+            const int32_t pCount = std::min(dev->getParameterCount(), 64);
+            for (int32_t i = 0; i < pCount; ++i) {
+                const auto desc = dev->getParameterDescriptor(i);
+                if (desc.maxValue <= desc.minValue) continue;
+                if (containsCaseInsensitive(desc.name, "cutoff") ||
+                    containsCaseInsensitive(desc.name, "filter freq") ||
+                    containsCaseInsensitive(desc.name, "lowpass") ||
+                    containsCaseInsensitive(desc.name, "brightness")) {
+                    setIfHigher(targets->cutoff, cutoffPrio, 50, s, desc.id, desc.minValue, desc.maxValue);
+                } else if (containsCaseInsensitive(desc.name, "reso")) {
+                    setIfHigher(targets->reso, resoPrio, 50, s, desc.id, desc.minValue, desc.maxValue);
+                } else if (containsCaseInsensitive(desc.name, "morph") ||
+                           containsCaseInsensitive(desc.name, "wavetable") ||
+                           containsCaseInsensitive(desc.name, "wave pos") ||
+                           containsCaseInsensitive(desc.name, "frame")) {
+                    setIfHigher(targets->morph, morphPrio, 50, s, desc.id, desc.minValue, desc.maxValue);
+                }
+            }
+        }
+    }
+
+    retireSwap(autoTargets_, std::shared_ptr<const DeviceAutoTargets>(std::move(targets)));
+}
+
 bool Track::setDevice(int32_t slotIndex, std::shared_ptr<AudioNode> node) {
     if (slotIndex < 0 || slotIndex >= kMaxDevicesPerTrack) return false;
     if (node) {
         node->prepare(sampleRate_, maxBlockFrames_);
     }
     retireSwap(devices_[static_cast<size_t>(slotIndex)], std::move(node));
+    refreshAutoTargets();
     return true;
 }
 
 void Track::removeDevice(int32_t slotIndex) {
     if (slotIndex < 0 || slotIndex >= kMaxDevicesPerTrack) return;
     retireSwap(devices_[static_cast<size_t>(slotIndex)], std::shared_ptr<AudioNode>{});
+    refreshAutoTargets();
 }
 
 std::shared_ptr<AudioNode> Track::getDevice(int32_t slotIndex) const {
@@ -96,25 +233,32 @@ void Track::processBlock(const TransportSnapshot& transport,
     }
 
     // 2b. Evaluate Pitch Bend Automation Envelope (if any) and inject PitchBend MIDI event
+    // Control points only affect the curve from the first point onward; prior beats stay at 0.
     if (transport.playing) {
         auto pitchPts = std::atomic_load_explicit(&pitchAutomation_, std::memory_order_acquire);
         if (pitchPts && !pitchPts->empty()) {
             const double b = transport.beatPosition;
             float bend = 0.0f;
-            if (b <= pitchPts->front().songBeat) {
-                bend = pitchPts->front().bipolarBend;
+            if (b < pitchPts->front().songBeat - 1e-9) {
+                bend = 0.0f;
             } else if (b >= pitchPts->back().songBeat) {
                 bend = pitchPts->back().bipolarBend;
             } else {
-                for (size_t k = 1; k < pitchPts->size(); ++k) {
-                    const auto& p0 = (*pitchPts)[k - 1];
-                    const auto& p1 = (*pitchPts)[k];
-                    if (b >= p0.songBeat && b <= p1.songBeat) {
-                        const double span = std::max(1e-6, p1.songBeat - p0.songBeat);
-                        const float t = static_cast<float>((b - p0.songBeat) / span);
-                        bend = p0.bipolarBend + (p1.bipolarBend - p0.bipolarBend) * t;
-                        break;
-                    }
+                size_t lo = 0;
+                size_t hi = pitchPts->size() - 1;
+                while (lo + 1 < hi) {
+                    const size_t mid = lo + ((hi - lo) >> 1);
+                    if ((*pitchPts)[mid].songBeat <= b) lo = mid;
+                    else hi = mid;
+                }
+                const auto& p0 = (*pitchPts)[lo];
+                const auto& p1 = (*pitchPts)[hi];
+                const double span = p1.songBeat - p0.songBeat;
+                if (span <= 1e-6) {
+                    bend = p1.bipolarBend;
+                } else {
+                    const float t = static_cast<float>(std::clamp((b - p0.songBeat) / span, 0.0, 1.0));
+                    bend = p0.bipolarBend + (p1.bipolarBend - p0.bipolarBend) * t;
                 }
             }
             if (std::fabs(bend - lastAutoPitchBend_) > 1e-4f || transportDiscontinuity) {
@@ -124,6 +268,67 @@ void Track::processBlock(const TransportSnapshot& transport,
         } else if (std::fabs(lastAutoPitchBend_) > 1e-4f) {
             scratchMidi_.push(MidiEvent::pitchBend(0, 0, 0.0f));
             lastAutoPitchBend_ = 0.0f;
+        }
+    } else if (std::fabs(lastAutoPitchBend_) > 1e-4f) {
+        scratchMidi_.push(MidiEvent::pitchBend(0, 0, 0.0f));
+        lastAutoPitchBend_ = 0.0f;
+    }
+
+    // 2c. Evaluate Ordinary Parameter Automation Envelopes (Filter Cutoff, Resonance, Morph)
+    auto trackAuto = std::atomic_load_explicit(&trackAutomation_, std::memory_order_acquire);
+    auto autoTargets = std::atomic_load_explicit(&autoTargets_, std::memory_order_acquire);
+    bool useTrackFallbackFilter = false;
+    float fallbackCutoffNorm = 1.0f;
+    float fallbackResoNorm = 0.12f;
+
+    auto applyDeviceAutoLane = [&](size_t autoIdx, size_t laneIdx, const DeviceAutoTarget* target,
+                                   bool& claimedByDevice, float& outNormVal, bool& hasLaneVal) noexcept {
+        float v = 0.5f;
+        hasLaneVal = (transport.playing && trackAuto && trackAuto->sampleLane(laneIdx, transport.beatPosition, v));
+        outNormVal = v;
+        claimedByDevice = false;
+        if (hasLaneVal && target && target->slot >= 0 && target->slot < kMaxDevicesPerTrack && target->paramId >= 0) {
+            auto dev = std::atomic_load_explicit(&devices_[static_cast<size_t>(target->slot)], std::memory_order_acquire);
+            if (dev && !dev->isBypassed()) {
+                if (!devAutoActive_[autoIdx] || devAutoSlot_[autoIdx] != target->slot || devAutoParamId_[autoIdx] != target->paramId) {
+                    restoreDeviceAutoOverride(autoIdx);
+                    devAutoSavedBase_[autoIdx] = dev->getParameter(target->paramId);
+                    devAutoSlot_[autoIdx] = target->slot;
+                    devAutoParamId_[autoIdx] = target->paramId;
+                    devAutoActive_[autoIdx] = true;
+                }
+                const float mapped = target->minVal + std::clamp(v, 0.0f, 1.0f) * (target->maxVal - target->minVal);
+                dev->setParameter(target->paramId, mapped);
+                claimedByDevice = true;
+                return;
+            }
+        }
+        restoreDeviceAutoOverride(autoIdx);
+    };
+
+    {
+        bool cutClaimed = false, cutHas = false;
+        float cutVal = 1.0f;
+        applyDeviceAutoLane(0, TrackAutomationSet::kFilterCutoff,
+                            autoTargets ? &autoTargets->cutoff : nullptr,
+                            cutClaimed, cutVal, cutHas);
+
+        bool resClaimed = false, resHas = false;
+        float resVal = 0.12f;
+        applyDeviceAutoLane(1, TrackAutomationSet::kFilterReso,
+                            autoTargets ? &autoTargets->reso : nullptr,
+                            resClaimed, resVal, resHas);
+
+        bool morphClaimed = false, morphHas = false;
+        float morphVal = 0.5f;
+        applyDeviceAutoLane(2, TrackAutomationSet::kWavetableMorph,
+                            autoTargets ? &autoTargets->morph : nullptr,
+                            morphClaimed, morphVal, morphHas);
+
+        if ((cutHas && !cutClaimed) || (resHas && !resClaimed)) {
+            useTrackFallbackFilter = true;
+            if (cutHas && !cutClaimed) fallbackCutoffNorm = std::clamp(cutVal, 0.0f, 1.0f);
+            if (resHas && !resClaimed) fallbackResoNorm = std::clamp(resVal, 0.0f, 1.0f);
         }
     }
 
@@ -496,13 +701,57 @@ void Track::processBlock(const TransportSnapshot& transport,
         audio.sanitize();
     }
 
-    // 4. Compute mixer target gains (equal-power pan + mute/solo)
+    // 3d. Fallback RT-safe Stereo SVF Lowpass when Filter Cutoff / Resonance automation is active
+    // on a track whose instrument/FX chain has no dedicated filter cutoff/resonance parameter.
+    if (useTrackFallbackFilter && numFrames > 0) {
+        const float sr = static_cast<float>(std::max(8000.0, transport.sampleRate));
+        const float fc = std::clamp(40.0f * std::pow(450.0f, fallbackCutoffNorm), 40.0f, std::min(18000.0f, sr * 0.44f));
+        const float g = std::tan(3.1415926535f * fc / sr);
+        const float k = std::clamp(2.0f - 1.85f * fallbackResoNorm, 0.12f, 2.0f);
+        const float a1 = 1.0f / (1.0f + g * (g + k));
+        const float a2 = g * a1;
+        const float a3 = g * a2;
+        for (int32_t i = 0; i < numFrames; ++i) {
+            const float v0L = audio.left[i];
+            const float v3L = v0L - autoSvfIc2L_;
+            const float v1L = a1 * autoSvfIc1L_ + a2 * v3L;
+            const float v2L = autoSvfIc2L_ + a2 * autoSvfIc1L_ + a3 * v3L;
+            autoSvfIc1L_ = 2.0f * v1L - autoSvfIc1L_;
+            autoSvfIc2L_ = 2.0f * v2L - autoSvfIc2L_;
+            audio.left[i] = v2L;
+
+            const float v0R = audio.right[i];
+            const float v3R = v0R - autoSvfIc2R_;
+            const float v1R = a1 * autoSvfIc1R_ + a2 * v3R;
+            const float v2R = autoSvfIc2R_ + a2 * autoSvfIc1R_ + a3 * v3R;
+            autoSvfIc1R_ = 2.0f * v1R - autoSvfIc1R_;
+            autoSvfIc2R_ = 2.0f * v2R - autoSvfIc2R_;
+            audio.right[i] = v2R;
+        }
+        audio.sanitize();
+    } else {
+        autoSvfIc1L_ = autoSvfIc2L_ = 0.0f;
+        autoSvfIc1R_ = autoSvfIc2R_ = 0.0f;
+    }
+
+    // 4. Compute mixer target gains (equal-power pan + mute/solo + Clip Gain / Pan / Send automation)
     const bool audible = anyTrackSoloed ? solo_.load(std::memory_order_relaxed)
                                         : !muted_.load(std::memory_order_relaxed);
+    float autoVal = 0.5f;
+    float clipGainMult = 1.0f;
+    if (transport.playing && trackAuto &&
+        trackAuto->sampleLane(TrackAutomationSet::kClipGain, transport.beatPosition, autoVal)) {
+        clipGainMult = std::clamp(autoVal * 2.0f, 0.0f, 2.0f);
+    }
+    float effectivePan = pan_.load(std::memory_order_relaxed);
+    if (transport.playing && trackAuto &&
+        trackAuto->sampleLane(TrackAutomationSet::kPan, transport.beatPosition, autoVal)) {
+        effectivePan = std::clamp(autoVal * 2.0f - 1.0f, -1.0f, 1.0f);
+    }
     float panL = 1.0f;
     float panR = 1.0f;
-    computeEqualPowerPan(pan_.load(std::memory_order_relaxed), panL, panR);
-    const float vol = audible ? volume_.load(std::memory_order_relaxed) : 0.0f;
+    computeEqualPowerPan(effectivePan, panL, panR);
+    const float vol = audible ? (volume_.load(std::memory_order_relaxed) * clipGainMult) : 0.0f;
     const float targetGainL = vol * panL;
     const float targetGainR = vol * panR;
 
@@ -513,6 +762,16 @@ void Track::processBlock(const TransportSnapshot& transport,
 
     float sendA = (numReturnBuses > 0) ? sendLevels_[0].load(std::memory_order_relaxed) : 0.0f;
     float sendB = (numReturnBuses > 1) ? sendLevels_[1].load(std::memory_order_relaxed) : 0.0f;
+    if (transport.playing && trackAuto) {
+        if (numReturnBuses > 0 &&
+            trackAuto->sampleLane(TrackAutomationSet::kSendDelay, transport.beatPosition, autoVal)) {
+            sendA = std::clamp(autoVal, 0.0f, 1.0f);
+        }
+        if (numReturnBuses > 1 &&
+            trackAuto->sampleLane(TrackAutomationSet::kSendReverb, transport.beatPosition, autoVal)) {
+            sendB = std::clamp(autoVal, 0.0f, 1.0f);
+        }
+    }
 
     for (int32_t i = 0; i < numFrames; ++i) {
         smoothedGainL_ += (targetGainL - smoothedGainL_) * smoothCoeff;

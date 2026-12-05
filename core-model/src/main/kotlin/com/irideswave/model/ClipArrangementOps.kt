@@ -166,6 +166,7 @@ object ClipArrangementOps {
         }
         val newFadeIn = (clip.fadeInBeats - shiftBeats).coerceIn(0.0, len)
         val newFadeOut = clip.fadeOutBeats.coerceIn(0.0, (len - newFadeIn).coerceAtLeast(0.0))
+        val shiftedEnvelopes = shiftEnvelopes(clip.envelopes, -shiftBeats, len)
         return clip.copy(
             startBeat = newStartBeat,
             lengthBeats = len,
@@ -173,8 +174,111 @@ object ClipArrangementOps {
             looping = false,
             fadeInBeats = newFadeIn,
             fadeOutBeats = newFadeOut,
+            envelopes = shiftedEnvelopes,
             notes = shiftedNotes
         )
+    }
+
+    /**
+     * Resizes a clip's [startBeat, startBeat + lengthBeats) bounds from either its left or right edge
+     * while keeping all notes, automation envelopes, and audio waveform playback locked to their
+     * exact ABSOLUTE timeline beat positions!
+     *  - Left edge moved right (inward trim): shifts clip-local note/envelope beats left by `delta`,
+     *    trims/drops content before the new start, and advances `audioOffsetSec` for audio clips.
+     *  - Left edge moved left (outward extend): shifts clip-local note/envelope beats right by `|delta|`
+     *    so existing notes stay pinned at their absolute timeline beats, and rewinds `audioOffsetSec`
+     *    (clamped to >= 0.0).
+     *  - Right edge moved: preserves startBeat/notes/audioOffsetSec cleanly and clamps fades.
+     */
+    fun resizeClipBounds(
+        clip: MidiClipModel,
+        newStartBeat: Double,
+        newLengthBeats: Double,
+        bpm: Double = 120.0
+    ): MidiClipModel {
+        val safeStart = newStartBeat.coerceAtLeast(0.0)
+        val safeLen = newLengthBeats.coerceAtLeast(0.125)
+        val deltaBeats = safeStart - clip.startBeat
+
+        // Right-edge-only resize: startBeat unchanged
+        if (abs(deltaBeats) <= EPS) {
+            val newFadeIn = clip.fadeInBeats.coerceIn(0.0, safeLen)
+            val newFadeOut = clip.fadeOutBeats.coerceIn(0.0, (safeLen - newFadeIn).coerceAtLeast(0.0))
+            return clip.copy(
+                lengthBeats = safeLen,
+                loopLengthBeats = if (clip.looping) {
+                    clip.loopLengthBeats.coerceAtMost(safeLen).coerceAtLeast(0.25)
+                } else {
+                    safeLen
+                },
+                fadeInBeats = newFadeIn,
+                fadeOutBeats = newFadeOut
+            )
+        }
+
+        // Left-edge resize: preserve absolute timeline positions of notes, envelopes, and audio
+        val sourceNotes = if (clip.looping) unrollClipNotes(clip) else clip.notes
+        val shiftedNotes = sourceNotes.mapNotNull { n ->
+            val relStart = n.startBeat - deltaBeats
+            val relEnd = relStart + n.durationBeats
+            if (relEnd <= EPS || relStart >= safeLen - EPS) {
+                null
+            } else {
+                val clampedStart = relStart.coerceAtLeast(0.0)
+                val clampedEnd = relEnd.coerceAtMost(safeLen)
+                val dur = (clampedEnd - clampedStart).coerceAtLeast(0.0625)
+                n.copy(startBeat = clampedStart, durationBeats = dur)
+            }
+        }
+        val shiftedEnvelopes = shiftEnvelopes(clip.envelopes, -deltaBeats, safeLen)
+
+        val newAudioOffsetSec = if (clip.isAudioClip) {
+            val safeBpm = bpm.coerceIn(20.0, 300.0)
+            val deltaSec = deltaBeats * (60.0 / safeBpm)
+            val rawOff = (clip.audioOffsetSec + deltaSec).coerceAtLeast(0.0)
+            if (clip.audioDurationSec > 0.02) {
+                rawOff.coerceAtMost((clip.audioDurationSec - 0.02).coerceAtLeast(0.0))
+            } else {
+                rawOff
+            }
+        } else {
+            clip.audioOffsetSec
+        }
+
+        val newFadeIn = if (deltaBeats > 0.0) {
+            (clip.fadeInBeats - deltaBeats).coerceIn(0.0, safeLen)
+        } else {
+            clip.fadeInBeats.coerceIn(0.0, safeLen)
+        }
+        val newFadeOut = clip.fadeOutBeats.coerceIn(0.0, (safeLen - newFadeIn).coerceAtLeast(0.0))
+
+        return clip.copy(
+            startBeat = safeStart,
+            lengthBeats = safeLen,
+            loopLengthBeats = safeLen,
+            looping = false,
+            fadeInBeats = newFadeIn,
+            fadeOutBeats = newFadeOut,
+            audioOffsetSec = newAudioOffsetSec,
+            envelopes = shiftedEnvelopes,
+            notes = shiftedNotes
+        )
+    }
+
+    private fun shiftEnvelopes(
+        envelopes: List<ClipEnvelopeLane>,
+        deltaLocalBeats: Double,
+        newLengthBeats: Double
+    ): List<ClipEnvelopeLane> {
+        if (envelopes.isEmpty()) return envelopes
+        return envelopes.map { lane ->
+            val pts = lane.points.mapNotNull { pt ->
+                val nb = pt.beat + deltaLocalBeats
+                if (nb < -EPS || nb > newLengthBeats + EPS) null
+                else pt.copy(beat = nb.coerceIn(0.0, newLengthBeats))
+            }
+            lane.copy(points = pts)
+        }
     }
 
     /**

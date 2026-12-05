@@ -7,7 +7,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.SystemClock
 import android.provider.OpenableColumns
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
@@ -67,6 +69,7 @@ import com.irideswave.app.ui.theme.IridesStudioTheme
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.engine.AapHostManager
 import com.irideswave.engine.AudioDeviceCatalog
 import com.irideswave.engine.AudioExportFormat
 import com.irideswave.engine.AudioFileImporter
@@ -104,7 +107,8 @@ private sealed class RenameTarget {
 private data class PendingExportRequest(
     val targetProject: DawProjectModel,
     val format: ExportFormat,
-    val displayBaseName: String
+    val displayBaseName: String,
+    val config: AudioExportConfig = AudioExportConfig()
 )
 
 private fun ExportFormat.toAudioFormatOrNull(): AudioExportFormat? = when (this) {
@@ -170,7 +174,21 @@ fun DawWorkspaceScreen(
     val vocalClipWaveforms by engine.vocalClipWaveforms.collectAsState()
     val vocalDownloadProgress by engine.vocalDownloadProgress.collectAsState()
     val vocalMissingVocoder by engine.vocalMissingVocoder.collectAsState()
+    val installedRecognitionModels by engine.installedRecognitionModels.collectAsState()
+    val recognitionDownloadProgress by engine.recognitionDownloadProgress.collectAsState()
     var showDiffSingerHub by remember { mutableStateOf(false) }
+    var showRecognitionHub by remember { mutableStateOf(false) }
+    var recognitionHubInitialCategory by remember { mutableStateOf<RecognitionModelCategory?>(null) }
+    var pendingAudioConvert by remember { mutableStateOf<PendingAudioConvertRequest?>(null) }
+    var pendingDeleteProjectFiles by remember { mutableStateOf<Set<String>?>(null) }
+    val clipLoadingProgress = remember { mutableStateMapOf<Pair<Int, String>, Float>() }
+    var mediaCheckVersion by remember { mutableIntStateOf(0) }
+    var pendingPublicAudioDelete by remember { mutableStateOf<PendingPublicAudioDeleteAudit?>(null) }
+    var publicAudioDeleteBusy by remember { mutableStateOf(false) }
+    var pendingPrivateSampleDelete by remember { mutableStateOf<PendingPrivateSampleDeleteAudit?>(null) }
+    var privateSampleSearchBusy by remember { mutableStateOf(false) }
+    var pendingSwitchProjectMeta by remember { mutableStateOf<SavedProjectMeta?>(null) }
+    var recoveryLoadingState by remember { mutableStateOf<Triple<String, Float, String>?>(null) }
     var showChordGeneratorDialog by remember { mutableStateOf(false) }
     var isSavingProject by remember { mutableStateOf(false) }
     var vocalCacheVersion by remember { mutableIntStateOf(0) }
@@ -185,7 +203,11 @@ fun DawWorkspaceScreen(
     val previewPositionMs by previewPlayer.positionMs.collectAsState()
     val previewDurationMs by previewPlayer.durationMs.collectAsState()
 
-    var currentScreen by remember { mutableStateOf(AppScreen.HOME) }
+    var currentScreen by remember {
+        mutableStateOf(if (initialSettings.launchDirectlyToStudio) AppScreen.STUDIO else AppScreen.HOME)
+    }
+    var projectStructure by remember { mutableStateOf<ProjectStructureSnapshot?>(null) }
+    var structureRefreshSeq by remember { mutableIntStateOf(0) }
     var settings by remember { mutableStateOf(initialSettings) }
     val history = remember { ProjectHistory(initialProject, initialSettings.maxUndoSteps) }
     val projectState = remember { mutableStateOf(initialProject) }
@@ -320,6 +342,9 @@ fun DawWorkspaceScreen(
     var clipClipboard by remember { mutableStateOf<List<Pair<Int, MidiClipModel>>>(emptyList()) }
     var noteClipboard by remember { mutableStateOf<List<MidiNoteModel>>(emptyList()) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var activeAapGuiTarget by remember { mutableStateOf<AapHostManager.AapGuiTarget?>(null) }
+    var studioMultiTouchActive by remember { mutableStateOf(false) }
+    var lastStudioMultiTouchUptimeMs by remember { mutableLongStateOf(0L) }
     var settingsInitialCategory by remember { mutableStateOf(SettingsCategory.GENERAL) }
     var showExitUnsavedDialog by remember { mutableStateOf(false) }
     var pendingRecoveryInfo by remember { mutableStateOf<RecoverySessionInfo?>(null) }
@@ -330,10 +355,14 @@ fun DawWorkspaceScreen(
     var renameTarget by remember { mutableStateOf<RenameTarget?>(null) }
     var pendingSafExport by remember { mutableStateOf<PendingExportRequest?>(null) }
     var pendingAudioImportTrackIdx by remember { mutableStateOf<Int?>(null) }
+    var resizingClipOriginal by remember { mutableStateOf<Triple<Int, String, MidiClipModel>?>(null) }
 
     // Dedicated lightweight sample preview player for Resource Browser audio & instrument auditioning
     val samplePreviewPlayer = remember { ProjectPreviewPlayer() }
     val previewPlayingSamplePath by samplePreviewPlayer.playingFileName.collectAsState()
+    val samplePreviewProgress by samplePreviewPlayer.progress.collectAsState()
+    val samplePreviewPositionMs by samplePreviewPlayer.positionMs.collectAsState()
+    val samplePreviewDurationMs by samplePreviewPlayer.durationMs.collectAsState()
     var activePreviewInstrumentId by remember { mutableStateOf<String?>(null) }
     var previewLoadingInstrumentId by remember { mutableStateOf<String?>(null) }
     val previewPlayingInstrumentId = remember(previewPlayingSamplePath, activePreviewInstrumentId) {
@@ -639,43 +668,78 @@ fun DawWorkspaceScreen(
             settings = settings,
             existingTrackColors = curProj.tracks.map { it.colorHex }
         )
+        val clipId = "audio_${insertPos}_${System.currentTimeMillis()}"
+        val placeholderClip = MidiClipModel(
+            id = clipId,
+            name = item.name.take(24),
+            colorHex = color,
+            startBeat = 0.0,
+            lengthBeats = 8.0,
+            loopLengthBeats = 8.0,
+            looping = false,
+            muted = false,
+            audioFilePath = path,
+            audioOffsetSec = 0.0,
+            audioDurationSec = 0.0,
+            waveformPeaks = emptyList(),
+            notes = emptyList()
+        )
+        val newTrack = DemoProjectFactory.createNewAudioTrack(
+            index = insertPos,
+            name = item.name.take(20),
+            colorHex = color
+        ).copy(clips = listOf(placeholderClip))
+        val nextList = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+            .mapIndexed { idx, t -> t.copy(index = idx) }
+        commitProject(curProj.copy(tracks = nextList), fullEngineReload = false, label = "+ ${newTrack.name}")
+        selectedTrackIndex = insertPos
+        selectedClipId = clipId
+        clipLoadingProgress[insertPos to clipId] = 0.06f
+
         scope.launch {
-            val decoded = withContext(Dispatchers.IO) { engine.getOrDecodeAudio(path) } ?: return@launch
-            val projNow = latestProject
-            val pos = insertPos.coerceIn(0, projNow.tracks.size)
-            val durBeats = (decoded.durationSec * projNow.bpm / 60.0).coerceAtLeast(1.0)
-            val clipId = "audio_${pos}_${System.currentTimeMillis()}"
-            val audioClip = MidiClipModel(
-                id = clipId,
-                name = item.name.take(24),
-                colorHex = color,
-                startBeat = 0.0,
-                lengthBeats = durBeats,
-                loopLengthBeats = durBeats,
-                looping = false,
-                muted = false,
-                audioFilePath = path,
-                audioOffsetSec = 0.0,
-                audioDurationSec = decoded.durationSec,
-                waveformPeaks = decoded.waveformPeaks,
-                notes = emptyList()
-            )
-            val newTrack = DemoProjectFactory.createNewAudioTrack(
-                index = pos,
-                name = item.name.take(20),
-                colorHex = color
-            ).copy(clips = listOf(audioClip))
-            val nextList = projNow.tracks.toMutableList().apply { add(pos, newTrack) }
-                .mapIndexed { idx, t -> t.copy(index = idx) }
-            val updated = projNow.copy(tracks = nextList)
-            commitProject(updated, fullEngineReload = true, label = "+ ${newTrack.name}")
-            selectedTrackIndex = pos
-            selectedClipId = clipId
-            statusBanner = strings.resourceAppliedToast(item.name, newTrack.name)
+            try {
+                val decoded = withContext(Dispatchers.IO) {
+                    engine.getOrDecodeAudio(path) { frac ->
+                        scope.launch {
+                            val liveTrackIdx = latestProject.tracks.indexOfFirst { trk -> trk.clips.any { it.id == clipId } }
+                            if (liveTrackIdx >= 0) {
+                                clipLoadingProgress[liveTrackIdx to clipId] = (0.08f + frac * 0.88f).coerceIn(0.08f, 0.96f)
+                            }
+                        }
+                    }
+                }
+                val liveProj = latestProject
+                val liveTrackIdx = liveProj.tracks.indexOfFirst { trk -> trk.clips.any { it.id == clipId } }
+                if (decoded != null && liveTrackIdx >= 0) {
+                    val durBeats = (decoded.durationSec * liveProj.bpm / 60.0).coerceAtLeast(1.0)
+                    val updatedTracks = liveProj.tracks.map { trk ->
+                        if (trk.index != liveTrackIdx) trk else {
+                            trk.copy(clips = trk.clips.map { c ->
+                                if (c.id == clipId) c.copy(
+                                    lengthBeats = durBeats,
+                                    loopLengthBeats = durBeats,
+                                    audioDurationSec = decoded.durationSec,
+                                    waveformPeaks = decoded.waveformPeaks
+                                ) else c
+                            })
+                        }
+                    }
+                    val updated = liveProj.copy(tracks = updatedTracks)
+                    project = history.replaceCurrentWithoutHistory(updated)
+                    engine.loadProject(updated, resetTransport = false)
+                    statusBanner = strings.resourceAppliedToast(item.name, updatedTracks[liveTrackIdx].name)
+                }
+            } finally {
+                clipLoadingProgress.keys.filter { it.second == clipId }.forEach { clipLoadingProgress.remove(it) }
+                mediaCheckVersion++
+            }
         }
     }
 
-    fun convertAudioClipsToMidiTrack(keys: Set<Pair<Int, String>>) {
+    fun convertAudioClipsToMidiTrack(
+        keys: Set<Pair<Int, String>>,
+        algorithm: AudioToMidiAlgorithm = AudioToMidiAlgorithm.BUILTIN_YIN_VITERBI
+    ) {
         val curProj = latestProject
         if (convertingLabel != null || curProj.tracks.size >= 16) return
         val audioEntries = keys.mapNotNull { (ti, cid) ->
@@ -683,56 +747,99 @@ fun DawWorkspaceScreen(
         }.sortedBy { it.second.startBeat }
         if (audioEntries.isEmpty()) return
 
+        val color = TrackColorResolver.resolveNewTrackColor(
+            settings = settings,
+            existingTrackColors = curProj.tracks.map { it.colorHex }
+        )
+        val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
+        val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(14)} MIDI" else "Audio→MIDI"
+        val nowTs = System.currentTimeMillis()
+        val placeholderPairs = audioEntries.mapIndexed { idx, (_, srcClip) ->
+            val newId = "a2m_${idx}_$nowTs"
+            val placeholder = MidiClipModel(
+                id = newId,
+                name = "${srcClip.name.take(18)} MIDI",
+                colorHex = color,
+                startBeat = srcClip.startBeat,
+                lengthBeats = srcClip.lengthBeats,
+                loopLengthBeats = srcClip.lengthBeats,
+                looping = false,
+                muted = false,
+                timeSigNumerator = srcClip.timeSigNumerator,
+                timeSigDenominator = srcClip.timeSigDenominator,
+                scaleEnabled = curProj.scaleEnabled,
+                scaleRoot = curProj.scaleRoot,
+                scaleType = curProj.scaleType,
+                notes = emptyList()
+            )
+            srcClip to placeholder
+        }
+        val newTrack = DemoProjectFactory.createNewWavetableTrack(
+            index = insertPos,
+            name = baseName,
+            colorHex = color
+        ).copy(
+            devices = listOf(DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 0)),
+            clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), placeholderPairs.map { it.second })
+        )
+        val initialTracks = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+            .mapIndexed { i, t -> t.copy(index = i) }
+        commitProject(curProj.copy(tracks = initialTracks), fullEngineReload = true, label = "+ ${newTrack.name}")
+        selectedTrackIndex = insertPos
+        selectedClipId = placeholderPairs.firstOrNull()?.second?.id
+        checkedClipKeys = emptySet()
+        placeholderPairs.forEach { (_, ph) -> clipLoadingProgress[insertPos to ph.id] = 0.04f }
+
         convertingLabel = strings.convertingAudioToMidi
         scope.launch {
             try {
-                val convertedClips = mutableListOf<MidiClipModel>()
-                val color = TrackColorResolver.resolveNewTrackColor(
-                    settings = settings,
-                    existingTrackColors = curProj.tracks.map { it.colorHex }
-                )
-                for ((idx, pair) in audioEntries.withIndex()) {
-                    val srcClip = pair.second
-                    val notes = engine.analyzeAudioClipToMidi(srcClip, curProj.bpm)
-                    val newId = "a2m_${idx}_${System.currentTimeMillis()}"
-                    convertedClips.add(
-                        MidiClipModel(
-                            id = newId,
-                            name = "${srcClip.name.take(18)} MIDI",
-                            colorHex = color,
-                            startBeat = srcClip.startBeat,
-                            lengthBeats = srcClip.lengthBeats,
-                            loopLengthBeats = srcClip.lengthBeats,
-                            looping = false,
-                            muted = false,
-                            timeSigNumerator = srcClip.timeSigNumerator,
-                            timeSigDenominator = srcClip.timeSigDenominator,
-                            scaleEnabled = curProj.scaleEnabled,
-                            scaleRoot = curProj.scaleRoot,
-                            scaleType = curProj.scaleType,
-                            notes = notes
-                        )
-                    )
+                var totalNotes = 0
+                for ((srcClip, placeholder) in placeholderPairs) {
+                    val notes = engine.analyzeAudioClipToMidiWithAlgorithm(
+                        clip = srcClip,
+                        projectBpm = curProj.bpm,
+                        algorithm = algorithm
+                    ) { frac ->
+                        scope.launch {
+                            val liveIdx = latestProject.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                            if (liveIdx >= 0) {
+                                clipLoadingProgress[liveIdx to placeholder.id] = (0.04f + frac * 0.92f).coerceIn(0.04f, 0.97f)
+                            }
+                        }
+                    }
+                    totalNotes += notes.size
+                    val liveProj = latestProject
+                    val liveIdx = liveProj.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                    if (liveIdx >= 0) {
+                        val updatedTracks = liveProj.tracks.map { t ->
+                            if (t.index != liveIdx) t else {
+                                t.copy(clips = t.clips.map { c ->
+                                    if (c.id == placeholder.id) c.copy(notes = notes) else c
+                                })
+                            }
+                        }
+                        val nextProj = liveProj.copy(tracks = updatedTracks)
+                        project = history.replaceCurrentWithoutHistory(nextProj)
+                        engine.syncTrackClips(liveIdx, updatedTracks[liveIdx].clips)
+                    }
+                    clipLoadingProgress.keys.filter { it.second == placeholder.id }.forEach { clipLoadingProgress.remove(it) }
                 }
-                val projNow = latestProject
-                val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, projNow.tracks.size)
-                val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(14)} MIDI" else "Audio→MIDI"
-                val newTrack = DemoProjectFactory.createNewWavetableTrack(
-                    index = insertPos,
-                    name = baseName,
-                    colorHex = color
-                ).copy(
-                    devices = listOf(DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 0)),
-                    clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), convertedClips)
-                )
-                val nextList = projNow.tracks.toMutableList().apply { add(insertPos, newTrack) }
-                    .mapIndexed { i, t -> t.copy(index = i) }
-                commitProject(projNow.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
-                selectedTrackIndex = insertPos
-                selectedClipId = convertedClips.firstOrNull()?.id
-                checkedClipKeys = emptySet()
-                statusBanner = strings.audioToMidiDoneToast(convertedClips.size)
+                val diag = engine.lastRecognitionDiagnostic.value
+                statusBanner = if (totalNotes == 0) {
+                    diag ?: if (settings.language == AppLanguage.ZH_CN) {
+                        "未检测到有效音高（音频可能过轻或无明显旋律）"
+                    } else {
+                        "No notes detected (audio may be silent or unpitched)"
+                    }
+                } else if (!diag.isNullOrBlank()) {
+                    "${strings.audioToMidiDoneToast(placeholderPairs.size)} · $diag"
+                } else {
+                    strings.audioToMidiDoneToast(placeholderPairs.size)
+                }
             } finally {
+                placeholderPairs.forEach { (_, ph) ->
+                    clipLoadingProgress.keys.filter { it.second == ph.id }.forEach { clipLoadingProgress.remove(it) }
+                }
                 convertingLabel = null
             }
         }
@@ -827,7 +934,15 @@ fun DawWorkspaceScreen(
         statusBanner = if (settings.language == AppLanguage.ZH_CN) "已导出 ${midiClips.size} 个歌声片段到新 MIDI 轨" else "Exported ${midiClips.size} vocal clip(s) to new MIDI track"
     }
 
-    fun convertAudioClipsToVocalTrack(keys: Set<Pair<Int, String>>) {
+    fun convertAudioClipsToVocalTrack(
+        keys: Set<Pair<Int, String>>,
+        pitchAlgorithm: AudioToVocalPitchAlgorithm = AudioToVocalPitchAlgorithm.BUILTIN_YIN_VITERBI,
+        lyricsAlgorithm: VocalLyricsAlgorithm = if (settings.audioToVocalAutoLyrics && settings.aiConfig.isConfigured) {
+            VocalLyricsAlgorithm.CLOUD_AI_MULTIMODAL
+        } else {
+            VocalLyricsAlgorithm.NONE
+        }
+    ) {
         val curProj = latestProject
         if (convertingLabel != null || curProj.tracks.size >= 16) return
         val audioEntries = keys.mapNotNull { (ti, cid) ->
@@ -835,28 +950,82 @@ fun DawWorkspaceScreen(
         }.sortedBy { it.second.startBeat }
         if (audioEntries.isEmpty()) return
 
+        val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
+        val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
+        val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
+            ?: vocalVoicebanks.firstOrNull()
+            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+        val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(12)} 歌声" else "Audio→歌声"
+        val nowTs = System.currentTimeMillis()
+        val placeholderPairs = audioEntries.mapIndexed { idx, (_, srcClip) ->
+            val phId = "a2v_ph_${idx}_$nowTs"
+            val ph = MidiClipModel(
+                id = phId,
+                name = "${srcClip.name.take(16)} Vocal",
+                colorHex = color,
+                startBeat = srcClip.startBeat,
+                lengthBeats = srcClip.lengthBeats,
+                loopLengthBeats = srcClip.lengthBeats,
+                looping = false,
+                muted = false,
+                timeSigNumerator = srcClip.timeSigNumerator,
+                timeSigDenominator = srcClip.timeSigDenominator,
+                scaleEnabled = curProj.scaleEnabled,
+                scaleRoot = curProj.scaleRoot,
+                scaleType = curProj.scaleType,
+                notes = emptyList()
+            )
+            srcClip to ph
+        }
+        val newTrack = DemoProjectFactory.createNewVocalTrack(
+            index = insertPos,
+            name = baseName,
+            colorHex = color,
+            voicebank = defaultVb
+        ).copy(clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), placeholderPairs.map { it.second }))
+        val initialList = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+            .mapIndexed { i, t -> t.copy(index = i) }
+        commitProject(curProj.copy(tracks = initialList), fullEngineReload = true, label = "+ ${newTrack.name}")
+        selectedTrackIndex = insertPos
+        selectedClipId = placeholderPairs.firstOrNull()?.second?.id
+        checkedClipKeys = emptySet()
+        placeholderPairs.forEach { (_, ph) -> clipLoadingProgress[insertPos to ph.id] = 0.04f }
+
         convertingLabel = if (settings.language == AppLanguage.ZH_CN) "正在提取人声音高与演唱参数…" else "Extracting vocal pitch & expression…"
         scope.launch {
             try {
-                val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
-                val convertedClips = mutableListOf<MidiClipModel>()
-                for ((idx, pair) in audioEntries.withIndex()) {
-                    val srcClip = pair.second
-                    val analysis = engine.analyzeAudioClipToVocal(
+                var totalResultClips = 0
+                var totalVocalNotes = 0
+                val langHint = if (settings.language == AppLanguage.ZH_CN) "zh" else "auto"
+                val useCloudLyrics = lyricsAlgorithm == VocalLyricsAlgorithm.CLOUD_AI_MULTIMODAL && settings.aiConfig.isConfigured
+                for ((idx, pair) in placeholderPairs.withIndex()) {
+                    val (srcClip, placeholder) = pair
+                    val engineLyricsAlgo = if (useCloudLyrics) VocalLyricsAlgorithm.NONE else lyricsAlgorithm
+                    val analysis = engine.analyzeAudioClipToVocalWithAlgorithm(
                         clip = srcClip,
                         bpm = curProj.bpm,
-                        extractExpression = settings.audioToVocalExtractExpression
-                    )
+                        pitchAlgorithm = pitchAlgorithm,
+                        lyricsAlgorithm = engineLyricsAlgo,
+                        extractExpression = settings.audioToVocalExtractExpression,
+                        languageHint = langHint
+                    ) { frac ->
+                        scope.launch {
+                            val liveIdx = latestProject.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                            if (liveIdx >= 0) {
+                                val scaled = if (useCloudLyrics) 0.05f + frac * 0.55f else 0.05f + frac * 0.90f
+                                clipLoadingProgress[liveIdx to placeholder.id] = scaled.coerceIn(0.05f, 0.96f)
+                            }
+                        }
+                    }
                     var finalNotes = analysis.notes
-                    // Optional AI multimodal vocal lyric transcription with phrase-windowed exact timestamps!
-                    if (settings.audioToVocalAutoLyrics && settings.aiConfig.isConfigured && finalNotes.isNotEmpty() && !srcClip.audioFilePath.isNullOrBlank()) {
+                    // Optional cloud multimodal AI vocal lyric transcription with phrase-windowed exact timestamps!
+                    if (useCloudLyrics && finalNotes.isNotEmpty() && !srcClip.audioFilePath.isNullOrBlank()) {
                         val wavFile = File(srcClip.audioFilePath!!)
                         if (wavFile.exists()) {
                             val effBpm = if (srcClip.flexEnabled) srcClip.flexOriginalBpm.coerceIn(40.0, 240.0) else curProj.bpm.coerceIn(40.0, 240.0)
                             val secPerBeat = 60.0 / effBpm
                             val sortedForAsr = finalNotes.sortedBy { it.startBeat }
 
-                            // Partition notes into <= 14s phrase windows aligned to natural pauses (no 20s truncation!)
                             val asrWindows = mutableListOf<List<Int>>()
                             var curWin = mutableListOf<Int>()
                             var winStartSec = sortedForAsr.first().startBeat * secPerBeat
@@ -892,6 +1061,11 @@ fun DawWorkspaceScreen(
                                     "正在用 AI 识别歌词 (${wIdx + 1}/${asrWindows.size})…"
                                 } else {
                                     "Transcribing lyrics with AI (${wIdx + 1}/${asrWindows.size})…"
+                                }
+                                val liveIdx = latestProject.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                                if (liveIdx >= 0) {
+                                    clipLoadingProgress[liveIdx to placeholder.id] =
+                                        (0.62f + 0.34f * (wIdx.toFloat() / asrWindows.size.coerceAtLeast(1))).coerceIn(0.62f, 0.96f)
                                 }
                                 val firstNoteSec = sortedForAsr[indices.first()].startBeat * secPerBeat
                                 val lastNoteEndSec = indices.maxOf { (sortedForAsr[it].startBeat + sortedForAsr[it].durationBeats) * secPerBeat }
@@ -938,7 +1112,6 @@ fun DawWorkspaceScreen(
                                             }
                                         }
                                     } else if (!lastAsrDiag.isNullOrBlank()) {
-                                        // Provider cannot accept audio -> stop retrying remaining windows
                                         break
                                     }
                                 }
@@ -964,6 +1137,7 @@ fun DawWorkspaceScreen(
                         finalNotes.map { n -> n.copy(lyric = n.lyric.ifBlank { "a" }) }
                     ).sortedBy { it.startBeat }
 
+                    val generatedForThis = mutableListOf<MidiClipModel>()
                     if (settings.audioToVocalSplitClips && finalNotes.size > 1) {
                         val gapThresholdBeats = maxOf(0.75, 0.35 * curProj.bpm / 60.0)
                         val maxPhraseBeats = 16.0
@@ -1018,9 +1192,9 @@ fun DawWorkspaceScreen(
                                 if (pts.isEmpty()) null else lane.copy(points = pts)
                             }
                             val clipSuffix = if (groups.size > 1) " #${pIdx + 1}" else " Vocal"
-                            convertedClips.add(
+                            generatedForThis.add(
                                 MidiClipModel(
-                                    id = "a2v_${idx}_${pIdx}_${System.currentTimeMillis()}",
+                                    id = if (pIdx == 0) placeholder.id else "a2v_${idx}_${pIdx}_${System.currentTimeMillis()}",
                                     name = "${srcClip.name.take(14)}$clipSuffix",
                                     colorHex = color,
                                     startBeat = srcClip.startBeat + segStart,
@@ -1039,52 +1213,61 @@ fun DawWorkspaceScreen(
                             )
                         }
                     } else {
-                        val newId = "a2v_${idx}_${System.currentTimeMillis()}"
-                        convertedClips.add(
-                            MidiClipModel(
-                                id = newId,
-                                name = "${srcClip.name.take(16)} Vocal",
-                                colorHex = color,
-                                startBeat = srcClip.startBeat,
-                                lengthBeats = srcClip.lengthBeats,
-                                loopLengthBeats = srcClip.lengthBeats,
-                                looping = false,
-                                muted = false,
-                                timeSigNumerator = srcClip.timeSigNumerator,
-                                timeSigDenominator = srcClip.timeSigDenominator,
-                                scaleEnabled = curProj.scaleEnabled,
-                                scaleRoot = curProj.scaleRoot,
-                                scaleType = curProj.scaleType,
+                        generatedForThis.add(
+                            placeholder.copy(
                                 envelopes = analysis.envelopes,
                                 notes = finalNotes
                             )
                         )
                     }
+
+                    val liveProj = latestProject
+                    val liveIdx = liveProj.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                    if (liveIdx >= 0) {
+                        val updatedTracks = liveProj.tracks.map { t ->
+                            if (t.index != liveIdx) t else {
+                                val withoutPh = t.clips.filterNot { it.id == placeholder.id }
+                                t.copy(clips = ClipArrangementOps.resolveNonOverlapping(withoutPh, generatedForThis))
+                            }
+                        }
+                        val nextProj = liveProj.copy(tracks = updatedTracks)
+                        project = history.replaceCurrentWithoutHistory(nextProj)
+                        engine.syncTrackClips(liveIdx, updatedTracks[liveIdx].clips)
+                        if (updatedTracks[liveIdx].devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL }) {
+                            engine.syncVocalTrackLyrics(nextProj, liveIdx, debounceMs = 0L)
+                        }
+                        if (selectedClipId == placeholder.id) {
+                            selectedClipId = generatedForThis.firstOrNull()?.id
+                        }
+                    }
+                    totalVocalNotes += finalNotes.size
+                    totalResultClips += generatedForThis.size
+                    clipLoadingProgress.keys.filter { it.second == placeholder.id }.forEach { clipLoadingProgress.remove(it) }
                 }
-                val projNow = latestProject
-                val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, projNow.tracks.size)
-                val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
-                    ?: vocalVoicebanks.firstOrNull()
-                    ?: OpenUtauBuiltinVoicebanks.bundled.first()
-                val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(12)} 歌声" else "Audio→歌声"
-                val newTrack = DemoProjectFactory.createNewVocalTrack(
-                    index = insertPos,
-                    name = baseName,
-                    colorHex = color,
-                    voicebank = defaultVb
-                ).copy(clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), convertedClips))
-                val nextList = projNow.tracks.toMutableList().apply { add(insertPos, newTrack) }
-                    .mapIndexed { i, t -> t.copy(index = i) }
-                commitProject(projNow.copy(tracks = nextList), fullEngineReload = true, label = "+ ${newTrack.name}")
-                selectedTrackIndex = insertPos
-                selectedClipId = convertedClips.firstOrNull()?.id
-                checkedClipKeys = emptySet()
-                statusBanner = if (settings.language == AppLanguage.ZH_CN) {
-                    "已转换 ${convertedClips.size} 个音频片段到新歌声轨"
+                val diag = engine.lastRecognitionDiagnostic.value
+                statusBanner = if (totalVocalNotes == 0) {
+                    diag ?: if (settings.language == AppLanguage.ZH_CN) {
+                        "未检测到有效歌声基频（音频可能音量过低或不含人声）"
+                    } else {
+                        "No vocal pitch detected (audio may be too quiet or instrumental)"
+                    }
+                } else if (!diag.isNullOrBlank()) {
+                    if (settings.language == AppLanguage.ZH_CN) {
+                        "已转换 $totalResultClips 个音频片段到新歌声轨 · $diag"
+                    } else {
+                        "Converted $totalResultClips audio clip(s) to new Vocal track · $diag"
+                    }
                 } else {
-                    "Converted ${convertedClips.size} audio clip(s) to new Vocal track"
+                    if (settings.language == AppLanguage.ZH_CN) {
+                        "已转换 $totalResultClips 个音频片段到新歌声轨"
+                    } else {
+                        "Converted $totalResultClips audio clip(s) to new Vocal track"
+                    }
                 }
             } finally {
+                placeholderPairs.forEach { (_, ph) ->
+                    clipLoadingProgress.keys.filter { it.second == ph.id }.forEach { clipLoadingProgress.remove(it) }
+                }
                 convertingLabel = null
             }
         }
@@ -1158,6 +1341,205 @@ fun DawWorkspaceScreen(
                 convertingLabel = null
             }
         }
+    }
+
+    fun processAudioClipsToNewTrack(
+        keys: Set<Pair<Int, String>>,
+        algorithm: AudioProcessAlgorithm
+    ) {
+        val curProj = latestProject
+        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        val audioEntries = keys.mapNotNull { (ti, cid) ->
+            curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid && it.isAudioClip }?.let { ti to it }
+        }.sortedBy { it.second.startBeat }
+        if (audioEntries.isEmpty()) return
+
+        val isZhUi = settings.language == AppLanguage.ZH_CN
+        val suffixTag = when (algorithm.task) {
+            AudioProcessTask.DENOISE -> if (isZhUi) "去噪" else "Denoise"
+            AudioProcessTask.DEREVERB -> if (isZhUi) "去混响" else "Dry"
+            AudioProcessTask.VOCAL_EXTRACT -> if (isZhUi) "人声" else "Vocals"
+        }
+        val color = TrackColorResolver.resolveNewTrackColor(
+            settings = settings,
+            existingTrackColors = curProj.tracks.map { it.colorHex }
+        )
+        val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
+        val baseName = if (audioEntries.size == 1) {
+            "${audioEntries.first().second.name.take(12)} $suffixTag"
+        } else {
+            suffixTag
+        }
+        val nowTs = System.currentTimeMillis()
+        val placeholderPairs = audioEntries.mapIndexed { idx, (_, srcClip) ->
+            val newId = "ap_${idx}_$nowTs"
+            val ph = MidiClipModel(
+                id = newId,
+                name = "${srcClip.name.take(16)} $suffixTag",
+                colorHex = color,
+                startBeat = srcClip.startBeat,
+                lengthBeats = srcClip.lengthBeats,
+                loopLengthBeats = srcClip.lengthBeats,
+                looping = false,
+                muted = false,
+                audioFilePath = "",
+                audioOffsetSec = 0.0,
+                audioDurationSec = 0.0,
+                waveformPeaks = emptyList(),
+                flexEnabled = true,
+                flexOriginalBpm = curProj.bpm,
+                notes = emptyList()
+            )
+            srcClip to ph
+        }
+        val newTrack = DemoProjectFactory.createNewAudioTrack(
+            index = insertPos,
+            name = baseName,
+            colorHex = color
+        ).copy(clips = ClipArrangementOps.resolveNonOverlapping(emptyList(), placeholderPairs.map { it.second }))
+        val initialTracks = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+            .mapIndexed { i, t -> t.copy(index = i) }
+        commitProject(curProj.copy(tracks = initialTracks), fullEngineReload = true, label = "+ ${newTrack.name}")
+        selectedTrackIndex = insertPos
+        selectedClipId = placeholderPairs.firstOrNull()?.second?.id
+        checkedClipKeys = emptySet()
+        placeholderPairs.forEach { (_, ph) -> clipLoadingProgress[insertPos to ph.id] = 0.04f }
+
+        convertingLabel = strings.processingAudioLabel
+        scope.launch {
+            try {
+                val outDir = File(context.filesDir, "bounced_clips").apply { mkdirs() }
+                var okCount = 0
+                var lastErr: String? = null
+                for ((idx, pair) in placeholderPairs.withIndex()) {
+                    val (srcClip, placeholder) = pair
+                    val wavFile = File(outDir, "ap_${algorithm.name.lowercase()}_${idx}_${System.currentTimeMillis()}.wav")
+                    val res = engine.processAudioClipWithAlgorithm(
+                        clip = srcClip,
+                        bpm = curProj.bpm,
+                        algorithm = algorithm,
+                        outputWavFile = wavFile
+                    ) { frac ->
+                        scope.launch {
+                            val liveIdx = latestProject.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                            if (liveIdx >= 0) {
+                                clipLoadingProgress[liveIdx to placeholder.id] = (0.04f + frac * 0.90f).coerceIn(0.04f, 0.96f)
+                            }
+                        }
+                    }
+                    val outWav = res.getOrNull()
+                    if (outWav != null && outWav.exists()) {
+                        val decoded = withContext(Dispatchers.IO) { engine.getOrDecodeAudio(outWav.absolutePath) }
+                        if (decoded != null) {
+                            val liveProj = latestProject
+                            val liveIdx = liveProj.tracks.indexOfFirst { t -> t.clips.any { it.id == placeholder.id } }
+                            if (liveIdx >= 0) {
+                                val updatedTracks = liveProj.tracks.map { t ->
+                                    if (t.index != liveIdx) t else {
+                                        t.copy(clips = t.clips.map { c ->
+                                            if (c.id == placeholder.id) {
+                                                c.copy(
+                                                    audioFilePath = outWav.absolutePath,
+                                                    audioOffsetSec = 0.0,
+                                                    audioDurationSec = decoded.durationSec,
+                                                    waveformPeaks = decoded.waveformPeaks,
+                                                    flexEnabled = true,
+                                                    flexOriginalBpm = curProj.bpm
+                                                )
+                                            } else c
+                                        })
+                                    }
+                                }
+                                val nextProj = liveProj.copy(tracks = updatedTracks)
+                                project = history.replaceCurrentWithoutHistory(nextProj)
+                                engine.syncTrackClips(liveIdx, updatedTracks[liveIdx].clips)
+                                okCount++
+                            }
+                        }
+                    } else {
+                        lastErr = res.exceptionOrNull()?.message ?: engine.lastRecognitionDiagnostic.value
+                    }
+                    clipLoadingProgress.keys.filter { it.second == placeholder.id }.forEach { clipLoadingProgress.remove(it) }
+                }
+                mediaCheckVersion++
+                statusBanner = if (okCount > 0) {
+                    strings.audioProcessDoneToast(okCount)
+                } else {
+                    lastErr ?: if (isZhUi) "音频处理失败，请检查模型是否已下载" else "Audio processing failed"
+                }
+            } finally {
+                placeholderPairs.forEach { (_, ph) ->
+                    clipLoadingProgress.keys.filter { it.second == ph.id }.forEach { clipLoadingProgress.remove(it) }
+                }
+                convertingLabel = null
+            }
+        }
+    }
+
+    fun sanitizeName(raw: String): String =
+        raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "IridesWave" }
+
+    fun toggleResourceFavorite(resourceId: String) {
+        val next = if (resourceId in settings.resourceFavorites) {
+            settings.resourceFavorites - resourceId
+        } else {
+            settings.resourceFavorites + resourceId
+        }
+        updateSettings(settings.copy(resourceFavorites = next))
+    }
+
+    fun setResourceFavoritesBatch(resourceIds: Collection<String>, favorite: Boolean) {
+        val next = if (favorite) settings.resourceFavorites + resourceIds else settings.resourceFavorites - resourceIds.toSet()
+        updateSettings(settings.copy(resourceFavorites = next))
+    }
+
+    fun setResourceCustomColor(resourceId: String, colorHex: Long?) {
+        val next = settings.resourceCustomColors.toMutableMap()
+        if (colorHex == null) next.remove(resourceId) else next[resourceId] = colorHex
+        updateSettings(settings.copy(resourceCustomColors = next))
+    }
+
+    fun createAudioFolder(name: String, parentId: String?) {
+        val validParent = parentId?.takeIf { pid -> settings.audioFolders.any { it.id == pid } }
+        val fld = ProjectFolder(
+            id = "afld_${System.currentTimeMillis()}_${(100..999).random()}",
+            name = name.trim().ifBlank { "Folder" },
+            colorHex = TrackColorResolver.resolveNewTrackColor(settings),
+            parentId = validParent
+        )
+        updateSettings(settings.copy(audioFolders = settings.audioFolders + fld))
+    }
+
+    fun renameAudioFolder(folderId: String, newName: String) {
+        val clean = newName.trim().ifBlank { return }
+        updateSettings(settings.copy(audioFolders = settings.audioFolders.map { if (it.id == folderId) it.copy(name = clean) else it }))
+    }
+
+    fun updateAudioFolderColor(folderId: String, colorHex: Long) {
+        updateSettings(settings.copy(audioFolders = settings.audioFolders.map { if (it.id == folderId) it.copy(colorHex = colorHex) else it }))
+    }
+
+    fun deleteAudioFolder(folderId: String) {
+        val parentOfDeleted = settings.audioFolders.firstOrNull { it.id == folderId }?.parentId
+        val nextFolders = settings.audioFolders
+            .filterNot { it.id == folderId }
+            .map { if (it.parentId == folderId) it.copy(parentId = parentOfDeleted) else it }
+        val nextAssigns = settings.audioFolderAssignments.toMutableMap()
+        nextAssigns.entries.forEach { entry ->
+            if (entry.value == folderId) {
+                if (parentOfDeleted != null) entry.setValue(parentOfDeleted) else entry.setValue("")
+            }
+        }
+        nextAssigns.entries.removeAll { it.value.isEmpty() }
+        updateSettings(settings.copy(audioFolders = nextFolders, audioFolderAssignments = nextAssigns))
+    }
+
+    fun moveAudioToFolder(audioFileNames: Collection<String>, folderId: String?) {
+        val nextAssigns = settings.audioFolderAssignments.toMutableMap()
+        for (fn in audioFileNames) {
+            if (folderId == null) nextAssigns.remove(fn) else nextAssigns[fn] = folderId
+        }
+        updateSettings(settings.copy(audioFolderAssignments = nextAssigns))
     }
 
     fun togglePreviewAudioFile(file: File) {
@@ -1312,12 +1694,25 @@ fun DawWorkspaceScreen(
         engine.renameCachedAudio(oldPath, newPath)
         importedAudioFiles = storage.listImportedAudioFiles()
 
-        // Keep resource group assignment attached to the renamed file
-        if (settings.resourceGroupAssignments.containsKey(oldItemId)) {
-            val nextMap = settings.resourceGroupAssignments.toMutableMap()
-            val grp = nextMap.remove(oldItemId)
-            if (grp != null) nextMap[newItemId] = grp
-            updateSettings(settings.copy(resourceGroupAssignments = nextMap))
+        // Keep audio folder assignment, favorite & custom color attached to the renamed file
+        var updatedSettings = settings
+        if (updatedSettings.audioFolderAssignments.containsKey(file.name)) {
+            val nextMap = updatedSettings.audioFolderAssignments.toMutableMap()
+            val fld = nextMap.remove(file.name)
+            if (fld != null) nextMap[renamed.name] = fld
+            updatedSettings = updatedSettings.copy(audioFolderAssignments = nextMap)
+        }
+        if (oldItemId in updatedSettings.resourceFavorites) {
+            updatedSettings = updatedSettings.copy(resourceFavorites = updatedSettings.resourceFavorites - oldItemId + newItemId)
+        }
+        if (updatedSettings.resourceCustomColors.containsKey(oldItemId)) {
+            val nextCols = updatedSettings.resourceCustomColors.toMutableMap()
+            val c = nextCols.remove(oldItemId)
+            if (c != null) nextCols[newItemId] = c
+            updatedSettings = updatedSettings.copy(resourceCustomColors = nextCols)
+        }
+        if (updatedSettings != settings) {
+            updateSettings(updatedSettings)
         }
 
         // Remap any existing audio clips in the current project referencing the old path
@@ -1338,7 +1733,7 @@ fun DawWorkspaceScreen(
         }
     }
 
-    fun deleteImportedAudioFiles(files: List<File>) {
+    fun executeDeleteImportedAudioFiles(files: List<File>) {
         if (files.isEmpty()) return
         val paths = files.map { it.absolutePath }.toSet()
         if (previewPlayingSamplePath in paths) samplePreviewPlayer.stop()
@@ -1347,6 +1742,21 @@ fun DawWorkspaceScreen(
             engine.removeCachedAudio(f.absolutePath)
         }
         importedAudioFiles = storage.listImportedAudioFiles()
+        mediaCheckVersion++
+    }
+
+    fun deleteImportedAudioFiles(files: List<File>) {
+        if (files.isEmpty()) return
+        scope.launch {
+            val refs = withContext(Dispatchers.IO) {
+                storage.findProjectsUsingPublicAudio(files, currentProject = latestProject)
+            }
+            if (refs.isEmpty()) {
+                executeDeleteImportedAudioFiles(files)
+            } else {
+                pendingPublicAudioDelete = PendingPublicAudioDeleteAudit(files = files, references = refs)
+            }
+        }
     }
 
     fun hitTrackAtRootPos(rootPos: Offset): Int? {
@@ -1434,16 +1844,35 @@ fun DawWorkspaceScreen(
             isUnsavedNewProject = false
             unsavedDraftFileName = null
             renderPreviewInBackground(renamed, meta.fileName)
+            if (settings.lastOpenedProjectFileName != meta.fileName) {
+                updateSettings(settings.copy(lastOpenedProjectFileName = meta.fileName))
+            }
         }
         savedProjects = refreshedList
+        structureRefreshSeq++
         return meta
     }
 
-    // T2: Check for crash recovery snapshot on startup
+    // Direct-to-Studio startup hydration & crash recovery check
     LaunchedEffect(Unit) {
+        if (initialSettings.launchDirectlyToStudio) {
+            engine.loadProject(initialProject, resetTransport = true)
+            withContext(Dispatchers.IO) {
+                storage.markSessionActive(initialProject.name)
+            }
+        }
         val rec = withContext(Dispatchers.IO) { storage.checkPendingRecovery() }
         if (rec != null) {
             pendingRecoveryInfo = rec
+        }
+    }
+
+    LaunchedEffect(showFilePopover, project.name, project.editCount, structureRefreshSeq) {
+        if (!showFilePopover) return@LaunchedEffect
+        val snapProj = latestProject
+        val key = currentProjectSessionKey
+        projectStructure = withContext(Dispatchers.IO) {
+            storage.inspectProjectStructure(snapProj, key)
         }
     }
 
@@ -1674,8 +2103,8 @@ fun DawWorkspaceScreen(
                     // Instruments belong on MIDI tracks -> auto-create a new MIDI track!
                     val newIdx = appendNewTrackForItem(isAudio = false, name = plugin.displayName) ?: return
                     scope.launch {
-                        val ok = engine.mountRemoteAapPlugin(newIdx, 0, plugin)
-                        if (ok) {
+                        val params = engine.mountRemoteAapPlugin(newIdx, 0, plugin)
+                        if (params != null) {
                             val newDev = DeviceModel(
                                 slotIndex = 0,
                                 pluginId = plugin.pluginId,
@@ -1683,7 +2112,8 @@ fun DawWorkspaceScreen(
                                 displayName = plugin.displayName,
                                 isInstrument = true,
                                 backend = DeviceBackend.REMOTE_AAP_PLUGIN,
-                                hasNativeGui = plugin.hasGui
+                                hasNativeGui = plugin.hasGui,
+                                parameters = params
                             )
                             commitProject(
                                 latestProject.copy(
@@ -1708,8 +2138,8 @@ fun DawWorkspaceScreen(
                     (start..7).firstOrNull { it !in usedSlots } ?: return
                 }
                 scope.launch {
-                    val ok = engine.mountRemoteAapPlugin(targetTrackIdx, targetSlot, plugin)
-                    if (ok) {
+                    val params = engine.mountRemoteAapPlugin(targetTrackIdx, targetSlot, plugin)
+                    if (params != null) {
                         val newDev = DeviceModel(
                             slotIndex = targetSlot,
                             pluginId = plugin.pluginId,
@@ -1717,7 +2147,8 @@ fun DawWorkspaceScreen(
                             displayName = plugin.displayName,
                             isInstrument = plugin.isInstrument,
                             backend = DeviceBackend.REMOTE_AAP_PLUGIN,
-                            hasNativeGui = plugin.hasGui
+                            hasNativeGui = plugin.hasGui,
+                            parameters = params
                         )
                         commitProject(
                             latestProject.copy(
@@ -1884,32 +2315,72 @@ fun DawWorkspaceScreen(
                     appendNewTrackForItem(isAudio = true, name = item.name) ?: return
                 }
                 val path = item.audioFilePath!!
+                val tNow = latestProject.tracks.getOrNull(resolvedTrackIdx) ?: return
+                val startBeat = tNow.clips.maxOfOrNull { it.endBeat } ?: 0.0
+                val clipId = "audio_${resolvedTrackIdx}_${System.currentTimeMillis()}"
+                val placeholderClip = MidiClipModel(
+                    id = clipId,
+                    name = item.name.take(24),
+                    colorHex = tNow.colorHex,
+                    startBeat = startBeat,
+                    lengthBeats = 8.0,
+                    loopLengthBeats = 8.0,
+                    looping = false,
+                    muted = false,
+                    audioFilePath = path,
+                    audioOffsetSec = 0.0,
+                    audioDurationSec = 0.0,
+                    waveformPeaks = emptyList(),
+                    notes = emptyList()
+                )
+                val resolvedInit = ClipArrangementOps.resolveNonOverlapping(tNow.clips, listOf(placeholderClip))
+                updateTrackClips(resolvedTrackIdx, resolvedInit, recordHistory = true)
+                selectedTrackIndex = resolvedTrackIdx
+                selectedClipId = clipId
+                clipLoadingProgress[resolvedTrackIdx to clipId] = 0.06f
+
                 scope.launch {
-                    val decoded = withContext(Dispatchers.IO) { engine.getOrDecodeAudio(path) } ?: return@launch
-                    val durBeats = (decoded.durationSec * latestProject.bpm / 60.0).coerceAtLeast(1.0)
-                    val tNow = latestProject.tracks.getOrNull(resolvedTrackIdx) ?: return@launch
-                    val startBeat = tNow.clips.maxOfOrNull { it.endBeat } ?: 0.0
-                    val clipId = "audio_${resolvedTrackIdx}_${System.currentTimeMillis()}"
-                    val audioClip = MidiClipModel(
-                        id = clipId,
-                        name = item.name.take(24),
-                        colorHex = tNow.colorHex,
-                        startBeat = startBeat,
-                        lengthBeats = durBeats,
-                        loopLengthBeats = durBeats,
-                        looping = false,
-                        muted = false,
-                        audioFilePath = path,
-                        audioOffsetSec = 0.0,
-                        audioDurationSec = decoded.durationSec,
-                        waveformPeaks = decoded.waveformPeaks,
-                        notes = emptyList()
-                    )
-                    val resolved = ClipArrangementOps.resolveNonOverlapping(tNow.clips, listOf(audioClip))
-                    updateTrackClips(resolvedTrackIdx, resolved, recordHistory = true)
-                    selectedTrackIndex = resolvedTrackIdx
-                    selectedClipId = clipId
-                    statusBanner = strings.resourceAppliedToast(item.name, tNow.name)
+                    try {
+                        val decoded = withContext(Dispatchers.IO) {
+                            engine.getOrDecodeAudio(path) { frac ->
+                                scope.launch {
+                                    val liveIdx = latestProject.tracks.indexOfFirst { tr -> tr.clips.any { it.id == clipId } }
+                                    if (liveIdx >= 0) {
+                                        clipLoadingProgress[liveIdx to clipId] = (0.08f + frac * 0.88f).coerceIn(0.08f, 0.96f)
+                                    }
+                                }
+                            }
+                        }
+                        val liveProj = latestProject
+                        val liveIdx = liveProj.tracks.indexOfFirst { tr -> tr.clips.any { it.id == clipId } }
+                        if (decoded != null && liveIdx >= 0) {
+                            val durBeats = (decoded.durationSec * liveProj.bpm / 60.0).coerceAtLeast(1.0)
+                            val updatedTracks = liveProj.tracks.map { tr ->
+                                if (tr.index != liveIdx) tr else {
+                                    val resizedClips = tr.clips.map { c ->
+                                        if (c.id == clipId) c.copy(
+                                            lengthBeats = durBeats,
+                                            loopLengthBeats = durBeats,
+                                            audioDurationSec = decoded.durationSec,
+                                            waveformPeaks = decoded.waveformPeaks
+                                        ) else c
+                                    }
+                                    val targetClip = resizedClips.firstOrNull { it.id == clipId }
+                                    val others = resizedClips.filterNot { it.id == clipId }
+                                    tr.copy(
+                                        clips = if (targetClip != null) ClipArrangementOps.resolveNonOverlapping(others, listOf(targetClip)) else resizedClips
+                                    )
+                                }
+                            }
+                            val nextProj = liveProj.copy(tracks = updatedTracks)
+                            project = history.replaceCurrentWithoutHistory(nextProj)
+                            engine.syncAudioClipMetaOrReload(liveIdx, updatedTracks[liveIdx].clips)
+                            statusBanner = strings.resourceAppliedToast(item.name, updatedTracks[liveIdx].name)
+                        }
+                    } finally {
+                        clipLoadingProgress.keys.filter { it.second == clipId }.forEach { clipLoadingProgress.remove(it) }
+                        mediaCheckVersion++
+                    }
                 }
             }
         }
@@ -2285,12 +2756,21 @@ fun DawWorkspaceScreen(
         historyRev++
         checkedTrackIndices = emptySet()
         checkedClipKeys = emptySet()
+        clipLoadingProgress.clear()
+        mediaCheckVersion++
         importedAudioFiles = storage.listImportedAudioFiles()
         val trackIdx = initialTrack.coerceIn(0, (targetProject.tracks.size - 1).coerceAtLeast(0))
         selectedTrackIndex = trackIdx
         selectedClipId = targetProject.tracks.getOrNull(trackIdx)?.clips?.firstOrNull()?.id
         engine.loadProject(targetProject, resetTransport = true)
         currentScreen = AppScreen.STUDIO
+        if (!isNewUnsaved) {
+            val expectedFn = "${sanitizeName(targetProject.name)}.irides"
+            if (settings.lastOpenedProjectFileName != expectedFn) {
+                updateSettings(settings.copy(lastOpenedProjectFileName = expectedFn))
+            }
+        }
+        structureRefreshSeq++
         scope.launch(Dispatchers.IO) {
             storage.markSessionActive(targetProject.name)
         }
@@ -2306,6 +2786,58 @@ fun DawWorkspaceScreen(
             initialTrack = initialTrack,
             isNewUnsaved = isNewUnsaved
         )
+    }
+
+    fun createNewBlankProjectInStudio() {
+        val fresh = DemoProjectFactory.createBlankProject(
+            name = "Untitled ${savedProjects.size + 1}",
+            firstTrackName = "${strings.newTrackPrefix} 1"
+        ).let { proj ->
+            val c = TrackColorResolver.resolveNewTrackColor(settings)
+            proj.copy(tracks = proj.tracks.map { it.copy(colorHex = c) })
+        }
+        openProjectInStudio(fresh, initialTrack = 0, isNewUnsaved = true)
+    }
+
+    fun togglePreviewProject(meta: SavedProjectMeta) {
+        if (previewPlayingFile == meta.fileName || previewLoadingFile == meta.fileName) {
+            cancelHomePreview()
+        } else {
+            cancelHomePreview()
+            if (isPlaying) {
+                if (isRecording) stopRecordingAndCommit()
+                engine.stop()
+            }
+            samplePreviewPlayer.stop()
+            val reqSeq = homePreviewRequestSeq
+            homePreviewJob = scope.launch {
+                try {
+                    val wav = storage.previewFileFor(meta.fileName)
+                    if (wav.exists() && wav.length() > 44L && wav.lastModified() >= meta.lastModifiedMs) {
+                        if (homePreviewRequestSeq == reqSeq) {
+                            previewPlayer.playFile(meta.fileName, wav)
+                        }
+                    } else {
+                        previewLoadingFile = meta.fileName
+                        val proj = withContext(Dispatchers.IO) { storage.loadProject(meta.fileName) }
+                        val ok = if (proj != null && homePreviewRequestSeq == reqSeq) {
+                            engine.renderProjectToWav(proj, wav, maxBeatsCap = 64.0)
+                        } else false
+                        if (homePreviewRequestSeq == reqSeq) {
+                            previewLoadingFile = null
+                        }
+                        if (ok && wav.exists() && homePreviewRequestSeq == reqSeq) {
+                            savedProjects = withContext(Dispatchers.IO) { storage.listProjects() }
+                            previewPlayer.playFile(meta.fileName, wav)
+                        }
+                    }
+                } finally {
+                    if (homePreviewRequestSeq == reqSeq && previewLoadingFile == meta.fileName) {
+                        previewLoadingFile = null
+                    }
+                }
+            }
+        }
     }
 
     fun exitStudioToHome(saveFirst: Boolean) {
@@ -2359,9 +2891,66 @@ fun DawWorkspaceScreen(
     fun requestNavigateHome() {
         if (isRecording) stopRecordingAndCommit()
         if (isDirty || (isUnsavedNewProject && unsavedDraftFileName != null)) {
+            pendingSwitchProjectMeta = null
             showExitUnsavedDialog = true
         } else {
             exitStudioToHome(saveFirst = false)
+        }
+    }
+
+    fun completeSwitchProject(targetMeta: SavedProjectMeta, saveCurrentFirst: Boolean) {
+        samplePreviewPlayer.stop()
+        if (isRecording) stopRecordingAndCommit()
+        engine.stop()
+        val oldKey = currentProjectSessionKey
+        val draftToDelete = if (!saveCurrentFirst && isUnsavedNewProject) unsavedDraftFileName else null
+        val bundleToSave = if (saveCurrentFirst) {
+            val stamped = latestProject.copy(workTimeSeconds = latestProject.workTimeSeconds + sessionWorkSeconds)
+            ProjectBundle(
+                project = stamped,
+                aiChatHistory = toSavedAiMessages(aiMessagesByProject[oldKey].orEmpty()),
+                editHistory = history.entries(),
+                editHistoryCursor = history.currentIndex
+            )
+        } else null
+        val safUri = settings.customStorageTreeUri
+        pendingSwitchProjectMeta = null
+        showExitUnsavedDialog = false
+
+        scope.launch {
+            val (loaded, refreshedProjects) = withContext(Dispatchers.IO) {
+                if (bundleToSave != null) {
+                    storage.saveProjectBundle(bundleToSave, customStorageTreeUri = safUri)
+                } else if (draftToDelete != null) {
+                    storage.deleteProject(draftToDelete)
+                }
+                val nextBundle = storage.loadProjectBundle(targetMeta.fileName)
+                val list = storage.listProjects()
+                nextBundle to list
+            }
+            savedProjects = refreshedProjects
+            if (loaded != null) {
+                openProjectBundleInStudio(loaded, initialTrack = 0, isNewUnsaved = false)
+            }
+        }
+    }
+
+    fun requestOpenProjectFromLibrary(meta: SavedProjectMeta, closeResourceBrowser: Boolean = false) {
+        cancelHomePreview()
+        if (closeResourceBrowser) {
+            updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+        }
+        if (isRecording) stopRecordingAndCommit()
+        if (isDirty || (isUnsavedNewProject && unsavedDraftFileName != null)) {
+            pendingSwitchProjectMeta = meta
+            showExitUnsavedDialog = true
+        } else {
+            scope.launch {
+                val loaded = withContext(Dispatchers.IO) { storage.loadProjectBundle(meta.fileName) }
+                if (loaded != null) {
+                    openProjectBundleInStudio(loaded, initialTrack = 0, isNewUnsaved = false)
+                }
+            }
         }
     }
 
@@ -2559,10 +3148,7 @@ fun DawWorkspaceScreen(
         }
     }
 
-    // ================= MULTI-FORMAT EXPORT / SHARE / IMPORT (WAV / MP3 / M4A / FLAC / MIDI / IRIDES) =================
-    fun sanitizeName(raw: String): String =
-        raw.replace(Regex("[\\\\/:*?\"<>|]"), "_").trim().ifBlank { "IridesWave" }
-
+    // ================= MULTI-FORMAT EXPORT / SHARE / IMPORT (WAV / MP3 / M4A / FLAC / MIDI / IRSP) =================
     fun queryDisplayName(uri: Uri, fallback: String): String {
         return runCatching {
             context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
@@ -2589,7 +3175,13 @@ fun DawWorkspaceScreen(
             if (audioFmt != null) {
                 statusBanner = strings.renderingBusy
                 val tempOut = File(context.cacheDir, "export_${System.currentTimeMillis()}.${audioFmt.extension}")
-                val ok = engine.renderProjectToFormat(req.targetProject, tempOut, audioFmt, maxBeatsCap = 2400.0)
+                val ok = engine.renderProjectToFormat(
+                    project = req.targetProject,
+                    outputFile = tempOut,
+                    format = audioFmt,
+                    maxBeatsCap = 2400.0,
+                    config = req.config
+                )
                 if (ok && tempOut.exists()) {
                     withContext(Dispatchers.IO) {
                         context.contentResolver.openOutputStream(uri)?.use { out ->
@@ -2602,13 +3194,17 @@ fun DawWorkspaceScreen(
                     statusBanner = null
                 }
             } else if (req.format == ExportFormat.MIDI_SMF) {
-                val bytes = withContext(Dispatchers.IO) { MidiFileExporter.encodeProjectToMidi(req.targetProject) }
+                val bytes = withContext(Dispatchers.IO) {
+                    MidiFileExporter.encodeProjectToMidi(req.targetProject, req.config.metadata)
+                }
                 withContext(Dispatchers.IO) {
                     context.contentResolver.openOutputStream(uri)?.use { it.write(bytes) }
                 }
                 statusBanner = strings.exportDoneToast("${req.displayBaseName}.mid")
             } else {
-                val bundleToExport = if (req.targetProject.createdAtMs == project.createdAtMs && req.targetProject.name == project.name) {
+                statusBanner = strings.renderingBusy
+                val isCurrent = req.targetProject.createdAtMs == project.createdAtMs && req.targetProject.name == project.name
+                val bundleToExport = if (isCurrent) {
                     ProjectBundle(
                         project = req.targetProject,
                         aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
@@ -2618,34 +3214,54 @@ fun DawWorkspaceScreen(
                 } else {
                     ProjectBundle(project = req.targetProject)
                 }
-                val json = ProjectSerializer.encodeProjectBundle(bundleToExport)
-                withContext(Dispatchers.IO) {
-                    context.contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                val snapKey = if (isCurrent) currentProjectSessionKey else "${req.targetProject.createdAtMs}_${req.targetProject.name}"
+                val includeSnaps = settings.includeSnapshotsInIrsp
+                val packaged = withContext(Dispatchers.IO) {
+                    runCatching {
+                        context.contentResolver.openOutputStream(uri)?.use { out ->
+                            storage.exportProjectIrspZip(bundleToExport, out, includeSnapshots = includeSnaps, snapshotKey = snapKey)
+                        }
+                    }.getOrNull()
                 }
-                statusBanner = strings.exportDoneToast("${req.displayBaseName}.irides")
+                statusBanner = if (packaged != null) {
+                    strings.exportDoneToast("${req.displayBaseName}.irsp")
+                } else null
             }
         }
     }
 
-    fun shareProjectOrTrack(targetProj: DawProjectModel, format: ExportFormat, baseName: String) {
+    fun shareProjectOrTrack(
+        targetProj: DawProjectModel,
+        format: ExportFormat,
+        baseName: String,
+        config: AudioExportConfig = AudioExportConfig()
+    ) {
         scope.launch {
             val safe = sanitizeName(baseName)
             val audioFmt = format.toAudioFormatOrNull()
             if (audioFmt != null) {
                 statusBanner = strings.renderingBusy
                 val out = File(context.cacheDir, "$safe.${audioFmt.extension}")
-                val ok = engine.renderProjectToFormat(targetProj, out, audioFmt, maxBeatsCap = 2400.0)
+                val ok = engine.renderProjectToFormat(
+                    project = targetProj,
+                    outputFile = out,
+                    format = audioFmt,
+                    maxBeatsCap = 2400.0,
+                    config = config
+                )
                 statusBanner = null
                 if (ok && out.exists()) launchShareIntent(out, audioFmt.mimeType)
             } else if (format == ExportFormat.MIDI_SMF) {
                 val out = File(context.cacheDir, "$safe.mid")
                 withContext(Dispatchers.IO) {
-                    out.writeBytes(MidiFileExporter.encodeProjectToMidi(targetProj))
+                    out.writeBytes(MidiFileExporter.encodeProjectToMidi(targetProj, config.metadata))
                 }
                 launchShareIntent(out, format.mimeType)
             } else {
-                val out = File(context.cacheDir, "$safe.irides")
-                val bundleToShare = if (targetProj.createdAtMs == project.createdAtMs && targetProj.name == project.name) {
+                statusBanner = strings.renderingBusy
+                val out = File(context.cacheDir, "$safe.irsp")
+                val isCurrent = targetProj.createdAtMs == project.createdAtMs && targetProj.name == project.name
+                val bundleToShare = if (isCurrent) {
                     ProjectBundle(
                         project = targetProj,
                         aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
@@ -2655,10 +3271,18 @@ fun DawWorkspaceScreen(
                 } else {
                     ProjectBundle(project = targetProj)
                 }
-                withContext(Dispatchers.IO) {
-                    out.writeText(ProjectSerializer.encodeProjectBundle(bundleToShare), Charsets.UTF_8)
+                val snapKey = if (isCurrent) currentProjectSessionKey else "${targetProj.createdAtMs}_${targetProj.name}"
+                val includeSnaps = settings.includeSnapshotsInIrsp
+                val ok = withContext(Dispatchers.IO) {
+                    runCatching {
+                        out.outputStream().use { os ->
+                            storage.exportProjectIrspZip(bundleToShare, os, includeSnapshots = includeSnaps, snapshotKey = snapKey)
+                        }
+                        out.exists() && out.length() > 32L
+                    }.getOrDefault(false)
                 }
-                launchShareIntent(out, format.mimeType)
+                statusBanner = null
+                if (ok) launchShareIntent(out, format.mimeType)
             }
         }
     }
@@ -2683,14 +3307,19 @@ fun DawWorkspaceScreen(
         val req = pendingSafExport; pendingSafExport = null
         if (uri != null && req != null) executeSafWrite(uri, req)
     }
-    val exportProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+    val exportProjectLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
         val req = pendingSafExport; pendingSafExport = null
         if (uri != null && req != null) executeSafWrite(uri, req)
     }
 
-    fun launchSafExport(targetProj: DawProjectModel, format: ExportFormat, baseName: String) {
+    fun launchSafExport(
+        targetProj: DawProjectModel,
+        format: ExportFormat,
+        baseName: String,
+        config: AudioExportConfig = AudioExportConfig()
+    ) {
         val safe = sanitizeName(baseName)
-        pendingSafExport = PendingExportRequest(targetProj, format, safe)
+        pendingSafExport = PendingExportRequest(targetProj, format, safe, config)
         val fileName = "$safe.${format.extension}"
         when (format) {
             ExportFormat.AUDIO_WAV -> exportWavLauncher.launch(fileName)
@@ -2698,100 +3327,156 @@ fun DawWorkspaceScreen(
             ExportFormat.AUDIO_M4A -> exportM4aLauncher.launch(fileName)
             ExportFormat.AUDIO_FLAC -> exportFlacLauncher.launch(fileName)
             ExportFormat.MIDI_SMF -> exportMidiLauncher.launch(fileName)
-            ExportFormat.PROJECT_IRIDES -> exportProjectLauncher.launch(fileName)
+            ExportFormat.PROJECT_IRSP -> exportProjectLauncher.launch(fileName)
         }
     }
 
     val importAudioLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
+        val isZh = settings.language == AppLanguage.ZH_CN
+        val fileName = queryDisplayName(uri, "Audio.wav")
+        val cleanName = fileName.substringBeforeLast('.').take(24).ifBlank { "Audio" }
+        val curProj = latestProject
+        val explicitAudioTrackIdx = pendingAudioImportTrackIdx
+        pendingAudioImportTrackIdx = null
+        val existingAudioTrack = explicitAudioTrackIdx?.let { idx ->
+            curProj.tracks.getOrNull(idx)?.takeIf { it.isAudioTrack }
+        }
+
+        // Immediately render track & placeholder clip on timeline without blocking UI!
+        val placeholderClipId: String
+        val initialTrackIdx: Int
+        if (existingAudioTrack != null) {
+            val resolvedIdx = existingAudioTrack.index
+            val startBeat = existingAudioTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0
+            placeholderClipId = "audio_${resolvedIdx}_${System.currentTimeMillis()}"
+            initialTrackIdx = resolvedIdx
+            val placeholderClip = MidiClipModel(
+                id = placeholderClipId,
+                name = cleanName,
+                colorHex = existingAudioTrack.colorHex,
+                startBeat = startBeat,
+                lengthBeats = 8.0,
+                loopLengthBeats = 8.0,
+                looping = false,
+                muted = false,
+                audioFilePath = "__loading__/$placeholderClipId",
+                audioOffsetSec = 0.0,
+                audioDurationSec = 0.0,
+                waveformPeaks = emptyList(),
+                notes = emptyList()
+            )
+            val resolved = ClipArrangementOps.resolveNonOverlapping(existingAudioTrack.clips, listOf(placeholderClip))
+            updateTrackClips(resolvedIdx, resolved, recordHistory = true)
+        } else {
+            val newIdx = curProj.tracks.size
+            val color = TrackColorResolver.resolveNewTrackColor(
+                settings = settings,
+                existingTrackColors = curProj.tracks.map { it.colorHex }
+            )
+            placeholderClipId = "audio_${newIdx}_${System.currentTimeMillis()}"
+            initialTrackIdx = newIdx
+            val placeholderClip = MidiClipModel(
+                id = placeholderClipId,
+                name = cleanName,
+                colorHex = color,
+                startBeat = 0.0,
+                lengthBeats = 8.0,
+                loopLengthBeats = 8.0,
+                looping = false,
+                muted = false,
+                audioFilePath = "__loading__/$placeholderClipId",
+                audioOffsetSec = 0.0,
+                audioDurationSec = 0.0,
+                waveformPeaks = emptyList(),
+                notes = emptyList()
+            )
+            val newAudioTrack = DemoProjectFactory.createNewAudioTrack(
+                index = newIdx,
+                name = cleanName.take(20),
+                colorHex = color
+            ).copy(clips = listOf(placeholderClip))
+            commitProject(
+                curProj.copy(tracks = curProj.tracks + newAudioTrack),
+                fullEngineReload = false,
+                label = "+ ${newAudioTrack.name}"
+            )
+        }
+        selectedTrackIndex = initialTrackIdx
+        selectedClipId = placeholderClipId
+        clipLoadingProgress[initialTrackIdx to placeholderClipId] = 0.06f
+
         scope.launch {
-            val isZh = settings.language == AppLanguage.ZH_CN
-            val fileName = queryDisplayName(uri, "Audio.wav")
             audioImportBusyMessage = if (isZh) "正在导入音频：$fileName…" else "Importing audio: $fileName…"
             try {
                 val copied = withContext(Dispatchers.IO) {
                     context.contentResolver.openInputStream(uri)?.use { stream ->
                         storage.copyImportedAudio(stream, fileName)
                     }
-                } ?: return@launch
+                }
+                if (copied == null) {
+                    // Roll back placeholder on failed copy
+                    val liveProj = latestProject
+                    val cleanedTracks = liveProj.tracks.map { tr ->
+                        tr.copy(clips = tr.clips.filterNot { it.id == placeholderClipId })
+                    }
+                    project = history.replaceCurrentWithoutHistory(liveProj.copy(tracks = cleanedTracks))
+                    return@launch
+                }
                 importedAudioFiles = storage.listImportedAudioFiles()
+                run {
+                    val liveIdx = latestProject.tracks.indexOfFirst { tr -> tr.clips.any { it.id == placeholderClipId } }
+                    if (liveIdx >= 0) clipLoadingProgress[liveIdx to placeholderClipId] = 0.25f
+                }
 
                 audioImportBusyMessage = if (isZh) "正在解码音频并生成波形：$fileName…" else "Decoding audio & waveform: $fileName…"
-                val decoded = withContext(Dispatchers.IO) { engine.decodeAndCacheAudio(copied) } ?: return@launch
-
-            val curProj = latestProject
-            val explicitAudioTrackIdx = pendingAudioImportTrackIdx
-            pendingAudioImportTrackIdx = null
-            val existingAudioTrack = explicitAudioTrackIdx?.let { idx ->
-                curProj.tracks.getOrNull(idx)?.takeIf { it.isAudioTrack }
-            }
-
-            val cleanName = fileName.substringBeforeLast('.').take(24).ifBlank { "Audio" }
-            val durationBeats = (decoded.durationSec * curProj.bpm / 60.0).coerceAtLeast(1.0)
-
-            if (existingAudioTrack != null) {
-                val resolvedIdx = existingAudioTrack.index
-                val startBeat = existingAudioTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0
-                val clipId = "audio_${resolvedIdx}_${System.currentTimeMillis()}"
-                val audioClip = MidiClipModel(
-                    id = clipId,
-                    name = cleanName,
-                    colorHex = existingAudioTrack.colorHex,
-                    startBeat = startBeat,
-                    lengthBeats = durationBeats,
-                    loopLengthBeats = durationBeats,
-                    looping = false,
-                    muted = false,
-                    audioFilePath = copied.absolutePath,
-                    audioOffsetSec = 0.0,
-                    audioDurationSec = decoded.durationSec,
-                    waveformPeaks = decoded.waveformPeaks,
-                    notes = emptyList()
-                )
-                val resolved = ClipArrangementOps.resolveNonOverlapping(existingAudioTrack.clips, listOf(audioClip))
-                updateTrackClips(resolvedIdx, resolved, recordHistory = true)
-                selectedTrackIndex = resolvedIdx
-                selectedClipId = clipId
-                statusBanner = strings.importDoneToast(audioClip.name)
-            } else {
-                // Importing audio creates a dedicated new Audio Track (strict Audio/MIDI independence!)
-                val newIdx = curProj.tracks.size
-                val color = TrackColorResolver.resolveNewTrackColor(
-                    settings = settings,
-                    existingTrackColors = curProj.tracks.map { it.colorHex }
-                )
-                val clipId = "audio_${newIdx}_${System.currentTimeMillis()}"
-                val audioClip = MidiClipModel(
-                    id = clipId,
-                    name = cleanName,
-                    colorHex = color,
-                    startBeat = 0.0,
-                    lengthBeats = durationBeats,
-                    loopLengthBeats = durationBeats,
-                    looping = false,
-                    muted = false,
-                    audioFilePath = copied.absolutePath,
-                    audioOffsetSec = 0.0,
-                    audioDurationSec = decoded.durationSec,
-                    waveformPeaks = decoded.waveformPeaks,
-                    notes = emptyList()
-                )
-                val newAudioTrack = DemoProjectFactory.createNewAudioTrack(
-                    index = newIdx,
-                    name = cleanName.take(20),
-                    colorHex = color
-                ).copy(clips = listOf(audioClip))
-                commitProject(
-                    curProj.copy(tracks = curProj.tracks + newAudioTrack),
-                    fullEngineReload = true,
-                    label = "+ ${newAudioTrack.name}"
-                )
-                selectedTrackIndex = newIdx
-                selectedClipId = clipId
-                statusBanner = strings.importDoneToast(audioClip.name)
-            }
+                val decoded = withContext(Dispatchers.IO) {
+                    engine.decodeAndCacheAudio(copied) { frac ->
+                        scope.launch {
+                            val liveIdx = latestProject.tracks.indexOfFirst { tr -> tr.clips.any { it.id == placeholderClipId } }
+                            if (liveIdx >= 0) {
+                                clipLoadingProgress[liveIdx to placeholderClipId] = (0.25f + frac * 0.72f).coerceIn(0.25f, 0.97f)
+                            }
+                        }
+                    }
+                }
+                val liveProj = latestProject
+                val liveIdx = liveProj.tracks.indexOfFirst { tr -> tr.clips.any { it.id == placeholderClipId } }
+                if (decoded != null && liveIdx >= 0) {
+                    val durationBeats = (decoded.durationSec * liveProj.bpm / 60.0).coerceAtLeast(1.0)
+                    val updatedTracks = liveProj.tracks.map { tr ->
+                        if (tr.index != liveIdx) tr else {
+                            val patched = tr.clips.map { c ->
+                                if (c.id == placeholderClipId) c.copy(
+                                    audioFilePath = copied.absolutePath,
+                                    lengthBeats = durationBeats,
+                                    loopLengthBeats = durationBeats,
+                                    audioDurationSec = decoded.durationSec,
+                                    waveformPeaks = decoded.waveformPeaks
+                                ) else c
+                            }
+                            val targetClip = patched.firstOrNull { it.id == placeholderClipId }
+                            val others = patched.filterNot { it.id == placeholderClipId }
+                            tr.copy(
+                                clips = if (targetClip != null) ClipArrangementOps.resolveNonOverlapping(others, listOf(targetClip)) else patched
+                            )
+                        }
+                    }
+                    val updatedProj = liveProj.copy(tracks = updatedTracks)
+                    project = history.replaceCurrentWithoutHistory(updatedProj)
+                    engine.loadProject(updatedProj, resetTransport = false)
+                    statusBanner = strings.importDoneToast(cleanName)
+                } else if (liveIdx >= 0) {
+                    // Decode failed: mark path so user sees error or clean up
+                    val cleanedTracks = liveProj.tracks.map { tr ->
+                        tr.copy(clips = tr.clips.filterNot { it.id == placeholderClipId })
+                    }
+                    project = history.replaceCurrentWithoutHistory(liveProj.copy(tracks = cleanedTracks))
+                }
             } finally {
+                clipLoadingProgress.keys.filter { it.second == placeholderClipId }.forEach { clipLoadingProgress.remove(it) }
                 audioImportBusyMessage = null
+                mediaCheckVersion++
             }
         }
     }
@@ -2862,30 +3547,6 @@ fun DawWorkspaceScreen(
                 if (currentScreen == AppScreen.STUDIO) openProjectBundleInStudio(loaded, initialTrack = 0)
             }
             statusBanner = strings.importDoneToast(meta.projectName)
-        }
-    }
-
-    // T5: Export self-contained .iridespkg ZIP archive (project.irides + media/*)
-    val exportProjectPackageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        val snapProj = latestProject.copy(workTimeSeconds = latestProject.workTimeSeconds + sessionWorkSeconds)
-        val snapBundle = ProjectBundle(
-            project = snapProj,
-            aiChatHistory = toSavedAiMessages(aiMessagesByProject[currentProjectSessionKey].orEmpty()),
-            editHistory = history.entries(),
-            editHistoryCursor = history.currentIndex
-        )
-        scope.launch {
-            val packagedCount = withContext(Dispatchers.IO) {
-                runCatching {
-                    context.contentResolver.openOutputStream(uri)?.use { out ->
-                        storage.exportProjectPackageZip(snapBundle, out)
-                    }
-                }.getOrNull()
-            }
-            if (packagedCount != null) {
-                statusBanner = strings.exportDoneToast("${sanitizeName(snapProj.name)}.iridespkg ($packagedCount)")
-            }
         }
     }
 
@@ -3311,41 +3972,7 @@ fun DawWorkspaceScreen(
                                 previewProgress = previewProgress,
                                 previewPositionMs = previewPositionMs,
                                 previewDurationMs = previewDurationMs,
-                                onTogglePreview = { meta ->
-                                    if (previewPlayingFile == meta.fileName || previewLoadingFile == meta.fileName) {
-                                        cancelHomePreview()
-                                    } else {
-                                        cancelHomePreview()
-                                        val reqSeq = homePreviewRequestSeq
-                                        homePreviewJob = scope.launch {
-                                            try {
-                                                val wav = storage.previewFileFor(meta.fileName)
-                                                if (wav.exists() && wav.length() > 44L && wav.lastModified() >= meta.lastModifiedMs) {
-                                                    if (latestCurrentScreen == AppScreen.HOME && homePreviewRequestSeq == reqSeq) {
-                                                        previewPlayer.playFile(meta.fileName, wav)
-                                                    }
-                                                } else {
-                                                    previewLoadingFile = meta.fileName
-                                                    val proj = storage.loadProject(meta.fileName)
-                                                    val ok = if (proj != null && latestCurrentScreen == AppScreen.HOME && homePreviewRequestSeq == reqSeq) {
-                                                        engine.renderProjectToWav(proj, wav, maxBeatsCap = 64.0)
-                                                    } else false
-                                                    if (homePreviewRequestSeq == reqSeq) {
-                                                        previewLoadingFile = null
-                                                    }
-                                                    if (ok && wav.exists() && latestCurrentScreen == AppScreen.HOME && homePreviewRequestSeq == reqSeq) {
-                                                        savedProjects = storage.listProjects()
-                                                        previewPlayer.playFile(meta.fileName, wav)
-                                                    }
-                                                }
-                                            } finally {
-                                                if (homePreviewRequestSeq == reqSeq && previewLoadingFile == meta.fileName) {
-                                                    previewLoadingFile = null
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
+                                onTogglePreview = { meta -> togglePreviewProject(meta) },
                                 onSeekPreview = { frac -> previewPlayer.seekTo(frac) },
                                 onOpenProject = { meta ->
                                     val loaded = storage.loadProjectBundle(meta.fileName)
@@ -3401,9 +4028,9 @@ fun DawWorkspaceScreen(
                                     homeExportMeta = meta
                                 },
                                 onDeleteProjects = { fileNames ->
-                                    if (previewPlayingFile in fileNames || previewLoadingFile in fileNames) cancelHomePreview()
-                                    fileNames.forEach { storage.deleteProject(it) }
-                                    savedProjects = storage.listProjects()
+                                    if (fileNames.isNotEmpty()) {
+                                        pendingDeleteProjectFiles = fileNames.toSet()
+                                    }
                                 },
                                 onOpenSettings = {
                                     audioOutputDevices = AudioDeviceCatalog.listOutputDevices(context)
@@ -3460,6 +4087,10 @@ fun DawWorkspaceScreen(
                                                     }
                                                 }
                                                 if (pressed.isNotEmpty()) {
+                                                    if (pressed.size >= 2) {
+                                                        studioMultiTouchActive = true
+                                                        lastStudioMultiTouchUptimeMs = SystemClock.uptimeMillis()
+                                                    }
                                                     if (!gestureActive) {
                                                         gestureActive = true
                                                         startMs = System.currentTimeMillis()
@@ -3469,6 +4100,10 @@ fun DawWorkspaceScreen(
                                                         maxFingers = pressed.size
                                                     }
                                                 } else if (gestureActive) {
+                                                    studioMultiTouchActive = false
+                                                    if (maxFingers >= 2) {
+                                                        lastStudioMultiTouchUptimeMs = SystemClock.uptimeMillis()
+                                                    }
                                                     val elapsed = System.currentTimeMillis() - startMs
                                                     if (!startedInPiano && !showSettingsDialog && !showFilePopover && exportingTracks.isEmpty()) {
                                                         when {
@@ -3588,7 +4223,19 @@ fun DawWorkspaceScreen(
                                         onToggleOverdub = {
                                             updateSettings(settings.copy(recordOverdub = !settings.recordOverdub))
                                         },
-                                        onReturnToZero = { engine.seekToBeat(0.0) },
+                                        onReturnToZero = {
+                                            val curBeat = engine.telemetry.value.beatPosition
+                                            val targetBeat = if (
+                                                project.loopEnabled &&
+                                                project.loopEndBeat > project.loopStartBeat + 0.05 &&
+                                                kotlin.math.abs(curBeat - project.loopStartBeat) > 0.08
+                                            ) {
+                                                project.loopStartBeat.coerceAtLeast(0.0)
+                                            } else {
+                                                0.0
+                                            }
+                                            engine.seekToBeat(targetBeat)
+                                        },
                                         onToggleLoop = {
                                             val next = !project.loopEnabled
                                             commitProject(project.copy(loopEnabled = next))
@@ -3677,12 +4324,28 @@ fun DawWorkspaceScreen(
                                     ) {
                                         val totalWorkspacePx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
                                         val showBottom = settings.layout.showBottomDock && selectedTrack != null
-                                        val bottomRatio = settings.layout.bottomPanelRatio.coerceIn(0.15f, 1.0f)
+                                        var draggingBottomRatio by remember { mutableStateOf<Float?>(null) }
+                                        var draggingResourceWidthDp by remember { mutableStateOf<Float?>(null) }
+                                        val bottomRatio = (draggingBottomRatio ?: settings.layout.bottomPanelRatio).coerceIn(0.15f, 1.0f)
                                         val bottomMaximized = showBottom && bottomRatio >= 0.94f
                                         val dockHeightDp = if (bottomMaximized) maxHeight else (maxHeight * bottomRatio)
                                         val maxAssistDp = (maxWidth * 0.52f).coerceIn(210.dp, 480.dp)
                                         val minAssistDp = 210.dp.coerceAtMost(maxAssistDp)
                                         val clampedAssistW = assistantPanelWidthDp.dp.coerceIn(minAssistDp, maxAssistDp)
+                                        val missingAudioClipKeys = remember(project, mediaCheckVersion, clipLoadingProgress.size) {
+                                            val out = HashSet<Pair<Int, String>>()
+                                            project.tracks.forEach { t ->
+                                                t.clips.forEach { c ->
+                                                    val ap = c.audioFilePath
+                                                    val key = t.index to c.id
+                                                    if (c.isAudioClip && !ap.isNullOrBlank() && !ap.startsWith("__loading__/") && key !in clipLoadingProgress) {
+                                                        val resolved = if (File(ap).isAbsolute) File(ap) else storage.resolveProjectSampleFile(project.name, ap)
+                                                        if (resolved == null || !resolved.isFile) out.add(key)
+                                                    }
+                                                }
+                                            }
+                                            out
+                                        }
 
                                         Row(modifier = Modifier.fillMaxSize()) {
                                         Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
@@ -3700,14 +4363,19 @@ fun DawWorkspaceScreen(
                                                     ) {
                                                         Row(modifier = Modifier.fillMaxHeight()) {
                                                             ResourceBrowserPanel(
+                                                                currentProjectName = project.name,
+                                                                savedProjects = savedProjects,
+                                                                projectFolders = projectFolders,
+                                                                audioFolders = settings.audioFolders,
+                                                                audioFolderAssignments = settings.audioFolderAssignments,
+                                                                resourceFavorites = settings.resourceFavorites,
+                                                                resourceCustomColors = settings.resourceCustomColors,
                                                                 discoveredAapPlugins = discoveredAap,
                                                                 discoveredClapPlugins = discoveredClap,
                                                                 discoveredLanPlugins = discoveredLanPlugins,
                                                                 connectedLanServer = connectedLanServer,
                                                                 vocalVoicebanks = vocalVoicebanks,
                                                                 importedAudioFiles = importedAudioFiles,
-                                                                resourceGroups = settings.resourceGroups,
-                                                                resourceGroupAssignments = settings.resourceGroupAssignments,
                                                                 pluginNotes = settings.pluginNotes,
                                                                 onSavePluginNote = { noteKey, noteText ->
                                                                     val nextNotes = settings.pluginNotes.toMutableMap()
@@ -3715,23 +4383,73 @@ fun DawWorkspaceScreen(
                                                                     updateSettings(settings.copy(pluginNotes = nextNotes))
                                                                 },
                                                                 doubleTapAction = settings.pluginDoubleTapAction,
+                                                                previewPlayingProjectFileName = previewPlayingFile,
+                                                                previewLoadingProjectFileName = previewLoadingFile,
+                                                                previewProjectProgress = previewProgress,
+                                                                previewProjectPositionMs = previewPositionMs,
+                                                                previewProjectDurationMs = previewDurationMs,
+                                                                onSeekProjectPreview = { frac -> previewPlayer.seekTo(frac) },
                                                                 previewPlayingAudioPath = previewPlayingSamplePath,
                                                                 previewPlayingInstrumentId = previewPlayingInstrumentId,
                                                                 previewLoadingInstrumentId = previewLoadingInstrumentId,
+                                                                previewSampleProgress = samplePreviewProgress,
+                                                                previewSamplePositionMs = samplePreviewPositionMs,
+                                                                previewSampleDurationMs = samplePreviewDurationMs,
+                                                                onSeekSamplePreview = { frac -> samplePreviewPlayer.seekTo(frac) },
+                                                                onTogglePreviewProject = { meta -> togglePreviewProject(meta) },
+                                                                onOpenProject = { meta ->
+                                                                    requestOpenProjectFromLibrary(meta, closeResourceBrowser = false)
+                                                                },
+                                                                onNewProject = { createNewBlankProjectInStudio() },
+                                                                onImportProjectFile = { importProjectLauncher.launch(arrayOf("*/*")) },
+                                                                onRenameProject = { meta, newName ->
+                                                                    if (previewPlayingFile == meta.fileName || previewLoadingFile == meta.fileName) cancelHomePreview()
+                                                                    storage.renameProject(meta.fileName, newName)
+                                                                    savedProjects = storage.listProjects()
+                                                                },
+                                                                onDuplicateProject = { meta ->
+                                                                    storage.duplicateProject(meta.fileName)
+                                                                    savedProjects = storage.listProjects()
+                                                                },
+                                                                onExportProject = { meta -> homeExportMeta = meta },
+                                                                onDeleteProjects = { fileNames ->
+                                                                    if (fileNames.isNotEmpty()) {
+                                                                        pendingDeleteProjectFiles = fileNames.toSet()
+                                                                    }
+                                                                },
+                                                                onCreateProjectFolder = { name, parentId ->
+                                                                    storage.createFolder(name, TrackColorResolver.resolveNewTrackColor(settings), parentId)
+                                                                    projectFolders = storage.listFolders()
+                                                                },
+                                                                onRenameProjectFolder = { fid, newName ->
+                                                                    storage.renameFolder(fid, newName)
+                                                                    projectFolders = storage.listFolders()
+                                                                },
+                                                                onUpdateProjectFolderColor = { fid, col ->
+                                                                    storage.updateFolderColor(fid, col)
+                                                                    projectFolders = storage.listFolders()
+                                                                },
+                                                                onDeleteProjectFolder = { fid ->
+                                                                    storage.deleteFolder(fid)
+                                                                    projectFolders = storage.listFolders()
+                                                                    savedProjects = storage.listProjects()
+                                                                },
+                                                                onMoveProjectsToFolder = { fns, fid ->
+                                                                    storage.moveProjectsToFolder(fns, fid)
+                                                                    savedProjects = storage.listProjects()
+                                                                },
+                                                                onCreateAudioFolder = { name, parentId -> createAudioFolder(name, parentId) },
+                                                                onRenameAudioFolder = { fid, newName -> renameAudioFolder(fid, newName) },
+                                                                onUpdateAudioFolderColor = { fid, col -> updateAudioFolderColor(fid, col) },
+                                                                onDeleteAudioFolder = { fid -> deleteAudioFolder(fid) },
+                                                                onMoveAudioToFolder = { fns, fid -> moveAudioToFolder(fns, fid) },
+                                                                onToggleFavorite = { id -> toggleResourceFavorite(id) },
+                                                                onSetFavoritesBatch = { ids, fav -> setResourceFavoritesBatch(ids, fav) },
+                                                                onSetResourceColor = { id, col -> setResourceCustomColor(id, col) },
                                                                 onTogglePreviewAudio = { f -> togglePreviewAudioFile(f) },
                                                                 onTogglePreviewInstrument = { inst -> togglePreviewInstrument(inst) },
                                                                 onRenameAudioFile = { f, newName -> renameImportedAudioFile(f, newName) },
                                                                 onDeleteAudioFiles = { list -> deleteImportedAudioFiles(list) },
-                                                                onCreateResourceGroup = { grpName ->
-                                                                    if (grpName !in settings.resourceGroups) {
-                                                                        updateSettings(settings.copy(resourceGroups = settings.resourceGroups + grpName))
-                                                                    }
-                                                                },
-                                                                onAssignResourceToGroup = { itemId, grpName ->
-                                                                    val nextMap = settings.resourceGroupAssignments.toMutableMap()
-                                                                    if (grpName == null) nextMap.remove(itemId) else nextMap[itemId] = grpName
-                                                                    updateSettings(settings.copy(resourceGroupAssignments = nextMap))
-                                                                },
                                                                 onRescanAap = {
                                                                     engine.scanAapPlugins()
                                                                     engine.scanClapPlugins()
@@ -3837,14 +4555,24 @@ fun DawWorkspaceScreen(
                                                                     isDroppingOnDeviceRack = false
                                                                     isDroppingOnEmptyArrangement = false
                                                                 },
-                                                                modifier = Modifier.width(settings.layout.resourceBrowserWidthDp.coerceIn(160f, 340f).dp)
+                                                                modifier = Modifier.width((draggingResourceWidthDp ?: settings.layout.resourceBrowserWidthDp).coerceIn(160f, 340f).dp)
                                                             )
 
                                                             VerticalResizeSplitter(
+                                                                onDragStart = {
+                                                                    draggingResourceWidthDp = settings.layout.resourceBrowserWidthDp.coerceIn(160f, 340f)
+                                                                },
                                                                 onDragDeltaPx = { deltaPx ->
                                                                     val deltaDp = with(density) { deltaPx.toDp().value }
-                                                                    val nextW = (settings.layout.resourceBrowserWidthDp + deltaDp).coerceIn(160f, 340f)
-                                                                    updateSettings(settings.copy(layout = settings.layout.copy(resourceBrowserWidthDp = nextW)))
+                                                                    val base = draggingResourceWidthDp ?: settings.layout.resourceBrowserWidthDp
+                                                                    draggingResourceWidthDp = (base + deltaDp).coerceIn(160f, 340f)
+                                                                },
+                                                                onDragEnd = {
+                                                                    val finalW = draggingResourceWidthDp
+                                                                    draggingResourceWidthDp = null
+                                                                    if (finalW != null) {
+                                                                        updateSettings(settings.copy(layout = settings.layout.copy(resourceBrowserWidthDp = finalW.coerceIn(160f, 340f))))
+                                                                    }
                                                                 }
                                                             )
                                                         }
@@ -3858,6 +4586,36 @@ fun DawWorkspaceScreen(
                                                         trackMetersProvider = { trackMetersState.value },
                                                         recordingPreviews = recordingPreviews,
                                                         vocalClipRenderProgress = vocalClipRenderProgress,
+                                                        clipLoadingProgress = clipLoadingProgress.toMap(),
+                                                        missingAudioClipKeys = missingAudioClipKeys,
+                                                        onClearAllBrokenClips = {
+                                                            if (missingAudioClipKeys.isNotEmpty()) {
+                                                                val cur = latestProject
+                                                                var removedCount = 0
+                                                                val affectedTracks = mutableSetOf<Int>()
+                                                                val nextTracks = cur.tracks.map { t ->
+                                                                    val kept = t.clips.filterNot { c ->
+                                                                        val isBroken = (t.index to c.id) in missingAudioClipKeys
+                                                                        if (isBroken) {
+                                                                            removedCount++
+                                                                            affectedTracks.add(t.index)
+                                                                        }
+                                                                        isBroken
+                                                                    }
+                                                                    if (kept.size == t.clips.size) t else t.copy(clips = kept)
+                                                                }
+                                                                if (removedCount > 0) {
+                                                                    val nextProj = cur.copy(tracks = nextTracks)
+                                                                    commitProject(nextProj, fullEngineReload = true, label = strings.menuClearAllBrokenClips)
+                                                                    checkedClipKeys = checkedClipKeys - missingAudioClipKeys
+                                                                    if (selectedClipId != null && (selectedTrackIndex to selectedClipId!!) in missingAudioClipKeys) {
+                                                                        selectedClipId = nextTracks.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
+                                                                    }
+                                                                    mediaCheckVersion++
+                                                                    statusBanner = strings.clearedBrokenClipsToast(removedCount)
+                                                                }
+                                                            }
+                                                        },
                                                         trackHeightMode = settings.trackHeightMode,
                                                         trackHeightDp = settings.trackHeightDp,
                                                         layout = settings.layout,
@@ -4169,7 +4927,14 @@ fun DawWorkspaceScreen(
                                                             }
                                                         },
                                                         onConvertAudioClipsToMidi = { keys ->
-                                                            convertAudioClipsToMidiTrack(keys)
+                                                            if (convertingLabel == null) {
+                                                                pendingAudioConvert = PendingAudioConvertRequest.ToMidi(keys)
+                                                            }
+                                                        },
+                                                        onProcessAudioClips = { keys ->
+                                                            if (convertingLabel == null) {
+                                                                pendingAudioConvert = PendingAudioConvertRequest.ProcessAudio(keys)
+                                                            }
                                                         },
                                                         onRenderMidiClipsToAudio = { keys ->
                                                             renderMidiClipsToAudioTrack(keys)
@@ -4178,7 +4943,9 @@ fun DawWorkspaceScreen(
                                                             convertMidiClipsToVocalTrack(keys)
                                                         },
                                                         onConvertAudioClipsToVocal = { keys ->
-                                                            convertAudioClipsToVocalTrack(keys)
+                                                            if (convertingLabel == null) {
+                                                                pendingAudioConvert = PendingAudioConvertRequest.ToVocal(keys)
+                                                            }
                                                         },
                                                         onExportVocalClipsToMidi = { keys ->
                                                             exportVocalClipsToMidiTrack(keys)
@@ -4260,13 +5027,21 @@ fun DawWorkspaceScreen(
                                                         onResizeClipBounds = { trackIdx, clipId, newStart, newLen, commit ->
                                                             if (commit) {
                                                                 pushDragCheckpoint()
+                                                                val orig = latestProject.tracks.getOrNull(trackIdx)?.clips?.firstOrNull { it.id == clipId }
+                                                                resizingClipOriginal = orig?.let { Triple(trackIdx, clipId, it) }
                                                             } else {
-                                                                val track = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
-                                                                val target = track.clips.firstOrNull { it.id == clipId } ?: return@ArrangementView
-                                                                val resized = target.copy(
-                                                                    startBeat = newStart,
-                                                                    lengthBeats = newLen,
-                                                                    loopLengthBeats = target.loopLengthBeats.coerceAtMost(newLen).coerceAtLeast(0.25)
+                                                                val cur = latestProject
+                                                                val track = cur.tracks.getOrNull(trackIdx) ?: return@ArrangementView
+                                                                val baseClip = resizingClipOriginal
+                                                                    ?.takeIf { it.first == trackIdx && it.second == clipId }
+                                                                    ?.third
+                                                                    ?: track.clips.firstOrNull { it.id == clipId }
+                                                                    ?: return@ArrangementView
+                                                                val resized = ClipArrangementOps.resizeClipBounds(
+                                                                    clip = baseClip,
+                                                                    newStartBeat = newStart,
+                                                                    newLengthBeats = newLen,
+                                                                    bpm = cur.bpm
                                                                 )
                                                                 val resolved = ClipArrangementOps.resolveNonOverlapping(track.clips, listOf(resized))
                                                                 updateTrackClips(trackIdx, resolved, recordHistory = false)
@@ -4574,6 +5349,13 @@ fun DawWorkspaceScreen(
                                                         onExportTrack = { trackIdx ->
                                                             exportingTracks = listOfNotNull(project.tracks.getOrNull(trackIdx))
                                                         },
+                                                        onExportTrackMidi = { trackIdx ->
+                                                            val trk = project.tracks.getOrNull(trackIdx)
+                                                            if (trk != null && !trk.isGroupTrack && !trk.isAudioTrack) {
+                                                                val isolated = isolateTracksForExport(latestProjectWithLog, listOf(trk))
+                                                                launchSafExport(isolated, ExportFormat.MIDI_SMF, "${latestProjectWithLog.name}_${trk.name}")
+                                                            }
+                                                        },
                                                         onExportTracksBatch = { trackIndices ->
                                                             val list = trackIndices.sorted().mapNotNull { project.tracks.getOrNull(it) }
                                                             if (list.isNotEmpty()) exportingTracks = list
@@ -4667,6 +5449,10 @@ fun DawWorkspaceScreen(
                                                             }
                                                     )
                                                 }
+                                            } else {
+                                                // Keep a flexible spacer above maximized bottom dock so its expandVertically
+                                                // animation always rises smoothly from the bottom edge without jumping to the top!
+                                                Spacer(modifier = Modifier.weight(1f))
                                             }
 
                                             // BOTTOM AREA: Full-Width Animated Bottom Dock (Device Chain / Piano Roll)
@@ -4682,14 +5468,24 @@ fun DawWorkspaceScreen(
                                                         .height(dockHeightDp)
                                                 ) {
                                                     HorizontalResizeSplitter(
+                                                        onDragStart = {
+                                                            draggingBottomRatio = settings.layout.bottomPanelRatio.coerceIn(0.15f, 1.0f)
+                                                        },
                                                         onDragDeltaPx = { deltaPx ->
                                                             val deltaRatio = -deltaPx / totalWorkspacePx
-                                                            val nextRatio = (settings.layout.bottomPanelRatio + deltaRatio).coerceIn(0.15f, 1.0f)
-                                                            updateSettings(
-                                                                settings.copy(
-                                                                    layout = settings.layout.copy(bottomPanelRatio = nextRatio)
+                                                            val base = draggingBottomRatio ?: settings.layout.bottomPanelRatio
+                                                            draggingBottomRatio = (base + deltaRatio).coerceIn(0.15f, 1.0f)
+                                                        },
+                                                        onDragEnd = {
+                                                            val finalRatio = draggingBottomRatio
+                                                            draggingBottomRatio = null
+                                                            if (finalRatio != null) {
+                                                                updateSettings(
+                                                                    settings.copy(
+                                                                        layout = settings.layout.copy(bottomPanelRatio = finalRatio.coerceIn(0.15f, 1.0f))
+                                                                    )
                                                                 )
-                                                            )
+                                                            }
                                                         }
                                                     )
 
@@ -4812,11 +5608,48 @@ fun DawWorkspaceScreen(
                                                                         onImportVocalVoicebank = { importVoicebankLauncher.launch(arrayOf("*/*")) },
                                                                         onOpenDiffSingerHub = { showDiffSingerHub = true },
                                                                         onOpenRemoteBridgeGui = { slotIdx ->
-                                                                            val ok = engine.openRemoteBridgeGui(safeTrackIdx, slotIdx)
-                                                                            statusBanner = if (ok) {
-                                                                                if (settings.language == AppLanguage.ZH_CN) "已在电脑屏幕打开插件界面" else "Opened plugin GUI on PC"
+                                                                            val dev = trk.devices.firstOrNull { it.slotIndex == slotIdx }
+                                                                            val isZhGui = settings.language == AppLanguage.ZH_CN
+                                                                            if (dev?.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                                                                                val target = engine.getRemoteAapGuiTarget(safeTrackIdx, slotIdx)
+                                                                                if (target != null) {
+                                                                                    val preferEmbedded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                                                                                        (target.hasEmbeddedView || target.uiActivity.isNullOrBlank())
+                                                                                    if (preferEmbedded) {
+                                                                                        activeAapGuiTarget = target
+                                                                                        statusBanner = if (isZhGui) "正在打开 AAP 原生界面：${target.displayName}" else "Opening AAP native GUI: ${target.displayName}"
+                                                                                    } else {
+                                                                                        val launchedAct = engine.launchRemoteAapActivityGui(
+                                                                                            context, safeTrackIdx, slotIdx, allowFallbackMainActivity = false
+                                                                                        )
+                                                                                        if (launchedAct) {
+                                                                                            statusBanner = if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
+                                                                                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                                                                                            activeAapGuiTarget = target
+                                                                                        } else {
+                                                                                            val ok = engine.openRemoteAapGui(safeTrackIdx, slotIdx)
+                                                                                            statusBanner = if (ok) {
+                                                                                                if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
+                                                                                            } else {
+                                                                                                if (isZhGui) "该 AAP 插件暂未提供独立界面" else "This AAP plugin has no standalone GUI"
+                                                                                            }
+                                                                                        }
+                                                                                    }
+                                                                                } else {
+                                                                                    val ok = engine.openRemoteAapGui(safeTrackIdx, slotIdx)
+                                                                                    statusBanner = if (ok) {
+                                                                                        if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
+                                                                                    } else {
+                                                                                        if (isZhGui) "AAP 插件尚未就绪或未提供独立界面" else "AAP plugin not ready or has no GUI"
+                                                                                    }
+                                                                                }
                                                                             } else {
-                                                                                if (settings.language == AppLanguage.ZH_CN) "未能打开电脑插件界面" else "Could not open PC plugin GUI"
+                                                                                val ok = engine.openRemoteBridgeGui(safeTrackIdx, slotIdx)
+                                                                                statusBanner = if (ok) {
+                                                                                    if (isZhGui) "已在电脑屏幕打开插件界面" else "Opened plugin GUI on PC"
+                                                                                } else {
+                                                                                    if (isZhGui) "未能打开电脑插件界面" else "Could not open PC plugin GUI"
+                                                                                }
                                                                             }
                                                                         },
                                                                         onParameterChange = { slotIdx, paramId, value ->
@@ -5019,6 +5852,10 @@ fun DawWorkspaceScreen(
                                                                                 )
                                                                             },
                                                                             onEditGestureStart = { pushDragCheckpoint() },
+                                                                            isMultiTouchSuppressed = {
+                                                                                studioMultiTouchActive ||
+                                                                                    (SystemClock.uptimeMillis() - lastStudioMultiTouchUptimeMs) < 420L
+                                                                            },
                                                                             onNotesChanged = { updatedNotes ->
                                                                                 val clip = selectedClip ?: return@PianoRollEditor
                                                                                 val updatedClips = trk.clips.map { c ->
@@ -5763,14 +6600,19 @@ fun DawWorkspaceScreen(
                                             .padding(start = 8.dp, top = 54.dp, bottom = 10.dp)
                                     ) {
                                         ResourceBrowserPanel(
+                                            currentProjectName = project.name,
+                                            savedProjects = savedProjects,
+                                            projectFolders = projectFolders,
+                                            audioFolders = settings.audioFolders,
+                                            audioFolderAssignments = settings.audioFolderAssignments,
+                                            resourceFavorites = settings.resourceFavorites,
+                                            resourceCustomColors = settings.resourceCustomColors,
                                             discoveredAapPlugins = discoveredAap,
                                             discoveredClapPlugins = discoveredClap,
                                             discoveredLanPlugins = discoveredLanPlugins,
                                             connectedLanServer = connectedLanServer,
                                             vocalVoicebanks = vocalVoicebanks,
                                             importedAudioFiles = importedAudioFiles,
-                                            resourceGroups = settings.resourceGroups,
-                                            resourceGroupAssignments = settings.resourceGroupAssignments,
                                             pluginNotes = settings.pluginNotes,
                                             onSavePluginNote = { noteKey, noteText ->
                                                 val nextNotes = settings.pluginNotes.toMutableMap()
@@ -5778,23 +6620,82 @@ fun DawWorkspaceScreen(
                                                 updateSettings(settings.copy(pluginNotes = nextNotes))
                                             },
                                             doubleTapAction = settings.pluginDoubleTapAction,
+                                            previewPlayingProjectFileName = previewPlayingFile,
+                                            previewLoadingProjectFileName = previewLoadingFile,
+                                            previewProjectProgress = previewProgress,
+                                            previewProjectPositionMs = previewPositionMs,
+                                            previewProjectDurationMs = previewDurationMs,
+                                            onSeekProjectPreview = { frac -> previewPlayer.seekTo(frac) },
                                             previewPlayingAudioPath = previewPlayingSamplePath,
                                             previewPlayingInstrumentId = previewPlayingInstrumentId,
                                             previewLoadingInstrumentId = previewLoadingInstrumentId,
+                                            previewSampleProgress = samplePreviewProgress,
+                                            previewSamplePositionMs = samplePreviewPositionMs,
+                                            previewSampleDurationMs = samplePreviewDurationMs,
+                                            onSeekSamplePreview = { frac -> samplePreviewPlayer.seekTo(frac) },
+                                            onTogglePreviewProject = { meta -> togglePreviewProject(meta) },
+                                            onOpenProject = { meta ->
+                                                requestOpenProjectFromLibrary(meta, closeResourceBrowser = true)
+                                            },
+                                            onNewProject = {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                                createNewBlankProjectInStudio()
+                                            },
+                                            onImportProjectFile = {
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                                importProjectLauncher.launch(arrayOf("*/*"))
+                                            },
+                                            onRenameProject = { meta, newName ->
+                                                if (previewPlayingFile == meta.fileName || previewLoadingFile == meta.fileName) cancelHomePreview()
+                                                storage.renameProject(meta.fileName, newName)
+                                                savedProjects = storage.listProjects()
+                                            },
+                                            onDuplicateProject = { meta ->
+                                                storage.duplicateProject(meta.fileName)
+                                                savedProjects = storage.listProjects()
+                                            },
+                                            onExportProject = { meta ->
+                                                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = false)))
+                                                homeExportMeta = meta
+                                            },
+                                            onDeleteProjects = { fileNames ->
+                                                if (fileNames.isNotEmpty()) {
+                                                    pendingDeleteProjectFiles = fileNames.toSet()
+                                                }
+                                            },
+                                            onCreateProjectFolder = { name, parentId ->
+                                                storage.createFolder(name, TrackColorResolver.resolveNewTrackColor(settings), parentId)
+                                                projectFolders = storage.listFolders()
+                                            },
+                                            onRenameProjectFolder = { fid, newName ->
+                                                storage.renameFolder(fid, newName)
+                                                projectFolders = storage.listFolders()
+                                            },
+                                            onUpdateProjectFolderColor = { fid, col ->
+                                                storage.updateFolderColor(fid, col)
+                                                projectFolders = storage.listFolders()
+                                            },
+                                            onDeleteProjectFolder = { fid ->
+                                                storage.deleteFolder(fid)
+                                                projectFolders = storage.listFolders()
+                                                savedProjects = storage.listProjects()
+                                            },
+                                            onMoveProjectsToFolder = { fns, fid ->
+                                                storage.moveProjectsToFolder(fns, fid)
+                                                savedProjects = storage.listProjects()
+                                            },
+                                            onCreateAudioFolder = { name, parentId -> createAudioFolder(name, parentId) },
+                                            onRenameAudioFolder = { fid, newName -> renameAudioFolder(fid, newName) },
+                                            onUpdateAudioFolderColor = { fid, col -> updateAudioFolderColor(fid, col) },
+                                            onDeleteAudioFolder = { fid -> deleteAudioFolder(fid) },
+                                            onMoveAudioToFolder = { fns, fid -> moveAudioToFolder(fns, fid) },
+                                            onToggleFavorite = { id -> toggleResourceFavorite(id) },
+                                            onSetFavoritesBatch = { ids, fav -> setResourceFavoritesBatch(ids, fav) },
+                                            onSetResourceColor = { id, col -> setResourceCustomColor(id, col) },
                                             onTogglePreviewAudio = { f -> togglePreviewAudioFile(f) },
                                             onTogglePreviewInstrument = { inst -> togglePreviewInstrument(inst) },
                                             onRenameAudioFile = { f, newName -> renameImportedAudioFile(f, newName) },
                                             onDeleteAudioFiles = { list -> deleteImportedAudioFiles(list) },
-                                            onCreateResourceGroup = { grpName ->
-                                                if (grpName !in settings.resourceGroups) {
-                                                    updateSettings(settings.copy(resourceGroups = settings.resourceGroups + grpName))
-                                                }
-                                            },
-                                            onAssignResourceToGroup = { itemId, grpName ->
-                                                val nextMap = settings.resourceGroupAssignments.toMutableMap()
-                                                if (grpName == null) nextMap.remove(itemId) else nextMap[itemId] = grpName
-                                                updateSettings(settings.copy(resourceGroupAssignments = nextMap))
-                                            },
                                             onRescanAap = {
                                                 engine.scanAapPlugins()
                                                 engine.scanClapPlugins()
@@ -6048,11 +6949,12 @@ fun DawWorkspaceScreen(
                                     onDeleteSnapshot = { snapshotId -> deleteProjectSnapshot(snapshotId) }
                                 )
 
-                                // 5. Animated Top-Right Floating File / Export / Share / Creative Log Popover
+                                // 5. Animated Top-Right Floating File / Export / Share / Project Structure / Creative Log Popover
                                 FileExportPopover(
                                     visible = showFilePopover,
                                     project = projectWithLiveWorkTime,
-                                    savedProjects = savedProjects,
+                                    settings = settings,
+                                    structure = projectStructure,
                                     onSaveLocalProject = { chosenName ->
                                         scope.launch {
                                             isSavingProject = true
@@ -6064,31 +6966,29 @@ fun DawWorkspaceScreen(
                                             }
                                         }
                                     },
-                                    onExportSaveFormat = { fmt, range ->
+                                    onExportSaveFormat = { fmt, range, cfg ->
                                         val exportProj = if (range != null) {
                                             ClipArrangementOps.sliceProjectRange(latestProjectWithLog, range.startBeat, range.endBeat)
                                         } else {
                                             latestProjectWithLog
                                         }
                                         val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
-                                        launchSafExport(exportProj, fmt, "${latestProjectWithLog.name}$rangeSuffix")
+                                        launchSafExport(exportProj, fmt, "${latestProjectWithLog.name}$rangeSuffix", cfg)
                                     },
-                                    onExportShareFormat = { fmt, range ->
+                                    onExportShareFormat = { fmt, range, cfg ->
                                         val exportProj = if (range != null) {
                                             ClipArrangementOps.sliceProjectRange(latestProjectWithLog, range.startBeat, range.endBeat)
                                         } else {
                                             latestProjectWithLog
                                         }
                                         val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
-                                        shareProjectOrTrack(exportProj, fmt, "${latestProjectWithLog.name}$rangeSuffix")
+                                        shareProjectOrTrack(exportProj, fmt, "${latestProjectWithLog.name}$rangeSuffix", cfg)
                                     },
                                     onSyncLoopRangeToTimeline = { startBeat, endBeat ->
                                         val next = project.copy(loopStartBeat = startBeat, loopEndBeat = endBeat)
                                         commitProject(next, fullEngineReload = false, label = "Loop")
                                         engine.setLoop(next.loopEnabled, startBeat, endBeat)
                                     },
-                                    onImportAudio = { importAudioLauncher.launch(arrayOf("audio/*")) },
-                                    onImportProjectFile = { importProjectLauncher.launch(arrayOf("*/*")) },
                                     onCollectAllMedia = {
                                         scope.launch {
                                             isSavingProject = true
@@ -6098,31 +6998,34 @@ fun DawWorkspaceScreen(
                                                 }
                                                 commitProject(collectedProj, fullEngineReload = false, label = "Collect All")
                                                 saveCurrentProjectAsync(silentAutoSave = false)
+                                                structureRefreshSeq++
                                                 statusBanner = strings.fileCollectAllDone(count)
                                             } finally {
                                                 isSavingProject = false
                                             }
                                         }
                                     },
-                                    onExportProjectPackage = {
-                                        exportProjectPackageLauncher.launch("${sanitizeName(latestProjectWithLog.name)}.iridespkg")
-                                    },
-                                    onNewProject = {
-                                        val fresh = DemoProjectFactory.createBlankProject(
-                                            name = "Untitled ${savedProjects.size + 1}",
-                                            firstTrackName = "${strings.newTrackPrefix} 1"
-                                        ).let { proj ->
-                                            val c = TrackColorResolver.resolveNewTrackColor(settings)
-                                            proj.copy(tracks = proj.tracks.map { it.copy(colorHex = c) })
+                                    onDeleteProjectSample = { relPath ->
+                                        val clipCount = storage.countClipsUsingProjectSample(latestProject, relPath)
+                                        if (clipCount > 0) {
+                                            val displayName = relPath.substringAfterLast('/').substringAfterLast('\\')
+                                            pendingPrivateSampleDelete = PendingPrivateSampleDeleteAudit(
+                                                relPath = relPath,
+                                                displayName = displayName,
+                                                clipCount = clipCount,
+                                                noPublicMatchFound = false
+                                            )
+                                        } else {
+                                            scope.launch {
+                                                val deleted = withContext(Dispatchers.IO) {
+                                                    storage.deleteProjectSample(latestProject.name, relPath)
+                                                }
+                                                if (deleted) {
+                                                    structureRefreshSeq++
+                                                    mediaCheckVersion++
+                                                }
+                                            }
                                         }
-                                        openProjectInStudio(fresh, initialTrack = 0)
-                                    },
-                                    onLoadProject = { fileName ->
-                                        storage.loadProjectBundle(fileName)?.let { openProjectBundleInStudio(it, initialTrack = 0) }
-                                    },
-                                    onDeleteProject = { fileName ->
-                                        storage.deleteProject(fileName)
-                                        savedProjects = storage.listProjects()
                                     },
                                     onDismiss = { showFilePopover = false }
                                 )
@@ -6131,23 +7034,24 @@ fun DawWorkspaceScreen(
                                 TrackExportOverlay(
                                     project = projectWithLiveWorkTime,
                                     tracks = exportingTracks,
-                                    onExportSave = { trks, fmt, range ->
+                                    settings = settings,
+                                    onExportSave = { trks, fmt, range, cfg ->
                                         val isolated = isolateTracksForExport(latestProjectWithLog, trks)
                                         val mixProj = if (range != null) {
                                             ClipArrangementOps.sliceProjectRange(isolated, range.startBeat, range.endBeat)
                                         } else isolated
                                         val suffix = if (trks.size == 1) trks.first().name else "${trks.size}TracksMix"
                                         val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
-                                        launchSafExport(mixProj, fmt, "${latestProjectWithLog.name}_${suffix}$rangeSuffix")
+                                        launchSafExport(mixProj, fmt, "${latestProjectWithLog.name}_${suffix}$rangeSuffix", cfg)
                                     },
-                                    onExportShare = { trks, fmt, range ->
+                                    onExportShare = { trks, fmt, range, cfg ->
                                         val isolated = isolateTracksForExport(latestProjectWithLog, trks)
                                         val mixProj = if (range != null) {
                                             ClipArrangementOps.sliceProjectRange(isolated, range.startBeat, range.endBeat)
                                         } else isolated
                                         val suffix = if (trks.size == 1) trks.first().name else "${trks.size}TracksMix"
                                         val rangeSuffix = if (range != null) "_B${range.startBar}-${range.endBar}" else ""
-                                        shareProjectOrTrack(mixProj, fmt, "${latestProjectWithLog.name}_${suffix}$rangeSuffix")
+                                        shareProjectOrTrack(mixProj, fmt, "${latestProjectWithLog.name}_${suffix}$rangeSuffix", cfg)
                                     },
                                     onSyncLoopRangeToTimeline = { startBeat, endBeat ->
                                         val next = project.copy(loopStartBeat = startBeat, loopEndBeat = endBeat)
@@ -6239,19 +7143,20 @@ fun DawWorkspaceScreen(
 
                 // ================= ROOT MODALS & ANIMATED SETTINGS OVERLAY =================
 
-                // Home-Screen Direct Project Export Dialog (WAV / MP3 / M4A / FLAC / MIDI / IRIDES)
+                // Home-Screen Direct Project Export Dialog (WAV / MP3 / M4A / FLAC / MIDI / IRSP)
                 HomeProjectExportDialog(
                     projectMeta = homeExportMeta,
-                    onExportSave = { meta, fmt ->
+                    settings = settings,
+                    onExportSave = { meta, fmt, cfg ->
                         val loaded = storage.loadProject(meta.fileName)
                         if (loaded != null) {
-                            launchSafExport(loaded, fmt, meta.projectName)
+                            launchSafExport(loaded, fmt, meta.projectName, cfg)
                         }
                     },
-                    onExportShare = { meta, fmt ->
+                    onExportShare = { meta, fmt, cfg ->
                         val loaded = storage.loadProject(meta.fileName)
                         if (loaded != null) {
-                            shareProjectOrTrack(loaded, fmt, meta.projectName)
+                            shareProjectOrTrack(loaded, fmt, meta.projectName, cfg)
                         }
                     },
                     onDismiss = { homeExportMeta = null }
@@ -6276,15 +7181,62 @@ fun DawWorkspaceScreen(
                         confirmButton = {
                             TextButton(
                                 onClick = {
+                                    val recName = recInfo.projectName
+                                    val isZhRec = settings.language == AppLanguage.ZH_CN
                                     pendingRecoveryInfo = null
+                                    recoveryLoadingState = Triple(
+                                        recName,
+                                        0.06f,
+                                        if (isZhRec) "正在读取恢复快照…" else "Reading recovery snapshot…"
+                                    )
                                     scope.launch {
-                                        val recovered = withContext(Dispatchers.IO) {
-                                            val b = storage.loadRecoveryBundle()
-                                            storage.clearRecovery()
-                                            b
-                                        }
-                                        if (recovered != null) {
-                                            openProjectBundleInStudio(recovered, initialTrack = 0, isNewUnsaved = false)
+                                        try {
+                                            val recovered = withContext(Dispatchers.IO) {
+                                                val b = storage.loadRecoveryBundle()
+                                                storage.clearRecovery()
+                                                b
+                                            }
+                                            if (recovered != null) {
+                                                val audioPaths = recovered.project.tracks
+                                                    .flatMap { it.clips }
+                                                    .mapNotNull { clip ->
+                                                        val ap = clip.audioFilePath?.takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                                                        val f = if (File(ap).isAbsolute) File(ap) else storage.resolveProjectSampleFile(recovered.project.name, ap)
+                                                        f?.takeIf { it.isFile }?.absolutePath
+                                                    }
+                                                    .distinct()
+                                                if (audioPaths.isNotEmpty()) {
+                                                    recoveryLoadingState = Triple(
+                                                        recovered.project.name,
+                                                        0.20f,
+                                                        if (isZhRec) "正在后台解码 ${audioPaths.size} 个音频文件…" else "Decoding ${audioPaths.size} audio file(s)…"
+                                                    )
+                                                    val totalFiles = audioPaths.size
+                                                    audioPaths.forEachIndexed { fIdx, ap ->
+                                                        val fName = File(ap).name
+                                                        withContext(Dispatchers.IO) {
+                                                            engine.getOrDecodeAudio(ap) { frac ->
+                                                                val overall = 0.20f + ((fIdx + frac) / totalFiles.toFloat()) * 0.74f
+                                                                scope.launch {
+                                                                    recoveryLoadingState = Triple(
+                                                                        recovered.project.name,
+                                                                        overall.coerceIn(0.20f, 0.95f),
+                                                                        if (isZhRec) "正在加载音频 (${fIdx + 1}/$totalFiles)：$fName" else "Loading audio (${fIdx + 1}/$totalFiles): $fName"
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                recoveryLoadingState = Triple(
+                                                    recovered.project.name,
+                                                    0.98f,
+                                                    if (isZhRec) "正在挂载轨道与音频引擎…" else "Mounting tracks & audio engine…"
+                                                )
+                                                openProjectBundleInStudio(recovered, initialTrack = 0, isNewUnsaved = false)
+                                            }
+                                        } finally {
+                                            recoveryLoadingState = null
                                         }
                                     }
                                 }
@@ -6293,25 +7245,64 @@ fun DawWorkspaceScreen(
                     )
                 }
 
-                // Unsaved Changes Exit Confirmation Modal (不保存 = 3 chars!)
+                // Unsaved Changes Exit / Switch Confirmation Modal
                 if (showExitUnsavedDialog) {
+                    val switchMeta = pendingSwitchProjectMeta
                     AlertDialog(
-                        onDismissRequest = { showExitUnsavedDialog = false },
+                        onDismissRequest = {
+                            showExitUnsavedDialog = false
+                            pendingSwitchProjectMeta = null
+                        },
                         containerColor = p.bgElevated,
                         shape = RoundedCornerShape(22.dp),
                         title = { Text(strings.unsavedTitle, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
-                        text = { Text(project.name, color = p.textSecondary, fontSize = 13.sp) },
+                        text = {
+                            Text(
+                                text = if (switchMeta != null) {
+                                    if (settings.language == AppLanguage.ZH_CN) {
+                                        "当前工程「${project.name}」有未保存更改，切换至「${switchMeta.projectName}」前是否保存？"
+                                    } else {
+                                        "Save changes to '${project.name}' before switching to '${switchMeta.projectName}'?"
+                                    }
+                                } else project.name,
+                                color = p.textSecondary,
+                                fontSize = 13.sp
+                            )
+                        },
                         dismissButton = {
                             Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
-                                TextButton(onClick = { showExitUnsavedDialog = false }) { Text(strings.cancel, color = p.textSecondary) }
-                                TextButton(onClick = { exitStudioToHome(saveFirst = false) }) {
-                                    Text(strings.unsavedDiscardExit, color = p.accentArm, fontWeight = FontWeight.Medium)
+                                TextButton(onClick = {
+                                    showExitUnsavedDialog = false
+                                    pendingSwitchProjectMeta = null
+                                }) { Text(strings.cancel, color = p.textSecondary) }
+                                TextButton(onClick = {
+                                    if (switchMeta != null) {
+                                        completeSwitchProject(switchMeta, saveCurrentFirst = false)
+                                    } else {
+                                        exitStudioToHome(saveFirst = false)
+                                    }
+                                }) {
+                                    Text(
+                                        text = if (switchMeta != null) strings.unsavedDiscardSwitch else strings.unsavedDiscardExit,
+                                        color = p.accentArm,
+                                        fontWeight = FontWeight.Medium
+                                    )
                                 }
                             }
                         },
                         confirmButton = {
-                            TextButton(onClick = { exitStudioToHome(saveFirst = true) }) {
-                                Text(strings.unsavedSaveExit, color = p.accentPrimary, fontWeight = FontWeight.Bold)
+                            TextButton(onClick = {
+                                if (switchMeta != null) {
+                                    completeSwitchProject(switchMeta, saveCurrentFirst = true)
+                                } else {
+                                    exitStudioToHome(saveFirst = true)
+                                }
+                            }) {
+                                Text(
+                                    text = if (switchMeta != null) strings.unsavedSaveSwitch else strings.unsavedSaveExit,
+                                    color = p.accentPrimary,
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     )
@@ -6411,6 +7402,13 @@ fun DawWorkspaceScreen(
                     onOpenDiffSingerHub = {
                         showSettingsDialog = false
                         showDiffSingerHub = true
+                    },
+                    installedRecognitionModelCount = installedRecognitionModels.size,
+                    totalRecognitionModelCount = RecognitionModelCatalog.allModels.size,
+                    onOpenRecognitionHub = {
+                        showSettingsDialog = false
+                        recognitionHubInitialCategory = null
+                        showRecognitionHub = true
                     },
                     connectedMidiDevices = connectedMidiDevices,
                     onUpdateSettings = { updateSettings(it) },
@@ -6646,6 +7644,245 @@ fun DawWorkspaceScreen(
                         onDeleteVocoder = { id -> engine.deleteVocoder(id) },
                         onDeleteVoicebank = { vb -> engine.deleteVocalVoicebank(vb) },
                         onDismiss = { showDiffSingerHub = false }
+                    )
+                }
+
+                // Embedded AAP v0.12.2 Native Plugin GUI Dialog (SurfaceControlViewHost)
+                activeAapGuiTarget?.let { aapTarget ->
+                    AapPluginGuiDialog(
+                        target = aapTarget,
+                        language = settings.language,
+                        onLaunchExternalActivity = {
+                            engine.launchRemoteAapActivityGui(
+                                launchContext = context,
+                                trackIndex = aapTarget.trackIndex,
+                                deviceSlot = aapTarget.slotIndex,
+                                allowFallbackMainActivity = true
+                            )
+                        },
+                        onSyncParametersAfterClose = {
+                            val refreshed = engine.readRemoteAapParameters(aapTarget.trackIndex, aapTarget.slotIndex)
+                            if (refreshed.isNotEmpty()) {
+                                val cur = latestProject
+                                val next = cur.copy(
+                                    tracks = cur.tracks.map { t ->
+                                        if (t.index != aapTarget.trackIndex) t else t.copy(
+                                            devices = t.devices.map { d ->
+                                                if (d.slotIndex != aapTarget.slotIndex) d else d.copy(parameters = refreshed)
+                                            }
+                                        )
+                                    }
+                                )
+                                previewProject(next)
+                            }
+                        },
+                        onDismiss = { activeAapGuiTarget = null }
+                    )
+                }
+
+                // Local ONNX Audio / Vocal / Lyrics / Processing Model Hub
+                if (showRecognitionHub) {
+                    val isZhHub = settings.language == AppLanguage.ZH_CN
+                    RecognitionHubDialog(
+                        isZh = isZhHub,
+                        installedModels = installedRecognitionModels,
+                        downloadProgress = recognitionDownloadProgress,
+                        initialCategory = recognitionHubInitialCategory,
+                        onDownloadModel = { spec ->
+                            scope.launch {
+                                val res = engine.downloadRecognitionModel(spec)
+                                statusBanner = res.fold(
+                                    onSuccess = { m ->
+                                        if (isZhHub) "模型已就绪：${m.displayName}" else "Model ready: ${m.displayName}"
+                                    },
+                                    onFailure = { err ->
+                                        if (isZhHub) "下载失败：${err.message ?: "请检查网络"}" else "Download failed: ${err.message}"
+                                    }
+                                )
+                            }
+                        },
+                        onDeleteModel = { id ->
+                            engine.deleteRecognitionModel(id)
+                        },
+                        onDismiss = { showRecognitionHub = false }
+                    )
+                }
+
+                // Audio-to-MIDI / Audio-to-Vocal / Audio Process Algorithm Picker Dialog
+                pendingAudioConvert?.let { req ->
+                    AudioConvertDialog(
+                        request = req,
+                        isZh = settings.language == AppLanguage.ZH_CN,
+                        installedModels = installedRecognitionModels,
+                        cloudAiConfigured = settings.aiConfig.isConfigured,
+                        defaultAutoLyrics = settings.audioToVocalAutoLyrics,
+                        onOpenRecognitionHub = { cat ->
+                            recognitionHubInitialCategory = cat
+                            showRecognitionHub = true
+                        },
+                        onStartMidiConvert = { algo ->
+                            pendingAudioConvert = null
+                            convertAudioClipsToMidiTrack(req.clipKeys, algorithm = algo)
+                        },
+                        onStartVocalConvert = { pitchAlgo, lyricsAlgo ->
+                            pendingAudioConvert = null
+                            convertAudioClipsToVocalTrack(
+                                keys = req.clipKeys,
+                                pitchAlgorithm = pitchAlgo,
+                                lyricsAlgorithm = lyricsAlgo
+                            )
+                        },
+                        onStartAudioProcess = { algo ->
+                            pendingAudioConvert = null
+                            processAudioClipsToNewTrack(req.clipKeys, algorithm = algo)
+                        },
+                        onDismiss = { pendingAudioConvert = null }
+                    )
+                }
+
+                // Public Audio Deletion Audit Dialog (Cancel / Pack into projects then delete / Force delete)
+                pendingPublicAudioDelete?.let { audit ->
+                    val isZhAudit = settings.language == AppLanguage.ZH_CN
+                    PublicAudioDeleteAuditDialog(
+                        audit = audit,
+                        isZh = isZhAudit,
+                        busy = publicAudioDeleteBusy,
+                        onCancel = { pendingPublicAudioDelete = null },
+                        onPackThenDelete = {
+                            if (publicAudioDeleteBusy) return@PublicAudioDeleteAuditDialog
+                            publicAudioDeleteBusy = true
+                            scope.launch {
+                                try {
+                                    val (updatedCurrent, packedCount) = withContext(Dispatchers.IO) {
+                                        storage.packPublicAudioIntoProjects(audit.files, currentProject = latestProject)
+                                    }
+                                    if (updatedCurrent != null) {
+                                        commitProject(updatedCurrent, fullEngineReload = true, label = "Pack Audio")
+                                    }
+                                    executeDeleteImportedAudioFiles(audit.files)
+                                    savedProjects = withContext(Dispatchers.IO) { storage.listProjects() }
+                                    structureRefreshSeq++
+                                    pendingPublicAudioDelete = null
+                                    statusBanner = if (isZhAudit) {
+                                        "已打包进 $packedCount 个工程并删除公共音频"
+                                    } else {
+                                        "Packed into $packedCount project(s) and deleted public audio"
+                                    }
+                                } finally {
+                                    publicAudioDeleteBusy = false
+                                }
+                            }
+                        },
+                        onForceDelete = {
+                            pendingPublicAudioDelete = null
+                            executeDeleteImportedAudioFiles(audit.files)
+                            statusBanner = if (isZhAudit) {
+                                "已强制删除公共音频（受影响片段将标记缺失）"
+                            } else {
+                                "Force-deleted public audio (affected clips marked missing)"
+                            }
+                        }
+                    )
+                }
+
+                // Private Project Sample Deletion Audit Dialog (Step 1: Relink public match -> Step 2: Force delete + optional clip cleanup)
+                pendingPrivateSampleDelete?.let { audit ->
+                    val isZhAudit = settings.language == AppLanguage.ZH_CN
+                    PrivateSampleDeleteAuditDialog(
+                        audit = audit,
+                        isZh = isZhAudit,
+                        searching = privateSampleSearchBusy,
+                        onCancel = { pendingPrivateSampleDelete = null },
+                        onSearchPublicAndRelink = {
+                            if (privateSampleSearchBusy) return@PrivateSampleDeleteAuditDialog
+                            privateSampleSearchBusy = true
+                            scope.launch {
+                                try {
+                                    val match = withContext(Dispatchers.IO) {
+                                        val sampleFile = storage.resolveProjectSampleFile(latestProject.name, audit.relPath)
+                                        sampleFile?.let { storage.findMatchingPublicAudio(it) }
+                                    }
+                                    if (match != null) {
+                                        val relinked = storage.relinkProjectSampleToFile(latestProject, audit.relPath, match)
+                                        withContext(Dispatchers.IO) {
+                                            storage.deleteProjectSample(latestProject.name, audit.relPath)
+                                        }
+                                        commitProject(relinked, fullEngineReload = true, label = "Relink Audio")
+                                        structureRefreshSeq++
+                                        mediaCheckVersion++
+                                        pendingPrivateSampleDelete = null
+                                        statusBanner = if (isZhAudit) {
+                                            "已匹配并重链至公共音频「${match.name}」"
+                                        } else {
+                                            "Relinked to public audio '${match.name}'"
+                                        }
+                                    } else {
+                                        // Hide first dialog and present secondary force-delete dialog with checkbox
+                                        pendingPrivateSampleDelete = audit.copy(noPublicMatchFound = true)
+                                    }
+                                } finally {
+                                    privateSampleSearchBusy = false
+                                }
+                            }
+                        },
+                        onForceDelete = { deleteClips ->
+                            pendingPrivateSampleDelete = null
+                            scope.launch {
+                                withContext(Dispatchers.IO) {
+                                    storage.deleteProjectSample(latestProject.name, audit.relPath)
+                                }
+                                if (deleteClips) {
+                                    val cleaned = storage.removeClipsUsingProjectSample(latestProject, audit.relPath)
+                                    commitProject(cleaned, fullEngineReload = true, label = "Delete Sample & Clips")
+                                    statusBanner = if (isZhAudit) {
+                                        "已删除素材及 ${audit.clipCount} 个引用片段"
+                                    } else {
+                                        "Deleted sample and ${audit.clipCount} referencing clip(s)"
+                                    }
+                                } else {
+                                    statusBanner = if (isZhAudit) {
+                                        "已强制删除私有素材（引用片段将标记缺失）"
+                                    } else {
+                                        "Force-deleted private sample (clips marked missing)"
+                                    }
+                                }
+                                structureRefreshSeq++
+                                mediaCheckVersion++
+                            }
+                        }
+                    )
+                }
+
+                // Async Recovery Loading Progress Overlay (non-blocking)
+                recoveryLoadingState?.let { (projName, prog, detail) ->
+                    RecoveryLoadingOverlay(
+                        projectName = projName,
+                        progress = prog,
+                        detail = detail
+                    )
+                }
+
+                // Project Delete Confirmation Dialog (Home & Library)
+                pendingDeleteProjectFiles?.let { fileNames ->
+                    val nameByFile = remember(savedProjects) { savedProjects.associate { it.fileName to it.projectName } }
+                    val displayNames = remember(fileNames, nameByFile) {
+                        fileNames.map { fn -> nameByFile[fn] ?: fn.removeSuffix(".irides") }
+                    }
+                    ProjectDeleteConfirmDialog(
+                        projectNames = displayNames,
+                        isZh = settings.language == AppLanguage.ZH_CN,
+                        onCancel = { pendingDeleteProjectFiles = null },
+                        onConfirmDelete = {
+                            if (previewPlayingFile in fileNames || previewLoadingFile in fileNames) cancelHomePreview()
+                            fileNames.forEach { storage.deleteProject(it) }
+                            savedProjects = storage.listProjects()
+                            pendingDeleteProjectFiles = null
+                            statusBanner = if (settings.language == AppLanguage.ZH_CN) {
+                                "已删除 ${fileNames.size} 个工程"
+                            } else {
+                                "Deleted ${fileNames.size} project(s)"
+                            }
+                        }
                     )
                 }
             }

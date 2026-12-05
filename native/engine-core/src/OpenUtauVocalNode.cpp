@@ -278,10 +278,11 @@ void OpenUtauVocalNode::process(StereoBufferView& audio, const ProcessContext& c
 
         const float totalScale = effGain * clipGain * 1.45f;
         for (const auto& seg : *phrases) {
-            if (seg.left.empty() || seg.right.empty() || seg.bpm <= 10.0) continue;
+            if (seg.left.empty() || seg.bpm <= 10.0) continue;
             if (seg.endBeat < blockStartBeat - 0.05 || seg.startBeat > blockEndBeat + 0.05) continue;
 
-            const size_t totalPhraseFrames = std::min(seg.left.size(), seg.right.size());
+            const bool isMono = seg.right.empty();
+            const size_t totalPhraseFrames = isMono ? seg.left.size() : std::min(seg.left.size(), seg.right.size());
             const double phraseSecStart = (blockStartBeat - seg.startBeat) / beatsPerSec;
             for (int32_t i = 0; i < n; ++i) {
                 const double sec = phraseSecStart + static_cast<double>(i) * invSr;
@@ -291,7 +292,7 @@ void OpenUtauVocalNode::process(StereoBufferView& audio, const ProcessContext& c
                     if (idx0 + 1 < totalPhraseFrames) {
                         const float frac = static_cast<float>(srcPos - static_cast<double>(idx0));
                         const float l = seg.left[idx0] * (1.0f - frac) + seg.left[idx0 + 1] * frac;
-                        const float r = seg.right[idx0] * (1.0f - frac) + seg.right[idx0 + 1] * frac;
+                        const float r = isMono ? l : (seg.right[idx0] * (1.0f - frac) + seg.right[idx0 + 1] * frac);
                         audio.left[i] += l;
                         audio.right[i] += r;
                     }

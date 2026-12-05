@@ -330,10 +330,8 @@ void DawEngine::drainCommands() noexcept {
 
             case CommandType::SetDeviceParam:
                 if (cmd.trackIndex >= 0 && cmd.trackIndex < numTracks && tracks_[static_cast<size_t>(cmd.trackIndex)]) {
-                    auto dev = tracks_[static_cast<size_t>(cmd.trackIndex)]->getDevice(cmd.sceneOrSlot);
-                    if (dev) {
-                        dev->setParameter(cmd.paramId, cmd.floatValue);
-                    }
+                    tracks_[static_cast<size_t>(cmd.trackIndex)]->setDeviceParameter(
+                        cmd.sceneOrSlot, cmd.paramId, cmd.floatValue);
                 }
                 break;
 

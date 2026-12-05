@@ -47,8 +47,70 @@ struct PitchAutomationPoint {
     float bipolarBend{0.0f}; // [-1.0 .. +1.0] mapped to +/- 12 semitones
 };
 
+struct TrackAutomationPoint {
+    double songBeat{0.0};
+    float value{0.5f}; // normalized [0.0 .. 1.0]
+};
+
+/**
+ * Song-timeline automation lanes for ordinary non-vocal track/clip parameters:
+ *   0 = CLIP_GAIN       (0..1 -> 0.0x .. 2.0x track clip gain multiplier, 0.5 = 1.0x unity)
+ *   1 = PAN             (0..1 -> -1.0 .. +1.0 stereo pan, 0.5 = center)
+ *   2 = FILTER_CUTOFF   (0..1 -> device cutoff/brightness param, or track fallback SVF lowpass)
+ *   3 = FILTER_RESO     (0..1 -> device resonance param, or track fallback SVF resonance)
+ *   4 = WAVETABLE_MORPH (0..1 -> wavetable morph / FM index / vowel / matched timbre param)
+ *   5 = SEND_DELAY      (0..1 -> Return A delay send level)
+ *   6 = SEND_REVERB     (0..1 -> Return B reverb send level)
+ */
+struct TrackAutomationSet {
+    static constexpr size_t kLaneCount = 7;
+    enum Lane : size_t {
+        kClipGain       = 0,
+        kPan            = 1,
+        kFilterCutoff   = 2,
+        kFilterReso     = 3,
+        kWavetableMorph = 4,
+        kSendDelay      = 5,
+        kSendReverb     = 6
+    };
+
+    std::array<std::vector<TrackAutomationPoint>, kLaneCount> lanes{};
+
+    // Control points only affect the curve from the first point onward; prior beats stay untouched.
+    bool sampleLane(size_t laneIdx, double songBeat, float& outVal) const noexcept {
+        if (laneIdx >= kLaneCount) return false;
+        const auto& pts = lanes[laneIdx];
+        if (pts.empty()) return false;
+        if (songBeat < pts.front().songBeat - 1e-9) {
+            return false;
+        }
+        if (songBeat >= pts.back().songBeat) {
+            outVal = pts.back().value;
+            return true;
+        }
+        size_t lo = 0;
+        size_t hi = pts.size() - 1;
+        while (lo + 1 < hi) {
+            const size_t mid = lo + ((hi - lo) >> 1);
+            if (pts[mid].songBeat <= songBeat) lo = mid;
+            else hi = mid;
+        }
+        const auto& a = pts[lo];
+        const auto& b = pts[hi];
+        const double span = b.songBeat - a.songBeat;
+        if (span <= 1e-6) {
+            outVal = b.value;
+            return true;
+        }
+        const float t = static_cast<float>(std::clamp((songBeat - a.songBeat) / span, 0.0, 1.0));
+        outVal = a.value + (b.value - a.value) * t;
+        return true;
+    }
+};
+
 using AudioClipListPtr = std::shared_ptr<const std::vector<AudioClipData>>;
 using PitchAutomationPtr = std::shared_ptr<const std::vector<PitchAutomationPoint>>;
+using TrackAutomationPtr = std::shared_ptr<const TrackAutomationSet>;
 
 /**
  * Single DAW Track modeled after Ableton Live:
@@ -90,6 +152,14 @@ public:
     IRIDES_CONTROL_THREAD void setPitchAutomation(PitchAutomationPtr points) {
         retireSwap(pitchAutomation_, std::move(points));
     }
+
+    // Lock-free ordinary parameter automation curves swap (Gain, Pan, Filter, Morph, Sends)
+    IRIDES_CONTROL_THREAD void setTrackAutomation(TrackAutomationPtr autoSet) {
+        retireSwap(trackAutomation_, std::move(autoSet));
+    }
+
+    // Applies a manual device parameter change and keeps any active automation baseline in sync
+    IRIDES_RT_SAFE void setDeviceParameter(int32_t slotIndex, int32_t paramId, float value) noexcept;
 
     // Mixer parameters (atomic, lock-free safe from any thread)
     void setVolume(float linearGain) noexcept { volume_.store(std::clamp(linearGain, 0.0f, 2.0f), std::memory_order_relaxed); }
@@ -152,11 +222,33 @@ private:
     double sampleRate_{kDefaultSampleRate};
     int32_t maxBlockFrames_{kMaxBlockFrames};
 
+    struct DeviceAutoTarget {
+        int32_t slot{-1};
+        int32_t paramId{-1};
+        float minVal{0.0f};
+        float maxVal{1.0f};
+    };
+    struct DeviceAutoTargets {
+        DeviceAutoTarget cutoff{};
+        DeviceAutoTarget reso{};
+        DeviceAutoTarget morph{};
+    };
+    IRIDES_CONTROL_THREAD void refreshAutoTargets();
+    IRIDES_RT_SAFE void restoreDeviceAutoOverride(size_t autoIdx) noexcept;
+
     TrackSessionLauncher launcher_;
     ArrangementPlayer arrangement_;
     AudioClipListPtr audioClips_;
     PitchAutomationPtr pitchAutomation_;
+    TrackAutomationPtr trackAutomation_;
+    std::shared_ptr<const DeviceAutoTargets> autoTargets_;
     float lastAutoPitchBend_{0.0f};
+    std::array<bool, 3> devAutoActive_{false, false, false};
+    std::array<int32_t, 3> devAutoSlot_{-1, -1, -1};
+    std::array<int32_t, 3> devAutoParamId_{-1, -1, -1};
+    std::array<float, 3> devAutoSavedBase_{0.5f, 0.5f, 0.5f};
+    float autoSvfIc1L_{0.0f}, autoSvfIc2L_{0.0f};
+    float autoSvfIc1R_{0.0f}, autoSvfIc2R_{0.0f};
     std::array<std::shared_ptr<AudioNode>, kMaxDevicesPerTrack> devices_{};
 
     StereoBuffer scratchAudio_;

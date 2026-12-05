@@ -47,9 +47,9 @@ struct VocalAutomationSet {
         if (laneIdx >= kLaneCount) return false;
         const auto& pts = lanes[laneIdx];
         if (pts.empty()) return false;
-        if (songBeat <= pts.front().songBeat) {
-            outVal = pts.front().value;
-            return true;
+        // Control points only affect the curve from the point onward; before the first point stays untouched.
+        if (songBeat < pts.front().songBeat - 1e-9) {
+            return false;
         }
         if (songBeat >= pts.back().songBeat) {
             outVal = pts.back().value;
