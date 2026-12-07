@@ -616,14 +616,29 @@ object DemoProjectFactory {
 
     fun createBlankProject(
         name: String = "Untitled",
-        firstTrackName: String = "Wavetable 1"
+        firstTrackName: String = "Wavetable 1",
+        defaultTrackType: TrackType = TrackType.MIDI,
+        defaultVocalVoicebank: OpenUtauVoicebank = OpenUtauBuiltinVoicebanks.bundled.first()
     ): DawProjectModel {
-        val firstTrack = createNewWavetableTrack(
-            index = 0,
-            name = firstTrackName,
-            colorHex = 0xFF56B6C2,
-            presetIndex = 1
-        ).copy(armed = true)
+        val firstTrack = when (defaultTrackType) {
+            TrackType.AUDIO -> createNewAudioTrack(
+                index = 0,
+                name = if (firstTrackName == "Wavetable 1") "Audio 1" else firstTrackName,
+                colorHex = 0xFFCBB590
+            ).copy(armed = true)
+            TrackType.VOCAL -> createNewVocalTrack(
+                index = 0,
+                name = if (firstTrackName == "Wavetable 1") "Vocal 1" else firstTrackName,
+                colorHex = 0xFFD492B4,
+                voicebank = defaultVocalVoicebank
+            ).copy(armed = true)
+            else -> createNewWavetableTrack(
+                index = 0,
+                name = firstTrackName,
+                colorHex = 0xFF56B6C2,
+                presetIndex = 1
+            ).copy(armed = true)
+        }
         return DawProjectModel(
             name = name,
             bpm = 120.0,

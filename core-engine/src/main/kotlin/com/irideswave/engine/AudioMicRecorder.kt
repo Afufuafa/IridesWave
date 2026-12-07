@@ -1,10 +1,13 @@
 package com.irideswave.engine
 
 import android.annotation.SuppressLint
+import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
+import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.Build
 import android.util.Log
 import com.irideswave.model.AudioInputChannelMode
 import java.io.File
@@ -56,7 +59,9 @@ class AudioMicRecorder {
         startBeat: Double,
         destFile: File,
         preferredDevice: AudioDeviceInfo? = null,
-        channelMode: AudioInputChannelMode = AudioInputChannelMode.MONO_SUM
+        channelMode: AudioInputChannelMode = AudioInputChannelMode.MONO_SUM,
+        monitorPlayback: Boolean = false,
+        preferredOutputDevice: AudioDeviceInfo? = null
     ): Boolean {
         if (isRecording) stop()
 
@@ -68,7 +73,11 @@ class AudioMicRecorder {
             val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, mask, AudioFormat.ENCODING_PCM_16BIT)
             if (minBuf <= 0) return null
             val chMul = if (mask == AudioFormat.CHANNEL_IN_STEREO) 2 else 1
-            val bufBytes = max(minBuf * 2, (SAMPLE_RATE / 5) * chMul)
+            val bufBytes = if (monitorPlayback) {
+                max(minBuf * 2, 1024 * chMul * 2)
+            } else {
+                max(minBuf * 2, (SAMPLE_RATE / 5) * chMul)
+            }
             val rec = runCatching {
                 AudioRecord(
                     MediaRecorder.AudioSource.MIC,
@@ -100,6 +109,47 @@ class AudioMicRecorder {
         val writeStereoWav = (channelMode == AudioInputChannelMode.STEREO && captureChannels == 2)
         val wavChannels = if (writeStereoWav) 2 else 1
 
+        // Optional low-latency live playback monitoring during audio recording
+        val monitorTrack: AudioTrack? = if (monitorPlayback) {
+            runCatching {
+                val outMask = if (wavChannels == 2) AudioFormat.CHANNEL_OUT_STEREO else AudioFormat.CHANNEL_OUT_MONO
+                val minOutBuf = AudioTrack.getMinBufferSize(SAMPLE_RATE, outMask, AudioFormat.ENCODING_PCM_16BIT)
+                if (minOutBuf <= 0) null
+                else {
+                    val outBufBytes = max(minOutBuf, 512 * wavChannels * 2)
+                    val attrs = AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                        .build()
+                    val fmt = AudioFormat.Builder()
+                        .setSampleRate(SAMPLE_RATE)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setChannelMask(outMask)
+                        .build()
+                    val builder = AudioTrack.Builder()
+                        .setAudioAttributes(attrs)
+                        .setAudioFormat(fmt)
+                        .setBufferSizeInBytes(outBufBytes)
+                        .setTransferMode(AudioTrack.MODE_STREAM)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        builder.setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                    }
+                    val track = builder.build()
+                    if (track.state != AudioTrack.STATE_INITIALIZED) {
+                        runCatching { track.release() }
+                        null
+                    } else {
+                        if (preferredOutputDevice != null) {
+                            runCatching { track.setPreferredDevice(preferredOutputDevice) }
+                        }
+                        track
+                    }
+                }
+            }.onFailure {
+                Log.w(TAG, "Live monitor AudioTrack init failed: ${it.message}")
+            }.getOrNull()
+        } else null
+
         destFile.parentFile?.mkdirs()
         activeTrackIndex = trackIndex
         activeStartBeat = startBeat
@@ -118,8 +168,10 @@ class AudioMicRecorder {
                 raf.write(ByteArray(44))
 
                 rec.startRecording()
-                val readShorts = ShortArray(2048 * captureChannels)
-                val outBytes = ByteArray(2048 * wavChannels * 2)
+                runCatching { monitorTrack?.play() }
+                val blockFrames = if (monitorTrack != null) 256 else 2048
+                val readShorts = ShortArray(blockFrames * captureChannels)
+                val outBytes = ByteArray(blockFrames * wavChannels * 2)
                 val byteBuf = ByteBuffer.wrap(outBytes).order(ByteOrder.LITTLE_ENDIAN)
 
                 while (isRecording) {
@@ -164,6 +216,11 @@ class AudioMicRecorder {
                             }
                         }
                         val bytesToWrite = frames * wavChannels * 2
+                        if (monitorTrack != null) {
+                            runCatching {
+                                monitorTrack.write(outBytes, 0, bytesToWrite, AudioTrack.WRITE_NON_BLOCKING)
+                            }
+                        }
                         raf.write(outBytes, 0, bytesToWrite)
                         totalFramesWritten += frames
                         val normPeak = (blockPeak / 32768f).coerceIn(0.02f, 1.0f)
@@ -190,6 +247,10 @@ class AudioMicRecorder {
             } catch (t: Throwable) {
                 Log.e(TAG, "Mic recording error: ${t.message}")
             } finally {
+                runCatching { monitorTrack?.pause() }
+                runCatching { monitorTrack?.flush() }
+                runCatching { monitorTrack?.stop() }
+                runCatching { monitorTrack?.release() }
                 runCatching { rec.stop() }
                 runCatching { rec.release() }
                 runCatching { raf?.close() }

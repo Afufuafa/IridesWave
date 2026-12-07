@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -28,17 +29,20 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.engine.AapHostManager
 import com.irideswave.model.*
 
 /**
  * Compact Unified Preset Selector Pill (`< [Current Preset Name ▾] >`) shared across
- * the unified IridesWave Synthesizer and the Real SoundFont2 Sampler cards.
+ * the unified IridesWave Synthesizer, Real SoundFont2 Sampler, and external AAP plugin cards.
  */
 @Composable
 fun UnifiedPresetHeaderBar(
@@ -47,7 +51,9 @@ fun UnifiedPresetHeaderBar(
     accent: Color,
     onPrev: () -> Unit,
     onNext: () -> Unit,
-    onOpenMenu: () -> Unit
+    onOpenMenu: () -> Unit,
+    maxLabelWidth: Dp = 148.dp,
+    navEnabled: Boolean = true
 ) {
     val p = LocalStudioPalette.current
     Row(
@@ -57,21 +63,27 @@ fun UnifiedPresetHeaderBar(
         Box(
             modifier = Modifier
                 .size(22.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(p.bgSurface)
-                .clickable { onPrev() },
+                .clip(StudioRoundedShape(7.dp))
+                .background(p.bgSurface.copy(alpha = if (navEnabled) 1f else 0.45f))
+                .clickable(enabled = navEnabled) { onPrev() },
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.ChevronLeft, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(14.dp))
+            Icon(
+                Icons.Default.ChevronLeft,
+                contentDescription = null,
+                tint = if (navEnabled) p.textSecondary else p.textMuted.copy(alpha = 0.45f),
+                modifier = Modifier.size(14.dp)
+            )
         }
 
         Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(9.dp))
+                .height(22.dp)
+                .clip(StudioRoundedShape(9.dp))
                 .background(accent.copy(alpha = 0.16f))
-                .border(0.8.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(9.dp))
+                .border(0.8.dp, accent.copy(alpha = 0.55f), StudioRoundedShape(9.dp))
                 .clickable { onOpenMenu() }
-                .padding(horizontal = 9.dp, vertical = 3.dp),
+                .padding(horizontal = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
@@ -82,26 +94,33 @@ fun UnifiedPresetHeaderBar(
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 148.dp)
+                modifier = Modifier.widthIn(max = maxLabelWidth)
             )
-            Text(
-                text = badgeText,
-                color = accent,
-                fontSize = 8.5.sp,
-                fontWeight = FontWeight.Medium
-            )
+            if (badgeText.isNotBlank()) {
+                Text(
+                    text = badgeText,
+                    color = accent,
+                    fontSize = 8.5.sp,
+                    fontWeight = FontWeight.Medium
+                )
+            }
             Icon(Icons.Default.ArrowDropDown, contentDescription = null, tint = accent, modifier = Modifier.size(14.dp))
         }
 
         Box(
             modifier = Modifier
                 .size(22.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(p.bgSurface)
-                .clickable { onNext() },
+                .clip(StudioRoundedShape(7.dp))
+                .background(p.bgSurface.copy(alpha = if (navEnabled) 1f else 0.45f))
+                .clickable(enabled = navEnabled) { onNext() },
             contentAlignment = Alignment.Center
         ) {
-            Icon(Icons.Default.ChevronRight, contentDescription = null, tint = p.textSecondary, modifier = Modifier.size(14.dp))
+            Icon(
+                Icons.Default.ChevronRight,
+                contentDescription = null,
+                tint = if (navEnabled) p.textSecondary else p.textMuted.copy(alpha = 0.45f),
+                modifier = Modifier.size(14.dp)
+            )
         }
     }
 }
@@ -129,7 +148,7 @@ fun SoundFontDeviceCard(
     val all = SoundFontCatalog.allPresets
     val curIdx = remember(currentSpec) { all.indexOfFirst { it.id == currentSpec.id }.coerceAtLeast(0) }
     val accent = Color(currentSpec.accentHex)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
     val isZh = language == AppLanguage.ZH_CN
 
     Column(
@@ -161,7 +180,7 @@ fun SoundFontDeviceCard(
                 )
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(StudioRoundedShape(6.dp))
                         .background(accent.copy(alpha = 0.20f))
                         .padding(horizontal = 5.dp, vertical = 1.dp)
                 ) {
@@ -237,9 +256,9 @@ fun SoundFontDeviceCard(
                             modifier = Modifier
                                 .width(44.dp)
                                 .height(26.dp)
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(StudioRoundedShape(7.dp))
                                 .background(p.bgSurface)
-                                .border(0.7.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                .border(0.7.dp, accent.copy(alpha = 0.45f), StudioRoundedShape(7.dp))
                                 .clickable { onAuditionNote(pitch) },
                             contentAlignment = Alignment.Center
                         ) {
@@ -253,9 +272,9 @@ fun SoundFontDeviceCard(
                             modifier = Modifier
                                 .width(44.dp)
                                 .height(26.dp)
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(StudioRoundedShape(7.dp))
                                 .background(p.bgSurface)
-                                .border(0.7.dp, accent.copy(alpha = 0.45f), RoundedCornerShape(7.dp))
+                                .border(0.7.dp, accent.copy(alpha = 0.45f), StudioRoundedShape(7.dp))
                                 .clickable { onAuditionNote(pitch) },
                             contentAlignment = Alignment.Center
                         ) {
@@ -320,7 +339,7 @@ fun SynthPresetBrowserDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(22.dp)
+        val shape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth(0.86f)
@@ -358,7 +377,7 @@ fun SynthPresetBrowserDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(11.dp))
+                    .clip(StudioRoundedShape(11.dp))
                     .background(p.bgPanel)
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -401,7 +420,7 @@ fun SynthPresetBrowserDialog(
                 val allSel = selectedCat == null
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(if (allSel) p.accentPrimary else p.bgPanel)
                         .clickable { selectedCat = null }
                         .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -417,7 +436,7 @@ fun SynthPresetBrowserDialog(
                     val sel = selectedCat == cat
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(if (sel) p.accentPrimary else p.bgPanel)
                             .clickable { selectedCat = cat }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -448,12 +467,12 @@ fun SynthPresetBrowserDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(StudioRoundedShape(12.dp))
                             .background(if (active) accent.copy(alpha = 0.20f) else p.bgPanel)
                             .border(
                                 width = if (active) 1.2.dp else 0.6.dp,
                                 color = if (active) accent else p.borderHairline,
-                                shape = RoundedCornerShape(12.dp)
+                                shape = StudioRoundedShape(12.dp)
                             )
                             .clickable {
                                 onSelectPreset(spec)
@@ -539,7 +558,7 @@ fun SoundFontPresetBrowserDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(22.dp)
+        val shape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth(0.86f)
@@ -583,7 +602,7 @@ fun SoundFontPresetBrowserDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(11.dp))
+                    .clip(StudioRoundedShape(11.dp))
                     .background(p.bgPanel)
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -625,7 +644,7 @@ fun SoundFontPresetBrowserDialog(
                 val allSel = selectedCat == null
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(if (allSel) p.accentPlay else p.bgPanel)
                         .clickable { selectedCat = null }
                         .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -641,7 +660,7 @@ fun SoundFontPresetBrowserDialog(
                     val sel = selectedCat == cat
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(if (sel) p.accentPlay else p.bgPanel)
                             .clickable { selectedCat = cat }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -671,12 +690,12 @@ fun SoundFontPresetBrowserDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(StudioRoundedShape(12.dp))
                             .background(if (active) accent.copy(alpha = 0.20f) else p.bgPanel)
                             .border(
                                 width = if (active) 1.2.dp else 0.6.dp,
                                 color = if (active) accent else p.borderHairline,
-                                shape = RoundedCornerShape(12.dp)
+                                shape = StudioRoundedShape(12.dp)
                             )
                             .clickable {
                                 onSelectPreset(spec)
@@ -724,6 +743,230 @@ fun SoundFontPresetBrowserDialog(
                         }
                         if (active) {
                             Icon(Icons.Default.Check, null, tint = accent, modifier = Modifier.size(15.dp))
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Searchable Preset Browser Dialog for external AAP v0.12.2 plugins, styled identically to
+ * `SynthPresetBrowserDialog` and `SoundFontPresetBrowserDialog` with inline preset auditioning.
+ */
+@Composable
+fun AapPresetBrowserDialog(
+    pluginName: String,
+    language: AppLanguage,
+    presets: List<AapHostManager.AapPresetInfo>,
+    activePresetIndex: Int,
+    canAudition: Boolean,
+    auditioningPresetIndex: Int?,
+    onPreviewPreset: (Int) -> Unit,
+    onSelectPreset: (Int) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    var search by remember { mutableStateOf("") }
+
+    val filtered = remember(presets, search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) {
+            presets
+        } else {
+            presets.filter { preset ->
+                val displayName = preset.name.ifBlank { "Preset ${preset.index + 1}" }
+                displayName.lowercase().contains(q) || "${preset.index + 1}".contains(q)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        val shape = StudioRoundedShape(22.dp)
+        Column(
+            modifier = Modifier
+                .fillMaxWidth(0.86f)
+                .widthIn(max = 720.dp)
+                .fillMaxHeight(0.82f)
+                .shadow(28.dp, shape)
+                .clip(shape)
+                .background(p.bgElevated)
+                .glassBorder(shape)
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            // Header
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Extension, null, tint = p.accentPrimary, modifier = Modifier.size(18.dp))
+                    Column {
+                        Text(
+                            text = if (isZh) "$pluginName 原生预设（${presets.size}）"
+                            else "$pluginName Presets (${presets.size})",
+                            color = p.textPrimary,
+                            fontSize = 14.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = if (canAudition) {
+                                if (isZh) "AAP 0.12.2 原生预设库 · 点击左侧播放键可试听当前音色"
+                                else "AAP 0.12.2 native preset bank · Tap play to audition"
+                            } else {
+                                if (isZh) "AAP 0.12.2 原生预设库"
+                                else "AAP 0.12.2 native preset bank"
+                            },
+                            color = p.textMuted,
+                            fontSize = 9.5.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                IconToolButton(width = 28.dp, height = 28.dp, onClick = onDismiss) { fg ->
+                    Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+                }
+            }
+
+            // Search bar
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(StudioRoundedShape(11.dp))
+                    .background(p.bgPanel)
+                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Icon(Icons.Default.Search, null, tint = p.textMuted, modifier = Modifier.size(15.dp))
+                BasicTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    singleLine = true,
+                    textStyle = TextStyle(color = p.textPrimary, fontSize = 12.sp),
+                    cursorBrush = SolidColor(p.accentPrimary),
+                    modifier = Modifier.weight(1f),
+                    decorationBox = { inner ->
+                        if (search.isEmpty()) {
+                            Text(
+                                if (isZh) "搜索 $pluginName 预设名称或编号…" else "Search $pluginName presets...",
+                                color = p.textMuted,
+                                fontSize = 11.5.sp
+                            )
+                        }
+                        inner()
+                    }
+                )
+                if (search.isNotEmpty()) {
+                    Icon(
+                        Icons.Default.Close, null, tint = p.textMuted,
+                        modifier = Modifier.size(14.dp).clickable { search = "" }
+                    )
+                }
+            }
+
+            if (filtered.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (presets.isEmpty()) {
+                            if (isZh) "该插件未公开原生预设列表" else "No native presets reported by plugin"
+                        } else {
+                            if (isZh) "未找到匹配的预设" else "No matching presets"
+                        },
+                        color = p.textMuted,
+                        fontSize = 12.sp
+                    )
+                }
+            } else {
+                LazyVerticalGrid(
+                    columns = GridCells.Adaptive(minSize = 210.dp),
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(7.dp)
+                ) {
+                    itemsIndexed(filtered, key = { idx, preset -> "${idx}_${preset.index}" }) { _, preset ->
+                        val active = preset.index == activePresetIndex
+                        val playing = canAudition && auditioningPresetIndex == preset.index
+                        val accent = p.accentPrimary
+                        val label = preset.name.ifBlank { "Preset ${preset.index + 1}" }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(StudioRoundedShape(12.dp))
+                                .background(if (active) accent.copy(alpha = 0.20f) else p.bgPanel)
+                                .border(
+                                    width = if (active) 1.2.dp else 0.6.dp,
+                                    color = if (active) accent else p.borderHairline,
+                                    shape = StudioRoundedShape(12.dp)
+                                )
+                                .clickable {
+                                    onSelectPreset(preset.index)
+                                    onDismiss()
+                                }
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            if (canAudition) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(26.dp)
+                                        .clip(CircleShape)
+                                        .background(if (playing) p.accentPlay else accent.copy(alpha = 0.18f))
+                                        .clickable { onPreviewPreset(preset.index) },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = if (playing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                                        contentDescription = if (playing) {
+                                            if (isZh) "停止试听" else "Stop preview"
+                                        } else {
+                                            if (isZh) "试听预设" else "Audition preset"
+                                        },
+                                        tint = if (playing) p.onAccent else accent,
+                                        modifier = Modifier.size(15.dp)
+                                    )
+                                }
+                            }
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = label,
+                                    color = if (active) p.textPrimary else p.textPrimary.copy(alpha = 0.92f),
+                                    fontSize = 11.5.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "#${preset.index + 1} · $pluginName",
+                                    color = p.textMuted,
+                                    fontSize = 9.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (active) {
+                                Icon(Icons.Default.Check, null, tint = accent, modifier = Modifier.size(15.dp))
+                            }
                         }
                     }
                 }

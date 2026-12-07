@@ -27,6 +27,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.DiffSingerOnlineCatalog
 import com.irideswave.model.InstalledDiffSingerVocoder
 import com.irideswave.model.OpenUtauVoicebank
@@ -67,7 +68,7 @@ fun DiffSingerHubDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(22.dp)
+        val shape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
@@ -115,7 +116,7 @@ fun DiffSingerHubDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(p.accentAmber.copy(alpha = 0.14f))
                         .padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -139,7 +140,7 @@ fun DiffSingerHubDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(StudioRoundedShape(14.dp))
                         .background(accentNeural.copy(alpha = 0.15f))
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -170,13 +171,13 @@ fun DiffSingerHubDialog(
                     if (dl.progressFraction >= 0f) {
                         LinearProgressIndicator(
                             progress = { dl.progressFraction },
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(StudioRoundedShape(3.dp)),
                             color = accentVocal,
                             trackColor = p.bgSurface
                         )
                     } else {
                         LinearProgressIndicator(
-                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(RoundedCornerShape(3.dp)),
+                            modifier = Modifier.fillMaxWidth().height(5.dp).clip(StudioRoundedShape(3.dp)),
                             color = accentVocal,
                             trackColor = p.bgSurface
                         )
@@ -194,7 +195,7 @@ fun DiffSingerHubDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(StudioRoundedShape(14.dp))
                         .background(p.bgSurface)
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -210,7 +211,7 @@ fun DiffSingerHubDialog(
                             val active = diffSingerSteps == st
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(9.dp))
+                                    .clip(StudioRoundedShape(9.dp))
                                     .background(if (active) accentNeural else p.bgCanvasAlt)
                                     .clickable { onChangeSteps(st) }
                                     .padding(horizontal = 9.dp, vertical = 4.dp)
@@ -222,7 +223,7 @@ fun DiffSingerHubDialog(
 
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(accentVocal.copy(alpha = 0.22f))
                             .clickable(enabled = downloadProgress == null) { onImportLocalFile() }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -300,7 +301,7 @@ fun DiffSingerHubDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(StudioRoundedShape(12.dp))
                                 .background(p.bgSurface)
                                 .padding(horizontal = 12.dp, vertical = 8.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -327,7 +328,7 @@ fun DiffSingerHubDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(StudioRoundedShape(14.dp))
                         .background(p.bgSurface)
                         .padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -361,7 +362,7 @@ fun DiffSingerHubDialog(
                                 val sel = customIsVocoder == isV
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(StudioRoundedShape(9.dp))
                                         .background(if (sel) accentNeural else p.bgCanvasAlt)
                                         .clickable { customIsVocoder = isV }
                                         .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -372,7 +373,7 @@ fun DiffSingerHubDialog(
                         }
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(if (customUrl.startsWith("http") && downloadProgress == null) accentVocal else p.bgCanvasAlt)
                                 .clickable(enabled = customUrl.startsWith("http") && downloadProgress == null) {
                                     onDownloadCustomUrl(customUrl.trim(), customIsVocoder)
@@ -407,7 +408,7 @@ private fun DownloadCatalogRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(StudioRoundedShape(14.dp))
             .background(p.bgSurface)
             .padding(horizontal = 12.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -452,7 +453,7 @@ private fun DownloadCatalogRow(
         } else {
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(StudioRoundedShape(10.dp))
                     .background(if (!busy) accent.copy(alpha = 0.24f) else p.bgCanvasAlt)
                     .clickable(enabled = !busy) { onDownload() }
                     .padding(horizontal = 10.dp, vertical = 6.dp),

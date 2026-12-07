@@ -26,7 +26,9 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.HorizontalDivider
@@ -63,7 +65,9 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.engine.AapHostManager
 import com.irideswave.model.AnimationSpeed
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.ChordHarmonyEngine
@@ -162,6 +166,13 @@ fun BottomPianoSheet(
     onSelectSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
     onPreviewSynthPreset: (SynthPresetSpec) -> Unit = {},
     onPreviewSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
+    aapPresets: List<AapHostManager.AapPresetInfo> = emptyList(),
+    auditioningAapPresetIndex: Int? = null,
+    onPreviewAapPreset: (Int) -> Unit = {},
+    onStopAapPresetPreview: () -> Unit = {},
+    onSelectAapPreset: (Int) -> Unit = {},
+    onOpenAapGui: () -> Unit = {},
+    onPresetDialogOpenChange: (Boolean) -> Unit = {},
     isRecording: Boolean,
     showKeyLabels: Boolean,
     sustainMode: PianoSustainMode,
@@ -171,6 +182,8 @@ fun BottomPianoSheet(
     clipScaleEnabled: Boolean = false,
     clipScaleRoot: Int = 0,
     clipScaleType: ScaleType = ScaleType.MAJOR,
+    scaleAutoSnapExternal: Boolean? = null,
+    onScaleAutoSnapChange: ((Boolean) -> Unit)? = null,
     externalPressedNotes: Set<Int>,
     activeSongPitches: Set<Int> = emptySet(),
     maxSheetHeightDp: Float = 760f,
@@ -198,23 +211,52 @@ fun BottomPianoSheet(
     var showInstMenu by remember { mutableStateOf(false) }
     var showSynthBrowser by remember { mutableStateOf(false) }
     var showSoundFontBrowser by remember { mutableStateOf(false) }
+    var showAapPresetBrowser by remember { mutableStateOf(false) }
+    val latestOnPresetDialogOpenChange by rememberUpdatedState(onPresetDialogOpenChange)
+    LaunchedEffect(showSynthBrowser, showSoundFontBrowser, showAapPresetBrowser) {
+        latestOnPresetDialogOpenChange(showSynthBrowser || showSoundFontBrowser || showAapPresetBrowser)
+    }
+    DisposableEffect(Unit) {
+        onDispose { latestOnPresetDialogOpenChange(false) }
+    }
     val isZh = language == AppLanguage.ZH_CN
 
     val isRealSoundFont = activeInstrumentDevice?.backend == DeviceBackend.BUILTIN_INSTRUMENT &&
         activeInstrumentDevice.pluginId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID
-    val currentSfSpec = remember(activeInstrumentDevice) {
+    val isRemoteAap = activeInstrumentDevice?.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+    val isExternalPlugin = activeInstrumentDevice?.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+        activeInstrumentDevice?.backend == DeviceBackend.REMOTE_LAN_BRIDGE
+    val isVocal = activeInstrumentDevice?.backend == DeviceBackend.OPENUTAU_VOCAL
+
+    val currentSfSpec = remember(activeInstrumentDevice, isRealSoundFont) {
         if (isRealSoundFont) {
             val b = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
             val pr = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 1 }?.value?.toInt() ?: 0
             SoundFontCatalog.findByBankProgram(b, pr)
         } else null
     }
-    val currentSynthSpec = remember(activeInstrumentDevice) {
-        if (!isRealSoundFont && activeInstrumentDevice != null) {
+    val currentSynthSpec = remember(activeInstrumentDevice, isRealSoundFont, isRemoteAap, isExternalPlugin, isVocal) {
+        if (!isRealSoundFont && !isRemoteAap && !isExternalPlugin && !isVocal && activeInstrumentDevice != null) {
             SynthPresetCatalog.findMatchingPreset(activeInstrumentDevice)
         } else null
     }
+    val activeInstrumentBadge = when {
+        isRemoteAap -> "AAP"
+        isRealSoundFont -> "SF2"
+        activeInstrumentDevice?.backend == DeviceBackend.LOCAL_CLAP_PLUGIN -> "CLAP"
+        activeInstrumentDevice?.backend == DeviceBackend.REMOTE_LAN_BRIDGE -> "PC"
+        isVocal -> if (isZh) "歌声" else "VOX"
+        else -> if (isZh) "合成" else "SYN"
+    }
     val activePresetLabel = when {
+        isRemoteAap && activeInstrumentDevice != null -> {
+            if (activeInstrumentDevice.aapPresetName.isNotBlank()) {
+                "${activeInstrumentDevice.displayName} · ${activeInstrumentDevice.aapPresetName}"
+            } else {
+                activeInstrumentDevice.displayName
+            }
+        }
+        (isExternalPlugin || isVocal) && activeInstrumentDevice != null -> activeInstrumentDevice.displayName
         currentSfSpec != null -> currentSfSpec.displayName(language)
         currentSynthSpec != null -> currentSynthSpec.displayName(language)
         else -> activeInstrumentDevice?.displayName ?: activeTrackName
@@ -230,7 +272,13 @@ fun BottomPianoSheet(
     LaunchedEffect(clipScaleEnabled) {
         scaleGuideOn = clipScaleEnabled
     }
-    var scaleAutoSnap by remember { mutableStateOf(false) }
+    var localScaleAutoSnap by remember { mutableStateOf(scaleAutoSnapExternal ?: false) }
+    val scaleAutoSnap = scaleAutoSnapExternal ?: localScaleAutoSnap
+    fun toggleScaleAutoSnap() {
+        val next = !scaleAutoSnap
+        localScaleAutoSnap = next
+        onScaleAutoSnapChange?.invoke(next)
+    }
     var harmonyHintsOn by remember { mutableStateOf(true) }
 
     val effectiveMaxH = maxSheetHeightDp.coerceIn(180f, 760f)
@@ -369,7 +417,7 @@ fun BottomPianoSheet(
         label = "pianoDualRowSplit"
     )
 
-    val sheetShape = RoundedCornerShape(topStart = 22.dp, topEnd = 22.dp)
+    val sheetShape = StudioRoundedShape(topStart = 22.dp, topEnd = 22.dp)
     val clipAccent = Color(activeTrackColor)
     val scaleLabelShort = "${NOTE_NAMES_SHORT[clipScaleRoot.coerceIn(0, 11)]} ${s.scaleTypeName(clipScaleType)}"
 
@@ -455,35 +503,54 @@ fun BottomPianoSheet(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                // 1. Direct Instrument / Preset Picker Pill (with quick < / > stepping & menu to SF2 / Synth browser!)
+                // 1. Direct Instrument / Preset Picker Pill (with quick < / > stepping & menu to AAP / SF2 / Synth browser!)
                 Box {
+                    val canStepPresets = when {
+                        isRemoteAap -> aapPresets.isNotEmpty()
+                        isExternalPlugin || isVocal -> false
+                        else -> true
+                    }
                     Row(
                         modifier = Modifier
                             .height(27.dp)
-                            .clip(RoundedCornerShape(13.5.dp))
+                            .clip(StudioRoundedShape(13.5.dp))
                             .background(activePresetAccent.copy(alpha = 0.16f))
-                            .border(0.8.dp, activePresetAccent.copy(alpha = 0.50f), RoundedCornerShape(13.5.dp))
-                            .padding(horizontal = 3.dp),
+                            .border(0.8.dp, activePresetAccent.copy(alpha = 0.50f), StudioRoundedShape(13.5.dp))
+                            .padding(horizontal = if (canStepPresets) 3.dp else 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(2.dp)
                     ) {
-                        IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
-                            if (currentSfSpec != null) {
-                                val all = SoundFontCatalog.allPresets
-                                val idx = all.indexOfFirst { it.id == currentSfSpec.id }.coerceAtLeast(0)
-                                onSelectSoundFontPreset(all[(idx - 1 + all.size) % all.size])
-                            } else {
-                                val all = SynthPresetCatalog.allPresets
-                                val idx = all.indexOfFirst { it.id == currentSynthSpec?.id }.coerceAtLeast(0)
-                                onSelectSynthPreset(all[(idx - 1 + all.size) % all.size])
+                        if (canStepPresets) {
+                            IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
+                                when {
+                                    isRemoteAap && aapPresets.isNotEmpty() -> {
+                                        val curPos = aapPresets.indexOfFirst { it.index == activeInstrumentDevice?.aapPresetIndex }
+                                        val prev = if (curPos < 0) {
+                                            aapPresets.last()
+                                        } else {
+                                            aapPresets[(curPos - 1 + aapPresets.size) % aapPresets.size]
+                                        }
+                                        onSelectAapPreset(prev.index)
+                                    }
+                                    currentSfSpec != null -> {
+                                        val all = SoundFontCatalog.allPresets
+                                        val idx = all.indexOfFirst { it.id == currentSfSpec.id }.coerceAtLeast(0)
+                                        onSelectSoundFontPreset(all[(idx - 1 + all.size) % all.size])
+                                    }
+                                    !isExternalPlugin && !isVocal && !isRemoteAap -> {
+                                        val all = SynthPresetCatalog.allPresets
+                                        val idx = all.indexOfFirst { it.id == currentSynthSpec?.id }.coerceAtLeast(0)
+                                        onSelectSynthPreset(all[(idx - 1 + all.size) % all.size])
+                                    }
+                                }
+                            }) { fg ->
+                                Icon(Icons.Default.ChevronLeft, null, tint = fg, modifier = Modifier.size(13.dp))
                             }
-                        }) { fg ->
-                            Icon(Icons.Default.ChevronLeft, null, tint = fg, modifier = Modifier.size(13.dp))
                         }
 
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .clickable { showInstMenu = true }
                                 .padding(horizontal = 4.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -496,7 +563,7 @@ fun BottomPianoSheet(
                                     .background(if (isRecording) p.accentArm else activePresetAccent)
                             )
                             Text(
-                                text = if (isRealSoundFont) "SF2" else if (isZh) "合成" else "SYN",
+                                text = activeInstrumentBadge,
                                 color = activePresetAccent,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 8.5.sp,
@@ -509,27 +576,112 @@ fun BottomPianoSheet(
                                 fontWeight = FontWeight.SemiBold,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 112.dp)
+                                modifier = Modifier.widthIn(max = if (isRemoteAap) 156.dp else 112.dp)
                             )
                             Icon(Icons.Default.ArrowDropDown, null, tint = activePresetAccent, modifier = Modifier.size(14.dp))
                         }
 
-                        IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
-                            if (currentSfSpec != null) {
-                                val all = SoundFontCatalog.allPresets
-                                val idx = all.indexOfFirst { it.id == currentSfSpec.id }.coerceAtLeast(0)
-                                onSelectSoundFontPreset(all[(idx + 1) % all.size])
-                            } else {
-                                val all = SynthPresetCatalog.allPresets
-                                val idx = all.indexOfFirst { it.id == currentSynthSpec?.id }.coerceAtLeast(0)
-                                onSelectSynthPreset(all[(idx + 1) % all.size])
+                        if (canStepPresets) {
+                            IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
+                                when {
+                                    isRemoteAap && aapPresets.isNotEmpty() -> {
+                                        val curPos = aapPresets.indexOfFirst { it.index == activeInstrumentDevice?.aapPresetIndex }
+                                        val next = if (curPos < 0) {
+                                            aapPresets.first()
+                                        } else {
+                                            aapPresets[(curPos + 1) % aapPresets.size]
+                                        }
+                                        onSelectAapPreset(next.index)
+                                    }
+                                    currentSfSpec != null -> {
+                                        val all = SoundFontCatalog.allPresets
+                                        val idx = all.indexOfFirst { it.id == currentSfSpec.id }.coerceAtLeast(0)
+                                        onSelectSoundFontPreset(all[(idx + 1) % all.size])
+                                    }
+                                    !isExternalPlugin && !isVocal && !isRemoteAap -> {
+                                        val all = SynthPresetCatalog.allPresets
+                                        val idx = all.indexOfFirst { it.id == currentSynthSpec?.id }.coerceAtLeast(0)
+                                        onSelectSynthPreset(all[(idx + 1) % all.size])
+                                    }
+                                }
+                            }) { fg ->
+                                Icon(Icons.Default.ChevronRight, null, tint = fg, modifier = Modifier.size(13.dp))
                             }
-                        }) { fg ->
-                            Icon(Icons.Default.ChevronRight, null, tint = fg, modifier = Modifier.size(13.dp))
                         }
                     }
 
                     StudioDropdownMenu(expanded = showInstMenu, onDismissRequest = { showInstMenu = false }) {
+                        if (isRemoteAap && activeInstrumentDevice != null) {
+                            val supportsAapPresets = aapPresets.isNotEmpty()
+                            val aapLabel = if (supportsAapPresets) {
+                                "${activeInstrumentDevice.displayName} (${aapPresets.size})"
+                            } else {
+                                activeInstrumentDevice.displayName
+                            }
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .widthIn(min = 220.dp)
+                                    .heightIn(min = 42.dp)
+                                    .padding(horizontal = 12.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .clip(StudioRoundedShape(8.dp))
+                                        .then(
+                                            if (supportsAapPresets) {
+                                                Modifier.clickable {
+                                                    showInstMenu = false
+                                                    showAapPresetBrowser = true
+                                                }
+                                            } else {
+                                                Modifier
+                                            }
+                                        )
+                                        .padding(vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.Extension,
+                                        contentDescription = null,
+                                        tint = if (supportsAapPresets) p.accentPrimary else p.textSecondary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Text(
+                                        text = aapLabel,
+                                        color = if (supportsAapPresets) p.accentPrimary else p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (activeInstrumentDevice.hasNativeGui) {
+                                    IconToolButton(
+                                        width = 26.dp,
+                                        height = 26.dp,
+                                        cornerRadius = 7.dp,
+                                        onClick = {
+                                            showInstMenu = false
+                                            onOpenAapGui()
+                                        }
+                                    ) { fg ->
+                                        Icon(
+                                            imageVector = Icons.AutoMirrored.Filled.OpenInNew,
+                                            contentDescription = if (isZh) "打开插件界面" else "Open Plugin GUI",
+                                            tint = p.accentPrimary,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            HorizontalDivider(color = p.borderHairline)
+                        }
+
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -571,7 +723,7 @@ fun BottomPianoSheet(
                 Row(
                     modifier = Modifier
                         .height(26.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(if (dualRow) p.accentSecondary else p.bgSurface)
                         .clickable { onToggleDualRow() }
                         .padding(horizontal = 9.dp),
@@ -601,7 +753,7 @@ fun BottomPianoSheet(
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(StudioRoundedShape(12.dp))
                                 .background(if (isSplitActive) p.accentPrimary.copy(alpha = 0.24f) else p.bgSurface)
                                 .clickable {
                                     upperStartWhiteIdx = splitUpperTarget
@@ -623,7 +775,7 @@ fun BottomPianoSheet(
                         Box(
                             modifier = Modifier
                                 .height(24.dp)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(StudioRoundedShape(12.dp))
                                 .background(if (isCont) p.accentSecondary.copy(alpha = 0.24f) else p.bgSurface)
                                 .clickable {
                                     val nextLower = clampedLowerStartIdx.coerceAtMost((maxStartWhiteIdx - effectiveWhiteKeys).coerceAtLeast(0))
@@ -647,7 +799,7 @@ fun BottomPianoSheet(
                 Row(
                     modifier = Modifier
                         .height(26.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(if (scaleGuideOn) clipAccent else p.bgSurface)
                         .clickable { scaleGuideOn = !scaleGuideOn }
                         .padding(horizontal = 9.dp),
@@ -677,9 +829,9 @@ fun BottomPianoSheet(
                     Row(
                         modifier = Modifier
                             .height(26.dp)
-                            .clip(RoundedCornerShape(13.dp))
+                            .clip(StudioRoundedShape(13.dp))
                             .background(if (scaleAutoSnap) p.accentPlay else p.bgSurface)
-                            .clickable { scaleAutoSnap = !scaleAutoSnap }
+                            .clickable { toggleScaleAutoSnap() }
                             .padding(horizontal = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -705,7 +857,7 @@ fun BottomPianoSheet(
                 Row(
                     modifier = Modifier
                         .height(26.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(if (harmonyHintsOn) p.accentSecondary.copy(alpha = 0.20f) else p.bgSurface)
                         .clickable { harmonyHintsOn = !harmonyHintsOn }
                         .padding(horizontal = 8.dp),
@@ -748,7 +900,7 @@ fun BottomPianoSheet(
                 Row(
                     modifier = Modifier
                         .height(26.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(p.bgSurface)
                         .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -785,7 +937,7 @@ fun BottomPianoSheet(
                 Box(
                     modifier = Modifier
                         .height(26.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(if (sustainActive) p.accentAmber else p.bgSurface)
                         .pointerInput(sustainMode) {
                             if (currentSustainMode == PianoSustainMode.HOLD) {
@@ -950,6 +1102,23 @@ fun BottomPianoSheet(
             onDismiss = { showSoundFontBrowser = false }
         )
     }
+
+    if (showAapPresetBrowser && isRemoteAap && activeInstrumentDevice != null && aapPresets.isNotEmpty()) {
+        AapPresetBrowserDialog(
+            pluginName = activeInstrumentDevice.displayName,
+            language = language,
+            presets = aapPresets,
+            activePresetIndex = activeInstrumentDevice.aapPresetIndex,
+            canAudition = activeInstrumentDevice.isInstrument,
+            auditioningPresetIndex = auditioningAapPresetIndex,
+            onPreviewPreset = onPreviewAapPreset,
+            onSelectPreset = onSelectAapPreset,
+            onDismiss = {
+                onStopAapPresetPreview()
+                showAapPresetBrowser = false
+            }
+        )
+    }
 }
 
 /**
@@ -975,7 +1144,7 @@ private fun PianoVisualRangeBar(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 12.dp, vertical = 2.dp)
-            .clip(RoundedCornerShape(10.dp))
+            .clip(StudioRoundedShape(10.dp))
             .background(p.bgPanel.copy(alpha = 0.85f))
             .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -1080,7 +1249,7 @@ private fun VisualOctaveLaneRow(
         Box(
             modifier = Modifier
                 .size(19.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(StudioRoundedShape(6.dp))
                 .background(p.bgSurface)
                 .clickable { onChangeStartWhiteIdx((clampedStartIdx - 7).coerceAtLeast(0)) },
             contentAlignment = Alignment.Center
@@ -1093,7 +1262,7 @@ private fun VisualOctaveLaneRow(
             modifier = Modifier
                 .weight(1f)
                 .height(18.dp)
-                .clip(RoundedCornerShape(5.dp))
+                .clip(StudioRoundedShape(5.dp))
                 .background(p.bgDeepest)
                 .pointerInput(Unit) {
                     val touchSlopPx = 4.dp.toPx()
@@ -1257,7 +1426,7 @@ private fun VisualOctaveLaneRow(
         Box(
             modifier = Modifier
                 .size(19.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .clip(StudioRoundedShape(6.dp))
                 .background(p.bgSurface)
                 .clickable { onChangeStartWhiteIdx((clampedStartIdx + 7).coerceAtMost(maxStartIdx)) },
             contentAlignment = Alignment.Center
@@ -1290,7 +1459,7 @@ private fun OctaveStepperPill(
     Row(
         modifier = Modifier
             .height(26.dp)
-            .clip(RoundedCornerShape(13.dp))
+            .clip(StudioRoundedShape(13.dp))
             .background(p.bgSurface)
             .padding(horizontal = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1428,7 +1597,7 @@ private fun PianoKeybedRow(
 
     Box(
         modifier = modifier
-            .clip(RoundedCornerShape(12.dp))
+            .clip(StudioRoundedShape(12.dp))
             .background(Color(0xFF0E0F12))
             .onSizeChanged { newSize -> rowSizePx = newSize }
             .pointerInput(Unit) {

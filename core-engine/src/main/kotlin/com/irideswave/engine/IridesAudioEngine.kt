@@ -1,6 +1,8 @@
 package com.irideswave.engine
 
 import android.content.Context
+import android.net.Uri
+import android.util.Base64
 import android.util.Log
 import com.irideswave.model.AudioEngineStats
 import com.irideswave.model.AudioProcessAlgorithm
@@ -54,6 +56,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.InputStream
@@ -102,9 +105,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
      * Saves ~65–95 MB RAM on sessions that don't use SoundFont instruments.
      */
     fun ensureDefaultSoundFontLoaded(): Boolean {
-        if (defaultSf2Loaded) return true
+        if (defaultSf2Loaded && nativeIsSoundFontBankLoaded()) return true
         synchronized(this) {
-            if (defaultSf2Loaded) return true
+            if (defaultSf2Loaded && nativeIsSoundFontBankLoaded()) return true
             val ok = runCatching {
                 val sfDir = File(appContext.filesDir, "soundfonts").apply { mkdirs() }
                 val target = File(sfDir, "GeneralUser-GS.sf2")
@@ -120,8 +123,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 }
                 nativeLoadSoundFontBank(target.absolutePath)
             }.getOrDefault(false)
-            defaultSf2Loaded = ok
-            return ok
+            defaultSf2Loaded = ok && nativeIsSoundFontBankLoaded()
+            return defaultSf2Loaded
         }
     }
 
@@ -227,7 +230,13 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     @Volatile
     private var isClosed: Boolean = false
 
+    @Volatile
+    private var audioPausedForBackground: Boolean = false
+
     private val engineGeneration = AtomicLong(0L)
+    private val aapPresetFeedbackBaseline = ConcurrentHashMap<Pair<Int, Int>, Long>()
+    private val aapUndoRestoreLocks = ConcurrentHashMap<Pair<Int, Int>, kotlinx.coroutines.sync.Mutex>()
+    private val aapUndoRestoreEpoch = ConcurrentHashMap<Pair<Int, Int>, AtomicLong>()
     private val vocalRenderJobs = ConcurrentHashMap<Int, Job>()
     private val vocalRenderCancelFlags = ConcurrentHashMap<Int, AtomicBoolean>()
     private val vocalTrackMountedSignature = ConcurrentHashMap<Int, String>()
@@ -450,6 +459,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     }
 
     fun start(): Boolean {
+        if (isClosed || nativeHandle == 0L) return false
         val ok = nativeStartAudio(nativeHandle)
         refreshAudioStats()
         if (ok && telemetryJob == null) {
@@ -512,6 +522,22 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         return ok
     }
 
+    fun pauseAudio() {
+        if (isClosed || nativeHandle == 0L) return
+        audioPausedForBackground = true
+        nativeStop(nativeHandle)
+        telemetryJob?.cancel()
+        telemetryJob = null
+        nativeStopAudio(nativeHandle)
+        _telemetry.update { it.copy(playing = false, cpuLoadPercent = 0f) }
+    }
+
+    fun resumeAudio() {
+        if (isClosed || nativeHandle == 0L || !audioPausedForBackground) return
+        audioPausedForBackground = false
+        start()
+    }
+
     fun restartAudio(): Boolean {
         val ok = nativeRestartAudio(nativeHandle)
         refreshAudioStats()
@@ -555,6 +581,10 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             nativeAudioPoolAbort(sessionId)
         }
     }
+
+    fun probeAudioDurationSec(file: File): Double? = AudioFileImporter.probeDurationSec(file)
+
+    fun probeAudioUriDurationSec(uri: Uri): Double? = AudioFileImporter.probeUriDurationSec(appContext, uri)
 
     fun cacheDecodedAudio(buffer: DecodedAudioBuffer) {
         audioCache[buffer.filePath] = buffer
@@ -630,6 +660,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         cancelAllVocalRenderJobs()
         nativeResetTransport(nativeHandle)
         nativeClearTracks(nativeHandle)
+        aapHost.releaseAllSlots()
+        aapPresetFeedbackBaseline.clear()
         _telemetry.value = _telemetry.value.copy(
             playing = false,
             beatPosition = 0.0,
@@ -645,6 +677,10 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
 
     private fun loadProjectIntoHandle(handle: Long, project: DawProjectModel, offlineSync: Boolean = false) {
         nativeClearTracks(handle)
+        if (!offlineSync && handle == nativeHandle) {
+            aapHost.releaseAllSlots()
+            aapPresetFeedbackBaseline.clear()
+        }
         nativeSetBpm(handle, project.bpm)
         nativeSetLoop(handle, project.loopEnabled, project.loopStartBeat, project.loopEndBeat)
         nativeSetMetronome(handle, project.metronomeEnabled)
@@ -682,7 +718,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     fun setDeviceParameterWithGroups(project: DawProjectModel, trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float) {
         val trk = project.tracks.getOrNull(trackIndex) ?: return
         if (!trk.isGroupTrack) {
-            nativeSetDeviceParam(nativeHandle, trackIndex, deviceSlot, paramId, value)
+            setDeviceParameter(trackIndex, deviceSlot, paramId, value)
             return
         }
         val groupFxIdx = trk.devices.indexOfFirst { it.slotIndex == deviceSlot }
@@ -691,7 +727,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             if (child.groupId == trk.trackUid && !child.isGroupTrack) {
                 val childSlot = computeChildGroupFxSlot(child, groupFxIdx)
                 if (childSlot in 0..7) {
-                    nativeSetDeviceParam(nativeHandle, child.index, childSlot, paramId, value)
+                    setDeviceParameter(child.index, childSlot, paramId, value)
                 }
             }
         }
@@ -893,10 +929,29 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                         )
                         val mounted = mountRemoteAapPlugin(trackIdx, slotIdx, plugin)
                         if (mounted != null && !isClosed && capturedGen == engineGeneration.get()) {
-                            dev.parameters.forEach { p ->
-                                nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                            nativeSetAapControlMute(handle, trackIdx, slotIdx, true)
+                            try {
+                                if (dev.aapPresetIndex >= 0) {
+                                    aapHost.selectPreset(trackIdx, slotIdx, dev.aapPresetIndex)
+                                }
+                                val decodedState = if (dev.aapStateBase64.isNotBlank()) {
+                                    runCatching { Base64.decode(dev.aapStateBase64, Base64.DEFAULT) }.getOrNull()
+                                } else null
+                                if (decodedState != null && decodedState.isNotEmpty()) {
+                                    aapHost.restoreState(trackIdx, slotIdx, decodedState)
+                                }
+                                dev.parameters.forEach { p ->
+                                    nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                                    aapHost.notifyParameterChanged(trackIdx, slotIdx, p.id, p.value)
+                                }
+                                aapPresetFeedbackBaseline[trackIdx to slotIdx] =
+                                    getRemoteAapParamFeedbackSeq(trackIdx, slotIdx)
+                                nativeSetDeviceBypass(handle, trackIdx, slotIdx, dev.bypassed)
+                            } finally {
+                                if (!isClosed && capturedGen == engineGeneration.get()) {
+                                    nativeSetAapControlMute(handle, trackIdx, slotIdx, false)
+                                }
                             }
-                            nativeSetDeviceBypass(handle, trackIdx, slotIdx, dev.bypassed)
                         }
                     }
                 }
@@ -1484,25 +1539,49 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         } else {
             listOf(target)
         }
+        fun syncSlotDevice(trackIdx: Int, slotIdx: Int, dev: DeviceModel) {
+            if (dev.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                val aliveMatch = aapHost.hasMatchingAliveSlot(trackIdx, slotIdx, dev.pluginId) &&
+                    nativeGetDevicePluginId(nativeHandle, trackIdx, slotIdx) == dev.pluginId
+                if (aliveMatch) {
+                    // Preserve live AAP instance, active preset, and tweaked parameters!
+                    nativeSetDeviceBypass(nativeHandle, trackIdx, slotIdx, dev.bypassed)
+                    return
+                }
+            }
+            val hadAap = aapHost.getSlot(trackIdx, slotIdx) != null
+            if (hadAap) {
+                // Always detach native node before releasing AAP host client so the RT thread stops accessing it first
+                nativeRemoveDevice(nativeHandle, trackIdx, slotIdx)
+                aapHost.releaseSlot(trackIdx, slotIdx)
+                aapPresetFeedbackBaseline.remove(trackIdx to slotIdx)
+            }
+            attachDeviceToSlot(nativeHandle, trackIdx, slotIdx, dev)
+        }
         for (trk in tracksToSync) {
             val parentGroup = trk.groupId?.let { groupByUid[it] }
             val occupiedSlots = mutableSetOf<Int>()
             trk.devices.sortedBy { it.slotIndex }.forEach { dev ->
                 if (dev.slotIndex in 0..7) {
-                    attachDeviceToSlot(nativeHandle, trk.index, dev.slotIndex, dev)
+                    syncSlotDevice(trk.index, dev.slotIndex, dev)
                     occupiedSlots.add(dev.slotIndex)
                 }
             }
             parentGroup?.devices?.sortedBy { it.slotIndex }?.forEachIndexed { gIdx, gDev ->
                 val targetSlot = computeChildGroupFxSlot(trk, gIdx)
                 if (targetSlot in 0..7 && !gDev.isInstrument) {
-                    attachDeviceToSlot(nativeHandle, trk.index, targetSlot, gDev)
+                    syncSlotDevice(trk.index, targetSlot, gDev)
                     occupiedSlots.add(targetSlot)
                 }
             }
             for (slot in 0..7) {
                 if (slot !in occupiedSlots) {
+                    val hadAap = aapHost.getSlot(trk.index, slot) != null
                     nativeRemoveDevice(nativeHandle, trk.index, slot)
+                    if (hadAap) {
+                        aapHost.releaseSlot(trk.index, slot)
+                        aapPresetFeedbackBaseline.remove(trk.index to slot)
+                    }
                 }
             }
             if (trk.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL }) {
@@ -1517,6 +1596,177 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         releaseUnusedSoundFontIfIdle()
     }
 
+    /**
+     * In-place Undo/Redo synchronization that preserves live AAP plugin instances and native GUIs
+     * whenever the track structure matches, avoiding destructive teardown/re-instantiation crashes.
+     * Returns `true` if applied in-place, or `false` if track topology changed and full reload is needed.
+     */
+    fun syncProjectForUndoRedo(previous: DawProjectModel, restored: DawProjectModel): Boolean {
+        if (nativeHandle == 0L || isClosed) return true
+        if (previous.tracks.size != restored.tracks.size) return false
+        for (i in restored.tracks.indices) {
+            val a = previous.tracks[i]
+            val b = restored.tracks[i]
+            if (a.index != b.index || a.trackType != b.trackType || a.trackUid != b.trackUid || a.groupId != b.groupId) {
+                return false
+            }
+        }
+
+        nativeSetBpm(nativeHandle, restored.bpm)
+        nativeSetLoop(nativeHandle, restored.loopEnabled, restored.loopStartBeat, restored.loopEndBeat)
+        nativeSetMetronome(nativeHandle, restored.metronomeEnabled)
+        nativeSetMasterVolume(nativeHandle, restored.masterVolume)
+
+        val prevGroupByUid = previous.tracks.filter { it.isGroupTrack }.associateBy { it.trackUid }
+        val nextGroupByUid = restored.tracks.filter { it.isGroupTrack }.associateBy { it.trackUid }
+        val capturedGen = engineGeneration.get()
+
+        for (i in restored.tracks.indices) {
+            val prevTrk = previous.tracks[i]
+            val trk = restored.tracks[i]
+            if (trk.isGroupTrack) continue
+
+            val prevGroup = prevTrk.groupId?.let { prevGroupByUid[it] }
+            val nextGroup = trk.groupId?.let { nextGroupByUid[it] }
+            val devicesChanged = (trk.devices != prevTrk.devices) || (nextGroup?.devices != prevGroup?.devices)
+
+            if (devicesChanged) {
+                val prevBySlot = prevTrk.devices.associateBy { it.slotIndex }
+                val nextBySlot = trk.devices.associateBy { it.slotIndex }
+                val groupFxChanged = nextGroup?.devices != prevGroup?.devices
+
+                val topologyMatches = !groupFxChanged &&
+                    prevBySlot.keys == nextBySlot.keys &&
+                    nextBySlot.all { (slot, nextDev) ->
+                        val prevDev = prevBySlot[slot]
+                        prevDev != null &&
+                            prevDev.backend == nextDev.backend &&
+                            prevDev.pluginId == nextDev.pluginId &&
+                            prevDev.sourcePath == nextDev.sourcePath
+                    }
+
+                if (topologyMatches) {
+                    for ((slot, nextDev) in nextBySlot) {
+                        val prevDev = prevBySlot[slot]
+                        if (nextDev.bypassed != prevDev?.bypassed) {
+                            nativeSetDeviceBypass(nativeHandle, trk.index, slot, nextDev.bypassed)
+                        }
+                        if (nextDev.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                            restoreLiveAapSlotFromUndoRedo(trk.index, slot, prevDev, nextDev, capturedGen)
+                        } else {
+                            val prevParamsById = prevDev?.parameters?.associateBy { it.id }.orEmpty()
+                            for (pm in nextDev.parameters) {
+                                val oldVal = prevParamsById[pm.id]?.value
+                                if (oldVal == null || kotlin.math.abs(oldVal - pm.value) > 1e-5f) {
+                                    nativeSetDeviceParam(nativeHandle, trk.index, slot, pm.id, pm.value)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    syncTrackDevicesInPlace(restored, trk.index)
+                    for (nextDev in trk.devices) {
+                        if (nextDev.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                            val prevDev = prevBySlot[nextDev.slotIndex]
+                            restoreLiveAapSlotFromUndoRedo(trk.index, nextDev.slotIndex, prevDev, nextDev, capturedGen)
+                        }
+                    }
+                }
+            }
+
+            if (trk.clips != prevTrk.clips) {
+                syncTrackClipsToHandle(nativeHandle, trk.index, trk.clips)
+            }
+
+            if (trk.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL } &&
+                (trk.clips != prevTrk.clips || devicesChanged || restored.bpm != previous.bpm)
+            ) {
+                syncVocalTrackToHandle(
+                    nativeHandle,
+                    trk.index,
+                    trk,
+                    bpm = restored.bpm,
+                    offlineSync = false,
+                    debounceMs = 0L,
+                    forceReuploadToNative = false
+                )
+            }
+        }
+
+        syncAllTrackMixers(restored)
+        return true
+    }
+
+    private fun restoreLiveAapSlotFromUndoRedo(
+        trackIndex: Int,
+        slotIndex: Int,
+        prevDev: DeviceModel?,
+        restoredDev: DeviceModel,
+        capturedGen: Long
+    ) {
+        if (!aapHost.hasMatchingAliveSlot(trackIndex, slotIndex, restoredDev.pluginId)) return
+        val liveParamsById = readLiveRemoteAapParameters(trackIndex, slotIndex, forceHostRead = false)
+            .associateBy { it.id }
+        val prevParamsById = prevDev?.parameters?.associateBy { it.id }.orEmpty()
+        val changedParams = restoredDev.parameters.filter { pm ->
+            val liveVal = liveParamsById[pm.id]?.value
+            val prevVal = prevParamsById[pm.id]?.value
+            (liveVal != null && kotlin.math.abs(liveVal - pm.value) > 1e-4f) ||
+                (prevVal != null && kotlin.math.abs(prevVal - pm.value) > 1e-4f)
+        }
+        val stateChanged = restoredDev.aapStateBase64.isNotBlank() &&
+            restoredDev.aapStateBase64 != (prevDev?.aapStateBase64 ?: "")
+        val presetChanged = restoredDev.aapPresetIndex >= 0 &&
+            restoredDev.aapPresetIndex != (prevDev?.aapPresetIndex ?: -1)
+
+        if (!stateChanged && !presetChanged && changedParams.isEmpty()) return
+
+        val slotKey = trackIndex to slotIndex
+        val epoch = aapUndoRestoreEpoch.computeIfAbsent(slotKey) { AtomicLong(0L) }.incrementAndGet()
+        val slotMutex = aapUndoRestoreLocks.computeIfAbsent(slotKey) { kotlinx.coroutines.sync.Mutex() }
+
+        scope.launch(Dispatchers.IO) {
+            slotMutex.withLock {
+                if (aapUndoRestoreEpoch[slotKey]?.get() != epoch) return@withLock
+                if (isClosed || nativeHandle == 0L || capturedGen != engineGeneration.get()) return@withLock
+                if (!aapHost.hasMatchingAliveSlot(trackIndex, slotIndex, restoredDev.pluginId)) return@withLock
+                nativeSetAapControlMute(nativeHandle, trackIndex, slotIndex, true)
+                try {
+                    if (presetChanged) {
+                        val (_, presetParams) = aapHost.selectPreset(trackIndex, slotIndex, restoredDev.aapPresetIndex)
+                        for (pp in presetParams) {
+                            nativeSyncAapCachedParam(nativeHandle, trackIndex, slotIndex, pp.id, pp.value)
+                        }
+                    }
+
+                    val restoredBinary = if (stateChanged) {
+                        val bytes = runCatching {
+                            Base64.decode(restoredDev.aapStateBase64, Base64.DEFAULT)
+                        }.getOrNull()
+                        if (bytes != null && bytes.isNotEmpty()) {
+                            aapHost.restoreState(trackIndex, slotIndex, bytes)
+                        } else false
+                    } else false
+
+                    // Always push parameter deltas cleanly via RT UMP + cached host state
+                    val paramsToPush = if (restoredBinary || presetChanged) restoredDev.parameters else changedParams
+                    for (pm in paramsToPush) {
+                        if (isClosed || nativeHandle == 0L || capturedGen != engineGeneration.get()) break
+                        if (aapUndoRestoreEpoch[slotKey]?.get() != epoch) break
+                        nativeSetDeviceParam(nativeHandle, trackIndex, slotIndex, pm.id, pm.value)
+                        aapHost.notifyParameterChanged(trackIndex, slotIndex, pm.id, pm.value)
+                    }
+                    aapPresetFeedbackBaseline[slotKey] = getRemoteAapParamFeedbackSeq(trackIndex, slotIndex)
+                    delay(28L)
+                } finally {
+                    if (!isClosed && nativeHandle != 0L && capturedGen == engineGeneration.get()) {
+                        nativeSetAapControlMute(nativeHandle, trackIndex, slotIndex, false)
+                    }
+                }
+            }
+        }
+    }
+
     fun setMetronomeSoundType(soundType: CountInSoundType) {
         nativeSetMetronomeSound(nativeHandle, soundType.ordinal)
     }
@@ -1525,6 +1775,18 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         cancelVocalRenderJob(trackIndex)
         clearTrackVocalWaveforms(trackIndex)
         nativeRemoveTrack(nativeHandle, trackIndex)
+        aapHost.onTrackRemoved(trackIndex)
+        aapPresetFeedbackBaseline.keys.toList().filter { it.first == trackIndex }.forEach {
+            aapPresetFeedbackBaseline.remove(it)
+        }
+        aapPresetFeedbackBaseline.keys.toList()
+            .filter { it.first > trackIndex }
+            .sortedBy { it.first }
+            .forEach { oldKey ->
+                aapPresetFeedbackBaseline.remove(oldKey)?.let { v ->
+                    aapPresetFeedbackBaseline[(oldKey.first - 1) to oldKey.second] = v
+                }
+            }
         releaseUnusedSoundFontIfIdle()
     }
 
@@ -2625,6 +2887,213 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     fun readRemoteAapParameters(trackIndex: Int, deviceSlot: Int): List<ParameterModel> =
         aapHost.readParametersForSlot(trackIndex, deviceSlot)
 
+    data class AapPresetFeedback(
+        val presetLoadedSeq: Long = 0L,
+        val presetsUpdatedSeq: Long = 0L,
+        val reportedPresetIndex: Int = -1
+    )
+
+    fun getRemoteAapParamFeedbackSeq(trackIndex: Int, deviceSlot: Int): Long {
+        if (nativeHandle == 0L || isClosed) return 0L
+        return nativeGetAapParamFeedbackSeq(nativeHandle, trackIndex, deviceSlot)
+    }
+
+    fun getRemoteAapPresetFeedback(trackIndex: Int, deviceSlot: Int): AapPresetFeedback {
+        if (nativeHandle == 0L || isClosed) return AapPresetFeedback()
+        val raw = nativeGetAapPresetFeedback(nativeHandle, trackIndex, deviceSlot)
+        if (raw.size < 3) return AapPresetFeedback()
+        return AapPresetFeedback(
+            presetLoadedSeq = raw[0],
+            presetsUpdatedSeq = raw[1],
+            reportedPresetIndex = raw[2].toInt()
+        )
+    }
+
+    fun clearRemoteAapReportedPresetIndex(trackIndex: Int, deviceSlot: Int) {
+        if (nativeHandle == 0L || isClosed) return
+        nativeClearAapReportedPresetIndex(nativeHandle, trackIndex, deviceSlot)
+    }
+
+    suspend fun detectRemoteAapActivePreset(
+        trackIndex: Int,
+        deviceSlot: Int,
+        knownPresets: List<AapHostManager.AapPresetInfo>
+    ): Pair<AapHostManager.AapPresetInfo?, String> {
+        val fb = getRemoteAapPresetFeedback(trackIndex, deviceSlot)
+        val stateBytes = aapHost.captureState(trackIndex, deviceSlot)
+        val stateB64 = if (stateBytes != null && stateBytes.isNotEmpty()) {
+            runCatching { Base64.encodeToString(stateBytes, Base64.NO_WRAP) }.getOrDefault("")
+        } else ""
+
+        if (fb.reportedPresetIndex >= 0) {
+            clearRemoteAapReportedPresetIndex(trackIndex, deviceSlot)
+            val byIdx = knownPresets.firstOrNull { it.index == fb.reportedPresetIndex }
+                ?: knownPresets.getOrNull(fb.reportedPresetIndex)
+                ?: AapHostManager.AapPresetInfo(fb.reportedPresetIndex, "Preset ${fb.reportedPresetIndex + 1}")
+            return byIdx to stateB64
+        }
+
+        val inferred = AapHostManager.inferPresetFromStateBytes(stateBytes, knownPresets)
+        return inferred to stateB64
+    }
+
+    fun readLiveRemoteAapParameters(
+        trackIndex: Int,
+        deviceSlot: Int,
+        forceHostRead: Boolean = false
+    ): List<ParameterModel> {
+        val nativeParams = if (nativeHandle != 0L && !isClosed) {
+            parseNativeParamDescriptors(nativeGetDeviceParamDescriptors(nativeHandle, trackIndex, deviceSlot))
+        } else {
+            emptyList()
+        }
+        if (nativeParams.isNotEmpty() && !forceHostRead) {
+            return nativeParams
+        }
+        val hostParams = aapHost.readParametersForSlot(trackIndex, deviceSlot)
+        if (nativeParams.isEmpty()) return hostParams
+        if (hostParams.isEmpty()) return nativeParams
+
+        val curSeq = getRemoteAapParamFeedbackSeq(trackIndex, deviceSlot)
+        val presetBaselineSeq = aapPresetFeedbackBaseline[trackIndex to deviceSlot] ?: 0L
+        val hasNativeFeedback = curSeq > presetBaselineSeq
+        val hostById = hostParams.associateBy { it.id }
+        val seenIds = HashSet<Int>(nativeParams.size + hostParams.size)
+        val merged = ArrayList<ParameterModel>(nativeParams.size + hostParams.size)
+
+        for (np in nativeParams) {
+            seenIds.add(np.id)
+            val hp = hostById[np.id]
+            val liveHostVal = hp?.value
+            val chosenVal = when {
+                hasNativeFeedback -> np.value
+                liveHostVal != null && liveHostVal.isFinite() -> liveHostVal.coerceIn(np.minValue, np.maxValue)
+                else -> np.value
+            }
+            merged.add(
+                np.copy(
+                    name = hp?.name?.takeIf { it.isNotBlank() } ?: np.name,
+                    value = chosenVal.coerceIn(np.minValue, np.maxValue)
+                )
+            )
+        }
+        for (hp in hostParams) {
+            if (hp.id !in seenIds) {
+                merged.add(hp)
+            }
+        }
+        return merged
+    }
+
+    suspend fun listRemoteAapPresets(trackIndex: Int, deviceSlot: Int): List<AapHostManager.AapPresetInfo> =
+        aapHost.listPresets(trackIndex, deviceSlot)
+
+    suspend fun selectRemoteAapPreset(
+        trackIndex: Int,
+        deviceSlot: Int,
+        presetIndex: Int
+    ): Pair<String?, List<ParameterModel>> {
+        if (nativeHandle == 0L || isClosed) return null to emptyList()
+        nativeSetAapControlMute(nativeHandle, trackIndex, deviceSlot, true)
+        return try {
+            val res = aapHost.selectPreset(trackIndex, deviceSlot, presetIndex)
+            for (pm in res.second) {
+                nativeSyncAapCachedParam(nativeHandle, trackIndex, deviceSlot, pm.id, pm.value)
+            }
+            aapPresetFeedbackBaseline[trackIndex to deviceSlot] =
+                getRemoteAapParamFeedbackSeq(trackIndex, deviceSlot)
+            res
+        } finally {
+            if (nativeHandle != 0L && !isClosed) {
+                nativeSetAapControlMute(nativeHandle, trackIndex, deviceSlot, false)
+            }
+        }
+    }
+
+    suspend fun captureRemoteAapStateBase64(trackIndex: Int, deviceSlot: Int): String {
+        val bytes = aapHost.captureState(trackIndex, deviceSlot) ?: return ""
+        if (bytes.isEmpty()) return ""
+        return runCatching { Base64.encodeToString(bytes, Base64.NO_WRAP) }.getOrDefault("")
+    }
+
+    suspend fun reloadRemoteAapPluginKeepingParams(
+        trackIndex: Int,
+        deviceSlot: Int,
+        device: DeviceModel
+    ): Pair<List<ParameterModel>, String>? = withContext(Dispatchers.IO) {
+        if (nativeHandle == 0L || isClosed) return@withContext null
+        val capturedGen = engineGeneration.get()
+
+        // 1. Mute slot to guarantee glitch-free state snapshot and teardown
+        nativeSetAapControlMute(nativeHandle, trackIndex, deviceSlot, true)
+
+        // 2. Capture live binary state (or fallback to saved Base64 state)
+        val capturedStateBytes = aapHost.captureState(trackIndex, deviceSlot)?.takeIf { it.isNotEmpty() }
+            ?: device.aapStateBase64.takeIf { it.isNotBlank() }?.let { b64 ->
+                runCatching { Base64.decode(b64, Base64.DEFAULT) }.getOrNull()?.takeIf { it.isNotEmpty() }
+            }
+
+        // 3. Capture latest live parameter values (falling back to model parameters)
+        val savedParams = readLiveRemoteAapParameters(trackIndex, deviceSlot).ifEmpty { device.parameters }
+
+        // 4. Detach native node BEFORE releasing host slot, then remount cleanly
+        nativeRemoveDevice(nativeHandle, trackIndex, deviceSlot)
+        aapHost.releaseSlot(trackIndex, deviceSlot)
+
+        if (isClosed || capturedGen != engineGeneration.get()) return@withContext null
+
+        val plugin = DiscoveredAapPlugin(
+            pluginId = device.pluginId,
+            packageName = device.packageName,
+            displayName = device.displayName,
+            developer = "",
+            isInstrument = device.isInstrument,
+            hasGui = device.hasNativeGui
+        )
+        val mountedParams = mountRemoteAapPlugin(trackIndex, deviceSlot, plugin) ?: return@withContext null
+        if (isClosed || capturedGen != engineGeneration.get()) return@withContext null
+
+        // 5. Mute new slot briefly while syncing host-saved preset FIRST, then binary state, then exact params
+        nativeSetAapControlMute(nativeHandle, trackIndex, deviceSlot, true)
+        var stateBase64 = device.aapStateBase64
+        try {
+            if (device.aapPresetIndex >= 0) {
+                aapHost.selectPreset(trackIndex, deviceSlot, device.aapPresetIndex)
+            }
+            if (capturedStateBytes != null && capturedStateBytes.isNotEmpty()) {
+                aapHost.restoreState(trackIndex, deviceSlot, capturedStateBytes)
+                stateBase64 = runCatching { Base64.encodeToString(capturedStateBytes, Base64.NO_WRAP) }
+                    .getOrDefault(device.aapStateBase64)
+            }
+            savedParams.forEach { p ->
+                nativeSetDeviceParam(nativeHandle, trackIndex, deviceSlot, p.id, p.value)
+                aapHost.notifyParameterChanged(trackIndex, deviceSlot, p.id, p.value)
+            }
+            aapPresetFeedbackBaseline[trackIndex to deviceSlot] =
+                getRemoteAapParamFeedbackSeq(trackIndex, deviceSlot)
+            nativeSetDeviceBypass(nativeHandle, trackIndex, deviceSlot, device.bypassed)
+        } finally {
+            if (nativeHandle != 0L && !isClosed && capturedGen == engineGeneration.get()) {
+                nativeSetAapControlMute(nativeHandle, trackIndex, deviceSlot, false)
+            }
+        }
+
+        // 6. Build updated parameter snapshot and Base64 state string
+        val savedById = savedParams.associateBy { it.id }
+        val updatedParams = if (mountedParams.isNotEmpty()) {
+            mountedParams.map { mp ->
+                val saved = savedById[mp.id]
+                if (saved != null) mp.copy(value = saved.value.coerceIn(mp.minValue, mp.maxValue)) else mp
+            }
+        } else {
+            readLiveRemoteAapParameters(trackIndex, deviceSlot).ifEmpty { savedParams }
+        }
+        if (stateBase64.isBlank()) {
+            stateBase64 = captureRemoteAapStateBase64(trackIndex, deviceSlot)
+        }
+        updatedParams to stateBase64
+    }
+
     fun openRemoteAapGui(trackIndex: Int, deviceSlot: Int): Boolean =
         aapHost.openPluginGui(trackIndex, deviceSlot)
 
@@ -2634,6 +3103,10 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         plugin: DiscoveredAapPlugin
     ): List<ParameterModel>? {
         val sr = nativeGetSampleRate(nativeHandle)
+        if (aapHost.getSlot(trackIndex, deviceSlot) != null) {
+            nativeRemoveDevice(nativeHandle, trackIndex, deviceSlot)
+        }
+        aapPresetFeedbackBaseline.remove(trackIndex to deviceSlot)
         val bound = aapHost.instantiateForSlot(trackIndex, deviceSlot, plugin.pluginId, sr) ?: return null
         val rows = nativeAttachRemoteAapPlugin(
             nativeHandle,
@@ -2644,7 +3117,11 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             plugin.displayName,
             bound.instance.instanceId,
             plugin.isInstrument
-        ) ?: return null
+        )
+        if (rows == null) {
+            aapHost.releaseSlot(trackIndex, deviceSlot)
+            return null
+        }
         val nativeParams = parseNativeParamDescriptors(rows)
         return if (nativeParams.isNotEmpty()) nativeParams else aapHost.readParameters(bound)
     }
@@ -2654,6 +3131,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     fun seekToBeat(beat: Double) = nativeSeekBeat(nativeHandle, beat)
     fun setLoop(enabled: Boolean, startBeat: Double, endBeat: Double) =
         nativeSetLoop(nativeHandle, enabled, startBeat, endBeat)
+    fun setRecordingActive(active: Boolean) = nativeSetRecordingActive(nativeHandle, active)
+    fun getLiveBeatPosition(): Double =
+        if (nativeHandle != 0L && !isClosed) nativeGetLiveBeatPosition(nativeHandle) else _telemetry.value.beatPosition
     fun setMetronome(enabled: Boolean) = nativeSetMetronome(nativeHandle, enabled)
     fun setBpm(bpm: Double) = nativeSetBpm(nativeHandle, bpm)
     fun setMasterVolume(gain: Float) = nativeSetMasterVolume(nativeHandle, gain)
@@ -2680,8 +3160,12 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         sendB: Float
     ) = nativeSetTrackMixer(nativeHandle, trackIndex, volume, pan, muted, solo, sendA, sendB)
 
-    fun setDeviceParameter(trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float) =
+    fun setDeviceParameter(trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float) {
         nativeSetDeviceParam(nativeHandle, trackIndex, deviceSlot, paramId, value)
+        if (aapHost.getSlot(trackIndex, deviceSlot) != null) {
+            aapHost.notifyParameterChanged(trackIndex, deviceSlot, paramId, value)
+        }
+    }
 
     fun getWavetablePreview(tableIndex: Int, morph: Float): FloatArray =
         nativeGetWavetablePreview(tableIndex, morph)
@@ -2694,12 +3178,12 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         telemetryJob?.cancel()
         scope.cancel()
         vocalManager.closeOnnxSessions()
-        aapHost.close()
         if (nativeHandle != 0L) {
             nativeStopAudio(nativeHandle)
             nativeDestroy(nativeHandle)
             nativeHandle = 0L
         }
+        aapHost.close()
     }
 
     // JNI bindings
@@ -2719,6 +3203,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeAttachBuiltinInstrument(handle: Long, trackIndex: Int, deviceSlot: Int, instType: Int)
     private external fun nativeLoadSoundFontBank(sf2Path: String): Boolean
     private external fun nativeUnloadSoundFontBankIfUnused(): Boolean
+    private external fun nativeIsSoundFontBankLoaded(): Boolean
     private external fun nativePurgeAllocator()
     private external fun nativeAttachBuiltinFx(handle: Long, trackIndex: Int, deviceSlot: Int, fxType: Int)
     private external fun nativeRemoveDevice(handle: Long, trackIndex: Int, deviceSlot: Int)
@@ -2841,6 +3326,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeResetTransport(handle: Long)
     private external fun nativeSeekBeat(handle: Long, beat: Double)
     private external fun nativeSetLoop(handle: Long, enabled: Boolean, startBeat: Double, endBeat: Double)
+    private external fun nativeSetRecordingActive(handle: Long, active: Boolean)
+    private external fun nativeGetLiveBeatPosition(handle: Long): Double
     private external fun nativeSetMetronome(handle: Long, enabled: Boolean)
     private external fun nativeSetBpm(handle: Long, bpm: Double)
     private external fun nativeSetMasterVolume(handle: Long, gain: Float)
@@ -2853,6 +3340,13 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     )
     private external fun nativeSetDeviceParam(handle: Long, trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float)
     private external fun nativeSetDeviceBypass(handle: Long, trackIndex: Int, deviceSlot: Int, bypassed: Boolean)
+    private external fun nativeGetDevicePluginId(handle: Long, trackIndex: Int, deviceSlot: Int): String?
+    private external fun nativeGetDeviceParamDescriptors(handle: Long, trackIndex: Int, deviceSlot: Int): Array<String>?
+    private external fun nativeGetAapParamFeedbackSeq(handle: Long, trackIndex: Int, deviceSlot: Int): Long
+    private external fun nativeGetAapPresetFeedback(handle: Long, trackIndex: Int, deviceSlot: Int): LongArray
+    private external fun nativeClearAapReportedPresetIndex(handle: Long, trackIndex: Int, deviceSlot: Int)
+    private external fun nativeSetAapControlMute(handle: Long, trackIndex: Int, deviceSlot: Int, muted: Boolean)
+    private external fun nativeSyncAapCachedParam(handle: Long, trackIndex: Int, deviceSlot: Int, paramId: Int, value: Float)
     private external fun nativePollTelemetry(handle: Long): FloatArray
     private external fun nativeGetWavetablePreview(tableIndex: Int, morph: Float): FloatArray
 }

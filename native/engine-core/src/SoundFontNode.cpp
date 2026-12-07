@@ -121,7 +121,7 @@ void SoundFontNode::ensureInstance() noexcept {
     inst_ = SoundFontBankPool::cloneDefaultBank();
     if (inst_) {
         tsf_set_output(inst_, TSF_STEREO_INTERLEAVED, static_cast<int>(sampleRate_), -2.0f);
-        tsf_set_max_voices(inst_, 40);
+        tsf_set_max_voices(inst_, 64);
         tsf_channel_set_volume(inst_, 0, 1.0f);
         tsf_channel_set_pan(inst_, 0, 0.5f);
         appliedBank_ = -1;
@@ -156,7 +156,7 @@ void SoundFontNode::prepare(double sampleRate, int32_t maxBlockFrames) {
     ensureInstance();
     if (inst_) {
         tsf_set_output(inst_, TSF_STEREO_INTERLEAVED, static_cast<int>(sampleRate_), -2.0f);
-        tsf_set_max_voices(inst_, 40);
+        tsf_set_max_voices(inst_, 64);
     }
     reset();
 }
@@ -226,8 +226,11 @@ void SoundFontNode::process(StereoBufferView& audio, const ProcessContext& ctx) 
                 const int pw = std::clamp(static_cast<int>(8192.0f + ev.value * 8191.0f), 0, 16383);
                 tsf_channel_set_pitchwheel(inst_, 0, pw);
             } else if (ev.kind == UmpMessageKind::ControlChange) {
-                const int ccVal = std::clamp(static_cast<int>(std::lround(ev.value * 127.0f)), 0, 127);
-                tsf_channel_midi_control(inst_, 0, ev.noteOrCc, ccVal);
+                const int cc = static_cast<int>(ev.noteOrCc);
+                if (cc == 64 || cc == 66 || cc == 67 || cc == 120 || cc == 123) {
+                    const int ccVal = std::clamp(static_cast<int>(std::lround(ev.value * 127.0f)), 0, 127);
+                    tsf_channel_midi_control(inst_, 0, cc, ccVal);
+                }
             }
         }
 

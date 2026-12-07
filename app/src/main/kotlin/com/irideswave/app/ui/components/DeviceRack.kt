@@ -1,5 +1,6 @@
 package com.irideswave.app.ui.components
 
+import android.os.Build
 import android.view.HapticFeedbackConstants
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -13,6 +14,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -40,6 +42,9 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.font.FontFamily
@@ -51,7 +56,9 @@ import androidx.compose.ui.zIndex
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.engine.AapHostManager
 import com.irideswave.model.*
 import kotlin.math.exp
 import kotlin.math.pow
@@ -94,6 +101,18 @@ fun DeviceRack(
     pluginNotes: Map<String, String> = emptyMap(),
     onSavePluginNote: (noteKey: String, note: String) -> Unit = { _, _ -> },
     pluginDoubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
+    autoEmbedAapGuiInRack: Boolean = false,
+    canShowEmbeddedAapGui: Boolean = true,
+    aapPresetsBySlot: Map<Int, List<AapHostManager.AapPresetInfo>> = emptyMap(),
+    getAapGuiTarget: (deviceSlot: Int) -> AapHostManager.AapGuiTarget? = { null },
+    onRequestLoadAapPresets: (deviceSlot: Int) -> Unit = {},
+    onSelectAapPreset: (deviceSlot: Int, presetIndex: Int) -> Unit = { _, _ -> },
+    onReloadAapKeepParams: (deviceSlot: Int) -> Unit = {},
+    onLaunchAapExternalActivity: (deviceSlot: Int) -> Boolean = { false },
+    aapGuiRefreshKey: Int = 0,
+    auditioningAapPresetKey: String? = null,
+    onPreviewAapPreset: (deviceSlot: Int, presetIndex: Int) -> Unit = { _, _ -> },
+    onStopAapPresetPreview: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -104,7 +123,13 @@ fun DeviceRack(
     var addFxMenuOpen by remember { mutableStateOf(false) }
     var showSynthPresetBrowser by remember { mutableStateOf(false) }
     var showSoundFontPresetBrowser by remember { mutableStateOf(false) }
+    var activeAapPresetBrowserSlot by remember(track.trackUid) { mutableStateOf<Int?>(null) }
     var editingNoteTarget by remember { mutableStateOf<Triple<String, String, DeviceModel>?>(null) }
+    val effectiveCanShowEmbeddedAapGui = canShowEmbeddedAapGui &&
+        !showSynthPresetBrowser &&
+        !showSoundFontPresetBrowser &&
+        activeAapPresetBrowserSlot == null &&
+        editingNoteTarget == null
 
     // Enforce single Instrument always at front (slot 0), followed by ordered Audio FX chain!
     val instrumentDevice = remember(track.devices) {
@@ -127,6 +152,8 @@ fun DeviceRack(
     var draggingFxTargetIndex by remember { mutableStateOf<Int?>(null) }
     var draggingFxOffsetX by remember { mutableFloatStateOf(0f) }
     val scrollState = rememberScrollState()
+    var rackViewportWidthDp by remember { mutableFloatStateOf(720f) }
+    var rackViewportClipInWindow by remember { mutableStateOf<android.graphics.Rect?>(null) }
     val latestFxCount by rememberUpdatedState(fxDevices.size)
     val latestReorderCb by rememberUpdatedState(onReorderFx)
     val approxFxCardWidthPx = with(density) { 310.dp.toPx() }
@@ -138,7 +165,7 @@ fun DeviceRack(
             .border(
                 width = if (isResourceDropTarget) 1.8.dp else 0.dp,
                 color = if (isResourceDropTarget) p.accentPrimary else Color.Transparent,
-                shape = RoundedCornerShape(14.dp)
+                shape = StudioRoundedShape(14.dp)
             )
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
@@ -156,10 +183,29 @@ fun DeviceRack(
                 }
             }
 
-            Row(
+            Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
+                    .onGloballyPositioned { coords ->
+                        val bw = coords.boundsInWindow()
+                        val wDp = with(density) { bw.width.toDp().value }
+                        if (wDp > 40f) rackViewportWidthDp = wDp
+                        val padPx = with(density) { 4.dp.toPx() }.roundToInt()
+                        val nextRect = android.graphics.Rect(
+                            (bw.left.roundToInt() + padPx),
+                            (bw.top.roundToInt() + padPx),
+                            (bw.right.roundToInt() - padPx).coerceAtLeast(bw.left.roundToInt() + padPx),
+                            (bw.bottom.roundToInt() - padPx).coerceAtLeast(bw.top.roundToInt() + padPx)
+                        )
+                        if (rackViewportClipInWindow != nextRect) {
+                            rackViewportClipInWindow = nextRect
+                        }
+                    }
+            ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
                     .padding(10.dp)
                     .horizontalScroll(scrollState, enabled = draggingFxIndex == null),
                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -403,12 +449,25 @@ fun DeviceRack(
                             DynamicExternalPluginCard(
                                 device = inst,
                                 language = language,
+                                trackKey = track.trackUid,
                                 isChecked = instChecked,
                                 onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                 onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
                                 onParamChange = { id, v -> onParameterChange(inst.slotIndex, id, v) },
                                 onOpenRemoteGui = { onOpenRemoteBridgeGui(inst.slotIndex) },
-                                onRemove = { onRemoveDevice(inst.slotIndex) }
+                                onRemove = { onRemoveDevice(inst.slotIndex) },
+                                autoEmbedAapGuiInRack = autoEmbedAapGuiInRack,
+                                canShowEmbeddedAapGui = effectiveCanShowEmbeddedAapGui,
+                                rackViewportWidthDp = rackViewportWidthDp,
+                                rackViewportClipInWindow = rackViewportClipInWindow,
+                                aapGuiRefreshKey = aapGuiRefreshKey,
+                                aapPresets = aapPresetsBySlot[inst.slotIndex].orEmpty(),
+                                guiTarget = if (inst.backend == DeviceBackend.REMOTE_AAP_PLUGIN) getAapGuiTarget(inst.slotIndex) else null,
+                                onRequestLoadPresets = { onRequestLoadAapPresets(inst.slotIndex) },
+                                onSelectPreset = { presetIdx -> onSelectAapPreset(inst.slotIndex, presetIdx) },
+                                onOpenPresetBrowser = { activeAapPresetBrowserSlot = inst.slotIndex },
+                                onReloadKeepParams = { onReloadAapKeepParams(inst.slotIndex) },
+                                onLaunchExternalActivity = { onLaunchAapExternalActivity(inst.slotIndex) }
                             )
                         }
                         else -> {
@@ -491,7 +550,7 @@ fun DeviceRack(
                             .border(
                                 width = if (isDropTarget || isDragging || devChecked) 1.6.dp else 0.dp,
                                 color = if (isDropTarget || isDragging || devChecked) p.accentPrimary else Color.Transparent,
-                                shape = RoundedCornerShape(16.dp)
+                                shape = StudioRoundedShape(16.dp)
                             )
                     ) {
                         CompositionLocalProvider(LocalDeviceCardMeta provides fxMeta) {
@@ -579,13 +638,26 @@ fun DeviceRack(
                                 DynamicExternalPluginCard(
                                     device = device,
                                     language = language,
+                                    trackKey = track.trackUid,
                                     isChecked = devChecked,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
                                     onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
                                     onOpenRemoteGui = { onOpenRemoteBridgeGui(device.slotIndex) },
-                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                    onRemove = { onRemoveDevice(device.slotIndex) },
+                                    autoEmbedAapGuiInRack = autoEmbedAapGuiInRack,
+                                    canShowEmbeddedAapGui = effectiveCanShowEmbeddedAapGui,
+                                    rackViewportWidthDp = rackViewportWidthDp,
+                                    rackViewportClipInWindow = rackViewportClipInWindow,
+                                    aapGuiRefreshKey = aapGuiRefreshKey,
+                                    aapPresets = aapPresetsBySlot[device.slotIndex].orEmpty(),
+                                    guiTarget = if (device.backend == DeviceBackend.REMOTE_AAP_PLUGIN) getAapGuiTarget(device.slotIndex) else null,
+                                    onRequestLoadPresets = { onRequestLoadAapPresets(device.slotIndex) },
+                                    onSelectPreset = { presetIdx -> onSelectAapPreset(device.slotIndex, presetIdx) },
+                                    onOpenPresetBrowser = { activeAapPresetBrowserSlot = device.slotIndex },
+                                    onReloadKeepParams = { onReloadAapKeepParams(device.slotIndex) },
+                                    onLaunchExternalActivity = { onLaunchAapExternalActivity(device.slotIndex) }
                                 )
                             }
                             else -> {
@@ -605,7 +677,7 @@ fun DeviceRack(
 
                 // + Add FX / AAP Device Tile
                 Box {
-                    val addShape = RoundedCornerShape(16.dp)
+                    val addShape = StudioRoundedShape(16.dp)
                     Column(
                         modifier = Modifier
                             .fillMaxHeight()
@@ -667,6 +739,7 @@ fun DeviceRack(
                     }
                 }
             }
+            }
         }
 
         // Floating Bottom Multi-Select Action Overlay (pops up from below, covers cleanly without squeezing cards!)
@@ -691,7 +764,7 @@ fun DeviceRack(
             val deletableSlots = checkedDevs.filterNot { it.isInstrument && it.backend != DeviceBackend.REMOTE_AAP_PLUGIN }
                 .map { it.slotIndex }
                 .toSet()
-            val barShape = RoundedCornerShape(18.dp)
+            val barShape = StudioRoundedShape(18.dp)
             Row(
                 modifier = Modifier
                     .shadow(20.dp, barShape, ambientColor = Color.Black, spotColor = Color.Black)
@@ -711,7 +784,7 @@ fun DeviceRack(
                 )
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(if (anyActive) p.accentAmber.copy(alpha = 0.22f) else p.accentPlay.copy(alpha = 0.22f))
                         .clickable {
                             onSetDevicesBypassed(activeCheckedSlots, anyActive)
@@ -736,7 +809,7 @@ fun DeviceRack(
                 if (deletableSlots.isNotEmpty()) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(StudioRoundedShape(12.dp))
                             .background(p.accentArm.copy(alpha = 0.18f))
                             .clickable {
                                 onRemoveDevicesBatch(deletableSlots)
@@ -761,7 +834,7 @@ fun DeviceRack(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.accentPrimary.copy(alpha = 0.94f))
                     .padding(horizontal = 12.dp, vertical = 4.dp)
             ) {
@@ -801,6 +874,61 @@ fun DeviceRack(
             onSelectPreset = onSelectSoundFontPreset,
             onDismiss = { showSoundFontPresetBrowser = false }
         )
+    }
+
+    activeAapPresetBrowserSlot?.let { browserSlot ->
+        val browserDevice = track.devices.firstOrNull {
+            it.slotIndex == browserSlot && it.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+        }
+        if (browserDevice == null) {
+            LaunchedEffect(browserSlot) {
+                activeAapPresetBrowserSlot = null
+                onStopAapPresetPreview()
+            }
+        } else {
+            val browserPresets = aapPresetsBySlot[browserSlot].orEmpty()
+            val auditioningPresetIndex = remember(
+                auditioningAapPresetKey,
+                track.index,
+                track.trackUid,
+                browserSlot,
+                browserDevice.pluginId
+            ) {
+                val key = auditioningAapPresetKey ?: return@remember null
+                val prefixes = listOf(
+                    "aap_${track.index}_${browserSlot}_",
+                    "aap_preset_${track.index}_${browserSlot}_",
+                    "${track.index}_${browserSlot}_",
+                    "aap_${track.trackUid}_${browserSlot}_",
+                    "${track.trackUid}_${browserSlot}_",
+                    "aap_${browserSlot}_",
+                    "aap_preset_${browserSlot}_",
+                    "${browserSlot}_",
+                    "${track.index}:${browserSlot}:",
+                    "${browserSlot}:",
+                    "aap_${track.index}_${browserSlot}_${browserDevice.pluginId}_",
+                    "${track.index}_${browserSlot}_${browserDevice.pluginId}_",
+                    "${track.index}_${browserSlot}_${browserDevice.pluginId}:"
+                )
+                prefixes.firstNotNullOfOrNull { prefix ->
+                    if (key.startsWith(prefix)) key.removePrefix(prefix).toIntOrNull() else null
+                } ?: key.toIntOrNull()
+            }
+            AapPresetBrowserDialog(
+                pluginName = browserDevice.displayName,
+                language = language,
+                presets = browserPresets,
+                activePresetIndex = browserDevice.aapPresetIndex,
+                canAudition = browserDevice.isInstrument,
+                auditioningPresetIndex = auditioningPresetIndex,
+                onPreviewPreset = { presetIdx -> onPreviewAapPreset(browserSlot, presetIdx) },
+                onSelectPreset = { presetIdx -> onSelectAapPreset(browserSlot, presetIdx) },
+                onDismiss = {
+                    onStopAapPresetPreview()
+                    activeAapPresetBrowserSlot = null
+                }
+            )
+        }
     }
 
     editingNoteTarget?.let { (noteKey, targetName, targetDevice) ->
@@ -950,12 +1078,12 @@ private fun DeviceNoteHeaderChip(
     Box(
         modifier = Modifier
             .size(20.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .clip(StudioRoundedShape(7.dp))
             .background(if (hasNote) accent.copy(alpha = 0.22f) else p.bgSurface.copy(alpha = 0.72f))
             .border(
                 width = if (hasNote) 0.75.dp else 0.dp,
                 color = if (hasNote) accent.copy(alpha = 0.55f) else Color.Transparent,
-                shape = RoundedCornerShape(7.dp)
+                shape = StudioRoundedShape(7.dp)
             )
             .clickable { onClick() },
         contentAlignment = Alignment.Center
@@ -980,12 +1108,12 @@ private fun DeviceNoteBanner(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(7.dp))
+            .clip(StudioRoundedShape(7.dp))
             .background(if (elevatedBackdrop) p.bgElevated.copy(alpha = 0.90f) else accent.copy(alpha = 0.12f))
             .border(
                 width = 0.6.dp,
                 color = accent.copy(alpha = if (elevatedBackdrop) 0.45f else 0.28f),
-                shape = RoundedCornerShape(7.dp)
+                shape = StudioRoundedShape(7.dp)
             )
             .clickable { onClick() }
             .padding(horizontal = 7.dp, vertical = 2.dp),
@@ -1139,7 +1267,7 @@ private fun GrandPianoDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFFCBB590L)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1192,7 +1320,7 @@ private fun StudioDrumKitDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFFC8929AL)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
     val pads = remember {
         listOf(
             "KICK" to 36, "SNARE" to 38, "CLAP" to 39, "RIM" to 37,
@@ -1244,9 +1372,9 @@ private fun StudioDrumKitDeviceCard(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
-                                    .clip(RoundedCornerShape(9.dp))
+                                    .clip(StudioRoundedShape(9.dp))
                                     .background(accent.copy(alpha = 0.16f))
-                                    .border(0.8.dp, accent.copy(alpha = 0.50f), RoundedCornerShape(9.dp))
+                                    .border(0.8.dp, accent.copy(alpha = 0.50f), StudioRoundedShape(9.dp))
                                     .clickable { onPadHit(notePitch) },
                                 contentAlignment = Alignment.Center
                             ) {
@@ -1286,7 +1414,7 @@ private fun OrchestraDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFF88A89BL)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1338,7 +1466,7 @@ private fun FmSynthDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFF7FA8B4L)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1390,7 +1518,7 @@ private fun ChoirPadDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFFA596C4L)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1442,7 +1570,7 @@ private fun GuitarPluckDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFFC99B84L)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1494,7 +1622,7 @@ private fun VintageKeysDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFFD4A76AL)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1546,7 +1674,7 @@ private fun WorldEthnicDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFF7FA68EL)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1598,7 +1726,7 @@ private fun Sub808BassDeviceCard(
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
     val accent = Color(0xFFB87E8EL)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1659,7 +1787,7 @@ private fun ParametricEq3DeviceCard(
     val midFreq = paramById(2)?.value ?: 0.48f
     val highDb = paramById(3)?.value ?: 0f
     val accent = Color(0xFF7FA8B4L)
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1693,7 +1821,7 @@ private fun ParametricEq3DeviceCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgDeepest)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
@@ -1752,7 +1880,7 @@ private fun StudioCompDeviceCard(
     val rel = paramById(3)?.value ?: 0.35f
     val makeup = paramById(4)?.value ?: 3f
     val accent = p.accentAmber
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1786,7 +1914,7 @@ private fun StudioCompDeviceCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgDeepest)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
@@ -1839,7 +1967,7 @@ private fun ChorusEnsembleDeviceCard(
     val dly = paramById(2)?.value ?: 0.38f
     val mix = paramById(3)?.value ?: 0.42f
     val accent = p.accentPlay
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1898,7 +2026,7 @@ private fun TubeOverdriveDeviceCard(
     val crush = paramById(2)?.value ?: 0f
     val mix = paramById(3)?.value ?: 0.65f
     val accent = p.accentArm
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1957,7 +2085,7 @@ private fun StudioFilterDeviceCard(
     val reso = paramById(2)?.value ?: 0.24f
     val drive = paramById(3)?.value ?: 0.12f
     val mix = paramById(4)?.value ?: 1.0f
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -1985,7 +2113,7 @@ private fun StudioFilterDeviceCard(
                         val sel = idx == modeIdx
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(StudioRoundedShape(8.dp))
                                 .background(if (sel) p.accentPrimary else p.bgSurface)
                                 .clickable { onParamChange(0, idx.toFloat()) }
                                 .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -2004,7 +2132,7 @@ private fun StudioFilterDeviceCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(48.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgDeepest)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
@@ -2067,7 +2195,7 @@ private fun HallReverbDeviceCard(
     val damp = paramById(1)?.value ?: 0.40f
     val width = paramById(2)?.value ?: 0.85f
     val mix = paramById(3)?.value ?: 0.35f
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -2100,7 +2228,7 @@ private fun HallReverbDeviceCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(42.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgDeepest)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
         ) {
@@ -2148,7 +2276,7 @@ private fun StereoDelayDeviceCard(
     val fb = paramById(1)?.value ?: 0.42f
     val damp = paramById(2)?.value ?: 0.35f
     val mix = paramById(3)?.value ?: 0.30f
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -2204,7 +2332,7 @@ private fun IridesWaveSynthDeviceCard(
     val p = LocalStudioPalette.current
     val currentPreset = device.parameters.firstOrNull { it.id == 27 }?.value?.toInt()?.coerceIn(0, 4) ?: 0
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val cardShape = RoundedCornerShape(16.dp)
+    val cardShape = StudioRoundedShape(16.dp)
 
     Column(
         modifier = Modifier
@@ -2248,7 +2376,7 @@ private fun IridesWaveSynthDeviceCard(
                 modifier = Modifier
                     .width(205.dp)
                     .fillMaxHeight()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.bgDeepest)
                     .padding(8.dp),
                 verticalArrangement = Arrangement.SpaceBetween
@@ -2363,7 +2491,7 @@ private fun KnobModuleBox(
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(StudioRoundedShape(12.dp))
             .background(p.bgCanvas)
             .padding(8.dp),
         verticalArrangement = Arrangement.SpaceBetween
@@ -2389,7 +2517,7 @@ private fun RemoteAapDeviceCard(
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = StudioRoundedShape(16.dp)
     Column(
         modifier = Modifier
             .fillMaxHeight()
@@ -2454,7 +2582,7 @@ private fun OpenUtauVocalDeviceCard(
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
     val accent = Color(0xFFD492B4L)
-    val shape = RoundedCornerShape(16.dp)
+    val shape = StudioRoundedShape(16.dp)
     var vbMenuOpen by remember { mutableStateOf(false) }
 
     fun paramById(id: Int) = device.parameters.firstOrNull { it.id == id }
@@ -2485,7 +2613,7 @@ private fun OpenUtauVocalDeviceCard(
                 Box {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(StudioRoundedShape(8.dp))
                             .background(accent.copy(alpha = 0.16f))
                             .clickable { vbMenuOpen = true }
                             .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -2608,15 +2736,29 @@ private fun OpenUtauVocalDeviceCard(
 private fun DynamicExternalPluginCard(
     device: DeviceModel,
     language: AppLanguage,
+    trackKey: String = "",
     isChecked: Boolean = false,
     onToggleChecked: () -> Unit = {},
     onToggleBypass: () -> Unit = {},
     headerDragModifier: Modifier = Modifier,
     onParamChange: (Int, Float) -> Unit,
     onOpenRemoteGui: () -> Unit = {},
-    onRemove: () -> Unit
+    onRemove: () -> Unit,
+    autoEmbedAapGuiInRack: Boolean = false,
+    canShowEmbeddedAapGui: Boolean = true,
+    rackViewportWidthDp: Float = 720f,
+    rackViewportClipInWindow: android.graphics.Rect? = null,
+    aapGuiRefreshKey: Int = 0,
+    aapPresets: List<AapHostManager.AapPresetInfo> = emptyList(),
+    guiTarget: AapHostManager.AapGuiTarget? = null,
+    onRequestLoadPresets: () -> Unit = {},
+    onSelectPreset: (Int) -> Unit = {},
+    onOpenPresetBrowser: () -> Unit = {},
+    onReloadKeepParams: () -> Unit = {},
+    onLaunchExternalActivity: () -> Boolean = { false }
 ) {
     val p = LocalStudioPalette.current
+    val density = LocalDensity.current
     val isZh = language == AppLanguage.ZH_CN
     val isLan = device.backend == DeviceBackend.REMOTE_LAN_BRIDGE
     val isAap = device.backend == DeviceBackend.REMOTE_AAP_PLUGIN
@@ -2625,10 +2767,78 @@ private fun DynamicExternalPluginCard(
         isAap -> p.accentPrimary
         else -> Color(0xFF7FA8B4L)
     }
-    val shape = RoundedCornerShape(16.dp)
-    val cardWidth = if (device.parameters.size > 4) 360.dp else 260.dp
+    val shape = StudioRoundedShape(16.dp)
+    val latestRequestLoadPresets by rememberUpdatedState(onRequestLoadPresets)
 
-    Column(
+    if (isAap) {
+        LaunchedEffect(trackKey, device.slotIndex, device.pluginId) {
+            latestRequestLoadPresets()
+        }
+    }
+
+    var showInlineGui by remember(trackKey, device.slotIndex, device.pluginId, autoEmbedAapGuiInRack) {
+        mutableStateOf(isAap && autoEmbedAapGuiInRack && device.hasNativeGui)
+    }
+    var preferredGuiW by remember(trackKey, device.slotIndex, device.pluginId) { mutableIntStateOf(0) }
+    var preferredGuiH by remember(trackKey, device.slotIndex, device.pluginId) { mutableIntStateOf(0) }
+    var inlinePaneHeightDp by remember(trackKey, device.slotIndex, device.pluginId) { mutableFloatStateOf(210f) }
+    var manualInlineWidthDp by remember(trackKey, device.slotIndex, device.pluginId) { mutableStateOf<Float?>(null) }
+    var inlineZoomScale by remember(trackKey, device.slotIndex, device.pluginId, aapGuiRefreshKey, guiTarget?.instanceId) {
+        mutableFloatStateOf(1f)
+    }
+
+    LaunchedEffect(showInlineGui) {
+        if (!showInlineGui) {
+            inlineZoomScale = 1f
+        }
+    }
+
+    val hasAapPresets = isAap && (aapPresets.isNotEmpty() || device.aapPresetName.isNotBlank())
+
+    val maxAdaptiveInlineWidthDp = (rackViewportWidthDp - 24f).coerceAtLeast(480f)
+    val maxManualInlineWidthDp = maxOf(maxAdaptiveInlineWidthDp, 1600f)
+    val autoInlineWidthDp = remember(preferredGuiW, preferredGuiH, inlinePaneHeightDp, maxAdaptiveInlineWidthDp) {
+        if (preferredGuiW > 0 && preferredGuiH > 0) {
+            val aspect = (preferredGuiW.toFloat() / preferredGuiH.toFloat()).coerceIn(0.60f, 3.2f)
+            val ideal = inlinePaneHeightDp.coerceIn(140f, 1200f) * aspect + 24f
+            ideal.coerceIn(320f, maxAdaptiveInlineWidthDp)
+        } else {
+            (maxAdaptiveInlineWidthDp * 0.72f).coerceIn(440f, maxAdaptiveInlineWidthDp)
+        }
+    }
+    val inlineWidthDp = (manualInlineWidthDp ?: autoInlineWidthDp).coerceIn(280f, maxManualInlineWidthDp).dp
+
+    val cardWidth = when {
+        isAap && showInlineGui -> inlineWidthDp
+        hasAapPresets -> 480.dp
+        device.parameters.size > 4 -> 360.dp
+        isAap -> 340.dp
+        else -> 260.dp
+    }
+
+    val currentPresetPos = remember(aapPresets, device.aapPresetIndex) {
+        aapPresets.indexOfFirst { it.index == device.aapPresetIndex }
+    }
+    val currentPresetDisplayName = remember(aapPresets, device.aapPresetIndex, device.aapPresetName, isZh) {
+        device.aapPresetName.takeIf { it.isNotBlank() }
+            ?: aapPresets.firstOrNull { it.index == device.aapPresetIndex }?.name?.takeIf { it.isNotBlank() }
+            ?: if (aapPresets.isNotEmpty()) {
+                if (isZh) "原生预设 (${aapPresets.size})" else "Presets (${aapPresets.size})"
+            } else {
+                ""
+            }
+    }
+    val currentPresetBadge = remember(aapPresets, currentPresetPos) {
+        when {
+            aapPresets.isEmpty() -> ""
+            currentPresetPos >= 0 -> "${currentPresetPos + 1}/${aapPresets.size}"
+            else -> "${aapPresets.size}"
+        }
+    }
+
+    val latestInlineWidthDp by rememberUpdatedState(inlineWidthDp.value)
+    val latestMaxManualInlineWidthDp by rememberUpdatedState(maxManualInlineWidthDp)
+    Row(
         modifier = Modifier
             .fillMaxHeight()
             .width(cardWidth)
@@ -2637,12 +2847,23 @@ private fun DynamicExternalPluginCard(
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, shape)
             .glassBorder(shape)
-            .padding(10.dp),
+    ) {
+    Column(
+        modifier = Modifier
+            .weight(1f)
+            .fillMaxHeight()
+            .padding(
+                start = 10.dp,
+                top = 10.dp,
+                bottom = 10.dp,
+                end = if (isAap && showInlineGui) 2.dp else 10.dp
+            ),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         DeviceHeaderRow(
             accent = accent,
             dragModifier = headerDragModifier,
+            rowModifier = Modifier.heightIn(min = 24.dp),
             leading = {
                 StudioCheckBadge(checked = isChecked, accentColor = accent, size = 15.dp, onToggle = onToggleChecked)
                 DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
@@ -2662,8 +2883,8 @@ private fun DynamicExternalPluginCard(
                 if (isLan) {
                     Box(
                         modifier = Modifier
-                            .height(21.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .height(22.dp)
+                            .clip(StudioRoundedShape(7.dp))
                             .background(accent.copy(alpha = 0.20f))
                             .clickable { onOpenRemoteGui() }
                             .padding(horizontal = 6.dp),
@@ -2677,20 +2898,153 @@ private fun DynamicExternalPluginCard(
                         )
                     }
                 } else if (isAap) {
-                    if (device.hasNativeGui) {
+                    // Unified Preset Selector Bar right in the header (matches Built-in Synth & SoundFont)
+                    if (hasAapPresets) {
+                        val hasPresetList = aapPresets.isNotEmpty()
+                        UnifiedPresetHeaderBar(
+                            presetName = currentPresetDisplayName,
+                            badgeText = currentPresetBadge,
+                            accent = accent,
+                            onPrev = {
+                                if (hasPresetList) {
+                                    val prevIdx = if (currentPresetPos < 0) {
+                                        aapPresets.last().index
+                                    } else {
+                                        aapPresets[(currentPresetPos - 1 + aapPresets.size) % aapPresets.size].index
+                                    }
+                                    onSelectPreset(prevIdx)
+                                }
+                            },
+                            onNext = {
+                                if (hasPresetList) {
+                                    val nextIdx = if (currentPresetPos < 0) {
+                                        aapPresets.first().index
+                                    } else {
+                                        aapPresets[(currentPresetPos + 1) % aapPresets.size].index
+                                    }
+                                    onSelectPreset(nextIdx)
+                                }
+                            },
+                            onOpenMenu = {
+                                if (hasPresetList) {
+                                    onOpenPresetBrowser()
+                                } else {
+                                    onRequestLoadPresets()
+                                }
+                            },
+                            maxLabelWidth = if (showInlineGui && inlineWidthDp >= 520.dp) 112.dp else 76.dp,
+                            navEnabled = hasPresetList
+                        )
+                    }
+
+                    // Zoom Reset Pill (shown when embedded AAP view is pinched > 1.03x)
+                    if (showInlineGui && inlineZoomScale > 1.03f) {
+                        Row(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(StudioRoundedShape(7.dp))
+                                .background(p.accentAmber.copy(alpha = 0.22f))
+                                .border(0.7.dp, p.accentAmber.copy(alpha = 0.55f), StudioRoundedShape(7.dp))
+                                .clickable { inlineZoomScale = 1f }
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Text(
+                                text = "${"%.1f".format(inlineZoomScale)}×",
+                                color = p.accentAmber,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                            Icon(
+                                imageVector = Icons.Default.RestartAlt,
+                                contentDescription = if (isZh) "重置缩放" else "Reset zoom",
+                                tint = p.accentAmber,
+                                modifier = Modifier.size(11.dp)
+                            )
+                        }
+                    }
+
+                    // Reload Keeping Params Pill (compact 22.dp height)
+                    if (hasAapPresets) {
                         Box(
                             modifier = Modifier
-                                .height(21.dp)
-                                .clip(RoundedCornerShape(7.dp))
+                                .size(22.dp)
+                                .clip(StudioRoundedShape(7.dp))
+                                .background(p.bgSurface)
+                                .clickable { onReloadKeepParams() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = if (isZh) "保参重载" else "Reload keeping params",
+                                tint = p.textSecondary,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(StudioRoundedShape(7.dp))
+                                .background(p.bgSurface)
+                                .clickable { onReloadKeepParams() }
+                                .padding(horizontal = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Refresh,
+                                contentDescription = if (isZh) "保参重载" else "Reload",
+                                tint = p.textSecondary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = if (isZh) "保参重载" else "Reload",
+                                color = p.textSecondary,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+
+                    if (device.hasNativeGui) {
+                        // Inline Rack Embed vs Knobs toggle pill (22.dp height)
+                        Box(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(StudioRoundedShape(7.dp))
+                                .background(if (showInlineGui) accent else p.bgSurface)
+                                .clickable { showInlineGui = !showInlineGui }
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (showInlineGui) {
+                                    if (isZh) "旋钮" else "Knobs"
+                                } else {
+                                    if (isZh) "内嵌" else "Embed"
+                                },
+                                color = if (showInlineGui) p.onAccent else p.textSecondary,
+                                fontSize = 8.5.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        }
+                        // Pop-out Free Window button (22.dp height)
+                        Box(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(StudioRoundedShape(7.dp))
                                 .background(accent.copy(alpha = 0.20f))
                                 .clickable { onOpenRemoteGui() }
                                 .padding(horizontal = 6.dp),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
-                                text = if (isZh) "插件界面" else "GUI",
+                                text = if (isZh) "窗口" else "GUI",
                                 color = accent,
-                                fontSize = 9.sp,
+                                fontSize = 8.5.sp,
                                 fontWeight = FontWeight.SemiBold
                             )
                         }
@@ -2713,19 +3067,113 @@ private fun DynamicExternalPluginCard(
                     )
                 }
                 if (!device.isInstrument) {
-                    IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    IconToolButton(width = 22.dp, height = 22.dp, onClick = onRemove) { fg ->
                         Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
                     }
                 }
             }
         )
 
-        if (device.parameters.isEmpty()) {
+        // Card Body: Vertically & Horizontally Centered Embedded Native AAP GUI OR Parameter Knobs
+        if (isAap && showInlineGui) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
+                    .onSizeChanged { sz ->
+                        if (sz.height > 0) {
+                            inlinePaneHeightDp = with(density) { sz.height.toDp().value }
+                        }
+                    }
+                    .clip(StudioRoundedShape(10.dp))
+                    .background(p.bgCanvas),
+                contentAlignment = Alignment.Center
+            ) {
+                when {
+                    !canShowEmbeddedAapGui -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.VisibilityOff,
+                                contentDescription = null,
+                                tint = p.textMuted,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Text(
+                                text = if (isZh) "窗口已挂起（浮层开启中）" else "GUI paused while overlay open",
+                                color = p.textMuted,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                    }
+                    Build.VERSION.SDK_INT < Build.VERSION_CODES.R -> {
+                        Text(
+                            text = if (isZh) "内嵌原生界面需 Android 11+，请切换至旋钮模式" else "Inline GUI requires Android 11+; switch to Knobs",
+                            color = p.textMuted,
+                            fontSize = 10.sp,
+                            modifier = Modifier.padding(12.dp)
+                        )
+                    }
+                    guiTarget != null -> {
+                        key(aapGuiRefreshKey, guiTarget.instanceId) {
+                            AapEmbeddedSurfacePane(
+                                target = guiTarget,
+                                language = language,
+                                compactMode = true,
+                                enableTwoFingerZoomPan = true,
+                                externalViewportClipInWindow = rackViewportClipInWindow,
+                                zoomScale = inlineZoomScale,
+                                onZoomScaleChange = { sc -> inlineZoomScale = sc },
+                                onPreferredSizeResolved = { w, h ->
+                                    if (w > 0 && h > 0) {
+                                        preferredGuiW = w
+                                        preferredGuiH = h
+                                    }
+                                },
+                                onLaunchExternalActivity = onLaunchExternalActivity,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                    }
+                    else -> {
+                        Column(
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(12.dp)
+                        ) {
+                            Text(
+                                text = if (isZh) "正在准备插件原生视图…" else "Preparing plugin native view…",
+                                color = p.textMuted,
+                                fontSize = 10.sp
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .clip(StudioRoundedShape(7.dp))
+                                    .background(p.bgSurface)
+                                    .clickable { onReloadKeepParams() }
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (isZh) "保参重载" else "Reload",
+                                    color = accent,
+                                    fontSize = 9.5.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        } else if (device.parameters.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .clip(StudioRoundedShape(10.dp))
                     .background(p.bgCanvas),
                 contentAlignment = Alignment.Center
             ) {
@@ -2740,29 +3188,77 @@ private fun DynamicExternalPluginCard(
                 )
             }
         } else {
-            Row(
+            Box(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(p.bgCanvas)
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
+                    .clip(StudioRoundedShape(10.dp))
+                    .background(p.bgCanvas),
+                contentAlignment = Alignment.CenterStart
             ) {
-                device.parameters.take(48).forEach { pm ->
-                    StudioKnob(
-                        pm.name.take(10),
-                        pm.value,
-                        pm.minValue,
-                        pm.maxValue,
-                        pm.value,
-                        accent,
-                        onValueChange = { onParamChange(pm.id, it) }
-                    )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState())
+                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    device.parameters.take(48).forEach { pm ->
+                        key(pm.id) {
+                            val defaultVal = pm.minValue + (pm.maxValue - pm.minValue) * 0.5f
+                            StudioKnob(
+                                label = pm.name.take(10),
+                                value = pm.value,
+                                minValue = pm.minValue,
+                                maxValue = pm.maxValue,
+                                defaultValue = defaultVal,
+                                accentColor = accent,
+                                onValueChange = { onParamChange(pm.id, it) }
+                            )
+                        }
+                    }
                 }
             }
         }
+    }
+    if (isAap && showInlineGui) {
+        Box(
+            modifier = Modifier
+                .width(12.dp)
+                .fillMaxHeight()
+                .pointerInput(trackKey, device.slotIndex, device.pluginId) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            manualInlineWidthDp = null
+                        }
+                    )
+                }
+                .pointerInput(trackKey, device.slotIndex, device.pluginId) {
+                    detectHorizontalDragGestures(
+                        onDragStart = {
+                            if (manualInlineWidthDp == null) {
+                                manualInlineWidthDp = latestInlineWidthDp
+                            }
+                        },
+                        onHorizontalDrag = { change, dragAmount ->
+                            change.consume()
+                            val deltaDp = with(density) { dragAmount.toDp().value }
+                            val cur = manualInlineWidthDp ?: latestInlineWidthDp
+                            manualInlineWidthDp = (cur + deltaDp).coerceIn(280f, latestMaxManualInlineWidthDp)
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(34.dp)
+                    .clip(CircleShape)
+                    .background(if (manualInlineWidthDp != null) accent.copy(alpha = 0.72f) else p.borderSubtle.copy(alpha = 0.75f))
+            )
+        }
+    }
     }
 }

@@ -48,6 +48,7 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.HistoryEntry
@@ -89,7 +90,7 @@ fun HistoryPopover(
     val isZh = language == AppLanguage.ZH_CN
     val timeFmt = remember { SimpleDateFormat("HH:mm:ss", Locale.getDefault()) }
     val snapTimeFmt = remember { SimpleDateFormat("MM-dd HH:mm:ss", Locale.getDefault()) }
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = StudioRoundedShape(20.dp)
 
     var selectedTab by remember { mutableIntStateOf(0) }
     var snapshotNote by remember { mutableStateOf("") }
@@ -176,9 +177,9 @@ fun HistoryPopover(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(p.bgDeepest.copy(alpha = 0.72f))
-                        .border(0.75.dp, p.borderHairline, RoundedCornerShape(12.dp))
+                        .border(0.75.dp, p.borderHairline, StudioRoundedShape(12.dp))
                         .padding(3.dp),
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
@@ -209,7 +210,7 @@ fun HistoryPopover(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(30.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(if (canUndo) p.bgSurface else p.bgSurface.copy(alpha = 0.4f))
                                 .clickable(enabled = canUndo) { onUndo() }
                                 .padding(horizontal = 8.dp),
@@ -229,7 +230,7 @@ fun HistoryPopover(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(30.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(if (canRedo) p.bgSurface else p.bgSurface.copy(alpha = 0.4f))
                                 .clickable(enabled = canRedo) { onRedo() }
                                 .padding(horizontal = 8.dp),
@@ -259,7 +260,7 @@ fun HistoryPopover(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(StudioRoundedShape(10.dp))
                                     .background(
                                         when {
                                             isCurrent -> p.accentPrimary.copy(alpha = 0.22f)
@@ -330,9 +331,9 @@ fun HistoryPopover(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(p.bgDeepest.copy(alpha = 0.72f))
-                                .border(0.75.dp, p.borderSubtle, RoundedCornerShape(10.dp))
+                                .border(0.75.dp, p.borderSubtle, StudioRoundedShape(10.dp))
                                 .padding(horizontal = 9.dp),
                             contentAlignment = Alignment.CenterStart
                         ) {
@@ -371,7 +372,7 @@ fun HistoryPopover(
                         Row(
                             modifier = Modifier
                                 .height(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(p.accentPrimary)
                                 .clickable { submitCommit() }
                                 .padding(horizontal = 10.dp),
@@ -399,7 +400,7 @@ fun HistoryPopover(
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(StudioRoundedShape(12.dp))
                                 .background(p.bgPanel.copy(alpha = 0.7f))
                                 .padding(horizontal = 14.dp, vertical = 22.dp),
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -497,9 +498,9 @@ fun HistoryPopover(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(12.dp))
+                                            .clip(StudioRoundedShape(12.dp))
                                             .background(p.bgPanel)
-                                            .border(0.6.dp, p.borderHairline, RoundedCornerShape(12.dp))
+                                            .border(0.6.dp, p.borderHairline, StudioRoundedShape(12.dp))
                                             .padding(horizontal = 10.dp, vertical = 8.dp),
                                         verticalArrangement = Arrangement.spacedBy(5.dp)
                                     ) {
@@ -524,7 +525,7 @@ fun HistoryPopover(
                                                 fontFamily = FontFamily.Monospace,
                                                 fontSize = 9.sp,
                                                 modifier = Modifier
-                                                    .clip(RoundedCornerShape(5.dp))
+                                                    .clip(StudioRoundedShape(5.dp))
                                                     .background(p.bgSurface)
                                                     .padding(horizontal = 5.dp, vertical = 1.5.dp)
                                             )
@@ -536,7 +537,7 @@ fun HistoryPopover(
                                                     fontSize = 8.5.sp,
                                                     fontWeight = FontWeight.SemiBold,
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(5.dp))
+                                                        .clip(StudioRoundedShape(5.dp))
                                                         .background(p.accentPlay.copy(alpha = 0.16f))
                                                         .padding(horizontal = 5.dp, vertical = 1.5.dp)
                                                 )
@@ -587,7 +588,7 @@ fun HistoryPopover(
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis,
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(5.dp))
+                                                        .clip(StudioRoundedShape(5.dp))
                                                         .background(p.accentAmber.copy(alpha = 0.14f))
                                                         .padding(horizontal = 5.dp, vertical = 1.dp)
                                                 )
@@ -604,7 +605,7 @@ fun HistoryPopover(
                                         ) {
                                             Row(
                                                 modifier = Modifier
-                                                    .clip(RoundedCornerShape(8.dp))
+                                                    .clip(StudioRoundedShape(8.dp))
                                                     .background(p.accentPrimary.copy(alpha = 0.16f))
                                                     .clickable { onRestoreSnapshot(snap.id) }
                                                     .padding(horizontal = 8.dp, vertical = 4.dp),
@@ -628,7 +629,7 @@ fun HistoryPopover(
                                             Box(
                                                 modifier = Modifier
                                                     .size(24.dp)
-                                                    .clip(RoundedCornerShape(7.dp))
+                                                    .clip(StudioRoundedShape(7.dp))
                                                     .background(p.bgSurface.copy(alpha = 0.7f))
                                                     .clickable { onDeleteSnapshot(snap.id) },
                                                 contentAlignment = Alignment.Center
@@ -658,7 +659,7 @@ fun HistoryPopover(
                         fontSize = 9.5.sp,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(StudioRoundedShape(8.dp))
                             .background(p.bgDeepest.copy(alpha = 0.5f))
                             .padding(horizontal = 9.dp, vertical = 6.dp)
                     )
@@ -679,7 +680,7 @@ private fun HistorySegmentedTab(
     Box(
         modifier = modifier
             .height(28.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .clip(StudioRoundedShape(9.dp))
             .background(if (selected) p.accentPrimary.copy(alpha = 0.2f) else Color.Transparent)
             .clickable { onClick() }
             .padding(horizontal = 8.dp),

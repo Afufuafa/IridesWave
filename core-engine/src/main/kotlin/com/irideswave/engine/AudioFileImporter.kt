@@ -1,14 +1,17 @@
 package com.irideswave.engine
 
+import android.content.Context
 import android.media.AudioFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.net.Uri
 import android.os.Build
 import android.util.Log
 import java.io.BufferedInputStream
 import java.io.File
 import java.io.FileInputStream
+import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.abs
@@ -60,6 +63,123 @@ object AudioFileImporter {
     private fun computeFineBlockFrames(sampleRate: Int): Int {
         // ~160 raw peaks/sec before downsampling so short & zoomed-in clips keep crisp transient peaks
         return (sampleRate / 160).coerceIn(128, 384)
+    }
+
+    fun probeDurationSec(file: File): Double? {
+        if (!file.exists() || !file.isFile || file.length() < 16L) return null
+        if (isRiffWaveFile(file)) {
+            val wavDur = runCatching { probeWavDurationSec(file) }.getOrNull()
+            if (wavDur != null && wavDur.isFinite() && wavDur > 0.01 && wavDur < 36000.0) {
+                return wavDur
+            }
+        }
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(file.absolutePath)
+            extractAudioTrackDurationSec(extractor)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    fun probeUriDurationSec(context: Context, uri: Uri): Double? {
+        val extractor = MediaExtractor()
+        return try {
+            extractor.setDataSource(context, uri, null)
+            extractAudioTrackDurationSec(extractor)
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun extractAudioTrackDurationSec(extractor: MediaExtractor): Double? {
+        for (i in 0 until extractor.trackCount) {
+            val format = extractor.getTrackFormat(i)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: continue
+            if (mime.startsWith("audio/")) {
+                if (format.containsKey(MediaFormat.KEY_DURATION)) {
+                    val durUs = format.getLong(MediaFormat.KEY_DURATION)
+                    val durSec = durUs / 1_000_000.0
+                    if (durSec.isFinite() && durSec > 0.01 && durSec < 36000.0) {
+                        return durSec
+                    }
+                }
+                break
+            }
+        }
+        return null
+    }
+
+    private fun probeWavDurationSec(file: File): Double? {
+        RandomAccessFile(file, "r").use { raf ->
+            val fileLen = raf.length()
+            if (fileLen < 44L) return null
+            val riffHdr = ByteArray(12)
+            raf.readFully(riffHdr)
+            if (riffHdr[0] != 'R'.code.toByte() || riffHdr[1] != 'I'.code.toByte() ||
+                riffHdr[2] != 'F'.code.toByte() || riffHdr[3] != 'F'.code.toByte() ||
+                riffHdr[8] != 'W'.code.toByte() || riffHdr[9] != 'A'.code.toByte() ||
+                riffHdr[10] != 'V'.code.toByte() || riffHdr[11] != 'E'.code.toByte()
+            ) {
+                return null
+            }
+
+            var hasFmt = false
+            var effectiveByteRate = 0L
+            var hasData = false
+            var dataBytes = 0L
+            val chunkHdr = ByteArray(8)
+            var pos = 12L
+            var chunksRead = 0
+
+            while (pos + 8L <= fileLen && chunksRead < 128) {
+                chunksRead++
+                raf.seek(pos)
+                raf.readFully(chunkHdr)
+                val id = String(chunkHdr, 0, 4, Charsets.US_ASCII)
+                val chunkSize = ByteBuffer.wrap(chunkHdr).order(ByteOrder.LITTLE_ENDIAN)
+                    .getInt(4).toLong() and 0xFFFFFFFFL
+                val payloadPos = pos + 8L
+                val paddedSize = chunkSize + (chunkSize and 1L)
+
+                if (id == "fmt " && chunkSize >= 16L && payloadPos + 16L <= fileLen) {
+                    val fmtBuf = ByteArray(16)
+                    raf.readFully(fmtBuf)
+                    val fb = ByteBuffer.wrap(fmtBuf).order(ByteOrder.LITTLE_ENDIAN)
+                    val channels = fb.getShort(2).toInt() and 0xFFFF
+                    val sampleRate = fb.getInt(4).toLong() and 0xFFFFFFFFL
+                    val fmtByteRate = fb.getInt(8).toLong() and 0xFFFFFFFFL
+                    val bitsPerSample = fb.getShort(14).toInt() and 0xFFFF
+                    val computedByteRate = if (channels > 0 && sampleRate > 0L && bitsPerSample >= 8 && (bitsPerSample % 8) == 0) {
+                        sampleRate * channels.toLong() * (bitsPerSample / 8).toLong()
+                    } else {
+                        0L
+                    }
+                    effectiveByteRate = when {
+                        computedByteRate > 0L -> computedByteRate
+                        fmtByteRate > 0L -> fmtByteRate
+                        else -> 0L
+                    }
+                    hasFmt = effectiveByteRate > 0L
+                } else if (id == "data") {
+                    val remaining = (fileLen - payloadPos).coerceAtLeast(0L)
+                    dataBytes = if (chunkSize == 0xFFFFFFFFL || chunkSize > remaining) remaining else chunkSize
+                    hasData = dataBytes > 0L
+                }
+
+                if (hasFmt && hasData) {
+                    return dataBytes.toDouble() / effectiveByteRate.toDouble()
+                }
+                val nextPos = payloadPos + paddedSize
+                if (nextPos <= pos || nextPos > fileLen) break
+                pos = nextPos
+            }
+            return null
+        }
     }
 
     fun decodeFile(

@@ -271,12 +271,26 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAddTrack(JNIEnv* env, jobject
 
 JNIEXPORT void JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeRemoveTrack(JNIEnv*, jobject, jlong handle, jint trackIndex) {
-    if (auto h = fromHandle(handle)) h->engine.removeTrack(trackIndex);
+    if (auto h = fromHandle(handle)) {
+        h->engine.forEachDeviceQuiesced([](const std::shared_ptr<AudioNode>& node) {
+            if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(node)) {
+                aap->detach();
+            }
+        }, trackIndex);
+        h->engine.removeTrack(trackIndex);
+    }
 }
 
 JNIEXPORT void JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeClearTracks(JNIEnv*, jobject, jlong handle) {
-    if (auto h = fromHandle(handle)) h->engine.clearTracks();
+    if (auto h = fromHandle(handle)) {
+        h->engine.forEachDeviceQuiesced([](const std::shared_ptr<AudioNode>& node) {
+            if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(node)) {
+                aap->detach();
+            }
+        });
+        h->engine.clearTracks();
+    }
 }
 
 JNIEXPORT void JNICALL
@@ -338,6 +352,11 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeUnloadSoundFontBankIfUnused(J
     return SoundFontBankPool::unloadIfUnused() ? JNI_TRUE : JNI_FALSE;
 }
 
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeIsSoundFontBankLoaded(JNIEnv*, jobject) {
+    return SoundFontBankPool::isLoaded() ? JNI_TRUE : JNI_FALSE;
+}
+
 JNIEXPORT void JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativePurgeAllocator(JNIEnv*, jobject) {
     DeferredReclaimer::instance().collect();
@@ -374,9 +393,11 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeRemoveDevice(JNIEnv*, jobject
                                                             jint trackIndex, jint deviceSlot) {
     auto h = fromHandle(handle);
     if (!h) return;
-    if (auto* track = h->engine.getTrack(trackIndex)) {
-        track->removeDevice(deviceSlot);
-    }
+    h->engine.removeDeviceQuiesced(trackIndex, deviceSlot, [](const std::shared_ptr<AudioNode>& node) {
+        if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(node)) {
+            aap->detach();
+        }
+    });
 }
 
 static jobjectArray packAudioNodeParamDescriptors(JNIEnv* env, const AudioNode& node);
@@ -867,6 +888,21 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetLoop(JNIEnv*, jobject, jlo
 }
 
 JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSetRecordingActive(
+    JNIEnv*, jobject, jlong handle, jboolean active) {
+    if (auto h = fromHandle(handle)) {
+        h->engine.setRecordingActive(active == JNI_TRUE);
+    }
+}
+
+JNIEXPORT jdouble JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeGetLiveBeatPosition(
+    JNIEnv*, jobject, jlong handle) {
+    auto h = fromHandle(handle);
+    return h ? static_cast<jdouble>(h->engine.getLiveBeatPosition()) : 0.0;
+}
+
+JNIEXPORT void JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeSetMetronome(JNIEnv*, jobject, jlong handle, jboolean enabled) {
     if (auto h = fromHandle(handle)) h->engine.setMetronomeEnabled(enabled == JNI_TRUE);
 }
@@ -1018,6 +1054,105 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetDeviceBypass(JNIEnv*, jobj
     }
 }
 
+JNIEXPORT jstring JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeGetDevicePluginId(
+    JNIEnv* env, jobject, jlong handle, jint trackIndex, jint deviceSlot) {
+    auto h = fromHandle(handle);
+    if (!h) return nullptr;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return nullptr;
+    auto dev = track->getDevice(deviceSlot);
+    if (!dev) return nullptr;
+    const char* pid = dev->getPluginId();
+    return pid ? env->NewStringUTF(pid) : nullptr;
+}
+
+JNIEXPORT jobjectArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeGetDeviceParamDescriptors(
+    JNIEnv* env, jobject, jlong handle, jint trackIndex, jint deviceSlot) {
+    auto h = fromHandle(handle);
+    if (!h) return nullptr;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return nullptr;
+    auto dev = track->getDevice(deviceSlot);
+    if (!dev) return nullptr;
+    return packAudioNodeParamDescriptors(env, *dev);
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeGetAapParamFeedbackSeq(
+    JNIEnv*, jobject, jlong handle, jint trackIndex, jint deviceSlot) {
+    auto h = fromHandle(handle);
+    if (!h) return 0;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return 0;
+    auto dev = track->getDevice(deviceSlot);
+    auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(dev);
+    return aap ? static_cast<jlong>(aap->getParamFeedbackSeq()) : 0;
+}
+
+JNIEXPORT jlongArray JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeGetAapPresetFeedback(
+    JNIEnv* env, jobject, jlong handle, jint trackIndex, jint deviceSlot) {
+    jlong out[3] = {0, 0, -1};
+    auto h = fromHandle(handle);
+    if (h) {
+        if (auto* track = h->engine.getTrack(trackIndex)) {
+            if (auto dev = track->getDevice(deviceSlot)) {
+                if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(dev)) {
+                    out[0] = static_cast<jlong>(aap->getPresetFeedbackSeq());
+                    out[1] = static_cast<jlong>(aap->getPresetsUpdatedSeq());
+                    out[2] = static_cast<jlong>(aap->getReportedPresetIndex());
+                }
+            }
+        }
+    }
+    jlongArray arr = env->NewLongArray(3);
+    if (arr) {
+        env->SetLongArrayRegion(arr, 0, 3, out);
+    }
+    return arr;
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeClearAapReportedPresetIndex(
+    JNIEnv*, jobject, jlong handle, jint trackIndex, jint deviceSlot) {
+    auto h = fromHandle(handle);
+    if (!h) return;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return;
+    auto dev = track->getDevice(deviceSlot);
+    if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(dev)) {
+        aap->clearReportedPresetIndex();
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSetAapControlMute(
+    JNIEnv*, jobject, jlong handle, jint trackIndex, jint deviceSlot, jboolean muted) {
+    auto h = fromHandle(handle);
+    if (!h) return;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return;
+    auto dev = track->getDevice(deviceSlot);
+    if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(dev)) {
+        aap->setControlMuted(muted == JNI_TRUE);
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSyncAapCachedParam(
+    JNIEnv*, jobject, jlong handle, jint trackIndex, jint deviceSlot, jint paramId, jfloat value) {
+    auto h = fromHandle(handle);
+    if (!h) return;
+    auto* track = h->engine.getTrack(trackIndex);
+    if (!track) return;
+    auto dev = track->getDevice(deviceSlot);
+    if (auto aap = std::dynamic_pointer_cast<AapRemoteProcessor>(dev)) {
+        aap->syncCachedParamFromHost(paramId, value);
+    }
+}
+
 JNIEXPORT jfloatArray JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativePollTelemetry(JNIEnv* env, jobject, jlong handle) {
     // Periodically reclaim retired audio-thread shared_ptr snapshots on the control thread
@@ -1026,33 +1161,37 @@ Java_com_irideswave_engine_IridesAudioEngine_nativePollTelemetry(JNIEnv* env, jo
         DeferredReclaimer::instance().collect();
     }
     // [0:playing, 1:bpm, 2:beatPos, 3:bar, 4:beatInBar, 5:beatPhase, 6:masterL, 7:masterR, 8:loopOn, 9:metroOn, 10:cpuLoadPct]
-    // Followed by stereo L/R peaks for up to kMaxTracks tracks: [11 + t*2] = peakL, [11 + t*2 + 1] = peakR
+    // Followed by stereo L/R peaks for all active tracks: [11 + t*2] = peakL, [11 + t*2 + 1] = peakR
     constexpr int32_t kHeader = 11;
-    constexpr int32_t kTotal = kHeader + kMaxTracks * 2;
-    jfloatArray arr = env->NewFloatArray(kTotal);
-    float vals[kTotal]{};
+    std::vector<MeterValues> trackMeters;
+    EngineTelemetry tel{};
     if (auto h = fromHandle(handle)) {
-        const auto tel = h->engine.getTelemetry();
-        vals[0] = tel.playing ? 1.0f : 0.0f;
-        vals[1] = static_cast<float>(tel.bpm);
-        vals[2] = static_cast<float>(tel.beatPosition);
-        vals[3] = static_cast<float>(tel.bar);
-        vals[4] = static_cast<float>(tel.beatInBar);
-        vals[5] = tel.beatPhase;
-        vals[6] = tel.masterMeter.peakL;
-        vals[7] = tel.masterMeter.peakR;
-        vals[8] = tel.loopEnabled ? 1.0f : 0.0f;
-        vals[9] = tel.metronomeEnabled ? 1.0f : 0.0f;
-        vals[10] = tel.cpuLoadApprox;
-
-        const int32_t tc = std::min(h->engine.getTrackCount(), kMaxTracks);
-        for (int32_t t = 0; t < tc; ++t) {
-            const auto m = h->engine.getTrackMeter(t);
-            vals[kHeader + t * 2]     = m.peakL;
-            vals[kHeader + t * 2 + 1] = m.peakR;
-        }
+        tel = h->engine.getTelemetry();
+        h->engine.copyTrackMeters(trackMeters);
     }
-    env->SetFloatArrayRegion(arr, 0, kTotal, vals);
+    const int32_t tc = static_cast<int32_t>(trackMeters.size());
+    const int32_t total = kHeader + tc * 2;
+    std::vector<float> vals(static_cast<size_t>(total), 0.0f);
+    vals[0] = tel.playing ? 1.0f : 0.0f;
+    vals[1] = static_cast<float>(tel.bpm);
+    vals[2] = static_cast<float>(tel.beatPosition);
+    vals[3] = static_cast<float>(tel.bar);
+    vals[4] = static_cast<float>(tel.beatInBar);
+    vals[5] = tel.beatPhase;
+    vals[6] = tel.masterMeter.peakL;
+    vals[7] = tel.masterMeter.peakR;
+    vals[8] = tel.loopEnabled ? 1.0f : 0.0f;
+    vals[9] = tel.metronomeEnabled ? 1.0f : 0.0f;
+    vals[10] = tel.cpuLoadApprox;
+
+    for (int32_t t = 0; t < tc; ++t) {
+        vals[static_cast<size_t>(kHeader + t * 2)]     = trackMeters[static_cast<size_t>(t)].peakL;
+        vals[static_cast<size_t>(kHeader + t * 2 + 1)] = trackMeters[static_cast<size_t>(t)].peakR;
+    }
+    jfloatArray arr = env->NewFloatArray(total);
+    if (arr) {
+        env->SetFloatArrayRegion(arr, 0, total, vals.data());
+    }
     return arr;
 }
 

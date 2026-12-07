@@ -66,6 +66,12 @@ object AudioDeviceCatalog {
         return am.getDevices(AudioManager.GET_DEVICES_INPUTS).firstOrNull { it.id == deviceId }
     }
 
+    fun findOutputDeviceInfo(context: Context, deviceId: Int): AudioDeviceInfo? {
+        if (deviceId <= 0) return null
+        val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return null
+        return am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).firstOrNull { it.id == deviceId }
+    }
+
     private fun isUserSelectableInput(type: Int): Boolean = when (type) {
         AudioDeviceInfo.TYPE_BUILTIN_MIC,
         AudioDeviceInfo.TYPE_WIRED_HEADSET,

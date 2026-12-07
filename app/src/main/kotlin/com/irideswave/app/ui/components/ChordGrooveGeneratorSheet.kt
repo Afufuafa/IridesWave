@@ -1,14 +1,24 @@
 package com.irideswave.app.ui.components
 
+import android.content.Context
+import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Backspace
@@ -19,22 +29,43 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.BassStyle
 import com.irideswave.model.ChordGrooveGenerator
@@ -57,6 +88,7 @@ private val QUICK_CHORD_TOKENS = listOf(
  * User-facing Frontend 和声与节奏进行器 (Chord & Groove Generator) Modal Dialog
  * styled in ReveriePaint Morandi Liquid-Glass.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ChordGrooveGeneratorDialog(
     language: AppLanguage,
@@ -70,18 +102,54 @@ fun ChordGrooveGeneratorDialog(
         createNewTrack: Boolean,
         trackName: String,
         instrumentKey: String
-    ) -> Unit
+    ) -> Unit,
+    isPreviewPlaying: Boolean = false,
+    onTogglePreview: (notes: List<MidiNoteModel>, totalLengthBeats: Double, instrumentKey: String) -> Unit = { _, _, _ -> },
+    onStopPreview: () -> Unit = {},
+    onAuditionChord: (pitches: List<Int>, instrumentKey: String) -> Unit = { _, _ -> },
+    onAuditionChordDown: (pitches: List<Int>, instrumentKey: String) -> Unit = { _, _ -> },
+    onAuditionChordUp: (pitches: List<Int>, instrumentKey: String) -> Unit = { _, _ -> }
 ) {
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
     val safeBpb = beatsPerBar.coerceIn(2.0, 8.0)
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val view = LocalView.current
+    val screenWidthDp = LocalConfiguration.current.screenWidthDp
+    val inputFocusRequester = remember { FocusRequester() }
+    val focusSinkRequester = remember { FocusRequester() }
+
+    val latestOnDismiss by rememberUpdatedState(onDismiss)
+    val latestOnStopPreview by rememberUpdatedState(onStopPreview)
+    val latestOnAuditionChordDown by rememberUpdatedState(onAuditionChordDown)
+    val latestOnAuditionChordUp by rememberUpdatedState(onAuditionChordUp)
+    val latestKeyboardController by rememberUpdatedState(keyboardController)
 
     var activeTab by remember { mutableStateOf(GrooveGeneratorTab.CHORDS) }
+    var isEditingChords by remember { mutableStateOf(false) }
+    var isChordInputFocused by remember { mutableStateOf(false) }
+    var focusRequestNonce by remember { mutableIntStateOf(0) }
+    var backdropRootOrigin by remember { mutableStateOf(Offset.Zero) }
+    var dialogCardBounds by remember { mutableStateOf(Rect.Zero) }
+    var chordInputBoxBounds by remember { mutableStateOf(Rect.Zero) }
+    var heldAuditionPitches by remember { mutableStateOf<Pair<List<Int>, String>?>(null) }
+    var heldTagIndex by remember { mutableIntStateOf(-1) }
+    var heldSessionNonce by remember { mutableLongStateOf(0L) }
 
     // Shared chord progression state (used by Chords + Bass tabs)
     var selectedPresetId by remember { mutableStateOf("royal_road") }
-    var chordInput by remember { mutableStateOf("Fmaj7 - G7 - Em7 - Am7") }
+    var chordTokens by remember { mutableStateOf(listOf("Fmaj7", "G7", "Em7", "Am7")) }
+    var cursorIndex by remember { mutableIntStateOf(4) }
+    var draftChordText by remember { mutableStateOf("") }
     var beatsPerChord by remember { mutableFloatStateOf(4f) }
+
+    LaunchedEffect(isEditingChords, focusRequestNonce) {
+        if (isEditingChords) {
+            runCatching { inputFocusRequester.requestFocus() }
+            latestKeyboardController?.show()
+        }
+    }
 
     // Chords tab state
     var chordTexture by remember { mutableStateOf(ChordTexture.POP_COMP) }
@@ -101,7 +169,40 @@ fun ChordGrooveGeneratorDialog(
     var drumVelocityPct by remember { mutableFloatStateOf(88f) }
     var drumFillLastBar by remember { mutableStateOf(true) }
 
-    val parsedChords = remember(chordInput) { parseChordTokens(chordInput) }
+    fun releaseHeldChord() {
+        val active = heldAuditionPitches
+        if (active != null) {
+            heldAuditionPitches = null
+            heldTagIndex = -1
+            latestOnAuditionChordUp(active.first, active.second)
+        } else if (heldTagIndex != -1) {
+            heldTagIndex = -1
+        }
+    }
+
+    fun releaseHeldChordIfSession(session: Long) {
+        if (session > 0L && session == heldSessionNonce) {
+            releaseHeldChord()
+        }
+    }
+
+    DisposableEffect(Unit) {
+        onDispose {
+            releaseHeldChord()
+            latestOnStopPreview()
+        }
+    }
+
+    val safeCursorIndex = cursorIndex.coerceIn(0, chordTokens.size)
+    val parsedChords = remember(chordTokens, draftChordText, safeCursorIndex) {
+        val draftTokens = parseChordTokens(draftChordText)
+        if (draftTokens.isEmpty()) {
+            chordTokens
+        } else {
+            val idx = safeCursorIndex.coerceIn(0, chordTokens.size)
+            chordTokens.subList(0, idx) + draftTokens + chordTokens.subList(idx, chordTokens.size)
+        }
+    }
 
     val previewNotes: List<MidiNoteModel> = remember(
         activeTab, parsedChords, beatsPerChord, chordTexture, chordOctave, chordVelocityPct,
@@ -150,8 +251,102 @@ fun ChordGrooveGeneratorDialog(
         GrooveGeneratorTab.DRUMS -> p.accentAmber
     }
 
+    val tabOnAccent = if (activeTab == GrooveGeneratorTab.DRUMS) Color(0xFF14161D) else p.onAccent
+
+    val currentInstrumentKey = when (activeTab) {
+        GrooveGeneratorTab.CHORDS -> "real-piano"
+        GrooveGeneratorTab.BASS -> "real-bass"
+        GrooveGeneratorTab.DRUMS -> "drum-kit"
+    }
+
+    fun insertTokensAtCursor(tokens: List<String>) {
+        if (tokens.isEmpty()) return
+        val idx = cursorIndex.coerceIn(0, chordTokens.size)
+        chordTokens = chordTokens.subList(0, idx) + tokens + chordTokens.subList(idx, chordTokens.size)
+        cursorIndex = idx + tokens.size
+        selectedPresetId = ""
+    }
+
+    fun commitDraftChordText(): Int {
+        val pending = parseChordTokens(draftChordText)
+        val inserted = pending.size
+        if (pending.isNotEmpty()) {
+            insertTokensAtCursor(pending)
+        }
+        if (draftChordText.isNotEmpty()) {
+            draftChordText = ""
+        }
+        return inserted
+    }
+
+    fun beginEditingAt(targetIdx: Int) {
+        releaseHeldChord()
+        val prevCursor = cursorIndex.coerceIn(0, chordTokens.size)
+        val inserted = commitDraftChordText()
+        val adjusted = if (targetIdx > prevCursor) targetIdx + inserted else targetIdx
+        cursorIndex = adjusted.coerceIn(0, chordTokens.size)
+        isEditingChords = true
+        focusRequestNonce++
+    }
+
+    fun dismissFocus() {
+        commitDraftChordText()
+        isEditingChords = false
+        isChordInputFocused = false
+        runCatching { focusSinkRequester.requestFocus() }
+        focusManager.clearFocus(force = true)
+        latestKeyboardController?.hide()
+        val imm = view.context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+        imm?.hideSoftInputFromWindow(view.windowToken, 0)
+    }
+
+    fun handleDismiss() {
+        releaseHeldChord()
+        dismissFocus()
+        latestOnStopPreview()
+        latestOnDismiss()
+    }
+
+    fun handleTabChange(target: GrooveGeneratorTab) {
+        if (activeTab != target) {
+            releaseHeldChord()
+            dismissFocus()
+            latestOnStopPreview()
+            activeTab = target
+        }
+    }
+
+    fun startHoldAudition(index: Int, token: String): Long {
+        releaseHeldChord()
+        val parsed = ChordGrooveGenerator.parseChordSymbol(token)
+        val pitches = if (activeTab == GrooveGeneratorTab.BASS) {
+            listOf(((bassOctave.coerceIn(1, 3) + 1) * 12 + parsed.bassPc).coerceIn(28, 60))
+        } else {
+            val baseOct = chordOctave.coerceIn(2, 5)
+            val base = (baseOct + 1) * 12 + parsed.rootPc
+            buildList {
+                if (parsed.bassPc != parsed.rootPc || addRootBass) {
+                    add((baseOct * 12 + parsed.bassPc).coerceIn(28, 60))
+                }
+                parsed.intervals.forEach { interval ->
+                    add((base + interval).coerceIn(36, 96))
+                }
+            }.distinct().sorted()
+        }
+        if (pitches.isEmpty()) return -1L
+        val instKey = if (activeTab == GrooveGeneratorTab.BASS) "real-bass" else "real-piano"
+        val session = ++heldSessionNonce
+        heldAuditionPitches = pitches to instKey
+        heldTagIndex = index
+        latestOnAuditionChordDown(pitches, instKey)
+        return session
+    }
+
     fun dispatchApply(createNewTrack: Boolean) {
         if (previewNotes.isEmpty()) return
+        releaseHeldChord()
+        dismissFocus()
+        latestOnStopPreview()
         val chordSlug = parsedChords.take(4).joinToString("-").ifBlank { "Chords" }
         val (clipName, trackName, instrumentKey) = when (activeTab) {
             GrooveGeneratorTab.CHORDS -> Triple(
@@ -171,25 +366,62 @@ fun ChordGrooveGeneratorDialog(
             )
         }
         onApplyNotes(previewNotes, clipName, totalLengthBeats, createNewTrack, trackName, instrumentKey)
-        onDismiss()
+        latestOnDismiss()
     }
 
     Dialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = ::handleDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val dialogShape = RoundedCornerShape(22.dp)
-        Column(
+        val dialogShape = StudioRoundedShape(22.dp)
+        val dialogWidth = if (screenWidthDp >= 720) {
+            (screenWidthDp * 0.56f).dp.coerceIn(440.dp, 520.dp)
+        } else {
+            (screenWidthDp * 0.92f).dp.coerceAtMost(520.dp)
+        }
+        Box(
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .widthIn(max = 660.dp)
-                .heightIn(max = 640.dp)
-                .clip(dialogShape)
-                .background(p.bgElevated)
-                .glassBorder(dialogShape)
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .fillMaxSize()
+                .focusRequester(focusSinkRequester)
+                .focusable()
+                .onGloballyPositioned { coords -> backdropRootOrigin = coords.positionInRoot() }
+                .pointerInput(Unit) {
+                    awaitPointerEventScope {
+                        while (true) {
+                            val ev = awaitPointerEvent(PointerEventPass.Initial)
+                            if (ev.type == PointerEventType.Press) {
+                                val localPt = ev.changes.firstOrNull()?.position
+                                if (localPt != null) {
+                                    val rootPt = backdropRootOrigin + localPt
+                                    val outsideInput = chordInputBoxBounds == Rect.Zero || !chordInputBoxBounds.contains(rootPt)
+                                    val outsideCard = dialogCardBounds != Rect.Zero && !dialogCardBounds.contains(rootPt)
+                                    if (outsideInput && (isEditingChords || isChordInputFocused || draftChordText.isNotBlank())) {
+                                        dismissFocus()
+                                        if (outsideCard) {
+                                            ev.changes.forEach { it.consume() }
+                                        }
+                                    } else if (outsideCard) {
+                                        ev.changes.forEach { it.consume() }
+                                        handleDismiss()
+                                    }
+                                }
+                            }
+                        }
+                    }
+                },
+            contentAlignment = Alignment.Center
         ) {
+            Column(
+                modifier = Modifier
+                    .width(dialogWidth)
+                    .heightIn(max = 600.dp)
+                    .onGloballyPositioned { coords -> dialogCardBounds = coords.boundsInRoot() }
+                    .clip(dialogShape)
+                    .background(p.bgElevated)
+                    .glassBorder(dialogShape)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
             // 1. Header
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -199,7 +431,7 @@ fun ChordGrooveGeneratorDialog(
                 Box(
                     modifier = Modifier
                         .size(32.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(
                             Brush.linearGradient(
                                 listOf(p.accentPrimary, p.accentSecondary)
@@ -235,7 +467,7 @@ fun ChordGrooveGeneratorDialog(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                IconToolButton(width = 28.dp, height = 28.dp, onClick = onDismiss) { fg ->
+                IconToolButton(width = 28.dp, height = 28.dp, onClick = ::handleDismiss) { fg ->
                     Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
                 }
             }
@@ -244,9 +476,9 @@ fun ChordGrooveGeneratorDialog(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.bgDeepest.copy(alpha = 0.72f))
-                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(12.dp))
+                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(12.dp))
                     .padding(3.dp),
                 horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
@@ -255,7 +487,7 @@ fun ChordGrooveGeneratorDialog(
                     label = if (isZh) "和弦进行" else "Chords",
                     selected = activeTab == GrooveGeneratorTab.CHORDS,
                     accent = p.accentPrimary,
-                    onClick = { activeTab = GrooveGeneratorTab.CHORDS },
+                    onClick = { handleTabChange(GrooveGeneratorTab.CHORDS) },
                     modifier = Modifier.weight(1f)
                 )
                 GrooveTabPill(
@@ -263,7 +495,7 @@ fun ChordGrooveGeneratorDialog(
                     label = if (isZh) "贝斯线" else "Bass",
                     selected = activeTab == GrooveGeneratorTab.BASS,
                     accent = p.accentSecondary,
-                    onClick = { activeTab = GrooveGeneratorTab.BASS },
+                    onClick = { handleTabChange(GrooveGeneratorTab.BASS) },
                     modifier = Modifier.weight(1f)
                 )
                 GrooveTabPill(
@@ -271,7 +503,7 @@ fun ChordGrooveGeneratorDialog(
                     label = if (isZh) "鼓组律动" else "Drums",
                     selected = activeTab == GrooveGeneratorTab.DRUMS,
                     accent = p.accentAmber,
-                    onClick = { activeTab = GrooveGeneratorTab.DRUMS },
+                    onClick = { handleTabChange(GrooveGeneratorTab.DRUMS) },
                     modifier = Modifier.weight(1f)
                 )
             }
@@ -303,18 +535,22 @@ fun ChordGrooveGeneratorDialog(
                                 val isSel = selectedPresetId == preset.id
                                 Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(StudioRoundedShape(9.dp))
                                         .background(
                                             if (isSel) tabAccent.copy(alpha = 0.22f) else p.bgSurface
                                         )
                                         .border(
                                             width = 0.75.dp,
                                             color = if (isSel) tabAccent.copy(alpha = 0.6f) else p.borderHairline,
-                                            shape = RoundedCornerShape(9.dp)
+                                            shape = StudioRoundedShape(9.dp)
                                         )
                                         .clickable {
+                                            releaseHeldChord()
+                                            dismissFocus()
                                             selectedPresetId = preset.id
-                                            chordInput = preset.chords.joinToString(" - ")
+                                            chordTokens = preset.chords
+                                            cursorIndex = preset.chords.size
+                                            draftChordText = ""
                                             beatsPerChord = preset.beatsPerChord.toFloat().coerceIn(1f, 8f)
                                             chordTexture = preset.suggestedTexture
                                         }
@@ -334,7 +570,7 @@ fun ChordGrooveGeneratorDialog(
                         }
                     }
 
-                    // Editable Chord Progression Input + Quick Chord Append Chips
+                    // Unified Tag-Style Chord Input Box + Quick Chord Append Chips
                     Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -342,11 +578,19 @@ fun ChordGrooveGeneratorDialog(
                             horizontalArrangement = Arrangement.SpaceBetween
                         ) {
                             Text(
-                                text = if (isZh) "和弦级数 / 标记（空格或 - 分隔）" else "Chord Progression (space / - / comma)",
+                                text = if (isZh) {
+                                    "和弦标签（按住标签持续发声，输入空格/回车添加）"
+                                } else {
+                                    "Chord Tags (hold tag to sustain, Space/Enter to add)"
+                                },
                                 color = p.textSecondary,
                                 fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
                             )
+                            Spacer(Modifier.width(6.dp))
                             Text(
                                 text = if (isZh) "${parsedChords.size} 个和弦" else "${parsedChords.size} chords",
                                 color = tabAccent,
@@ -359,84 +603,344 @@ fun ChordGrooveGeneratorDialog(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(11.dp))
+                                .onGloballyPositioned { chordInputBoxBounds = it.boundsInRoot() }
+                                .clip(StudioRoundedShape(11.dp))
                                 .background(p.bgCanvas)
-                                .border(0.75.dp, tabAccent.copy(alpha = 0.35f), RoundedCornerShape(11.dp))
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .border(
+                                    width = if (isEditingChords || isChordInputFocused) 1.dp else 0.75.dp,
+                                    color = if (isEditingChords || isChordInputFocused) tabAccent.copy(alpha = 0.75f) else tabAccent.copy(alpha = 0.35f),
+                                    shape = StudioRoundedShape(11.dp)
+                                )
+                                .padding(horizontal = 9.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.Top,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(Icons.Default.MusicNote, null, tint = tabAccent, modifier = Modifier.size(14.dp))
-                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
-                                if (chordInput.isEmpty()) {
-                                    Text(
-                                        text = "Fmaj7 - G7 - Em7 - Am7",
-                                        color = p.textMuted,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.5.sp
-                                    )
-                                }
-                                BasicTextField(
-                                    value = chordInput,
-                                    onValueChange = {
-                                        chordInput = it
-                                        selectedPresetId = ""
+                            Icon(
+                                Icons.Default.MusicNote,
+                                contentDescription = null,
+                                tint = tabAccent,
+                                modifier = Modifier
+                                    .padding(top = 5.dp)
+                                    .size(14.dp)
+                            )
+
+                            FlowRow(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .clickable(
+                                        interactionSource = remember { MutableInteractionSource() },
+                                        indication = null
+                                    ) {
+                                        beginEditingAt(chordTokens.size)
                                     },
-                                    singleLine = true,
-                                    textStyle = TextStyle(
-                                        color = p.textPrimary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    ),
-                                    cursorBrush = SolidColor(tabAccent),
-                                    modifier = Modifier.fillMaxWidth()
-                                )
-                            }
-                            if (chordInput.isNotEmpty()) {
-                                IconToolButton(width = 22.dp, height = 22.dp, onClick = {
-                                    val tokens = parseChordTokens(chordInput)
-                                    chordInput = tokens.dropLast(1).joinToString(" - ")
-                                    selectedPresetId = ""
-                                }) { fg ->
-                                    Icon(Icons.AutoMirrored.Filled.Backspace, null, tint = fg, modifier = Modifier.size(12.dp))
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                verticalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                @Composable
+                                fun InlineChordEditorSlot(minW: androidx.compose.ui.unit.Dp) {
+                                    Box(
+                                        modifier = Modifier
+                                            .heightIn(min = 24.dp)
+                                            .widthIn(min = minW, max = 180.dp)
+                                            .padding(horizontal = 2.dp, vertical = 2.dp),
+                                        contentAlignment = Alignment.CenterStart
+                                    ) {
+                                        if (draftChordText.isEmpty() && chordTokens.isEmpty()) {
+                                            Text(
+                                                text = if (isZh) "输入和弦后按空格或回车…" else "Type chord + Space/Enter…",
+                                                color = p.textMuted,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                        BasicTextField(
+                                            value = draftChordText,
+                                            onValueChange = { incoming ->
+                                                val (completed, remaining) = extractCompletedChordTokens(incoming)
+                                                if (completed.isNotEmpty()) {
+                                                    insertTokensAtCursor(completed)
+                                                }
+                                                draftChordText = remaining
+                                                if (incoming.isNotEmpty()) {
+                                                    selectedPresetId = ""
+                                                }
+                                            },
+                                            singleLine = true,
+                                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                            keyboardActions = KeyboardActions(
+                                                onDone = { dismissFocus() }
+                                            ),
+                                            textStyle = TextStyle(
+                                                color = p.textPrimary,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 11.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            cursorBrush = SolidColor(tabAccent),
+                                            modifier = Modifier
+                                                .widthIn(min = minW, max = 180.dp)
+                                                .focusRequester(inputFocusRequester)
+                                                .onFocusChanged { isChordInputFocused = it.isFocused }
+                                                .onPreviewKeyEvent { keyEvent ->
+                                                    if (keyEvent.type == KeyEventType.KeyDown) {
+                                                        when (keyEvent.key) {
+                                                            Key.Enter, Key.NumPadEnter, Key.Escape -> {
+                                                                dismissFocus()
+                                                                true
+                                                            }
+                                                            Key.Backspace -> {
+                                                                if (draftChordText.isEmpty()) {
+                                                                    val curPos = cursorIndex.coerceIn(0, chordTokens.size)
+                                                                    if (curPos > 0) {
+                                                                        releaseHeldChord()
+                                                                        chordTokens = chordTokens.toMutableList().also { it.removeAt(curPos - 1) }
+                                                                        cursorIndex = curPos - 1
+                                                                        selectedPresetId = ""
+                                                                        true
+                                                                    } else false
+                                                                } else false
+                                                            }
+                                                            Key.DirectionLeft -> {
+                                                                if (draftChordText.isEmpty() && cursorIndex > 0) {
+                                                                    cursorIndex = (cursorIndex - 1).coerceIn(0, chordTokens.size)
+                                                                    true
+                                                                } else false
+                                                            }
+                                                            Key.DirectionRight -> {
+                                                                if (draftChordText.isEmpty() && cursorIndex < chordTokens.size) {
+                                                                    cursorIndex = (cursorIndex + 1).coerceIn(0, chordTokens.size)
+                                                                    true
+                                                                } else false
+                                                            }
+                                                            else -> false
+                                                        }
+                                                    } else false
+                                                }
+                                        )
+                                    }
                                 }
-                                IconToolButton(width = 22.dp, height = 22.dp, onClick = {
-                                    chordInput = ""
-                                    selectedPresetId = ""
-                                }) { fg ->
-                                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+
+                                @Composable
+                                fun CursorGapSlot(slotIndex: Int) {
+                                    Box(
+                                        modifier = Modifier
+                                            .width(if (isEditingChords) 10.dp else 5.dp)
+                                            .height(24.dp)
+                                            .clickable(
+                                                interactionSource = remember { MutableInteractionSource() },
+                                                indication = null
+                                            ) {
+                                                beginEditingAt(slotIndex)
+                                            },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        if (isEditingChords) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .width(1.dp)
+                                                    .height(12.dp)
+                                                    .background(tabAccent.copy(alpha = 0.22f))
+                                            )
+                                        }
+                                    }
+                                }
+
+                                for (pos in 0..chordTokens.size) {
+                                    if (isEditingChords && pos == safeCursorIndex) {
+                                        val minW = when {
+                                            chordTokens.isEmpty() -> 150.dp
+                                            draftChordText.isEmpty() -> 14.dp
+                                            else -> 42.dp
+                                        }
+                                        InlineChordEditorSlot(minW)
+                                    } else if (pos < chordTokens.size) {
+                                        if (isEditingChords || pos > 0) {
+                                            CursorGapSlot(pos)
+                                        }
+                                    } else if (!isEditingChords) {
+                                        // Trailing "+ Add" / empty hint slot when not editing
+                                        Box(
+                                            modifier = Modifier
+                                                .heightIn(min = 24.dp)
+                                                .clickable(
+                                                    interactionSource = remember { MutableInteractionSource() },
+                                                    indication = null
+                                                ) {
+                                                    beginEditingAt(chordTokens.size)
+                                                }
+                                                .padding(horizontal = 4.dp, vertical = 3.dp),
+                                            contentAlignment = Alignment.CenterStart
+                                        ) {
+                                            Text(
+                                                text = if (chordTokens.isEmpty()) {
+                                                    if (isZh) "点击输入和弦…" else "Tap to type chords…"
+                                                } else {
+                                                    if (isZh) "+ 添加" else "+ Add"
+                                                },
+                                                color = p.textMuted,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+                                    } else {
+                                        // Trailing gap after last tag while cursor is earlier
+                                        CursorGapSlot(chordTokens.size)
+                                    }
+
+                                    if (pos < chordTokens.size) {
+                                        val token = chordTokens[pos]
+                                        val isHeld = heldTagIndex == pos
+                                        val tagShape = StudioRoundedShape(8.dp)
+                                        Row(
+                                            modifier = Modifier
+                                                .clip(tagShape)
+                                                .background(
+                                                    if (isHeld) tabAccent else tabAccent.copy(alpha = 0.14f)
+                                                )
+                                                .border(
+                                                    width = if (isHeld) 1.25.dp else 0.75.dp,
+                                                    color = if (isHeld) tabAccent else tabAccent.copy(alpha = 0.45f),
+                                                    shape = tagShape
+                                                )
+                                                .pointerInput(pos, token, activeTab, chordOctave, bassOctave, addRootBass) {
+                                                    awaitEachGesture {
+                                                        val down = awaitFirstDown(requireUnconsumed = false)
+                                                        down.consume()
+                                                        val session = startHoldAudition(pos, token)
+                                                        try {
+                                                            waitForUpOrCancellation()
+                                                        } finally {
+                                                            releaseHeldChordIfSession(session)
+                                                        }
+                                                    }
+                                                }
+                                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .size(5.dp)
+                                                    .clip(CircleShape)
+                                                    .background(if (isHeld) tabOnAccent else tabAccent)
+                                            )
+                                            Text(
+                                                text = token,
+                                                color = if (isHeld) tabOnAccent else tabAccent,
+                                                fontFamily = FontFamily.Monospace,
+                                                fontSize = 10.5.sp,
+                                                fontWeight = FontWeight.Bold,
+                                                maxLines = 1
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+
+                            // Unified action buttons: Check (finish & dismiss focus) / Backspace (at cursor) / Clear all
+                            Row(
+                                modifier = Modifier.padding(top = 1.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                if (isEditingChords || isChordInputFocused || draftChordText.isNotEmpty()) {
+                                    IconToolButton(
+                                        width = 24.dp,
+                                        height = 24.dp,
+                                        cornerRadius = 7.dp,
+                                        onClick = ::dismissFocus
+                                    ) { fg ->
+                                        Icon(Icons.Default.Check, null, tint = fg, modifier = Modifier.size(13.dp))
+                                    }
+                                }
+                                if (chordTokens.isNotEmpty() || draftChordText.isNotEmpty()) {
+                                    IconToolButton(
+                                        width = 24.dp,
+                                        height = 24.dp,
+                                        cornerRadius = 7.dp,
+                                        onClick = {
+                                            releaseHeldChord()
+                                            if (draftChordText.isNotEmpty()) {
+                                                draftChordText = draftChordText.dropLast(1)
+                                            } else if (chordTokens.isNotEmpty()) {
+                                                val removeIdx = if (isEditingChords) {
+                                                    (cursorIndex.coerceIn(0, chordTokens.size) - 1)
+                                                } else {
+                                                    chordTokens.lastIndex
+                                                }
+                                                if (removeIdx in chordTokens.indices) {
+                                                    chordTokens = chordTokens.toMutableList().also { it.removeAt(removeIdx) }
+                                                    cursorIndex = removeIdx.coerceIn(0, chordTokens.size)
+                                                }
+                                            }
+                                            selectedPresetId = ""
+                                        }
+                                    ) { fg ->
+                                        Icon(Icons.AutoMirrored.Filled.Backspace, null, tint = fg, modifier = Modifier.size(13.dp))
+                                    }
+                                    IconToolButton(
+                                        width = 24.dp,
+                                        height = 24.dp,
+                                        cornerRadius = 7.dp,
+                                        onClick = {
+                                            releaseHeldChord()
+                                            chordTokens = emptyList()
+                                            cursorIndex = 0
+                                            draftChordText = ""
+                                            selectedPresetId = ""
+                                        }
+                                    ) { fg ->
+                                        Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(13.dp))
+                                    }
                                 }
                             }
                         }
 
                         // Quick chord token append chips
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            QUICK_CHORD_TOKENS.forEach { token ->
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
-                                        .background(p.bgSurface)
-                                        .border(0.5.dp, p.borderHairline, RoundedCornerShape(8.dp))
-                                        .clickable {
-                                            selectedPresetId = ""
-                                            val trimmed = chordInput.trim()
-                                            chordInput = if (trimmed.isEmpty()) token else "$trimmed - $token"
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 4.dp)
-                                ) {
-                                    Text(
-                                        text = "+ $token",
-                                        color = p.textPrimary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 9.5.sp,
-                                        fontWeight = FontWeight.SemiBold
-                                    )
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = if (isZh) "快捷追加" else "Quick append",
+                                color = p.textMuted,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState()),
+                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                            ) {
+                                QUICK_CHORD_TOKENS.forEach { token ->
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(StudioRoundedShape(8.dp))
+                                            .background(p.bgSurface)
+                                            .border(0.5.dp, p.borderHairline, StudioRoundedShape(8.dp))
+                                            .clickable {
+                                                if (isEditingChords) {
+                                                    commitDraftChordText()
+                                                    insertTokensAtCursor(listOf(token))
+                                                } else {
+                                                    dismissFocus()
+                                                    selectedPresetId = ""
+                                                    chordTokens = chordTokens + token
+                                                    cursorIndex = chordTokens.size
+                                                }
+                                            }
+                                            .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    ) {
+                                        Text(
+                                            text = "+ $token",
+                                            color = p.textPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 9.5.sp,
+                                            fontWeight = FontWeight.SemiBold
+                                        )
+                                    }
                                 }
                             }
                         }
@@ -464,9 +968,12 @@ fun ChordGrooveGeneratorDialog(
                                     val sel = chordTexture == tex
                                     Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(9.dp))
+                                            .clip(StudioRoundedShape(9.dp))
                                             .background(if (sel) p.accentPrimary else p.bgSurface)
-                                            .clickable { chordTexture = tex }
+                                            .clickable {
+                                                dismissFocus()
+                                                chordTexture = tex
+                                            }
                                             .padding(horizontal = 10.dp, vertical = 5.dp)
                                     ) {
                                         Text(
@@ -495,7 +1002,10 @@ fun ChordGrooveGeneratorDialog(
                                 valueText = "${beatsPerChord.roundToInt()}b",
                                 accentColor = p.accentPrimary,
                                 defaultValue = 4f,
-                                onValueChange = { beatsPerChord = it.roundToInt().toFloat() },
+                                onValueChange = {
+                                    if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                    beatsPerChord = it.roundToInt().toFloat()
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                             StudioIntStepperSlider(
@@ -507,7 +1017,10 @@ fun ChordGrooveGeneratorDialog(
                                 valueText = "C$chordOctave",
                                 accentColor = p.accentPrimary,
                                 defaultValue = 4,
-                                onValueChange = { chordOctave = it },
+                                onValueChange = {
+                                    if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                    chordOctave = it
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -521,7 +1034,10 @@ fun ChordGrooveGeneratorDialog(
                             valueText = "${chordVelocityPct.roundToInt()}%",
                             accentColor = p.accentPrimary,
                             defaultValue = 78f,
-                            onValueChange = { chordVelocityPct = it },
+                            onValueChange = {
+                                if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                chordVelocityPct = it
+                            },
                             modifier = Modifier.fillMaxWidth()
                         )
 
@@ -535,7 +1051,10 @@ fun ChordGrooveGeneratorDialog(
                                 label = if (isZh) "声部平滑导进" else "Voice Leading",
                                 checked = voiceLeading,
                                 accent = p.accentPrimary,
-                                onToggle = { voiceLeading = !voiceLeading },
+                                onToggle = {
+                                    dismissFocus()
+                                    voiceLeading = !voiceLeading
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                             GrooveTogglePill(
@@ -543,7 +1062,10 @@ fun ChordGrooveGeneratorDialog(
                                 label = if (isZh) "叠加低音根音" else "Root Bass",
                                 checked = addRootBass,
                                 accent = p.accentSecondary,
-                                onToggle = { addRootBass = !addRootBass },
+                                onToggle = {
+                                    dismissFocus()
+                                    addRootBass = !addRootBass
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -568,9 +1090,12 @@ fun ChordGrooveGeneratorDialog(
                                     val sel = bassStyle == st
                                     Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(9.dp))
+                                            .clip(StudioRoundedShape(9.dp))
                                             .background(if (sel) p.accentSecondary else p.bgSurface)
-                                            .clickable { bassStyle = st }
+                                            .clickable {
+                                                dismissFocus()
+                                                bassStyle = st
+                                            }
                                             .padding(horizontal = 10.dp, vertical = 5.dp)
                                     ) {
                                         Text(
@@ -598,7 +1123,10 @@ fun ChordGrooveGeneratorDialog(
                                 valueText = "${beatsPerChord.roundToInt()}b",
                                 accentColor = p.accentSecondary,
                                 defaultValue = 4f,
-                                onValueChange = { beatsPerChord = it.roundToInt().toFloat() },
+                                onValueChange = {
+                                    if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                    beatsPerChord = it.roundToInt().toFloat()
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                             StudioIntStepperSlider(
@@ -610,7 +1138,10 @@ fun ChordGrooveGeneratorDialog(
                                 valueText = "C$bassOctave",
                                 accentColor = p.accentSecondary,
                                 defaultValue = 2,
-                                onValueChange = { bassOctave = it },
+                                onValueChange = {
+                                    if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                    bassOctave = it
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -624,7 +1155,10 @@ fun ChordGrooveGeneratorDialog(
                             valueText = "${bassVelocityPct.roundToInt()}%",
                             accentColor = p.accentSecondary,
                             defaultValue = 86f,
-                            onValueChange = { bassVelocityPct = it },
+                            onValueChange = {
+                                if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                bassVelocityPct = it
+                            },
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -648,9 +1182,12 @@ fun ChordGrooveGeneratorDialog(
                                     val sel = drumStyle == st
                                     Box(
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(9.dp))
+                                            .clip(StudioRoundedShape(9.dp))
                                             .background(if (sel) p.accentAmber else p.bgSurface)
-                                            .clickable { drumStyle = st }
+                                            .clickable {
+                                                dismissFocus()
+                                                drumStyle = st
+                                            }
                                             .padding(horizontal = 10.dp, vertical = 5.dp)
                                     ) {
                                         Text(
@@ -678,7 +1215,10 @@ fun ChordGrooveGeneratorDialog(
                                 valueText = if (isZh) "$drumBars 小节" else "${drumBars}B",
                                 accentColor = p.accentAmber,
                                 defaultValue = 4,
-                                onValueChange = { drumBars = it },
+                                onValueChange = {
+                                    if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                    drumBars = it
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                             StudioCompactSlider(
@@ -690,7 +1230,10 @@ fun ChordGrooveGeneratorDialog(
                                 valueText = "${drumVelocityPct.roundToInt()}%",
                                 accentColor = p.accentAmber,
                                 defaultValue = 88f,
-                                onValueChange = { drumVelocityPct = it },
+                                onValueChange = {
+                                    if (isChordInputFocused || draftChordText.isNotBlank()) dismissFocus()
+                                    drumVelocityPct = it
+                                },
                                 modifier = Modifier.weight(1f)
                             )
                         }
@@ -700,7 +1243,10 @@ fun ChordGrooveGeneratorDialog(
                             label = if (isZh) "末尾小节自动鼓组加花 (Last-Bar Fill)" else "Last-Bar Tom & Snare Fill",
                             checked = drumFillLastBar,
                             accent = p.accentAmber,
-                            onToggle = { drumFillLastBar = !drumFillLastBar },
+                            onToggle = {
+                                dismissFocus()
+                                drumFillLastBar = !drumFillLastBar
+                            },
                             modifier = Modifier.fillMaxWidth()
                         )
                     }
@@ -712,7 +1258,15 @@ fun ChordGrooveGeneratorDialog(
                     totalLengthBeats = totalLengthBeats,
                     beatsPerBar = safeBpb,
                     accentColor = tabAccent,
-                    isZh = isZh
+                    onAccentColor = tabOnAccent,
+                    isPreviewPlaying = isPreviewPlaying,
+                    isZh = isZh,
+                    onTogglePreview = {
+                        dismissFocus()
+                        if (previewNotes.isNotEmpty() || isPreviewPlaying) {
+                            onTogglePreview(previewNotes, totalLengthBeats, currentInstrumentKey)
+                        }
+                    }
                 )
             }
 
@@ -727,14 +1281,14 @@ fun ChordGrooveGeneratorDialog(
                     modifier = Modifier
                         .weight(1f)
                         .height(36.dp)
-                        .clip(RoundedCornerShape(11.dp))
+                        .clip(StudioRoundedShape(11.dp))
                         .background(
                             if (canInsert) p.bgSurface else p.bgSurface.copy(alpha = 0.45f)
                         )
                         .border(
                             width = 0.75.dp,
                             color = if (canInsert) tabAccent.copy(alpha = 0.45f) else p.borderHairline,
-                            shape = RoundedCornerShape(11.dp)
+                            shape = StudioRoundedShape(11.dp)
                         )
                         .clickable(enabled = canInsert) { dispatchApply(createNewTrack = false) }
                         .padding(horizontal = 10.dp),
@@ -768,7 +1322,7 @@ fun ChordGrooveGeneratorDialog(
                     modifier = Modifier
                         .weight(1f)
                         .height(36.dp)
-                        .clip(RoundedCornerShape(11.dp))
+                        .clip(StudioRoundedShape(11.dp))
                         .background(if (canCreate) tabAccent else p.bgSurface.copy(alpha = 0.45f))
                         .clickable(enabled = canCreate) { dispatchApply(createNewTrack = true) }
                         .padding(horizontal = 10.dp),
@@ -792,6 +1346,7 @@ fun ChordGrooveGeneratorDialog(
                     )
                 }
             }
+            }
         }
     }
 }
@@ -806,7 +1361,7 @@ private fun GrooveTabPill(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(9.dp)
+    val shape = StudioRoundedShape(9.dp)
     Row(
         modifier = modifier
             .height(30.dp)
@@ -848,7 +1403,7 @@ private fun GrooveTogglePill(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
     Row(
         modifier = modifier
             .height(32.dp)
@@ -881,7 +1436,7 @@ private fun GrooveTogglePill(
         )
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .clip(StudioRoundedShape(6.dp))
                 .background(if (checked) accent else p.bgPanel)
                 .padding(horizontal = 6.dp, vertical = 2.dp)
         ) {
@@ -902,12 +1457,17 @@ private fun MiniPianoRollPreviewStrip(
     totalLengthBeats: Double,
     beatsPerBar: Double,
     accentColor: Color,
-    isZh: Boolean
+    onAccentColor: Color,
+    isPreviewPlaying: Boolean,
+    isZh: Boolean,
+    onTogglePreview: () -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = StudioRoundedShape(12.dp)
     val safeLen = totalLengthBeats.coerceAtLeast(1.0)
     val bars = safeLen / beatsPerBar.coerceAtLeast(1.0)
+    val canPreview = notes.isNotEmpty() || isPreviewPlaying
+    val previewBtnShape = StudioRoundedShape(9.dp)
 
     Column(
         modifier = Modifier
@@ -921,35 +1481,92 @@ private fun MiniPianoRollPreviewStrip(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
                 Icon(Icons.Default.Visibility, null, tint = accentColor, modifier = Modifier.size(12.dp))
                 Text(
                     text = if (isZh) "实时音符预览" else "Live Pattern Preview",
                     color = p.textSecondary,
                     fontSize = 9.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1
+                )
+                Text(
+                    text = if (isZh) {
+                        "· ${notes.size} 音符 · ${"%.1f".format(bars)} 小节"
+                    } else {
+                        "· ${notes.size} notes · ${"%.1f".format(bars)} bars"
+                    },
+                    color = accentColor,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 9.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
-            Text(
-                text = if (isZh) {
-                    "${notes.size} 音符 · ${"%.1f".format(bars)} 小节"
-                } else {
-                    "${notes.size} notes · ${"%.1f".format(bars)} bars"
-                },
-                color = accentColor,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.5.sp,
-                fontWeight = FontWeight.Bold
-            )
+            Row(
+                modifier = Modifier
+                    .clip(previewBtnShape)
+                    .background(
+                        when {
+                            isPreviewPlaying -> accentColor
+                            canPreview -> accentColor.copy(alpha = 0.16f)
+                            else -> p.bgSurface.copy(alpha = 0.45f)
+                        }
+                    )
+                    .border(
+                        width = 0.75.dp,
+                        color = when {
+                            isPreviewPlaying -> accentColor
+                            canPreview -> accentColor.copy(alpha = 0.48f)
+                            else -> p.borderHairline
+                        },
+                        shape = previewBtnShape
+                    )
+                    .clickable(enabled = canPreview) { onTogglePreview() }
+                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(
+                    imageVector = if (isPreviewPlaying) Icons.Default.Stop else Icons.Default.PlayArrow,
+                    contentDescription = null,
+                    tint = when {
+                        isPreviewPlaying -> onAccentColor
+                        canPreview -> accentColor
+                        else -> p.textMuted.copy(alpha = 0.45f)
+                    },
+                    modifier = Modifier.size(13.dp)
+                )
+                Text(
+                    text = if (isPreviewPlaying) {
+                        if (isZh) "停止预览" else "Stop"
+                    } else {
+                        if (isZh) "试听预览" else "Preview"
+                    },
+                    color = when {
+                        isPreviewPlaying -> onAccentColor
+                        canPreview -> accentColor
+                        else -> p.textMuted.copy(alpha = 0.45f)
+                    },
+                    fontSize = 9.5.sp,
+                    fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+            }
         }
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(64.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(StudioRoundedShape(8.dp))
                 .background(p.bgCanvas.copy(alpha = 0.88f))
         ) {
             if (notes.isEmpty()) {
@@ -1004,12 +1621,35 @@ private fun MiniPianoRollPreviewStrip(
     }
 }
 
+private fun extractCompletedChordTokens(raw: String): Pair<List<String>, String> {
+    if (raw.isEmpty()) return emptyList<String>() to ""
+    val lastChar = raw.last()
+    if (lastChar.isWhitespace() || lastChar == ',' || lastChar == ';' || lastChar == '|') {
+        return parseChordTokens(raw) to ""
+    }
+    if (lastChar == '-') {
+        val beforeDash = raw.dropLast(1).trim()
+        if (beforeDash.isNotEmpty() && Regex("[A-Ga-g]").containsMatchIn(beforeDash)) {
+            return parseChordTokens(beforeDash) to ""
+        }
+    }
+    val normalized = raw.replace(Regex("\\s*-\\s*(?=[A-Ga-g])"), " ")
+    val lastSepIdx = normalized.indexOfLast { it.isWhitespace() || it == ',' || it == ';' || it == '|' }
+    if (lastSepIdx >= 0) {
+        val head = normalized.substring(0, lastSepIdx)
+        val tail = normalized.substring(lastSepIdx + 1)
+        return parseChordTokens(head) to tail
+    }
+    return emptyList<String>() to raw
+}
+
 private fun parseChordTokens(raw: String): List<String> {
     if (raw.isBlank()) return emptyList()
-    // Split cleanly on whitespace, commas, pipes, or dashes preceding a chord root (A-G)
+    // Split cleanly on whitespace, commas, semicolons, pipes, or dashes preceding a chord root (A-G);
+    // never split on '/' so slash chords like C/G or Fmaj7/C stay intact.
     return raw
         .replace(Regex("\\s*-\\s*(?=[A-Ga-g])"), " ")
-        .split(Regex("[\\s,|]+"))
+        .split(Regex("[\\s,;|]+"))
         .map { it.trim().trim('-') }
         .filter { it.isNotEmpty() }
 }

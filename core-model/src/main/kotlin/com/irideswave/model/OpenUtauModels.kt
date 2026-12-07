@@ -78,8 +78,9 @@ data class OpenUtauCharacterYaml(
     fun toPrefixMapOverlay(): OpenUtauPrefixMap {
         if (subbanks.isEmpty()) return OpenUtauPrefixMap()
         val map = LinkedHashMap<Int, OpenUtauPrefixRule>()
+        val defaultColor = if (subbanks.any { it.color.isBlank() }) "" else subbanks.first().color
         for (sb in subbanks) {
-            if (sb.color.isNotBlank()) continue // default voice color first
+            if (sb.color != defaultColor) continue
             val rule = OpenUtauPrefixRule(prefix = sb.prefix, suffix = sb.suffix)
             if (sb.toneRanges.isEmpty()) {
                 for (p in 24..107) map.putIfAbsent(p, rule)
@@ -161,17 +162,17 @@ object OpenUtauOtoParser {
      */
     fun parseOtoIni(text: String, subDirPrefix: String = ""): List<OpenUtauOtoEntry> {
         val out = mutableListOf<OpenUtauOtoEntry>()
-        val prefix = subDirPrefix.trim('/', '\\').let { if (it.isEmpty()) "" else "$it/" }
+        val prefix = subDirPrefix.replace('\\', '/').trim('/').let { if (it.isEmpty()) "" else "$it/" }
         text.lineSequence().forEach { raw ->
             val line = raw.trim().removePrefix("\uFEFF")
             if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) return@forEach
             val eq = line.indexOf('=')
             if (eq <= 0) return@forEach
-            val wavName = line.substring(0, eq).trim()
+            val wavName = line.substring(0, eq).trim().replace('\\', '/').trimStart('/')
             if (wavName.isEmpty()) return@forEach
             val fields = line.substring(eq + 1).split(',')
             val rawAlias = fields.getOrNull(0)?.trim().orEmpty()
-            val alias = rawAlias.ifEmpty { wavName.substringBeforeLast('.') }
+            val alias = rawAlias.ifEmpty { wavName.substringAfterLast('/').substringBeforeLast('.') }
             val offset = fields.getOrNull(1)?.trim()?.toDoubleOrNull() ?: 0.0
             val consonant = fields.getOrNull(2)?.trim()?.toDoubleOrNull() ?: 60.0
             val cutoff = fields.getOrNull(3)?.trim()?.toDoubleOrNull() ?: -50.0
@@ -470,8 +471,10 @@ object OpenUtauPhonemizer {
                 m.putIfAbsent(rom, dig)
             }
         }
-        // Common Hepburn/Kunrei aliases
+        // Common Hepburn/Kunrei/L-R aliases (so default "la" lyric also maps cleanly to Japanese UTAU ら)
         m["si"] = "し"; m["ti"] = "ち"; m["tu"] = "つ"; m["hu"] = "ふ"; m["zi"] = "じ"
+        m["la"] = "ら"; m["li"] = "り"; m["lu"] = "る"; m["le"] = "れ"; m["lo"] = "ろ"
+        m["fa"] = "ふぁ"; m["fi"] = "ふぃ"; m["fe"] = "ふぇ"; m["fo"] = "ふぉ"
         m
     }
 

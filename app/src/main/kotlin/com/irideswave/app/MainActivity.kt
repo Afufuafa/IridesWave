@@ -1,6 +1,9 @@
 package com.irideswave.app
 
+import android.content.pm.ActivityInfo
+import android.os.Build
 import android.os.Bundle
+import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.core.view.WindowCompat
@@ -12,6 +15,7 @@ import com.irideswave.app.storage.ProjectStorage
 import com.irideswave.app.ui.DawWorkspaceScreen
 import com.irideswave.engine.HardwareMidiManager
 import com.irideswave.engine.IridesAudioEngine
+import com.irideswave.model.AppScreenOrientation
 import com.irideswave.model.DemoProjectFactory
 
 class MainActivity : ComponentActivity() {
@@ -25,6 +29,15 @@ class MainActivity : ComponentActivity() {
         DiagnosticLogger.install(applicationContext)
 
         WindowCompat.setDecorFitsSystemWindows(window, false)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+            window.attributes = window.attributes.apply {
+                layoutInDisplayCutoutMode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+                } else {
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+                }
+            }
+        }
         WindowInsetsControllerCompat(window, window.decorView).apply {
             hide(WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.navigationBars())
             systemBarsBehavior = WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
@@ -34,6 +47,11 @@ class MainActivity : ComponentActivity() {
             ensureDemoProjectSeeded()
         }
         val savedSettings = storage.loadSettings()
+        requestedOrientation = when (savedSettings.screenOrientation) {
+            AppScreenOrientation.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            AppScreenOrientation.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            AppScreenOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
         val initialBundle = if (savedSettings.launchDirectlyToStudio) {
             val preferred = savedSettings.lastOpenedProjectFileName.takeIf { it.isNotBlank() }
                 ?.let { storage.loadProjectBundle(it) }
@@ -63,6 +81,20 @@ class MainActivity : ComponentActivity() {
                 initialProject = starterProject,
                 initialSettings = savedSettings
             )
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (::audioEngine.isInitialized) {
+            audioEngine.resumeAudio()
+        }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        if (::audioEngine.isInitialized) {
+            audioEngine.pauseAudio()
         }
     }
 

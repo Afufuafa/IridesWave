@@ -76,6 +76,7 @@ import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.i18n.formatWorkDuration
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.ConnectedMidiDevice
 import com.irideswave.model.ProjectFolder
@@ -278,9 +279,7 @@ fun HomeScreen(
                             painter = painterResource(R.drawable.ic_irides_logo),
                             contentDescription = s.appName,
                             contentScale = ContentScale.Fit,
-                            modifier = Modifier
-                                .size(32.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                            modifier = Modifier.size(32.dp)
                         )
                         Text(
                             text = s.appName,
@@ -294,7 +293,7 @@ fun HomeScreen(
                     Row(
                         modifier = Modifier
                             .height(34.dp)
-                            .clip(RoundedCornerShape(17.dp))
+                            .clip(StudioRoundedShape(17.dp))
                             .background(p.accentPrimary)
                             .clickable { onCreateBlankProject() }
                             .padding(horizontal = 12.dp),
@@ -305,7 +304,7 @@ fun HomeScreen(
                         Text(s.homeNewBlank, color = p.onAccent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Box {
-                        val moreShape = RoundedCornerShape(17.dp)
+                        val moreShape = StudioRoundedShape(17.dp)
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
@@ -353,7 +352,7 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val searchShape = RoundedCornerShape(17.dp)
+                    val searchShape = StudioRoundedShape(17.dp)
                     Row(
                         modifier = Modifier
                             .weight(1f)
@@ -402,7 +401,7 @@ fun HomeScreen(
                             )
                         }
                     }
-                    val selShape = RoundedCornerShape(17.dp)
+                    val selShape = StudioRoundedShape(17.dp)
                     Row(
                         modifier = Modifier
                             .height(34.dp)
@@ -445,9 +444,7 @@ fun HomeScreen(
                         painter = painterResource(R.drawable.ic_irides_logo),
                         contentDescription = s.appName,
                         contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .size(36.dp)
-                            .clip(RoundedCornerShape(11.dp))
+                        modifier = Modifier.size(36.dp)
                     )
                     Text(
                         text = s.appName,
@@ -461,7 +458,7 @@ fun HomeScreen(
                 Spacer(Modifier.weight(1f))
 
                 if (connectedMidiDevices.isNotEmpty()) {
-                    val midiShape = RoundedCornerShape(18.dp)
+                    val midiShape = StudioRoundedShape(18.dp)
                     Row(
                         modifier = Modifier
                             .height(36.dp)
@@ -479,7 +476,7 @@ fun HomeScreen(
                 }
 
                 // Search Capsule
-                val searchShape = RoundedCornerShape(18.dp)
+                val searchShape = StudioRoundedShape(18.dp)
                 Row(
                     modifier = Modifier
                         .width(210.dp)
@@ -537,7 +534,7 @@ fun HomeScreen(
                     Row(
                         modifier = Modifier
                             .height(36.dp)
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(StudioRoundedShape(18.dp))
                             .background(p.accentPrimary)
                             .clickable { onCreateBlankProject() }
                             .padding(horizontal = 15.dp),
@@ -548,7 +545,7 @@ fun HomeScreen(
                         Text(s.homeNewBlank, color = p.onAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
                     }
                     Box {
-                        val moreShape = RoundedCornerShape(18.dp)
+                        val moreShape = StudioRoundedShape(18.dp)
                         Box(
                             modifier = Modifier
                                 .size(36.dp)
@@ -585,7 +582,7 @@ fun HomeScreen(
                 }
 
                 // Top-Right "Select / Done" Multi-Select Toggle
-                val selShape = RoundedCornerShape(18.dp)
+                val selShape = StudioRoundedShape(18.dp)
                 Row(
                     modifier = Modifier
                         .height(36.dp)
@@ -628,7 +625,7 @@ fun HomeScreen(
 
             // ================= UNIFIED DESKTOP GRID (FOLDERS + PROJECTS TOGETHER!) =================
             if (desktopEntries.isEmpty()) {
-                val emptyShape = RoundedCornerShape(22.dp)
+                val emptyShape = StudioRoundedShape(22.dp)
                 Box(
                     modifier = Modifier
                         .weight(1f)
@@ -764,7 +761,7 @@ fun HomeScreen(
             ) {
                 // Visual Drop-Out Hint Pill when dragging a project outside the folder window!
                 if (isDraggingOutOfFolder) {
-                    val hintShape = RoundedCornerShape(18.dp)
+                    val hintShape = StudioRoundedShape(18.dp)
                     Row(
                         modifier = Modifier
                             .align(Alignment.TopCenter)
@@ -791,7 +788,7 @@ fun HomeScreen(
         ) {
             val fld = rememberedOpenFolder ?: return@AnimatedVisibility
             val fldColor = Color(fld.colorHex)
-            val overlayShape = RoundedCornerShape(26.dp)
+            val overlayShape = StudioRoundedShape(26.dp)
 
             Column(
                 modifier = Modifier
@@ -832,7 +829,7 @@ fun HomeScreen(
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(fldColor.copy(alpha = 0.22f)),
                             contentAlignment = Alignment.Center
                         ) {
@@ -869,7 +866,7 @@ fun HomeScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(18.dp))
+                            .clip(StudioRoundedShape(18.dp))
                             .background(p.bgPanel.copy(alpha = 0.6f)),
                         contentAlignment = Alignment.Center
                     ) {
@@ -983,7 +980,7 @@ fun HomeScreen(
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 18.dp)
         ) {
-            val barShape = RoundedCornerShape(22.dp)
+            val barShape = StudioRoundedShape(22.dp)
             val currentScopeProjects = if (activeOpenFolder != null) openedFolderProjects else projects
             Row(
                 modifier = Modifier
@@ -1007,7 +1004,7 @@ fun HomeScreen(
                 // Select All / Clear
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(p.bgSurface)
                         .clickable {
                             selectedFiles = if (selectedFiles.size == currentScopeProjects.size) emptySet()
@@ -1024,7 +1021,7 @@ fun HomeScreen(
                 // Move to Folder (or Remove from Folder)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(if (selectedFiles.isNotEmpty()) p.accentPrimary.copy(alpha = 0.2f) else p.bgSurface.copy(alpha = 0.4f))
                         .clickable(enabled = selectedFiles.isNotEmpty()) { showMoveFolderPicker = true }
                         .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -1038,7 +1035,7 @@ fun HomeScreen(
                 // Batch Delete (opens confirmation dialog in parent)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(if (selectedFiles.isNotEmpty()) p.accentArm.copy(alpha = 0.18f) else p.bgSurface.copy(alpha = 0.4f))
                         .clickable(enabled = selectedFiles.isNotEmpty()) {
                             onDeleteProjects(selectedFiles)
@@ -1055,7 +1052,7 @@ fun HomeScreen(
 
         // ================= FLOATING DRAG BADGE WHEN DRAGGING PROJECTS IN / OUT OF FOLDERS =================
         if (draggingFileNames.isNotEmpty() && dragTotalDist > 12f) {
-            val badgeShape = RoundedCornerShape(16.dp)
+            val badgeShape = StudioRoundedShape(16.dp)
             val badgeBg = if (isDraggingOutOfFolder || hoveredFolderId != null) p.accentPrimary else p.bgElevated
             val badgeFg = if (isDraggingOutOfFolder || hoveredFolderId != null) p.onAccent else p.textPrimary
             Row(
@@ -1086,7 +1083,7 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { showCreateFolderDialog = false },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.homeNewFolder, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
@@ -1094,7 +1091,7 @@ fun HomeScreen(
                     onValueChange = { name = it },
                     singleLine = true,
                     placeholder = { Text(s.homeFolderNameHint, color = p.textMuted, fontSize = 12.sp) },
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -1122,14 +1119,14 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { renamingFolder = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.menuRename, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -1156,14 +1153,14 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { showMoveFolderPicker = false },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.homeMoveToFolder, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(StudioRoundedShape(12.dp))
                             .background(p.bgPanel)
                             .clickable {
                                 onMoveProjectsToFolder(selectedFiles, null)
@@ -1181,7 +1178,7 @@ fun HomeScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(StudioRoundedShape(12.dp))
                                 .background(p.bgPanel)
                                 .clickable {
                                     onMoveProjectsToFolder(selectedFiles, fld.id)
@@ -1208,14 +1205,14 @@ fun HomeScreen(
         AlertDialog(
             onDismissRequest = { renamingMeta = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.homeRenameProject, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = textVal,
                     onValueChange = { textVal = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -1256,7 +1253,7 @@ private fun FolderDesktopCard(
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
     val fldColor = Color(folder.colorHex)
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = StudioRoundedShape(20.dp)
     var menuExpanded by remember { mutableStateOf(false) }
 
     val view = LocalView.current
@@ -1315,7 +1312,7 @@ private fun FolderDesktopCard(
                     .fillMaxWidth()
                     .height(114.dp)
                     .padding(10.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(StudioRoundedShape(14.dp))
                     .background(p.bgDeepest.copy(alpha = if (p.isLight) 0.55f else 0.85f))
                     .padding(8.dp)
             ) {
@@ -1344,7 +1341,7 @@ private fun FolderDesktopCard(
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxHeight()
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(StudioRoundedShape(8.dp))
                                             .background(
                                                 if (child != null) p.bgSurface.copy(alpha = 0.92f)
                                                 else p.bgSurface.copy(alpha = 0.22f)
@@ -1451,7 +1448,7 @@ private fun TemplatePill(
     onClick: () -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(17.dp)
+    val shape = StudioRoundedShape(17.dp)
     Row(
         modifier = Modifier
             .height(34.dp)
@@ -1500,7 +1497,7 @@ private fun ProjectGalleryCard(
     val p = LocalStudioPalette.current
     var menuExpanded by remember { mutableStateOf(false) }
     var cardRootOrigin by remember { mutableStateOf(Offset.Zero) }
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = StudioRoundedShape(20.dp)
 
     val startCb by rememberUpdatedState(onLongPressDragStart)
     val deltaCb by rememberUpdatedState(onLongPressDragDelta)
@@ -1569,7 +1566,7 @@ private fun ProjectGalleryCard(
                     .fillMaxWidth()
                     .height(114.dp)
                     .padding(10.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .clip(StudioRoundedShape(14.dp))
                     .background(p.bgDeepest.copy(alpha = if (p.isLight) 0.55f else 0.85f))
             ) {
                 val trackColors = meta.trackColors.ifEmpty {
@@ -1624,7 +1621,7 @@ private fun ProjectGalleryCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(p.bgPanel.copy(alpha = 0.88f))
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),

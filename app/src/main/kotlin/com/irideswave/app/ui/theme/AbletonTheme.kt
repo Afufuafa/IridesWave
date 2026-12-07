@@ -1,8 +1,10 @@
 package com.irideswave.app.ui.theme
 
 import android.os.Build
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.ColorScheme
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Shapes
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
@@ -67,6 +69,33 @@ data class StudioPalette(
  */
 fun StudioPalette.scaledRadius(baseDp: Dp): Dp =
     (baseDp.value * cornerRadiusScale.coerceIn(0.40f, 1.40f)).dp
+
+fun StudioPalette.roundedShape(baseDp: Dp): RoundedCornerShape =
+    RoundedCornerShape(scaledRadius(baseDp))
+
+fun StudioPalette.roundedShape(
+    topStart: Dp = 0.dp,
+    topEnd: Dp = 0.dp,
+    bottomEnd: Dp = 0.dp,
+    bottomStart: Dp = 0.dp
+): RoundedCornerShape = RoundedCornerShape(
+    topStart = scaledRadius(topStart),
+    topEnd = scaledRadius(topEnd),
+    bottomEnd = scaledRadius(bottomEnd),
+    bottomStart = scaledRadius(bottomStart)
+)
+
+@Composable
+fun StudioRoundedShape(size: Dp): RoundedCornerShape =
+    LocalStudioPalette.current.roundedShape(size)
+
+@Composable
+fun StudioRoundedShape(
+    topStart: Dp = 0.dp,
+    topEnd: Dp = 0.dp,
+    bottomEnd: Dp = 0.dp,
+    bottomStart: Dp = 0.dp
+): RoundedCornerShape = LocalStudioPalette.current.roundedShape(topStart, topEnd, bottomEnd, bottomStart)
 
 /**
  * Computes a contrast-adjusted specular highlight alpha for directional glass rims.
@@ -642,9 +671,19 @@ fun IridesStudioTheme(
             onSurface = palette.textPrimary
         )
     }
+    val shapes = remember(palette.cornerRadiusScale) {
+        Shapes(
+            extraSmall = palette.roundedShape(4.dp),
+            small = palette.roundedShape(8.dp),
+            medium = palette.roundedShape(12.dp),
+            large = palette.roundedShape(16.dp),
+            extraLarge = palette.roundedShape(24.dp)
+        )
+    }
     CompositionLocalProvider(LocalStudioPalette provides palette) {
         MaterialTheme(
             colorScheme = scheme,
+            shapes = shapes,
             content = content
         )
     }

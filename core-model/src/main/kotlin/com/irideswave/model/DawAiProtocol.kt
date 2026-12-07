@@ -321,9 +321,28 @@ object DawAiContextBuilder {
     private val NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
 
     private val SOUND_DESIGN_REGEX = Regex(
-        "(synth|tone|sound|param|filter|cutoff|reso|reverb|delay|chorus|eq|comp|drive|fx|effect|mix|pan|vol|attack|release|detune|warm|bright|dark|wide|punch|sweep|auto|合成|音色|调音|参数|效果|滤波|混响|延迟|压缩|均衡|混音|声像|扫频|自动化|包络|失真|合唱)",
+        "(synth|tone|sound|param|filter|cutoff|reso|reverb|delay|chorus|eq|comp|drive|fx|effect|mix|pan|vol|attack|release|detune|warm|bright|dark|wide|punch|sweep|auto|plugin|aap|clap|vst|knob|preset|tweak|adjust|dial|brightness|gain|合成|音色|调音|参数|效果|滤波|混响|延迟|压缩|均衡|混音|声像|扫频|自动化|包络|失真|合唱|插件|旋钮|预设|调节|调整|改参|微调|亮度|增益|开大|关小|大一点|小一点|多一点|少一点)",
         RegexOption.IGNORE_CASE
     )
+
+    private fun isExternalPlugin(dev: DeviceModel): Boolean =
+        dev.backend == DeviceBackend.REMOTE_AAP_PLUGIN ||
+            dev.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+            dev.backend == DeviceBackend.REMOTE_LAN_BRIDGE
+
+    private fun formatCompactFloat(v: Float): String {
+        val s = "%.2f".format(java.util.Locale.US, v)
+        return if (s.contains('.')) s.trimEnd('0').trimEnd('.') else s
+    }
+
+    private fun formatParamEntry(pm: ParameterModel): String {
+        val isUnitRange = abs(pm.minValue) < 1e-4f && abs(pm.maxValue - 1f) < 1e-4f
+        return if (isUnitRange) {
+            "${pm.id}:${pm.name}=${"%.2f".format(java.util.Locale.US, pm.normalized())}"
+        } else {
+            "${pm.id}:${pm.name}=${formatCompactFloat(pm.value)}[${formatCompactFloat(pm.minValue)}..${formatCompactFloat(pm.maxValue)}]"
+        }
+    }
 
     private fun midiPitchLabel(pitch: Int): String {
         val pc = ((pitch % 12) + 12) % 12
@@ -419,16 +438,16 @@ object DawAiContextBuilder {
         }
 
         val diagItems = mutableListOf<String>()
+        val needParams = userPrompt.isBlank() || SOUND_DESIGN_REGEX.containsMatchIn(userPrompt)
         val selTrack = project.tracks.getOrNull(selectedTrackIndex)
         var selClip: MidiClipModel? = null
         if (selTrack != null) {
-            val needParams = userPrompt.isBlank() || SOUND_DESIGN_REGEX.containsMatchIn(userPrompt)
-            if (needParams && selTrack.devices.isNotEmpty()) {
+            val selHasExternalPlugin = selTrack.devices.any { isExternalPlugin(it) }
+            val selDevicesWithParams = selTrack.devices.filter { it.parameters.isNotEmpty() }
+            if ((needParams || selHasExternalPlugin) && selDevicesWithParams.isNotEmpty()) {
                 appendLine("SEL_PARAMS(#${selTrack.index}):")
-                selTrack.devices.forEach { dev ->
-                    val pList = dev.parameters.joinToString(",") { pm ->
-                        "${pm.id}:${pm.name}=${"%.2f".format(java.util.Locale.US, pm.normalized())}"
-                    }
+                selDevicesWithParams.forEach { dev ->
+                    val pList = dev.parameters.take(24).joinToString(",") { pm -> formatParamEntry(pm) }
                     appendLine("  s${dev.slotIndex}(${dev.pluginId.substringAfterLast(':')}): $pList")
                 }
             }
@@ -490,6 +509,24 @@ object DawAiContextBuilder {
                 val maxPitch = selClip.notes.maxOf { it.pitch }
                 diagItems.add("pitchRange=${midiPitchLabel(minPitch)}..${midiPitchLabel(maxPitch)}")
             }
+        }
+
+        if (needParams) {
+            project.tracks
+                .filter { t ->
+                    t.index != selectedTrackIndex &&
+                        t.devices.any { isExternalPlugin(it) && it.parameters.isNotEmpty() }
+                }
+                .take(3)
+                .forEach { t ->
+                    appendLine("EXT_PARAMS(#${t.index}):")
+                    t.devices
+                        .filter { isExternalPlugin(it) && it.parameters.isNotEmpty() }
+                        .forEach { dev ->
+                            val pList = dev.parameters.take(16).joinToString(",") { pm -> formatParamEntry(pm) }
+                            appendLine("  s${dev.slotIndex}(${dev.pluginId.substringAfterLast(':')}): $pList")
+                        }
+                }
         }
 
         val headroomWarns = mutableListOf<String>()
@@ -760,7 +797,7 @@ Actions (full create/edit/delete DAW control):
   instruments: vocal:<voicebankId>|vocal|vocal-female|vocal-male|vocal-bright (OpenUtau/DiffSinger singing vocal track! Add 5th lyric element to notes) OR lan:<pluginId>|clap:<pluginId>|aap:<pluginId> (external PC VST3/CLAP or local plugins!) OR real-piano|real-ep|real-guitar|real-nylon|real-eguitar|real-bass|real-strings|real-violin|real-cello|real-flute|real-sax|real-brass|real-choir|real-koto|real-drums|sf2:<0-127>|sf2-drum:<0-48> (REAL recorded SoundFont2 samples!) OR synth presets: wavetable|grand-piano|drum-kit|orchestra|fm-synth|choir-pad|guitar-pluck|electric-piano|ethnic-wind|sub-808.
   drum-kit GM: 36=Kick,38=Snare,39=Clap,42=CHat,46=OHat,45/47/50=Toms,49=Crash,51=Ride.
 10.delete_track:{"type":"delete_track","trackIndex":2}
-11.set_device_params:{"type":"set_device_params","trackIndex":0,"slot":0,"params":[{"id":8,"norm":0.45}]}
+11.set_device_params:{"type":"set_device_params","trackIndex":0,"slot":0,"params":[{"id":8,"norm":0.45}]} (Works live in-place on BOTH built-in synths/FX AND external AAP/CLAP/LAN plugins; match each parameter by "id" or "name" from SEL_PARAMS/EXT_PARAMS and pass "norm" 0..1 or raw "value".)
 12.add_fx:{"type":"add_fx","trackIndex":0,"fx":"reverb","params":[{"name":"Mix","norm":0.35}]} (fx: filter|eq3|comp|chorus|drive|reverb|delay|lan:<pluginId>|clap:<pluginId>|aap:<pluginId>)
 13.remove_device:{"type":"remove_device","trackIndex":0,"slot":1} | toggle_device_bypass:{"type":"toggle_device_bypass","trackIndex":0,"slot":1,"bypassed":true}
 14.set_track_mixer:{"type":"set_track_mixer","trackIndex":0,"name":"opt","volume":0.85,"pan":0,"sendReverb":0.2,"sendDelay":0.1,"muted":false,"solo":false,"armed":false}
@@ -1215,7 +1252,8 @@ object DawAiCommandExecutor {
         discoveredClapPlugins: List<DiscoveredClapPlugin> = emptyList(),
         discoveredAapPlugins: List<DiscoveredAapPlugin> = emptyList(),
         discoveredLanPlugins: List<DiscoveredLanPlugin> = emptyList(),
-        preferredVocalVoicebankId: String? = null
+        preferredVocalVoicebankId: String? = null,
+        maxTrackLimit: Int? = null
     ): DawAiApplyResult {
         var cur = project
         val descriptions = mutableListOf<String>()
@@ -1354,7 +1392,7 @@ object DawAiCommandExecutor {
                 }
 
                 is DawAiAction.CreateMidiTrackWithClip -> {
-                    if (cur.tracks.size >= 16) continue
+                    if (maxTrackLimit != null && cur.tracks.size >= maxTrackLimit) continue
                     val newIdx = cur.tracks.size
                     val color = TrackColorResolver.resolveNewTrackColor(settings, cur.tracks.map { it.colorHex })
                     val instDevice = createInstrumentDeviceFromKey(
@@ -1432,7 +1470,6 @@ object DawAiCommandExecutor {
                     }
                     cur = cur.copy(tracks = cur.tracks.map { if (it.index == trkIdx) it.copy(devices = updatedDevices) else it })
                     modifiedTracks.add(trkIdx)
-                    fullReload = true
                     descriptions.add("${trk.name} Slot $targetSlot: $changedCount params")
                 }
 
@@ -1902,7 +1939,13 @@ object DawAiCommandExecutor {
                         notes = notes,
                         createNewTrack = action.createNewTrack,
                         trackName = action.trackName ?: "Chords",
-                        instrumentKey = action.instrumentKey
+                        instrumentKey = action.instrumentKey,
+                        installedVoicebanks = installedVoicebanks,
+                        discoveredClapPlugins = discoveredClapPlugins,
+                        discoveredAapPlugins = discoveredAapPlugins,
+                        discoveredLanPlugins = discoveredLanPlugins,
+                        preferredVocalVoicebankId = preferredVocalVoicebankId,
+                        maxTrackLimit = maxTrackLimit
                     )
                     if (pair != null) {
                         cur = pair.first
@@ -1934,7 +1977,13 @@ object DawAiCommandExecutor {
                         notes = notes,
                         createNewTrack = action.createNewTrack,
                         trackName = action.trackName ?: "Bass",
-                        instrumentKey = action.instrumentKey
+                        instrumentKey = action.instrumentKey,
+                        installedVoicebanks = installedVoicebanks,
+                        discoveredClapPlugins = discoveredClapPlugins,
+                        discoveredAapPlugins = discoveredAapPlugins,
+                        discoveredLanPlugins = discoveredLanPlugins,
+                        preferredVocalVoicebankId = preferredVocalVoicebankId,
+                        maxTrackLimit = maxTrackLimit
                     )
                     if (pair != null) {
                         cur = pair.first
@@ -1966,7 +2015,13 @@ object DawAiCommandExecutor {
                         notes = notes,
                         createNewTrack = action.createNewTrack,
                         trackName = action.trackName ?: "Drums",
-                        instrumentKey = action.instrumentKey
+                        instrumentKey = action.instrumentKey,
+                        installedVoicebanks = installedVoicebanks,
+                        discoveredClapPlugins = discoveredClapPlugins,
+                        discoveredAapPlugins = discoveredAapPlugins,
+                        discoveredLanPlugins = discoveredLanPlugins,
+                        preferredVocalVoicebankId = preferredVocalVoicebankId,
+                        maxTrackLimit = maxTrackLimit
                     )
                     if (pair != null) {
                         cur = pair.first
@@ -2011,14 +2066,28 @@ object DawAiCommandExecutor {
         notes: List<MidiNoteModel>,
         createNewTrack: Boolean,
         trackName: String,
-        instrumentKey: String
+        instrumentKey: String,
+        installedVoicebanks: List<OpenUtauVoicebank> = emptyList(),
+        discoveredClapPlugins: List<DiscoveredClapPlugin> = emptyList(),
+        discoveredAapPlugins: List<DiscoveredAapPlugin> = emptyList(),
+        discoveredLanPlugins: List<DiscoveredLanPlugin> = emptyList(),
+        preferredVocalVoicebankId: String? = null,
+        maxTrackLimit: Int? = null
     ): Triple<DawProjectModel, Pair<Int, Boolean>, String>? {
         if (notes.isEmpty()) return null
         val len = roundUpBar(lengthBeats, cur.beatsPerBar).coerceIn(1.0, 256.0)
-        if (createNewTrack && cur.tracks.size < 16) {
+        if (createNewTrack && (maxTrackLimit == null || cur.tracks.size < maxTrackLimit)) {
             val newIdx = cur.tracks.size
             val color = TrackColorResolver.resolveNewTrackColor(settings, cur.tracks.map { it.colorHex })
-            val instDevice = createInstrumentDeviceFromKey(instrumentKey, 0)
+            val instDevice = createInstrumentDeviceFromKey(
+                key = instrumentKey,
+                presetIndex = 0,
+                installedVoicebanks = installedVoicebanks,
+                discoveredClapPlugins = discoveredClapPlugins,
+                discoveredAapPlugins = discoveredAapPlugins,
+                discoveredLanPlugins = discoveredLanPlugins,
+                preferredVocalVoicebankId = preferredVocalVoicebankId
+            )
             val clipId = "irides_gen_${newIdx}_${System.nanoTime()}"
             val clip = MidiClipModel(
                 id = clipId,

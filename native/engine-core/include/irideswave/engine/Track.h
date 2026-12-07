@@ -129,6 +129,7 @@ public:
     void reset() noexcept;
 
     int32_t getIndex() const noexcept { return index_; }
+    void setIndex(int32_t index) noexcept { index_ = index; }
     const std::string& getName() const noexcept { return name_; }
     void setName(std::string name) { name_ = std::move(name); }
     uint32_t getColorArgb() const noexcept { return colorArgb_; }
@@ -174,6 +175,11 @@ public:
     void setSolo(bool solo) noexcept { solo_.store(solo, std::memory_order_relaxed); }
     bool isSolo() const noexcept { return solo_.load(std::memory_order_relaxed); }
 
+    bool isAudible(bool anyTrackSoloed) const noexcept {
+        return anyTrackSoloed ? solo_.load(std::memory_order_relaxed)
+                              : !muted_.load(std::memory_order_relaxed);
+    }
+
     void setArmed(bool armed) noexcept { armed_.store(armed, std::memory_order_relaxed); }
     bool isArmed() const noexcept { return armed_.load(std::memory_order_relaxed); }
 
@@ -204,6 +210,18 @@ public:
             meterRmsR_.load(std::memory_order_relaxed)
         };
     }
+
+    IRIDES_RT_SAFE void processDspOnly(const TransportSnapshot& transport,
+                                       const TransportClock& clock,
+                                       int32_t numFrames,
+                                       bool anyTrackSoloed,
+                                       bool transportDiscontinuity,
+                                       const MidiEventBuffer* liveMidiIn) noexcept;
+
+    IRIDES_RT_SAFE void mixToBuses(int32_t numFrames,
+                                   StereoBufferView& masterBus,
+                                   StereoBufferView* returnBuses,
+                                   int32_t numReturnBuses) noexcept;
 
     IRIDES_RT_SAFE void processBlock(const TransportSnapshot& transport,
                                    const TransportClock& clock,
@@ -293,6 +311,13 @@ private:
 
     float smoothedGainL_{0.60f};
     float smoothedGainR_{0.60f};
+    float cachedTargetGainL_{0.0f};
+    float cachedTargetGainR_{0.0f};
+    float cachedSendA_{0.0f};
+    float cachedSendB_{0.0f};
+    bool wasAudible_{true};
+    bool needsMuteFlush_{false};
+    bool lastBlockSkipped_{false};
 
     std::atomic<float> meterPeakL_{0.0f};
     std::atomic<float> meterPeakR_{0.0f};

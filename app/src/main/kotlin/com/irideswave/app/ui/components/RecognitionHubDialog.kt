@@ -28,6 +28,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.InstalledRecognitionModel
 import com.irideswave.model.RecognitionDownloadProgress
 import com.irideswave.model.RecognitionModelCatalog
@@ -62,7 +63,7 @@ fun RecognitionHubDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(20.dp)
+        val shape = StudioRoundedShape(20.dp)
         Column(
             modifier = Modifier
                 .widthIn(max = 480.dp)
@@ -101,9 +102,9 @@ fun RecognitionHubDialog(
                             )
                             Box(
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .clip(StudioRoundedShape(6.dp))
                                     .background(p.accentAmber.copy(alpha = 0.16f))
-                                    .border(0.6.dp, p.accentAmber.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+                                    .border(0.6.dp, p.accentAmber.copy(alpha = 0.55f), StudioRoundedShape(6.dp))
                                     .padding(horizontal = 5.dp, vertical = 1.dp)
                             ) {
                                 Text(
@@ -150,12 +151,12 @@ fun RecognitionHubDialog(
                     val tabAccent = categoryAccentColor(cat, accentRecog, p.accentPrimary)
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(if (active) tabAccent.copy(alpha = 0.22f) else p.bgSurface)
                             .border(
                                 width = if (active) 1.dp else 0.6.dp,
                                 color = if (active) tabAccent.copy(alpha = 0.72f) else p.borderHairline,
-                                shape = RoundedCornerShape(10.dp)
+                                shape = StudioRoundedShape(10.dp)
                             )
                             .clickable { selectedCategory = cat }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
@@ -175,9 +176,9 @@ fun RecognitionHubDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(accentRecog.copy(alpha = 0.14f))
-                        .border(0.7.dp, accentRecog.copy(alpha = 0.35f), RoundedCornerShape(12.dp))
+                        .border(0.7.dp, accentRecog.copy(alpha = 0.35f), StudioRoundedShape(12.dp))
                         .padding(horizontal = 12.dp, vertical = 9.dp),
                     verticalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
@@ -209,7 +210,7 @@ fun RecognitionHubDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(5.dp)
-                                .clip(RoundedCornerShape(3.dp)),
+                                .clip(StudioRoundedShape(3.dp)),
                             color = accentRecog,
                             trackColor = p.bgSurface
                         )
@@ -218,7 +219,7 @@ fun RecognitionHubDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(5.dp)
-                                .clip(RoundedCornerShape(3.dp)),
+                                .clip(StudioRoundedShape(3.dp)),
                             color = accentRecog,
                             trackColor = p.bgSurface
                         )
@@ -236,7 +237,7 @@ fun RecognitionHubDialog(
                 displayedModels.forEach { spec ->
                     val installed = installedById[spec.id]
                     val isDownloadingThis = downloadProgress?.modelId == spec.id
-                    val cardShape = RoundedCornerShape(14.dp)
+                    val cardShape = StudioRoundedShape(14.dp)
                     val primaryCat = spec.categories.firstOrNull()
                     val catColor = categoryAccentColor(primaryCat, accentRecog, p.accentPrimary)
 
@@ -271,7 +272,7 @@ fun RecognitionHubDialog(
                                     if (spec.recommended) {
                                         Box(
                                             modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
+                                                .clip(StudioRoundedShape(5.dp))
                                                 .background(catColor.copy(alpha = 0.16f))
                                                 .padding(horizontal = 4.dp, vertical = 1.dp)
                                         ) {
@@ -315,7 +316,7 @@ fun RecognitionHubDialog(
                             if (installed != null) {
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(StudioRoundedShape(9.dp))
                                         .background(p.accentArm.copy(alpha = 0.14f))
                                         .clickable(enabled = downloadProgress == null) { onDeleteModel(spec.id) }
                                         .padding(horizontal = 9.dp, vertical = 5.dp)
@@ -337,9 +338,9 @@ fun RecognitionHubDialog(
                                 val enabled = downloadProgress == null
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(9.dp))
+                                        .clip(StudioRoundedShape(9.dp))
                                         .background(if (enabled) catColor.copy(alpha = 0.20f) else p.bgSurface)
-                                        .border(0.7.dp, catColor.copy(alpha = if (enabled) 0.55f else 0.2f), RoundedCornerShape(9.dp))
+                                        .border(0.7.dp, catColor.copy(alpha = if (enabled) 0.55f else 0.2f), StudioRoundedShape(9.dp))
                                         .clickable(enabled = enabled) { onDownloadModel(spec) }
                                         .padding(horizontal = 10.dp, vertical = 5.dp)
                                 ) {
@@ -377,7 +378,7 @@ fun RecognitionHubDialog(
                                 val tagColor = categoryAccentColor(c, accentRecog, p.accentPrimary)
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
+                                        .clip(StudioRoundedShape(5.dp))
                                         .background(tagColor.copy(alpha = 0.12f))
                                         .padding(horizontal = 5.dp, vertical = 1.5.dp)
                                 ) {
@@ -394,7 +395,7 @@ fun RecognitionHubDialog(
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(StudioRoundedShape(9.dp))
                                 .background(p.bgSurface)
                                 .padding(horizontal = 9.dp, vertical = 6.dp)
                         ) {

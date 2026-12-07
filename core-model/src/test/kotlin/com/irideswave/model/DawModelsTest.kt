@@ -2622,4 +2622,419 @@ class DawModelsTest {
             assertTrue("Expected models for $cat", RecognitionModelCatalog.modelsForCategory(cat).isNotEmpty())
         }
     }
+
+    @Test
+    fun lydianScaleSnapsNaturalFourthUpToRaisedFourth() {
+        // C Lydian (root=0): F4 (65) -> F#4 (66)
+        assertEquals(66, ScaleType.LYDIAN.snapToNearestInScale(65, 0))
+        // G Lydian (root=7): C4 (60) -> C#4 (61)
+        assertEquals(61, ScaleType.LYDIAN.snapToNearestInScale(60, 7))
+        // F Lydian (root=5): Bb4 (70) -> B4 (71)
+        assertEquals(71, ScaleType.LYDIAN.snapToNearestInScale(70, 5))
+        // Top MIDI boundary: D Lydian (root=2), pitch 127 is G9 (rel == 5) -> cannot exceed 127, falls back to 126 (F#9)
+        assertEquals(126, ScaleType.LYDIAN.snapToNearestInScale(127, 2))
+        // Existing behavior preserved for other out-of-scale notes in Lydian (e.g., C#4 (61) in C Lydian -> C4 (60))
+        assertEquals(60, ScaleType.LYDIAN.snapToNearestInScale(61, 0))
+        // Existing behavior preserved for Major scale (F#4 (66) in C Major -> F4 (65))
+        assertEquals(65, ScaleType.MAJOR.snapToNearestInScale(66, 0))
+
+        // ClipArrangementOps.normalizeNotesToScale with LYDIAN snaps natural 4th up to #4
+        val notes = listOf(
+            MidiNoteModel(id = 1L, pitch = 60, startBeat = 0.0, durationBeats = 1.0), // C4 (in C Lydian)
+            MidiNoteModel(id = 2L, pitch = 65, startBeat = 1.0, durationBeats = 1.0), // F4 -> F#4 (66)
+            MidiNoteModel(id = 3L, pitch = 67, startBeat = 2.0, durationBeats = 1.0)  // G4 (in C Lydian)
+        )
+        val normalized = ClipArrangementOps.normalizeNotesToScale(
+            notes = notes,
+            scaleRoot = 0,
+            scaleType = ScaleType.LYDIAN
+        )
+        assertEquals(listOf(60, 66, 67), normalized.map { it.pitch })
+        assertTrue(normalized.all { ScaleType.LYDIAN.containsPitch(it.pitch, 0) })
+    }
+
+    @Test
+    fun aapDeviceAndNewSettingsRoundtripInSerializer() {
+        assertEquals("0.4.4", ProjectSerializer.APP_VERSION_TAG)
+
+        val aapDev = DeviceModel(
+            slotIndex = 0,
+            pluginId = "urn:org.example:aap:dexed",
+            packageName = "org.example.dexed",
+            displayName = "Dexed AAP",
+            isInstrument = true,
+            hasNativeGui = true,
+            backend = DeviceBackend.REMOTE_AAP_PLUGIN,
+            parameters = listOf(
+                ParameterModel(id = 1, name = "Algorithm", group = "Synth", minValue = 0f, maxValue = 31f, value = 12f)
+            ),
+            aapStateBase64 = "U01BTExfQUFQX1NUQVRFX0JMT0I=",
+            aapPresetIndex = 5,
+            aapPresetName = "E.PIANO 1"
+        )
+        val proj = DawProjectModel(
+            name = "AapStateRoundtrip",
+            tracks = listOf(
+                TrackModel(
+                    index = 0,
+                    name = "AAP Synth",
+                    colorHex = 0xFF879ED1L,
+                    devices = listOf(aapDev)
+                )
+            )
+        )
+        val encodedProj = ProjectSerializer.encodeProject(proj)
+        assertTrue(encodedProj.contains("\"aapStateBase64\""))
+        assertTrue(encodedProj.contains("\"aapPresetIndex\":5"))
+        assertTrue(encodedProj.contains("\"aapPresetName\":\"E.PIANO 1\""))
+
+        val decodedProj = ProjectSerializer.decodeProject(encodedProj)
+        val rtDev = decodedProj.tracks[0].devices[0]
+        assertEquals("U01BTExfQUFQX1NUQVRFX0JMT0I=", rtDev.aapStateBase64)
+        assertEquals(5, rtDev.aapPresetIndex)
+        assertEquals("E.PIANO 1", rtDev.aapPresetName)
+
+        // Default/empty AAP state metadata stays omitted in serialized JSON
+        val defaultProj = DawProjectModel(
+            name = "DefaultAapOmit",
+            tracks = listOf(
+                TrackModel(
+                    index = 0,
+                    name = "Plain",
+                    colorHex = 0xFF879ED1L,
+                    devices = listOf(aapDev.copy(aapStateBase64 = "", aapPresetIndex = -1, aapPresetName = ""))
+                )
+            )
+        )
+        val defaultEncoded = ProjectSerializer.encodeProject(defaultProj)
+        assertFalse(defaultEncoded.contains("\"aapStateBase64\""))
+        assertFalse(defaultEncoded.contains("\"aapPresetIndex\""))
+        assertFalse(defaultEncoded.contains("\"aapPresetName\""))
+
+        // New DawSettingsModel fields roundtrip
+        val defaultSettings = DawSettingsModel()
+        assertFalse(defaultSettings.autoEmbedAapGuiInRack)
+        assertEquals("", defaultSettings.defaultVocalVoicebankId)
+
+        val customSettings = defaultSettings.copy(
+            autoEmbedAapGuiInRack = true,
+            aapMultiWindowEnabled = false,
+            smoothReturnAndLoopScrollAnimation = false,
+            independentDockHeights = false,
+            layout = defaultSettings.layout.copy(
+                deviceRackPanelRatio = 0.31f,
+                pianoRollPanelRatio = 0.62f
+            ),
+            defaultVocalVoicebankId = "remote_pc_chiaki"
+        )
+        val decodedSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(customSettings))
+        assertTrue(decodedSettings.autoEmbedAapGuiInRack)
+        assertFalse(decodedSettings.aapMultiWindowEnabled)
+        assertFalse(decodedSettings.smoothReturnAndLoopScrollAnimation)
+        assertFalse(decodedSettings.independentDockHeights)
+        assertEquals(0.31f, decodedSettings.layout.deviceRackPanelRatio, 0.001f)
+        assertEquals(0.62f, decodedSettings.layout.pianoRollPanelRatio, 0.001f)
+        assertEquals("remote_pc_chiaki", decodedSettings.defaultVocalVoicebankId)
+    }
+
+    @Test
+    fun aiAssistantCanAdjustExternalPluginParamsWithoutFullReload() {
+        val aapSynth = DeviceModel(
+            slotIndex = 0,
+            pluginId = "urn:example:aap:polysynth",
+            packageName = "org.example.polysynth",
+            displayName = "PolySynth AAP",
+            isInstrument = true,
+            hasNativeGui = true,
+            backend = DeviceBackend.REMOTE_AAP_PLUGIN,
+            parameters = listOf(
+                ParameterModel(id = 10, name = "Cutoff", group = "Filter", minValue = 20f, maxValue = 20000f, value = 1000f),
+                ParameterModel(id = 11, name = "Resonance", group = "Filter", minValue = 0f, maxValue = 1f, value = 0.25f)
+            )
+        )
+        val aapFx = DeviceModel(
+            slotIndex = 1,
+            pluginId = "urn:example:aap:plate",
+            packageName = "org.example.plate",
+            displayName = "Plate Reverb AAP",
+            isInstrument = false,
+            backend = DeviceBackend.REMOTE_AAP_PLUGIN,
+            parameters = listOf(
+                ParameterModel(id = 2, name = "Mix", group = "Reverb", minValue = 0f, maxValue = 1f, value = 0.20f)
+            )
+        )
+        val project = DawProjectModel(
+            name = "AapAiTest",
+            tracks = listOf(
+                TrackModel(index = 0, name = "AAP Lead", colorHex = 0xFF879ED1L, devices = listOf(aapSynth)),
+                TrackModel(index = 1, name = "AAP FX Track", colorHex = 0xFF88A89BL, devices = listOf(aapFx))
+            )
+        )
+
+        // Selected track with external AAP plugin always emits SEL_PARAMS even for non-sound-design prompt
+        val neutralCtx = DawAiContextBuilder.buildPromptContext(
+            project = project,
+            selectedTrackIndex = 0,
+            selectedClipId = null,
+            playheadBeat = 0.0,
+            userPrompt = "看看当前工程"
+        )
+        assertTrue(neutralCtx.contains("SEL_PARAMS(#0):"))
+        assertTrue(neutralCtx.contains("10:Cutoff=1000[20..20000]"))
+        assertTrue(neutralCtx.contains("11:Resonance=0.25"))
+
+        // Plugin/knob adjustment prompt also emits EXT_PARAMS for other tracks with external plugins
+        val tweakCtx = DawAiContextBuilder.buildPromptContext(
+            project = project,
+            selectedTrackIndex = 0,
+            selectedClipId = null,
+            playheadBeat = 0.0,
+            userPrompt = "把插件旋钮调亮一点，混响开大一点"
+        )
+        assertTrue(tweakCtx.contains("SEL_PARAMS(#0):"))
+        assertTrue(tweakCtx.contains("EXT_PARAMS(#1):"))
+        assertTrue(tweakCtx.contains("2:Mix=0.20"))
+
+        val sysPrompt = DawAiProtocol.buildSystemPrompt(AppLanguage.EN)
+        assertTrue(sysPrompt.contains("external AAP/CLAP/LAN plugins"))
+
+        val llmJson = """
+            {
+              "summary": "Brighten AAP Synth & Boost Reverb",
+              "explanation": "Raised Cutoff and Resonance on PolySynth AAP and increased Plate Reverb Mix in place.",
+              "actions": [
+                {
+                  "type": "set_device_params",
+                  "trackIndex": 0,
+                  "slot": 0,
+                  "params": [
+                    {"id": 10, "value": 8500.0},
+                    {"name": "Resonance", "norm": 0.65}
+                  ]
+                },
+                {
+                  "type": "set_device_params",
+                  "trackIndex": 1,
+                  "slot": 1,
+                  "params": [
+                    {"id": 2, "norm": 0.55}
+                  ]
+                }
+              ]
+            }
+        """.trimIndent()
+        val plan = DawAiProtocol.parsePlanFromLlmText(llmJson)
+        assertNotNull(plan)
+        assertEquals(2, plan!!.actions.size)
+        assertTrue(plan.actions[0] is DawAiAction.SetDeviceParameters)
+
+        val applied = DawAiCommandExecutor.applyPlan(
+            project = project,
+            plan = plan,
+            settings = DawSettingsModel(),
+            selectedTrackIndex = 0,
+            selectedClipId = null
+        )
+        assertFalse("SetDeviceParameters must NOT trigger fullReload", applied.requiresFullReload)
+        assertEquals(setOf(0, 1), applied.modifiedTrackIndices)
+
+        val updatedSynthParams = applied.updatedProject.tracks[0].devices[0].parameters
+        assertEquals(8500f, updatedSynthParams.first { it.id == 10 }.value, 1e-2f)
+        assertEquals(0.65f, updatedSynthParams.first { it.id == 11 }.value, 1e-4f)
+        val updatedFxParams = applied.updatedProject.tracks[1].devices[0].parameters
+        assertEquals(0.55f, updatedFxParams.first { it.id == 2 }.value, 1e-4f)
+    }
+
+    @Test
+    fun midiRecorderRespectsBeatsPerBarAndMonotonicTiming() {
+        val recorder = MidiRecorder()
+        // 3/4 meter: bar boundaries are at 0.0, 3.0, 6.0, 9.0...
+        recorder.start(trackIndex = 0, startBeat = 3.2, quantizeBeats = 0.0, beatsPerBar = 3.0)
+
+        // Note 1 starts at 4.0, advances playhead to 5.0
+        recorder.onNoteOn(60, 0.9f, 4.0)
+        val preview = recorder.updatePlayhead(5.0)
+        assertNotNull(preview)
+        assertEquals(3.0, preview!!.startBeat, 1e-6)
+        assertEquals(1, preview.notes.size)
+        assertEquals(1.0, preview.notes[0].startBeat, 1e-6)
+
+        // Transient pre-wrap glitch (< recordStartBeat 3.2) during onNoteOff must clamp to latestBeat (5.0),
+        // NOT collapse backwards to recordStartBeat (3.2) which would be < startBeatAbs (4.0)!
+        recorder.onNoteOff(60, 0.5)
+
+        // Subsequent note on with another pre-wrap glitch (< recordStartBeat) also stays monotonic at latestBeat (5.0)
+        recorder.onNoteOn(64, 0.85f, 1.0)
+        recorder.onNoteOff(64, 6.5)
+
+        val clip = recorder.stopAndFinalize(
+            endBeat = 6.5,
+            clipId = "rec_3_4",
+            clipName = "Waltz Take",
+            colorHex = 0xFF879ED1L
+        )
+        assertNotNull(clip)
+        // Bar-aligned to 3/4: startBeat = 3.0, spans 3.0..6.5 -> ceil(3.5 / 3.0) = 2 bars = 6.0 beats
+        assertEquals(3.0, clip!!.startBeat, 1e-6)
+        assertEquals(6.0, clip.lengthBeats, 1e-6)
+        assertEquals(2, clip.notes.size)
+
+        // Note 1: abs 4.0..5.0 -> rel start 1.0, duration 1.0
+        assertEquals(60, clip.notes[0].pitch)
+        assertEquals(1.0, clip.notes[0].startBeat, 1e-6)
+        assertEquals(1.0, clip.notes[0].durationBeats, 1e-6)
+
+        // Note 2: abs 5.0..6.5 -> rel start 2.0, duration 1.5
+        assertEquals(64, clip.notes[1].pitch)
+        assertEquals(2.0, clip.notes[1].startBeat, 1e-6)
+        assertEquals(1.5, clip.notes[1].durationBeats, 1e-6)
+    }
+
+    @Test
+    fun midiRecorderDeduplicatesBounceNoteOnAndPreservesRapidRepeats() {
+        val recorder = MidiRecorder()
+        recorder.start(trackIndex = 0, startBeat = 0.0, quantizeBeats = 0.0, beatsPerBar = 4.0)
+
+        // Initial NoteOn followed 5ms / 0.01 beats later by a mirrored/bounce NoteOn on the same pitch
+        recorder.onNoteOn(60, 0.70f, currentBeat = 1.0, nowMs = 1000L)
+        recorder.onNoteOn(60, 0.90f, currentBeat = 1.01, nowMs = 1005L)
+        // Another bounce within 35ms even if beat jitter >= 0.04
+        recorder.onNoteOn(60, 0.65f, currentBeat = 1.05, nowMs = 1020L)
+        // Hold for a full 1.5-beat note and release cleanly
+        recorder.onNoteOff(60, currentBeat = 2.5)
+
+        // Legitimate rapid repeated notes on the same pitch separated by onNoteOff
+        recorder.onNoteOn(60, 0.85f, currentBeat = 3.0, nowMs = 2000L)
+        recorder.onNoteOff(60, currentBeat = 3.125)
+        recorder.onNoteOn(60, 0.88f, currentBeat = 3.15, nowMs = 2010L)
+        recorder.onNoteOff(60, currentBeat = 3.5)
+
+        val clip = recorder.stopAndFinalize(
+            endBeat = 4.0,
+            clipId = "rec_dedupe",
+            clipName = "Clean Take",
+            colorHex = 0xFF879ED1L
+        )
+        assertNotNull(clip)
+        // Must have 3 notes total: 1 clean long note (no overlapping 0.0625 ghost!) + 2 rapid repeated notes
+        assertEquals(3, clip!!.notes.size)
+        assertEquals(60, clip.notes[0].pitch)
+        assertEquals(1.0, clip.notes[0].startBeat, 1e-6)
+        assertEquals(1.5, clip.notes[0].durationBeats, 1e-6)
+        assertEquals(0.90f, clip.notes[0].velocity, 1e-4f)
+
+        assertEquals(60, clip.notes[1].pitch)
+        assertEquals(3.0, clip.notes[1].startBeat, 1e-6)
+        assertEquals(0.125, clip.notes[1].durationBeats, 1e-6)
+
+        assertEquals(60, clip.notes[2].pitch)
+        assertEquals(3.15, clip.notes[2].startBeat, 1e-6)
+        assertEquals(0.35, clip.notes[2].durationBeats, 1e-6)
+    }
+
+    @Test
+    fun aapFreeWindowAllowOutsideTouchSettingRoundtripsAndDefaultsTrue() {
+        val defaultSettings = DawSettingsModel()
+        assertTrue(defaultSettings.aapFreeWindowAllowOutsideTouch)
+
+        val roundtripTrue = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(defaultSettings))
+        assertTrue(roundtripTrue.aapFreeWindowAllowOutsideTouch)
+
+        val disabled = defaultSettings.copy(aapFreeWindowAllowOutsideTouch = false)
+        val roundtripFalse = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(disabled))
+        assertFalse(roundtripFalse.aapFreeWindowAllowOutsideTouch)
+
+        // Omitted field in legacy settings JSON must default to true
+        val legacyJson = ProjectSerializer.encodeSettings(disabled)
+            .replace(Regex("\"aapFreeWindowAllowOutsideTouch\"\\s*:\\s*(true|false),?"), "")
+        val decodedLegacy = ProjectSerializer.decodeSettings(legacyJson)
+        assertTrue(decodedLegacy.aapFreeWindowAllowOutsideTouch)
+    }
+
+    @Test
+    fun hardwareTrackLimitAdvisorAndUnlimitedSettingWork() {
+        assertEquals(64, TrackLimitAdvisor.evaluate(cpuCores = 8, totalRamMb = 12_000L).recommendedMaxTracks)
+        assertEquals(48, TrackLimitAdvisor.evaluate(cpuCores = 8, totalRamMb = 8_000L).recommendedMaxTracks)
+        assertEquals(32, TrackLimitAdvisor.evaluate(cpuCores = 6, totalRamMb = 6_000L).recommendedMaxTracks)
+        assertEquals(24, TrackLimitAdvisor.evaluate(cpuCores = 4, totalRamMb = 4_000L).recommendedMaxTracks)
+
+        val defaultSettings = DawSettingsModel()
+        assertFalse(defaultSettings.unlimitedTrackLimit)
+        assertEquals(48, TrackLimitAdvisor.effectiveMaxTracks(defaultSettings, 48))
+
+        val unlimited = defaultSettings.copy(unlimitedTrackLimit = true)
+        assertEquals(null, TrackLimitAdvisor.effectiveMaxTracks(unlimited, 48))
+        val rt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(unlimited))
+        assertTrue(rt.unlimitedTrackLimit)
+    }
+
+    @Test
+    fun heptatonicScalesMapAllSevenWhiteKeysBijectivelyInAscendingOrder() {
+        val whiteOffsets = listOf(0, 2, 4, 5, 7, 9, 11)
+        val heptatonicScales = ScaleType.entries.filter { it.noteCount == 7 }
+        assertEquals(12, heptatonicScales.size)
+
+        for (scale in heptatonicScales) {
+            for (root in 0..11) {
+                val mapped = whiteOffsets.map { off -> scale.snapToNearestInScale(60 + off, root) }
+                // Strictly ascending across the 7 white keys
+                for (i in 1 until mapped.size) {
+                    assertTrue(
+                        "Expected ascending white keys for $scale root=$root: $mapped",
+                        mapped[i] > mapped[i - 1]
+                    )
+                }
+                // Span stays within one octave (< 12 semitones from C to B)
+                assertTrue(
+                    "Expected compact single-octave span for $scale root=$root: $mapped",
+                    mapped.last() - mapped.first() < 12
+                )
+                // Every mapped pitch belongs to the scale AND covers all 7 distinct scale pitch classes
+                val expectedPcs = scale.orderedIntervals.map { (root + it) % 12 }.toSet()
+                val actualPcs = mapped.map { ((it % 12) + 12) % 12 }.toSet()
+                assertEquals("Expected all 7 degrees for $scale root=$root", expectedPcs, actualPcs)
+            }
+        }
+        // Specific regression check: C Lydian white keys C D E F G A B -> C D E F# G A B
+        assertEquals(
+            listOf(60, 62, 64, 66, 67, 69, 71),
+            whiteOffsets.map { ScaleType.LYDIAN.snapToNearestInScale(60 + it, 0) }
+        )
+        // C Minor white keys C D E F G A B -> C D Eb F G Ab Bb
+        assertEquals(
+            listOf(60, 62, 63, 65, 67, 68, 70),
+            whiteOffsets.map { ScaleType.MINOR.snapToNearestInScale(60 + it, 0) }
+        )
+    }
+
+    @Test
+    fun dev5SettingsAndBlankProjectDefaultTrackTypeRoundtrip() {
+        val defaults = DawSettingsModel()
+        assertEquals(TrackType.MIDI, defaults.defaultBlankProjectTrackType)
+        assertEquals(AppScreenOrientation.AUTO, defaults.screenOrientation)
+        assertFalse(defaults.recordAudioMonitorEnabled)
+
+        val custom = defaults.copy(
+            defaultBlankProjectTrackType = TrackType.VOCAL,
+            screenOrientation = AppScreenOrientation.LANDSCAPE,
+            recordAudioMonitorEnabled = true
+        )
+        val decoded = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(custom))
+        assertEquals(TrackType.VOCAL, decoded.defaultBlankProjectTrackType)
+        assertEquals(AppScreenOrientation.LANDSCAPE, decoded.screenOrientation)
+        assertTrue(decoded.recordAudioMonitorEnabled)
+
+        val audioProj = DemoProjectFactory.createBlankProject(defaultTrackType = TrackType.AUDIO)
+        assertEquals(TrackType.AUDIO, audioProj.tracks.single().trackType)
+        assertTrue(audioProj.tracks.single().armed)
+
+        val customVb = OpenUtauBuiltinVoicebanks.bundled.last()
+        val vocalProj = DemoProjectFactory.createBlankProject(
+            defaultTrackType = TrackType.VOCAL,
+            defaultVocalVoicebank = customVb
+        )
+        assertEquals(TrackType.VOCAL, vocalProj.tracks.single().trackType)
+        assertTrue(vocalProj.tracks.single().devices.isNotEmpty())
+        assertEquals(customVb.id, vocalProj.tracks.single().devices.first().packageName)
+    }
 }

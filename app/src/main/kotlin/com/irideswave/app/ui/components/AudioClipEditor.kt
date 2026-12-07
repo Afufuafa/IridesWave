@@ -37,6 +37,7 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.FlexMarker
 import com.irideswave.model.FlexSyncMode
@@ -105,9 +106,9 @@ fun AudioClipEditor(
                 Text(s.audioClipNoClip, color = p.textMuted, fontSize = 12.sp)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(StudioRoundedShape(14.dp))
                         .background(p.accentPrimary.copy(alpha = 0.16f))
-                        .glassBorder(RoundedCornerShape(14.dp))
+                        .glassBorder(StudioRoundedShape(14.dp))
                         .clickable { onImportAudioClick() }
                         .padding(horizontal = 14.dp, vertical = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -223,7 +224,7 @@ fun AudioClipEditor(
             Row(
                 modifier = Modifier
                     .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(clipColor.copy(alpha = 0.16f))
                     .padding(horizontal = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -746,7 +747,7 @@ fun AudioClipEditor(
                 .align(Alignment.TopEnd)
                 .padding(12.dp)
         ) {
-            val pillShape = RoundedCornerShape(14.dp)
+            val pillShape = StudioRoundedShape(14.dp)
             Row(
                 modifier = Modifier
                     .clip(pillShape)
@@ -809,7 +810,7 @@ private fun AudioClipInspectorSidebar(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // 1. Audio Clip Gain (-24 dB .. +12 dB) — unified with MIDI Clip Gain + flanking steppers
-        val gainCardShape = RoundedCornerShape(12.dp)
+        val gainCardShape = StudioRoundedShape(12.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -847,7 +848,7 @@ private fun AudioClipInspectorSidebar(
                         modifier = Modifier
                             .weight(1f)
                             .height(22.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(StudioRoundedShape(7.dp))
                             .background(p.bgSurface)
                             .clickable { onCommitClip(clip.copy(clipGain = lin)) },
                         contentAlignment = Alignment.Center
@@ -884,7 +885,7 @@ private fun AudioClipInspectorSidebar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(24.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(StudioRoundedShape(8.dp))
                     .background(p.bgSurface)
                     .clickable {
                         onCommitClip(
@@ -916,7 +917,7 @@ private fun AudioClipInspectorSidebar(
                             fontSize = 9.sp,
                             fontWeight = FontWeight.SemiBold,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(StudioRoundedShape(6.dp))
                                 .clickable { onCommitClip(clip.copy(fadeInBeats = 0.0, fadeOutBeats = 0.0)) }
                                 .padding(horizontal = 4.dp, vertical = 1.dp)
                         )
@@ -962,7 +963,7 @@ private fun AudioClipInspectorSidebar(
             trailing = {
                 Box(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
+                        .clip(StudioRoundedShape(7.dp))
                         .background(if (clip.flexEnabled) p.accentAmber else p.bgSurface)
                         .clickable {
                             val nextOn = !clip.flexEnabled
@@ -1004,7 +1005,7 @@ private fun AudioClipInspectorSidebar(
                                     modifier = Modifier
                                         .weight(1f)
                                         .height(25.dp)
-                                        .clip(RoundedCornerShape(7.dp))
+                                        .clip(StudioRoundedShape(7.dp))
                                         .background(if (sel) p.accentAmber.copy(alpha = 0.24f) else p.bgSurface)
                                         .clickable { onCommitClip(clip.copy(flexMode = m)) }
                                         .padding(horizontal = 5.dp),
@@ -1033,7 +1034,7 @@ private fun AudioClipInspectorSidebar(
                 ) {
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(StudioRoundedShape(6.dp))
                             .background(p.accentPrimary.copy(alpha = 0.18f))
                             .clickable(enabled = !isDetectingBpm) { onDetectBpm() }
                             .padding(horizontal = 7.dp, vertical = 2.dp)
@@ -1101,7 +1102,7 @@ private fun AudioClipInspectorSidebar(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(21.dp)
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(StudioRoundedShape(6.dp))
                                 .background(p.bgSurface)
                                 .clickable { onCommitClip(clip.copy(flexPitchSemitones = st)) },
                             contentAlignment = Alignment.Center
@@ -1123,7 +1124,7 @@ private fun AudioClipInspectorSidebar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(22.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(StudioRoundedShape(7.dp))
                             .background(p.accentArm.copy(alpha = 0.16f))
                             .clickable { onCommitClip(clip.copy(flexMarkers = emptyList())) },
                         contentAlignment = Alignment.Center
@@ -1156,7 +1157,7 @@ private fun AudioClipInspectorSidebar(
                     modifier = Modifier
                         .weight(1f)
                         .height(26.dp)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(if (!clip.muted) p.accentPlay.copy(alpha = 0.18f) else p.accentAmber.copy(alpha = 0.20f))
                         .clickable { onCommitClip(clip.copy(muted = !clip.muted)) },
                     contentAlignment = Alignment.Center
@@ -1240,7 +1241,7 @@ private fun AudioInspectorCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = StudioRoundedShape(12.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()

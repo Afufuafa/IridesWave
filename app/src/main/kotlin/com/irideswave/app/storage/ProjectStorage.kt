@@ -260,6 +260,7 @@ class ProjectStorage(context: Context) {
             val obj = JSONObject().apply {
                 put("projectName", projectName)
                 put("openedAtMs", System.currentTimeMillis())
+                put("pid", android.os.Process.myPid())
             }
             writeTextAtomically(sessionLockFile, obj.toString())
         }
@@ -279,6 +280,7 @@ class ProjectStorage(context: Context) {
             val obj = JSONObject().apply {
                 put("projectName", bundle.project.name)
                 put("savedAtMs", System.currentTimeMillis())
+                put("pid", android.os.Process.myPid())
             }
             writeTextAtomically(sessionLockFile, obj.toString())
         }
@@ -290,6 +292,12 @@ class ProjectStorage(context: Context) {
         }
         return runCatching {
             val obj = JSONObject(sessionLockFile.readText(Charsets.UTF_8))
+            val lockPid = obj.optInt("pid", -1)
+            // If the lock belongs to the currently running OS process (e.g. Activity recreated on peripheral hot-plug),
+            // this is NOT an abnormal crash from a dead process!
+            if (lockPid > 0 && lockPid == android.os.Process.myPid()) {
+                return@runCatching null
+            }
             val name = obj.optString("projectName", "Untitled").ifBlank { "Untitled" }
             val ts = obj.optLong("savedAtMs", recoveryPayloadFile.lastModified())
             RecoverySessionInfo(

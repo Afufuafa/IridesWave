@@ -4,6 +4,7 @@ import androidx.compose.runtime.compositionLocalOf
 import com.irideswave.model.AccentPreset
 import com.irideswave.model.AnimationSpeed
 import com.irideswave.model.AppLanguage
+import com.irideswave.model.AppScreenOrientation
 import com.irideswave.model.AudioInputChannelMode
 import com.irideswave.model.ClipDoubleTapAction
 import com.irideswave.model.ClipNotePreviewColorMode
@@ -19,6 +20,7 @@ import com.irideswave.model.SurfaceSkin
 import com.irideswave.model.TrackColorMode
 import com.irideswave.model.TrackColorPalette
 import com.irideswave.model.TrackHeightMode
+import com.irideswave.model.TrackType
 import com.irideswave.model.WaveformDetail
 import com.irideswave.model.WaveformStyle
 
@@ -187,6 +189,14 @@ interface AppStrings {
     val audioOutputDevice: String
     val audioInputDevice: String
     val audioInputChannel: String
+    val audioRecordMonitor: String
+    val audioRecordMonitorDesc: String
+    val settingsDefaultBlankTrackType: String
+    val settingsDefaultBlankTrackTypeDesc: String
+    val blankTrackTypeName: (TrackType) -> String
+    val settingsScreenOrientation: String
+    val settingsScreenOrientationDesc: String
+    val screenOrientationName: (AppScreenOrientation) -> String
     val audioSystemDefault: String
     val audioRefreshDevices: String
     val audioChannelModeName: (AudioInputChannelMode) -> String
@@ -618,6 +628,15 @@ interface AppStrings {
     val recoveryLoadingTitle: String
     val settingsPluginsGroupRecognition: String
     val betaBadge: String
+    // v0.4.4dev1 AAP Rack Auto-Embed & Default Vocal Voicebank
+    val settingsAapAutoEmbedGui: String
+    val settingsAapFreeWindowOutsideTouch: String
+    val settingsDefaultVocalVoicebank: String
+    val settingsDefaultVocalAuto: String
+    // v0.4.4dev2 Hardware-Adaptive Track Limit & Unlimited Toggle
+    val settingsTrackLimitSection: String
+    val settingsUnlimitedTrackLimit: String
+    val settingsTrackLimitReachedToast: (Int) -> String
 }
 
 object ZhStrings : AppStrings {
@@ -801,6 +820,27 @@ object ZhStrings : AppStrings {
     override val audioOutputDevice: String = "音频输出设备"
     override val audioInputDevice: String = "音频输入设备"
     override val audioInputChannel: String = "输入声道"
+    override val audioRecordMonitor: String = "录音实时回放监听"
+    override val audioRecordMonitorDesc: String = "录制音频时同步将麦克风输入实时回放到输出设备（建议佩戴耳机，防止扬声器啸叫）"
+    override val settingsDefaultBlankTrackType: String = "新建空白工程默认音轨"
+    override val settingsDefaultBlankTrackTypeDesc: String = "新建空白工程时默认创建的第一条音轨类型"
+    override val blankTrackTypeName: (TrackType) -> String = { tt ->
+        when (tt) {
+            TrackType.MIDI -> "MIDI 乐器轨"
+            TrackType.AUDIO -> "音频轨"
+            TrackType.VOCAL -> "人声轨"
+            TrackType.GROUP -> "编组轨"
+        }
+    }
+    override val settingsScreenOrientation: String = "默认屏幕方向"
+    override val settingsScreenOrientationDesc: String = "控制应用启动与工作区默认的横竖屏方向；横屏时画布可延伸至右侧挖孔安全区"
+    override val screenOrientationName: (AppScreenOrientation) -> String = { o ->
+        when (o) {
+            AppScreenOrientation.AUTO -> "自动旋转"
+            AppScreenOrientation.LANDSCAPE -> "横屏"
+            AppScreenOrientation.PORTRAIT -> "竖屏"
+        }
+    }
     override val audioSystemDefault: String = "系统默认"
     override val audioRefreshDevices: String = "刷新设备"
     override val audioChannelModeName: (AudioInputChannelMode) -> String = { m ->
@@ -1360,6 +1400,15 @@ object ZhStrings : AppStrings {
     override val recoveryLoadingTitle: String = "正在恢复未保存工程…"
     override val settingsPluginsGroupRecognition: String = "本地音频 / 歌声与歌词识别引擎"
     override val betaBadge: String = "BETA"
+    override val settingsAapAutoEmbedGui: String = "机架内自动内嵌 AAP 原生界面"
+    override val settingsAapFreeWindowOutsideTouch: String = "AAP 自由窗口不阻止外部交互"
+    override val settingsDefaultVocalVoicebank: String = "默认声库（新建音轨与 AI 编曲助手）"
+    override val settingsDefaultVocalAuto: String = "自动（优先已安装 DiffSinger）"
+    override val settingsTrackLimitSection: String = "音轨数量上限与性能保护"
+    override val settingsUnlimitedTrackLimit: String = "关闭音轨数量限制（无限制）"
+    override val settingsTrackLimitReachedToast: (Int) -> String = { cap ->
+        "已达本机推荐音轨上限（$cap 轨），可在「设置 → 音轨」中关闭限制"
+    }
 }
 
 object EnStrings : AppStrings {
@@ -1543,6 +1592,27 @@ object EnStrings : AppStrings {
     override val audioOutputDevice: String = "Audio Output Device"
     override val audioInputDevice: String = "Audio Input Device"
     override val audioInputChannel: String = "Input Channel"
+    override val audioRecordMonitor: String = "Live Input Monitoring"
+    override val audioRecordMonitorDesc: String = "Play back live microphone input to output while recording audio (use headphones to avoid feedback)"
+    override val settingsDefaultBlankTrackType: String = "Default New Project Track"
+    override val settingsDefaultBlankTrackTypeDesc: String = "Track type created automatically for new blank projects"
+    override val blankTrackTypeName: (TrackType) -> String = { tt ->
+        when (tt) {
+            TrackType.MIDI -> "MIDI Track"
+            TrackType.AUDIO -> "Audio Track"
+            TrackType.VOCAL -> "Vocal Track"
+            TrackType.GROUP -> "Group Track"
+        }
+    }
+    override val settingsScreenOrientation: String = "Default Screen Orientation"
+    override val settingsScreenOrientationDesc: String = "Choose Auto, Landscape, or Portrait; Landscape extends tracks into the right cutout area"
+    override val screenOrientationName: (AppScreenOrientation) -> String = { o ->
+        when (o) {
+            AppScreenOrientation.AUTO -> "Auto"
+            AppScreenOrientation.LANDSCAPE -> "Landscape"
+            AppScreenOrientation.PORTRAIT -> "Portrait"
+        }
+    }
     override val audioSystemDefault: String = "System Default"
     override val audioRefreshDevices: String = "Refresh"
     override val audioChannelModeName: (AudioInputChannelMode) -> String = { m ->
@@ -2102,6 +2172,15 @@ object EnStrings : AppStrings {
     override val recoveryLoadingTitle: String = "Restoring Unsaved Project…"
     override val settingsPluginsGroupRecognition: String = "Local Audio / Vocal & Lyrics Recognition"
     override val betaBadge: String = "BETA"
+    override val settingsAapAutoEmbedGui: String = "Auto-Embed AAP Native GUI in Rack"
+    override val settingsAapFreeWindowOutsideTouch: String = "Allow Workspace Interaction Behind AAP Free Window"
+    override val settingsDefaultVocalVoicebank: String = "Default Voicebank (New Tracks & AI)"
+    override val settingsDefaultVocalAuto: String = "Auto (Prefer DiffSinger)"
+    override val settingsTrackLimitSection: String = "Track Limit & Performance Guard"
+    override val settingsUnlimitedTrackLimit: String = "Disable Track Limit (Unlimited)"
+    override val settingsTrackLimitReachedToast: (Int) -> String = { cap ->
+        "Reached recommended track limit ($cap tracks). Disable limit in Settings → Tracks."
+    }
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

@@ -61,6 +61,13 @@ void Track::reset() noexcept {
         ws.reset();
     }
     wsolaUsageCounter_ = 0;
+    cachedTargetGainL_ = 0.0f;
+    cachedTargetGainR_ = 0.0f;
+    cachedSendA_ = 0.0f;
+    cachedSendB_ = 0.0f;
+    wasAudible_ = true;
+    needsMuteFlush_ = false;
+    lastBlockSkipped_ = false;
     meterPeakL_.store(0.0f, std::memory_order_relaxed);
     meterPeakR_.store(0.0f, std::memory_order_relaxed);
     meterRmsL_.store(0.0f, std::memory_order_relaxed);
@@ -203,32 +210,68 @@ int32_t Track::getActiveDeviceCount() const noexcept {
     return count;
 }
 
-void Track::processBlock(const TransportSnapshot& transport,
-                         const TransportClock& clock,
-                         int32_t numFrames,
-                         bool anyTrackSoloed,
-                         bool transportDiscontinuity,
-                         const MidiEventBuffer* liveMidiIn,
-                         StereoBufferView& masterBus,
-                         StereoBufferView* returnBuses,
-                         int32_t numReturnBuses) noexcept {
-    StereoBufferView audio = scratchAudio_.view(numFrames);
-    audio.clear();
+void Track::processDspOnly(const TransportSnapshot& transport,
+                           const TransportClock& clock,
+                           int32_t numFrames,
+                           bool anyTrackSoloed,
+                           bool transportDiscontinuity,
+                           const MidiEventBuffer* liveMidiIn) noexcept {
+    if (numFrames <= 0) {
+        lastBlockSkipped_ = true;
+        return;
+    }
+
+    const bool audible = anyTrackSoloed ? solo_.load(std::memory_order_relaxed)
+                                        : !muted_.load(std::memory_order_relaxed);
+
     scratchMidi_.clear();
 
-    // 1. Collect Arrangement Timeline & Session Clip events for this block
-    if (transport.playing) {
-        arrangement_.processRange(transport.beatPosition, transport.blockEndBeat,
-                                  clock, 0, numFrames, transportDiscontinuity, scratchMidi_);
-    } else if (transportDiscontinuity) {
-        arrangement_.flushAllActiveNotes(0, scratchMidi_);
+    if (!audible) {
+        if (wasAudible_) {
+            arrangement_.flushAllActiveNotes(0, scratchMidi_);
+            scratchMidi_.push(MidiEvent::cc(0, 0, 123, 0.0f));
+            wasAudible_ = false;
+            needsMuteFlush_ = true;
+        }
+        if (!needsMuteFlush_ && smoothedGainL_ < 1e-4f && smoothedGainR_ < 1e-4f && scratchMidi_.count == 0) {
+            smoothedGainL_ = 0.0f;
+            smoothedGainR_ = 0.0f;
+            cachedTargetGainL_ = 0.0f;
+            cachedTargetGainR_ = 0.0f;
+            cachedSendA_ = 0.0f;
+            cachedSendB_ = 0.0f;
+            lastBlockSkipped_ = true;
+            meterPeakL_.store(0.0f, std::memory_order_relaxed);
+            meterPeakR_.store(0.0f, std::memory_order_relaxed);
+            meterRmsL_.store(0.0f, std::memory_order_relaxed);
+            meterRmsR_.store(0.0f, std::memory_order_relaxed);
+            return;
+        }
+        needsMuteFlush_ = false;
+    } else {
+        wasAudible_ = true;
+        needsMuteFlush_ = false;
     }
-    launcher_.processBlock(transport, clock, numFrames, scratchMidi_);
 
-    // 2. Merge live keyboard / external MIDI input if routed to this track
-    if (liveMidiIn && liveMidiIn->count > 0) {
-        for (int32_t i = 0; i < liveMidiIn->count; ++i) {
-            scratchMidi_.push(liveMidiIn->events[i]);
+    lastBlockSkipped_ = false;
+    StereoBufferView audio = scratchAudio_.view(numFrames);
+    audio.clear();
+
+    // 1. Collect Arrangement Timeline & Session Clip events for this block (only when audible)
+    if (audible) {
+        if (transport.playing) {
+            arrangement_.processRange(transport.beatPosition, transport.blockEndBeat,
+                                      clock, 0, numFrames, transportDiscontinuity, scratchMidi_);
+        } else if (transportDiscontinuity) {
+            arrangement_.flushAllActiveNotes(0, scratchMidi_);
+        }
+        launcher_.processBlock(transport, clock, numFrames, scratchMidi_);
+
+        // 2. Merge live keyboard / external MIDI input if routed to this track
+        if (liveMidiIn && liveMidiIn->count > 0) {
+            for (int32_t i = 0; i < liveMidiIn->count; ++i) {
+                scratchMidi_.push(liveMidiIn->events[i]);
+            }
         }
     }
 
@@ -735,8 +778,6 @@ void Track::processBlock(const TransportSnapshot& transport,
     }
 
     // 4. Compute mixer target gains (equal-power pan + mute/solo + Clip Gain / Pan / Send automation)
-    const bool audible = anyTrackSoloed ? solo_.load(std::memory_order_relaxed)
-                                        : !muted_.load(std::memory_order_relaxed);
     float autoVal = 0.5f;
     float clipGainMult = 1.0f;
     if (transport.playing && trackAuto &&
@@ -752,26 +793,43 @@ void Track::processBlock(const TransportSnapshot& transport,
     float panR = 1.0f;
     computeEqualPowerPan(effectivePan, panL, panR);
     const float vol = audible ? (volume_.load(std::memory_order_relaxed) * clipGainMult) : 0.0f;
-    const float targetGainL = vol * panL;
-    const float targetGainR = vol * panR;
+    cachedTargetGainL_ = vol * panL;
+    cachedTargetGainR_ = vol * panR;
+
+    float sendA = (kMaxReturnBuses > 0) ? sendLevels_[0].load(std::memory_order_relaxed) : 0.0f;
+    float sendB = (kMaxReturnBuses > 1) ? sendLevels_[1].load(std::memory_order_relaxed) : 0.0f;
+    if (transport.playing && trackAuto) {
+        if (kMaxReturnBuses > 0 &&
+            trackAuto->sampleLane(TrackAutomationSet::kSendDelay, transport.beatPosition, autoVal)) {
+            sendA = std::clamp(autoVal, 0.0f, 1.0f);
+        }
+        if (kMaxReturnBuses > 1 &&
+            trackAuto->sampleLane(TrackAutomationSet::kSendReverb, transport.beatPosition, autoVal)) {
+            sendB = std::clamp(autoVal, 0.0f, 1.0f);
+        }
+    }
+    cachedSendA_ = sendA;
+    cachedSendB_ = sendB;
+}
+
+void Track::mixToBuses(int32_t numFrames,
+                       StereoBufferView& masterBus,
+                       StereoBufferView* returnBuses,
+                       int32_t numReturnBuses) noexcept {
+    if (lastBlockSkipped_ || numFrames <= 0) {
+        return;
+    }
+
+    StereoBufferView audio = scratchAudio_.view(numFrames);
+    const float targetGainL = cachedTargetGainL_;
+    const float targetGainR = cachedTargetGainR_;
+    const float sendA = (numReturnBuses > 0 && returnBuses) ? cachedSendA_ : 0.0f;
+    const float sendB = (numReturnBuses > 1 && returnBuses) ? cachedSendB_ : 0.0f;
 
     // 5. Apply smoothed gain, compute post-fader meters, mix into Master & Sends
     const float smoothCoeff = 0.015f;
     float peakL = 0.0f, peakR = 0.0f;
     float sumSqL = 0.0f, sumSqR = 0.0f;
-
-    float sendA = (numReturnBuses > 0) ? sendLevels_[0].load(std::memory_order_relaxed) : 0.0f;
-    float sendB = (numReturnBuses > 1) ? sendLevels_[1].load(std::memory_order_relaxed) : 0.0f;
-    if (transport.playing && trackAuto) {
-        if (numReturnBuses > 0 &&
-            trackAuto->sampleLane(TrackAutomationSet::kSendDelay, transport.beatPosition, autoVal)) {
-            sendA = std::clamp(autoVal, 0.0f, 1.0f);
-        }
-        if (numReturnBuses > 1 &&
-            trackAuto->sampleLane(TrackAutomationSet::kSendReverb, transport.beatPosition, autoVal)) {
-            sendB = std::clamp(autoVal, 0.0f, 1.0f);
-        }
-    }
 
     for (int32_t i = 0; i < numFrames; ++i) {
         smoothedGainL_ += (targetGainL - smoothedGainL_) * smoothCoeff;
@@ -805,6 +863,19 @@ void Track::processBlock(const TransportSnapshot& transport,
     meterPeakR_.store(peakR, std::memory_order_relaxed);
     meterRmsL_.store(std::sqrt(sumSqL * invN), std::memory_order_relaxed);
     meterRmsR_.store(std::sqrt(sumSqR * invN), std::memory_order_relaxed);
+}
+
+void Track::processBlock(const TransportSnapshot& transport,
+                         const TransportClock& clock,
+                         int32_t numFrames,
+                         bool anyTrackSoloed,
+                         bool transportDiscontinuity,
+                         const MidiEventBuffer* liveMidiIn,
+                         StereoBufferView& masterBus,
+                         StereoBufferView* returnBuses,
+                         int32_t numReturnBuses) noexcept {
+    processDspOnly(transport, clock, numFrames, anyTrackSoloed, transportDiscontinuity, liveMidiIn);
+    mixToBuses(numFrames, masterBus, returnBuses, numReturnBuses);
 }
 
 } // namespace irideswave

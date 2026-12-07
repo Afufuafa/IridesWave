@@ -17,7 +17,7 @@ data class ProjectDecodeReport(
 object ProjectSerializer {
 
     const val CURRENT_SCHEMA_VERSION = 5
-    const val APP_VERSION_TAG = "0.4.3"
+    const val APP_VERSION_TAG = "0.4.4"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
@@ -172,6 +172,9 @@ object ProjectSerializer {
                 append("\"isInstrument\":${d.isInstrument},")
                 append("\"bypassed\":${d.bypassed},")
                 if (d.hasNativeGui) append("\"hasNativeGui\":true,")
+                if (d.aapStateBase64.isNotEmpty()) append("\"aapStateBase64\":${jsonStr(d.aapStateBase64)},")
+                if (d.aapPresetIndex >= 0) append("\"aapPresetIndex\":${d.aapPresetIndex},")
+                if (d.aapPresetName.isNotEmpty()) append("\"aapPresetName\":${jsonStr(d.aapPresetName)},")
                 append("\"backend\":${jsonStr(d.backend.name)},")
                 val persistMeta = d.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
                     d.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
@@ -460,7 +463,10 @@ object ProjectSerializer {
                     bypassed = dm["bypassed"].asBool(false),
                     hasNativeGui = dm["hasNativeGui"].asBool(false),
                     backend = backend,
-                    parameters = baseParams
+                    parameters = baseParams,
+                    aapStateBase64 = dm["aapStateBase64"] as? String ?: "",
+                    aapPresetIndex = dm["aapPresetIndex"].asInt(-1),
+                    aapPresetName = dm["aapPresetName"] as? String ?: ""
                 )
             }.let { list ->
                 if (list.isNotEmpty() || trackType != TrackType.MIDI) list
@@ -719,6 +725,16 @@ object ProjectSerializer {
         append("\"audioToVocalSplitClips\":${s.audioToVocalSplitClips},")
         if (s.customStorageTreeUri.isNotBlank()) append("\"customStorageTreeUri\":${jsonStr(s.customStorageTreeUri)},")
         if (s.customStorageDisplayLabel.isNotBlank()) append("\"customStorageDisplayLabel\":${jsonStr(s.customStorageDisplayLabel)},")
+        append("\"autoEmbedAapGuiInRack\":${s.autoEmbedAapGuiInRack},")
+        append("\"aapFreeWindowAllowOutsideTouch\":${s.aapFreeWindowAllowOutsideTouch},")
+        append("\"aapMultiWindowEnabled\":${s.aapMultiWindowEnabled},")
+        append("\"smoothReturnAndLoopScrollAnimation\":${s.smoothReturnAndLoopScrollAnimation},")
+        append("\"independentDockHeights\":${s.independentDockHeights},")
+        append("\"unlimitedTrackLimit\":${s.unlimitedTrackLimit},")
+        if (s.defaultVocalVoicebankId.isNotBlank()) append("\"defaultVocalVoicebankId\":${jsonStr(s.defaultVocalVoicebankId)},")
+        append("\"defaultBlankProjectTrackType\":${jsonStr(s.defaultBlankProjectTrackType.name)},")
+        append("\"screenOrientation\":${jsonStr(s.screenOrientation.name)},")
+        append("\"recordAudioMonitorEnabled\":${s.recordAudioMonitorEnabled},")
         append("\"aiGeneratorToolsEnabled\":${s.aiGeneratorToolsEnabled},")
         append("\"enabledAiSkillIds\":[")
         s.enabledAiSkillIds.forEachIndexed { si, sid -> if (si > 0) append(','); append(jsonStr(sid)) }
@@ -734,6 +750,8 @@ object ProjectSerializer {
         append("\"trackHeaderCollapsed\":${s.layout.trackHeaderCollapsed},")
         append("\"resourceBrowserWidthDp\":${s.layout.resourceBrowserWidthDp},")
         append("\"bottomPanelRatio\":${s.layout.bottomPanelRatio},")
+        append("\"deviceRackPanelRatio\":${s.layout.deviceRackPanelRatio},")
+        append("\"pianoRollPanelRatio\":${s.layout.pianoRollPanelRatio},")
         append("\"velocityLaneHeightDp\":${s.layout.velocityLaneHeightDp},")
         append("\"pianoHeightDp\":${s.layout.pianoHeightDp},")
         append("\"pianoWhiteKeyCount\":${s.layout.pianoWhiteKeyCount},")
@@ -893,6 +911,8 @@ object ProjectSerializer {
                 trackHeaderCollapsed = m["trackHeaderCollapsed"].asBool(false),
                 resourceBrowserWidthDp = m["resourceBrowserWidthDp"].asFloat(216f).coerceIn(160f, 340f),
                 bottomPanelRatio = m["bottomPanelRatio"].asFloat(0.38f).coerceIn(0.15f, 1.0f),
+                deviceRackPanelRatio = m["deviceRackPanelRatio"].asFloat(m["bottomPanelRatio"].asFloat(0.36f)).coerceIn(0.15f, 1.0f),
+                pianoRollPanelRatio = m["pianoRollPanelRatio"].asFloat(m["bottomPanelRatio"].asFloat(0.48f)).coerceIn(0.15f, 1.0f),
                 velocityLaneHeightDp = m["velocityLaneHeightDp"].asFloat(56f).coerceIn(28f, 180f),
                 pianoHeightDp = m["pianoHeightDp"].asFloat(210f).coerceIn(120f, 760f),
                 pianoWhiteKeyCount = m["pianoWhiteKeyCount"].asInt(16).coerceIn(10, 28),
@@ -904,7 +924,22 @@ object ProjectSerializer {
                 showInfoBar = m["showInfoBar"].asBool(true),
                 showMixerPanSliders = m["showMixerPanSliders"].asBool(true),
                 showStereoMeters = m["showStereoMeters"].asBool(true)
-            )
+            ),
+            autoEmbedAapGuiInRack = m["autoEmbedAapGuiInRack"].asBool(false),
+            aapFreeWindowAllowOutsideTouch = m["aapFreeWindowAllowOutsideTouch"].asBool(true),
+            aapMultiWindowEnabled = m["aapMultiWindowEnabled"].asBool(true),
+            smoothReturnAndLoopScrollAnimation = m["smoothReturnAndLoopScrollAnimation"].asBool(true),
+            independentDockHeights = m["independentDockHeights"].asBool(true),
+            unlimitedTrackLimit = m["unlimitedTrackLimit"].asBool(false),
+            defaultVocalVoicebankId = (m["defaultVocalVoicebankId"] as? String)?.trim() ?: "",
+            defaultBlankProjectTrackType = runCatching {
+                val parsed = TrackType.valueOf(m["defaultBlankProjectTrackType"] as String)
+                if (parsed == TrackType.GROUP) TrackType.MIDI else parsed
+            }.getOrDefault(TrackType.MIDI),
+            screenOrientation = runCatching {
+                AppScreenOrientation.valueOf(m["screenOrientation"] as String)
+            }.getOrDefault(AppScreenOrientation.AUTO),
+            recordAudioMonitorEnabled = m["recordAudioMonitorEnabled"].asBool(false)
         )
     }
 

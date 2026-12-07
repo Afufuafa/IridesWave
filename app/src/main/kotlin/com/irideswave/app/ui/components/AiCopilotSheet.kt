@@ -58,6 +58,7 @@ import androidx.compose.ui.window.PopupProperties
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.AiApiConfig
 import com.irideswave.model.AiAskQuestion
@@ -310,7 +311,7 @@ fun IridesAssistantPanel(
 
     val activeProvider = aiConfig.activeProvider
     val activeModelLabel = aiConfig.resolvedModelId.ifBlank { "-" }
-    val panelShape = RoundedCornerShape(18.dp)
+    val panelShape = StudioRoundedShape(18.dp)
 
     Column(
         modifier = modifier
@@ -330,7 +331,7 @@ fun IridesAssistantPanel(
             Box(
                 modifier = Modifier
                     .size(26.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(StudioRoundedShape(8.dp))
                     .background(Brush.linearGradient(listOf(p.accentPrimary, p.accentSecondary))),
                 contentAlignment = Alignment.Center
             ) {
@@ -381,7 +382,7 @@ fun IridesAssistantPanel(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(StudioRoundedShape(9.dp))
                         .background(p.bgSurface)
                         .clickable { showModelPicker = !showModelPicker }
                         .padding(horizontal = 8.dp, vertical = 5.dp),
@@ -415,7 +416,7 @@ fun IridesAssistantPanel(
                 val modelPickerVisibleState = remember { MutableTransitionState(false) }
                 modelPickerVisibleState.targetState = showModelPicker
                 if (modelPickerVisibleState.currentState || modelPickerVisibleState.targetState) {
-                    val popupShape = RoundedCornerShape(16.dp)
+                    val popupShape = StudioRoundedShape(16.dp)
                     Popup(
                         alignment = Alignment.TopStart,
                         offset = IntOffset(0, with(density) { 34.dp.roundToPx() }),
@@ -469,7 +470,7 @@ fun IridesAssistantPanel(
                                                 val sel = aiConfig.activeProviderId == prov.id && aiConfig.resolvedModelId == mId
                                                 Box(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(7.dp))
+                                                        .clip(StudioRoundedShape(7.dp))
                                                         .background(if (sel) p.accentPrimary else p.bgSurface)
                                                         .clickable {
                                                             onSelectModel(prov.id, mId)
@@ -492,7 +493,7 @@ fun IridesAssistantPanel(
                                 Row(
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(7.dp))
+                                        .clip(StudioRoundedShape(7.dp))
                                         .background(p.accentPrimary.copy(alpha = 0.14f))
                                         .clickable {
                                             showModelPicker = false
@@ -525,7 +526,7 @@ fun IridesAssistantPanel(
             }
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(StudioRoundedShape(9.dp))
                     .background(modeColor.copy(alpha = 0.16f))
                     .clickable {
                         val next = when (aiConfig.thinkingMode) {
@@ -547,7 +548,7 @@ fun IridesAssistantPanel(
             val audioOn = aiConfig.enableAudioInput
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(StudioRoundedShape(9.dp))
                     .background(if (audioOn) p.accentSecondary.copy(alpha = 0.22f) else p.bgSurface)
                     .clickable { onToggleAudioInput(!audioOn) }
                     .padding(horizontal = 6.dp, vertical = 5.dp),
@@ -569,210 +570,12 @@ fun IridesAssistantPanel(
             }
         }
 
-        // 2b. DSH-Style Live Studio Context Peek Strip (Transparently shows what AI currently observes)
-        val contextSummaryLine = liveContextBadge.trim().ifBlank {
-            activeTrackName + (activeClipName?.let { " · $it" } ?: "")
-        }
-        val effectiveContextDetails = remember(
-            liveContextDetails,
-            activeTrackName,
-            activeClipName,
-            aiConfig.thinkingMode,
-            aiConfig.enableAudioInput,
-            isZh
-        ) {
-            if (liveContextDetails.isNotEmpty()) {
-                liveContextDetails
-            } else {
-                buildList {
-                    add(
-                        if (isZh) "当前焦点：$activeTrackName" + (activeClipName?.let { " / $it" } ?: "")
-                        else "Focus: $activeTrackName" + (activeClipName?.let { " / $it" } ?: "")
-                    )
-                    add(
-                        if (isZh) "思考预算：${aiConfig.thinkingMode.name} · 多模态听音频：${if (aiConfig.enableAudioInput) "开启" else "关闭"}"
-                        else "Reasoning: ${aiConfig.thinkingMode.name} · Audio Listen: ${if (aiConfig.enableAudioInput) "On" else "Off"}"
-                    )
-                }
-            }
-        }
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp)
-        ) {
-            val stripShape = RoundedCornerShape(9.dp)
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .clip(stripShape)
-                    .background(if (showLiveContext) p.accentPlay.copy(alpha = 0.11f) else p.bgCanvas.copy(alpha = 0.78f))
-                    .border(
-                        width = 0.6.dp,
-                        color = if (showLiveContext) p.accentPlay.copy(alpha = 0.40f) else p.borderHairline,
-                        shape = stripShape
-                    )
-                    .clickable { showLiveContext = !showLiveContext }
-                    .padding(horizontal = 8.dp, vertical = 4.5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(6.dp)
-                        .clip(CircleShape)
-                        .background(p.accentPlay)
-                )
-                Icon(
-                    imageVector = Icons.Default.Visibility,
-                    contentDescription = s.aiLiveContextTitle,
-                    tint = p.accentPlay,
-                    modifier = Modifier.size(11.5.dp)
-                )
-                Text(
-                    text = contextSummaryLine,
-                    color = p.textPrimary,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f)
-                )
-                if (effectiveContextDetails.isNotEmpty()) {
-                    Text(
-                        text = "${effectiveContextDetails.size}",
-                        color = p.accentPlay,
-                        fontFamily = FontFamily.Monospace,
-                        fontSize = 8.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(p.accentPlay.copy(alpha = 0.14f))
-                            .padding(horizontal = 4.5.dp, vertical = 0.5.dp)
-                    )
-                }
-                Icon(
-                    imageVector = if (showLiveContext) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
-                    contentDescription = null,
-                    tint = p.textMuted,
-                    modifier = Modifier.size(13.dp)
-                )
-            }
-
-            AnimatedVisibility(
-                visible = showLiveContext,
-                enter = expandVertically() + fadeIn(),
-                exit = shrinkVertically() + fadeOut()
-            ) {
-                val cardShape = RoundedCornerShape(10.dp)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(cardShape)
-                        .background(p.bgCanvas.copy(alpha = 0.92f))
-                        .border(0.6.dp, p.accentPlay.copy(alpha = 0.28f), cardShape)
-                        .padding(horizontal = 9.dp, vertical = 7.dp),
-                    verticalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.Visibility,
-                            contentDescription = null,
-                            tint = p.accentPlay,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Text(
-                            text = s.aiLiveContextTitle,
-                            color = p.accentPlay,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.weight(1f)
-                        )
-                    }
-                    effectiveContextDetails.forEach { detailLine ->
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.Top,
-                            horizontalArrangement = Arrangement.spacedBy(5.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .padding(top = 4.5.dp)
-                                    .size(4.dp)
-                                    .clip(CircleShape)
-                                    .background(p.accentPlay.copy(alpha = 0.65f))
-                            )
-                            Text(
-                                text = detailLine,
-                                color = p.textSecondary,
-                                fontSize = 9.sp,
-                                lineHeight = 12.5.sp,
-                                modifier = Modifier.weight(1f)
-                            )
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Account Balance / Quota + Session Token & Cost Strip
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
-                .background(p.bgCanvas.copy(alpha = 0.72f))
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
-        ) {
-            val (sessTok, sessUsd, hasCost) = sessionTotals
-            val costText = if (hasCost) {
-                if (language == AppLanguage.ZH_CN) "≈¥${formatMoney(sessUsd * 7.25)}"
-                else "≈$${formatMoney(sessUsd)}"
-            } else ""
-            Text(
-                text = "${s.iridesSessionCost}: ${formatTokCount(sessTok)} tok" + (if (costText.isNotEmpty()) " · $costText" else ""),
-                color = p.textMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 9.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f)
-            )
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(p.bgSurface.copy(alpha = 0.8f))
-                    .clickable(enabled = !balanceLoading) { onRefreshBalance() }
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                if (balanceLoading) {
-                    CircularProgressIndicator(color = p.accentPrimary, strokeWidth = 1.5.dp, modifier = Modifier.size(9.dp))
-                } else {
-                    Icon(Icons.Default.AccountBalanceWallet, null, tint = p.accentSecondary, modifier = Modifier.size(10.dp))
-                }
-                Text(
-                    text = balanceInfo?.displayText ?: s.iridesBalanceRefresh,
-                    color = if (balanceInfo != null) p.accentSecondary else p.textMuted,
-                    fontFamily = FontFamily.Monospace,
-                    fontSize = 9.sp,
-                    fontWeight = FontWeight.Medium
-                )
-            }
-        }
-
         // Unconfigured Banner
         if (!aiConfig.isConfigured) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.accentAmber.copy(alpha = 0.14f))
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -780,7 +583,7 @@ fun IridesAssistantPanel(
                 Text(s.aiNotConfiguredHint, color = p.textPrimary, fontSize = 10.5.sp, lineHeight = 14.5.sp)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(p.accentPrimary)
                         .clickable { onOpenAiSettings() }
                         .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -801,7 +604,7 @@ fun IridesAssistantPanel(
             horizontalArrangement = Arrangement.spacedBy(5.dp)
         ) {
             quickPrompts.forEach { item ->
-                val chipShape = RoundedCornerShape(12.dp)
+                val chipShape = StudioRoundedShape(12.dp)
                 val iconTint = if (item.isAdvisory) p.accentPrimary else p.accentSecondary
                 Row(
                     modifier = Modifier
@@ -835,7 +638,7 @@ fun IridesAssistantPanel(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(12.dp))
+                .clip(StudioRoundedShape(12.dp))
                 .background(p.bgDeepest.copy(alpha = 0.65f))
         ) {
             if (messages.isEmpty() && streaming == null) {
@@ -856,7 +659,7 @@ fun IridesAssistantPanel(
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(
                                     Brush.linearGradient(
                                         listOf(
@@ -865,7 +668,7 @@ fun IridesAssistantPanel(
                                         )
                                     )
                                 )
-                                .border(0.75.dp, p.accentPrimary.copy(alpha = 0.35f), RoundedCornerShape(10.dp)),
+                                .border(0.75.dp, p.accentPrimary.copy(alpha = 0.35f), StudioRoundedShape(10.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
@@ -885,7 +688,7 @@ fun IridesAssistantPanel(
                     }
 
                     // 3 Concise Human-First Collaboration Pillars
-                    val pillarCardShape = RoundedCornerShape(11.dp)
+                    val pillarCardShape = StudioRoundedShape(11.dp)
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -918,7 +721,7 @@ fun IridesAssistantPanel(
                     }
 
                     // Artistic Autonomy & Creative Integrity Callout
-                    val integrityShape = RoundedCornerShape(11.dp)
+                    val integrityShape = StudioRoundedShape(11.dp)
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
@@ -1007,7 +810,7 @@ fun IridesAssistantPanel(
                 if (attachmentBusy) {
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(StudioRoundedShape(9.dp))
                             .background(p.bgSurface)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1027,7 +830,7 @@ fun IridesAssistantPanel(
                     }
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(StudioRoundedShape(9.dp))
                             .background(p.accentSecondary.copy(alpha = 0.16f))
                             .padding(horizontal = 7.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1059,9 +862,9 @@ fun IridesAssistantPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(StudioRoundedShape(10.dp))
                     .background(p.bgCanvas)
-                    .glassBorder(RoundedCornerShape(10.dp), strokeWidth = 0.5.dp)
+                    .glassBorder(StudioRoundedShape(10.dp), strokeWidth = 0.5.dp)
                     .padding(horizontal = 7.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -1070,7 +873,7 @@ fun IridesAssistantPanel(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(if (isDictating) p.accentArm.copy(alpha = 0.22f) else p.bgSurface)
                         .clickable(enabled = !isHumRecording) {
                             if (isDictating) onStopDictation() else onStartDictation()
@@ -1100,7 +903,7 @@ fun IridesAssistantPanel(
                 Row(
                     modifier = Modifier
                         .weight(1f)
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(if (isHumRecording) p.accentArm.copy(alpha = 0.22f) else p.bgSurface)
                         .clickable(enabled = !isDictating) {
                             if (isHumRecording) onStopHumRecording() else onStartHumRecording()
@@ -1157,7 +960,7 @@ fun IridesAssistantPanel(
                     } else {
                         skill.nameEn.ifBlank { skill.nameZh }
                     }
-                    val chipShape = RoundedCornerShape(10.dp)
+                    val chipShape = StudioRoundedShape(10.dp)
                     Row(
                         modifier = Modifier
                             .height(23.dp)
@@ -1196,7 +999,7 @@ fun IridesAssistantPanel(
             }
 
             // Pinned "+ Skill" chip opening the in-panel AI Skill Manager Dialog
-            val addSkillShape = RoundedCornerShape(10.dp)
+            val addSkillShape = StudioRoundedShape(10.dp)
             Row(
                 modifier = Modifier
                     .height(23.dp)
@@ -1228,9 +1031,9 @@ fun IridesAssistantPanel(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(14.dp))
+                .clip(StudioRoundedShape(14.dp))
                 .background(p.bgSurface)
-                .glassBorder(RoundedCornerShape(14.dp))
+                .glassBorder(StudioRoundedShape(14.dp))
                 .padding(start = 6.dp, end = 5.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1364,7 +1167,7 @@ private fun WelcomePillarRow(
             modifier = Modifier
                 .padding(top = 1.dp)
                 .size(22.dp)
-                .clip(RoundedCornerShape(7.dp))
+                .clip(StudioRoundedShape(7.dp))
                 .background(accent.copy(alpha = 0.14f)),
             contentAlignment = Alignment.Center
         ) {
@@ -1401,7 +1204,7 @@ private fun DshReasoningDrawer(
 ) {
     val p = LocalStudioPalette.current
     val stripeColor = p.accentSecondary.copy(alpha = if (expanded || isStreaming) 0.78f else 0.42f)
-    val drawerShape = RoundedCornerShape(8.dp)
+    val drawerShape = StudioRoundedShape(8.dp)
 
     Column(
         modifier = Modifier
@@ -1490,7 +1293,7 @@ private fun DshActionStepsCard(
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
     var expanded by remember(versionId) { mutableStateOf(actions.size <= 5) }
-    val cardShape = RoundedCornerShape(9.dp)
+    val cardShape = StudioRoundedShape(9.dp)
 
     Column(
         modifier = Modifier
@@ -1551,7 +1354,7 @@ private fun DshActionStepsCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(StudioRoundedShape(7.dp))
                             .background(p.bgCanvas.copy(alpha = 0.72f))
                             .padding(horizontal = 6.dp, vertical = 4.dp),
                         verticalAlignment = Alignment.Top,
@@ -1559,7 +1362,7 @@ private fun DshActionStepsCard(
                     ) {
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
+                                .clip(StudioRoundedShape(5.dp))
                                 .background(tintColor.copy(alpha = 0.14f))
                                 .padding(horizontal = 5.dp, vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1608,9 +1411,9 @@ private fun UserMessageBubble(msg: AiCopilotMessage) {
         Column(
             modifier = Modifier
                 .widthIn(max = 290.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(StudioRoundedShape(12.dp))
                 .background(p.accentPrimary.copy(alpha = 0.22f))
-                .glassBorder(RoundedCornerShape(12.dp), strokeWidth = 0.5.dp)
+                .glassBorder(StudioRoundedShape(12.dp), strokeWidth = 0.5.dp)
                 .padding(horizontal = 9.dp, vertical = 7.dp),
             verticalArrangement = Arrangement.spacedBy(3.dp)
         ) {
@@ -1631,7 +1434,7 @@ private fun UserMessageBubble(msg: AiCopilotMessage) {
                             color = p.accentSecondary,
                             fontSize = 8.5.sp,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
+                                .clip(StudioRoundedShape(5.dp))
                                 .background(p.accentSecondary.copy(alpha = 0.16f))
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         )
@@ -1646,7 +1449,7 @@ private fun UserMessageBubble(msg: AiCopilotMessage) {
                 msg.audioAttachedSec?.let { sec ->
                     Row(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(StudioRoundedShape(5.dp))
                             .background(p.accentSecondary.copy(alpha = 0.2f))
                             .padding(horizontal = 5.dp, vertical = 1.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1684,9 +1487,9 @@ private fun LiveStreamingBubble(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(StudioRoundedShape(12.dp))
             .background(p.bgCanvas)
-            .glassBorder(RoundedCornerShape(12.dp), strokeWidth = 0.6.dp)
+            .glassBorder(StudioRoundedShape(12.dp), strokeWidth = 0.6.dp)
             .padding(9.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1708,14 +1511,14 @@ private fun LiveStreamingBubble(
                 modifier = Modifier.weight(1f)
             )
             Text(
-                text = "${"%.1f".format(state.tokensPerSec)} tok/s · ${"%.1f".format(state.elapsedMs / 1000.0)}s",
+                text = "${"%.1f".format(state.elapsedMs / 1000.0)}s",
                 color = p.accentSecondary,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 9.sp
             )
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(StudioRoundedShape(6.dp))
                     .background(p.accentArm.copy(alpha = 0.18f))
                     .clickable { onStop() }
                     .padding(horizontal = 6.dp, vertical = 2.dp)
@@ -1778,9 +1581,9 @@ private fun AssistantVersionedBubble(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(StudioRoundedShape(12.dp))
             .background(bubbleBg)
-            .glassBorder(RoundedCornerShape(12.dp), strokeWidth = 0.5.dp)
+            .glassBorder(StudioRoundedShape(12.dp), strokeWidth = 0.5.dp)
             .padding(9.dp),
         verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
@@ -1808,7 +1611,7 @@ private fun AssistantVersionedBubble(
             if (versionCount > 1) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(StudioRoundedShape(6.dp))
                         .background(p.bgSurface)
                         .padding(horizontal = 3.dp, vertical = 1.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -1841,7 +1644,7 @@ private fun AssistantVersionedBubble(
             }
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(StudioRoundedShape(6.dp))
                     .background(p.bgSurface)
                     .clickable(enabled = !isBusy) { onRegenerate() }
                     .padding(horizontal = 5.dp, vertical = 2.dp),
@@ -1858,9 +1661,8 @@ private fun AssistantVersionedBubble(
 
         // Collapsible Reasoning Drawer (collapsed cleanly once answered)
         if (ver.thinkingText.isNotBlank()) {
-            val rInfo = if (ver.usage.reasoningTokens > 0) " · ${ver.usage.reasoningTokens} tok" else " · ${ver.thinkingText.length} chars"
             DshReasoningDrawer(
-                title = "${s.iridesThinkingLabel}$rInfo",
+                title = "${s.iridesThinkingLabel} · ${ver.thinkingText.length} chars",
                 content = ver.thinkingText,
                 expanded = thinkingExpanded,
                 isStreaming = false,
@@ -1878,7 +1680,7 @@ private fun AssistantVersionedBubble(
             )
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(StudioRoundedShape(7.dp))
                     .background(p.accentArm.copy(alpha = 0.16f))
                     .clickable {
                         val report = "[${ver.providerName}/${ver.modelId}] ${ver.error}" +
@@ -1914,7 +1716,7 @@ private fun AssistantVersionedBubble(
                         fontWeight = FontWeight.SemiBold,
                         maxLines = 1,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(StudioRoundedShape(5.dp))
                             .background(p.accentPlay.copy(alpha = 0.13f))
                             .padding(horizontal = 5.dp, vertical = 1.5.dp)
                     )
@@ -1954,7 +1756,7 @@ private fun AssistantVersionedBubble(
                         Row(
                             modifier = Modifier
                                 .height(30.dp)
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(StudioRoundedShape(9.dp))
                                 .background(p.accentPlay.copy(alpha = 0.16f))
                                 .padding(horizontal = 9.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -1968,7 +1770,7 @@ private fun AssistantVersionedBubble(
                             modifier = Modifier
                                 .weight(1f)
                                 .height(30.dp)
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(StudioRoundedShape(9.dp))
                                 .background(p.accentPrimary.copy(alpha = 0.18f))
                                 .clickable { onApplyVersion(ver.id) }
                                 .padding(horizontal = 8.dp),
@@ -1983,7 +1785,7 @@ private fun AssistantVersionedBubble(
                             Row(
                                 modifier = Modifier
                                     .height(30.dp)
-                                    .clip(RoundedCornerShape(9.dp))
+                                    .clip(StudioRoundedShape(9.dp))
                                     .background(p.accentArm.copy(alpha = 0.16f))
                                     .clickable { onRevertVersion(ver.id) }
                                     .padding(horizontal = 9.dp),
@@ -1999,7 +1801,7 @@ private fun AssistantVersionedBubble(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(30.dp)
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(StudioRoundedShape(9.dp))
                                 .background(p.accentPrimary)
                                 .clickable { onApplyVersion(ver.id) },
                             verticalAlignment = Alignment.CenterVertically,
@@ -2024,29 +1826,6 @@ private fun AssistantVersionedBubble(
             }
         } else {
             Text(ver.rawText, color = p.textPrimary, fontSize = 10.5.sp, lineHeight = 14.5.sp)
-        }
-
-        // Telemetry Footer: Tokens, Cache Hit Rate, Speed (tok/s), Elapsed, Estimated Cost
-        if (ver.usage.totalTokens > 0 || ver.usage.elapsedMs > 0) {
-            val u = ver.usage
-            val prefix = if (u.isEstimated) "~" else ""
-            val cacheStr = if (u.cachedTokens > 0 && u.promptTokens > 0) {
-                val pct = ((u.cachedTokens * 100.0) / u.promptTokens).toInt().coerceIn(1, 100)
-                " ⚡${u.cachedTokens}($pct%)"
-            } else ""
-            val costStr = if (u.costUsd != null) {
-                if (language == AppLanguage.ZH_CN) " · ≈¥${formatMoney(u.costCny ?: (u.costUsd!! * 7.25))}"
-                else " · ≈$${formatMoney(u.costUsd!!)}"
-            } else ""
-            val speedStr = if (u.tokensPerSec > 0.1) " · ${"%.1f".format(u.tokensPerSec)} t/s" else ""
-            val timeStr = if (u.elapsedMs > 0) " · ${"%.1f".format(u.elapsedMs / 1000.0)}s" else ""
-            Text(
-                text = "${prefix}↑${u.promptTokens}$cacheStr ↓${u.completionTokens}$speedStr$timeStr$costStr",
-                color = p.textMuted,
-                fontFamily = FontFamily.Monospace,
-                fontSize = 8.5.sp,
-                lineHeight = 11.5.sp
-            )
         }
     }
 }
@@ -2305,7 +2084,7 @@ private fun AskUserQuestionnaireCard(
         customByQuestion.values.any { it.isNotBlank() } ||
         customCardNote.isNotBlank()
 
-    val cardShape = RoundedCornerShape(10.dp)
+    val cardShape = StudioRoundedShape(10.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -2341,7 +2120,7 @@ private fun AskUserQuestionnaireCard(
             if (hasSubmitted) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(StudioRoundedShape(6.dp))
                         .background(p.accentPlay.copy(alpha = 0.16f))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2386,7 +2165,7 @@ private fun AskUserQuestionnaireCard(
                             fontSize = 8.5.sp,
                             fontWeight = FontWeight.Medium,
                             modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
+                                .clip(StudioRoundedShape(5.dp))
                                 .background(p.bgCanvas)
                                 .padding(horizontal = 5.dp, vertical = 1.dp)
                         )
@@ -2397,7 +2176,7 @@ private fun AskUserQuestionnaireCard(
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         q.options.forEach { opt ->
                             val isSelected = opt.label in selectedSet
-                            val optShape = RoundedCornerShape(8.dp)
+                            val optShape = StudioRoundedShape(8.dp)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2463,9 +2242,9 @@ private fun AskUserQuestionnaireCard(
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(StudioRoundedShape(8.dp))
                             .background(p.bgCanvas)
-                            .border(0.75.dp, p.borderHairline, RoundedCornerShape(8.dp))
+                            .border(0.75.dp, p.borderHairline, StudioRoundedShape(8.dp))
                             .padding(horizontal = 8.dp, vertical = 6.dp)
                     ) {
                         if (qVal.isEmpty()) {
@@ -2495,9 +2274,9 @@ private fun AskUserQuestionnaireCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(8.dp))
+                .clip(StudioRoundedShape(8.dp))
                 .background(p.bgCanvas)
-                .border(0.75.dp, p.borderHairline, RoundedCornerShape(8.dp))
+                .border(0.75.dp, p.borderHairline, StudioRoundedShape(8.dp))
                 .padding(horizontal = 8.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -2537,7 +2316,7 @@ private fun AskUserQuestionnaireCard(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(30.dp)
-                .clip(RoundedCornerShape(9.dp))
+                .clip(StudioRoundedShape(9.dp))
                 .background(if (hasAnyInput) p.accentPrimary else p.bgPanel)
                 .clickable(enabled = hasAnyInput) {
                     val lines = mutableListOf<String>()
@@ -2629,7 +2408,7 @@ private fun AiSkillManagerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val dialogShape = RoundedCornerShape(20.dp)
+        val dialogShape = StudioRoundedShape(20.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth(0.92f)
@@ -2655,7 +2434,7 @@ private fun AiSkillManagerDialog(
                     Box(
                         modifier = Modifier
                             .size(30.dp)
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(StudioRoundedShape(9.dp))
                             .background(Brush.linearGradient(listOf(p.accentPrimary, p.accentSecondary))),
                         contentAlignment = Alignment.Center
                     ) {
@@ -2734,9 +2513,9 @@ private fun AiSkillManagerDialog(
                         modifier = Modifier
                             .weight(1f)
                             .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(p.bgSurface)
-                            .border(0.75.dp, p.borderHairline, RoundedCornerShape(10.dp))
+                            .border(0.75.dp, p.borderHairline, StudioRoundedShape(10.dp))
                             .clickable { isEditing = false },
                         contentAlignment = Alignment.Center
                     ) {
@@ -2752,7 +2531,7 @@ private fun AiSkillManagerDialog(
                         modifier = Modifier
                             .weight(1.4f)
                             .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(if (canSave) p.accentPrimary else p.bgPanel)
                             .clickable(enabled = canSave) {
                                 val trimmedName = draftName.trim()
@@ -2789,9 +2568,9 @@ private fun AiSkillManagerDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(34.dp)
-                        .clip(RoundedCornerShape(11.dp))
+                        .clip(StudioRoundedShape(11.dp))
                         .background(p.accentPrimary.copy(alpha = 0.16f))
-                        .border(0.75.dp, p.accentPrimary.copy(alpha = 0.45f), RoundedCornerShape(11.dp))
+                        .border(0.75.dp, p.accentPrimary.copy(alpha = 0.45f), StudioRoundedShape(11.dp))
                         .clickable { openEditor(null) }
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -2871,7 +2650,7 @@ private fun SkillManagerCard(
     val p = LocalStudioPalette.current
     val name = if (isZh) skill.nameZh.ifBlank { skill.nameEn } else skill.nameEn.ifBlank { skill.nameZh }
     val summary = if (isZh) skill.summaryZh.ifBlank { skill.summaryEn } else skill.summaryEn.ifBlank { skill.summaryZh }
-    val shape = RoundedCornerShape(11.dp)
+    val shape = StudioRoundedShape(11.dp)
 
     Column(
         modifier = Modifier
@@ -2894,9 +2673,9 @@ private fun SkillManagerCard(
         ) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(StudioRoundedShape(6.dp))
                     .background(if (isEnabled) p.accentPrimary else p.bgCanvas)
-                    .border(0.5.dp, if (isEnabled) p.accentPrimary else p.borderHairline, RoundedCornerShape(6.dp))
+                    .border(0.5.dp, if (isEnabled) p.accentPrimary else p.borderHairline, StudioRoundedShape(6.dp))
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {
                 Text(
@@ -2926,7 +2705,7 @@ private fun SkillManagerCard(
                 fontSize = 8.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(StudioRoundedShape(5.dp))
                     .background(if (skill.isBuiltIn) p.bgCanvas else p.accentSecondary.copy(alpha = 0.14f))
                     .padding(horizontal = 5.dp, vertical = 1.dp)
             )
@@ -2944,7 +2723,7 @@ private fun SkillManagerCard(
                 Box(
                     modifier = Modifier
                         .size(22.dp)
-                        .clip(RoundedCornerShape(6.dp))
+                        .clip(StudioRoundedShape(6.dp))
                         .background(p.accentArm.copy(alpha = 0.14f))
                         .clickable { del() },
                     contentAlignment = Alignment.Center
@@ -2998,9 +2777,9 @@ private fun SkillFormField(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = minHeightDp.dp)
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgCanvas)
-                .border(0.75.dp, p.borderHairline, RoundedCornerShape(10.dp))
+                .border(0.75.dp, p.borderHairline, StudioRoundedShape(10.dp))
                 .padding(horizontal = 10.dp, vertical = 8.dp),
             contentAlignment = if (singleLine) Alignment.CenterStart else Alignment.TopStart
         ) {
@@ -3090,7 +2869,7 @@ private fun AiVocalVoicebankSelectorChip(
         autoPreferredVoicebank != null -> p.accentSecondary
         else -> p.textSecondary
     }
-    val chipShape = RoundedCornerShape(10.dp)
+    val chipShape = StudioRoundedShape(10.dp)
 
     Box {
         Row(
@@ -3248,7 +3027,7 @@ private fun AiVocalVoicebankSelectorChip(
                                         fontWeight = FontWeight.SemiBold,
                                         maxLines = 1,
                                         modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
+                                            .clip(StudioRoundedShape(5.dp))
                                             .background(badgeColor.copy(alpha = 0.14f))
                                             .padding(horizontal = 5.dp, vertical = 1.dp)
                                     )

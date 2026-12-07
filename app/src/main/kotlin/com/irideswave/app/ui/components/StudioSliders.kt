@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -306,7 +307,7 @@ private fun SliderStepperButton(
     Box(
         modifier = Modifier
             .size(sizeDp)
-            .clip(RoundedCornerShape(cornerDp))
+            .clip(StudioRoundedShape(cornerDp))
             .background(p.bgSurface)
             .clickable(enabled = enabled, onClick = onClick),
         contentAlignment = Alignment.Center
@@ -367,7 +368,7 @@ private fun SliderValueReadout(
     val latestReset by rememberUpdatedState(onReset)
     val interactionMod = if (onValueClick != null) {
         Modifier
-            .clip(RoundedCornerShape(5.dp))
+            .clip(StudioRoundedShape(5.dp))
             .clickable { onValueClick() }
             .padding(horizontal = 4.dp, vertical = 1.dp)
     } else {

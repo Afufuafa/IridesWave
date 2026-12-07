@@ -39,10 +39,16 @@
 -dontwarn sun.misc.Unsafe
 
 # -----------------------------------------------------------------------------
-# 5. MP3 Encoder (jump3r) & ICU4J Transliterator (Android API 29+)
+# 5. MP3 Encoder (jump3r), Archive Extractors (commons-compress / xz) & ICU4J
 # -----------------------------------------------------------------------------
 -keep class de.sciss.jump3r.** { *; }
 -dontwarn de.sciss.jump3r.**
+-keep class org.apache.commons.compress.** { *; }
+-dontwarn org.apache.commons.compress.**
+-keep class org.apache.commons.io.** { *; }
+-dontwarn org.apache.commons.io.**
+-keep class org.tukaani.xz.** { *; }
+-dontwarn org.tukaani.xz.**
 -dontwarn android.icu.**
 
 # -----------------------------------------------------------------------------

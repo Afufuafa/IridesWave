@@ -32,6 +32,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.AiApiConfig
 import com.irideswave.model.LlmApiProtocol
 import com.irideswave.model.LlmEndpointResolver
@@ -184,7 +185,7 @@ fun ModelsSettingsSection(
             aiConfig.providers.forEach { prov ->
                 val isExpanded = expandedProviderId == prov.id
                 val isActiveProv = aiConfig.activeProviderId == prov.id
-                val shape = RoundedCornerShape(13.dp)
+                val shape = StudioRoundedShape(13.dp)
 
                 Column(
                     modifier = Modifier
@@ -231,7 +232,7 @@ fun ModelsSettingsSection(
                                 )
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(StudioRoundedShape(6.dp))
                                         .background(p.accentSecondary.copy(alpha = 0.16f))
                                         .padding(horizontal = 5.dp, vertical = 1.dp)
                                 ) {
@@ -296,7 +297,7 @@ fun ModelsSettingsSection(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(11.dp))
+                    .clip(StudioRoundedShape(11.dp))
                     .background(p.accentPrimary.copy(alpha = 0.14f))
                     .clickable {
                         showAddCard = !showAddCard
@@ -410,7 +411,7 @@ private fun ProviderEditorBody(
                     val sel = provider.protocol == proto
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(StudioRoundedShape(9.dp))
                             .background(if (sel) p.accentPrimary else p.bgPanel)
                             .clickable {
                                 testStatus = null
@@ -477,7 +478,7 @@ private fun ProviderEditorBody(
                 Text(s.aiModelLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(p.accentSecondary.copy(alpha = if (fetchBusy) 0.08f else 0.16f))
                         .clickable(enabled = !fetchBusy && onFetchModels != null) {
                             val fetcher = onFetchModels ?: return@clickable
@@ -534,7 +535,7 @@ private fun ProviderEditorBody(
                         val isCurrent = activeProviderId == provider.id && activeModelId == mId
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(StudioRoundedShape(9.dp))
                                 .background(if (isCurrent) p.accentPrimary else p.bgPanel)
                                 .clickable { onSelectActiveModel(mId) }
                                 .padding(start = 9.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
@@ -584,7 +585,7 @@ private fun ProviderEditorBody(
                 Box(
                     modifier = Modifier
                         .size(32.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(StudioRoundedShape(9.dp))
                         .background(if (manualModelInput.isNotBlank()) p.accentPrimary else p.bgPanel)
                         .clickable(enabled = manualModelInput.isNotBlank()) {
                             val clean = manualModelInput.trim()
@@ -640,7 +641,7 @@ private fun ProviderEditorBody(
             ) {
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.accentPrimary.copy(alpha = if (testBusy) 0.08f else 0.16f))
                         .clickable(enabled = !testBusy && onTestConnection != null) {
                             val tester = onTestConnection ?: return@clickable
@@ -690,7 +691,7 @@ private fun ProviderEditorBody(
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(StudioRoundedShape(9.dp))
                         .background((if (ok) p.accentPlay else p.accentArm).copy(alpha = 0.12f))
                         .padding(horizontal = 10.dp, vertical = 7.dp)
                 ) {
@@ -738,7 +739,7 @@ private fun AddProviderCard(
         LlmProviderCatalog.builtInTemplates.filter { it.id !in existingIds }
     }
 
-    val shape = RoundedCornerShape(14.dp)
+    val shape = StudioRoundedShape(14.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -753,7 +754,7 @@ private fun AddProviderCard(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(StudioRoundedShape(9.dp))
                     .background(if (!isCustomMode) p.accentPrimary else p.bgSurface)
                     .clickable { onModeChange(false) }
                     .padding(vertical = 7.dp),
@@ -769,7 +770,7 @@ private fun AddProviderCard(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .clip(RoundedCornerShape(9.dp))
+                    .clip(StudioRoundedShape(9.dp))
                     .background(if (isCustomMode) p.accentPrimary else p.bgSurface)
                     .clickable { onModeChange(true) }
                     .padding(vertical = 7.dp),
@@ -793,7 +794,7 @@ private fun AddProviderCard(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(10.dp))
+                                .clip(StudioRoundedShape(10.dp))
                                 .background(p.bgSurface)
                                 .clickable { onAdoptCatalogProvider(tpl) }
                                 .padding(horizontal = 11.dp, vertical = 8.dp),
@@ -835,7 +836,7 @@ private fun AddProviderCard(
                         val sel = customProtocol == proto
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(9.dp))
+                                .clip(StudioRoundedShape(9.dp))
                                 .background(if (sel) p.accentPrimary else p.bgSurface)
                                 .clickable { customProtocol = proto }
                                 .padding(horizontal = 9.dp, vertical = 5.dp)
@@ -892,7 +893,7 @@ private fun AddProviderCard(
                 Text("${s.aiModelLabel} (${customModels.size})", color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
                 Row(
                     modifier = Modifier
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(p.accentSecondary.copy(alpha = if (fetchBusy) 0.08f else 0.16f))
                         .clickable(enabled = !fetchBusy && customBaseUrl.isNotBlank() && onFetchModels != null) {
                             val fetcher = onFetchModels ?: return@clickable
@@ -961,7 +962,7 @@ private fun AddProviderCard(
                     customModels.forEach { mId ->
                         Row(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(StudioRoundedShape(8.dp))
                                 .background(p.bgSurface)
                                 .padding(horizontal = 8.dp, vertical = 4.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -997,7 +998,7 @@ private fun AddProviderCard(
                 Box(
                     modifier = Modifier
                         .size(32.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(StudioRoundedShape(9.dp))
                         .background(if (customModelInput.isNotBlank()) p.accentSecondary else p.bgSurface)
                         .clickable(enabled = customModelInput.isNotBlank()) {
                             val clean = customModelInput.trim()
@@ -1020,7 +1021,7 @@ private fun AddProviderCard(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(StudioRoundedShape(10.dp))
                     .background(if (canCreate) p.accentPrimary else p.bgSurface)
                     .clickable(enabled = canCreate) {
                         val disp = customName.trim().ifBlank {
@@ -1080,9 +1081,9 @@ private fun FetchedModelsChecklist(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(11.dp))
+            .clip(StudioRoundedShape(11.dp))
             .background(p.bgCanvas)
-            .glassBorder(RoundedCornerShape(11.dp), strokeWidth = 0.6.dp)
+            .glassBorder(StudioRoundedShape(11.dp), strokeWidth = 0.6.dp)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -1102,7 +1103,7 @@ private fun FetchedModelsChecklist(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(8.dp))
+                        .clip(StudioRoundedShape(8.dp))
                         .background(if (checked) p.accentPrimary.copy(alpha = 0.14f) else p.bgSurface.copy(alpha = 0.6f))
                         .clickable { onToggle(id) }
                         .padding(horizontal = 8.dp, vertical = 6.dp),
@@ -1133,7 +1134,7 @@ private fun FetchedModelsChecklist(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(9.dp))
+                .clip(StudioRoundedShape(9.dp))
                 .background(if (selected.isNotEmpty()) p.accentPrimary else p.bgSurface)
                 .clickable(enabled = selected.isNotEmpty()) { onApply() }
                 .padding(vertical = 7.dp),
@@ -1147,7 +1148,7 @@ private fun FetchedModelsChecklist(
 @Composable
 private fun ModelsCard(title: String, content: @Composable ColumnScope.() -> Unit) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = StudioRoundedShape(16.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -1180,9 +1181,9 @@ private fun ModelsTextField(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(9.dp))
+                .clip(StudioRoundedShape(9.dp))
                 .background(p.bgCanvas)
-                .glassBorder(RoundedCornerShape(9.dp), strokeWidth = 0.5.dp)
+                .glassBorder(StudioRoundedShape(9.dp), strokeWidth = 0.5.dp)
                 .padding(horizontal = 10.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp)

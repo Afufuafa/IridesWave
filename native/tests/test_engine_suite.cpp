@@ -693,6 +693,54 @@ void testOrdinaryParameterAutomationEnvelopes() {
               << ", eMuted=" << eMuted << ", e2L=" << e2L << ", e2R=" << e2R << ")\n";
 }
 
+// 12. Dynamic Track Growth Beyond 16 & Parallel Worker Rendering
+static void testDynamicTrackGrowthBeyond16() {
+    DawEngine engine;
+    engine.prepare(48000.0, 256);
+    engine.setParallelProcessingEnabled(true);
+    engine.setBpm(120.0);
+
+    // Add 72 tracks (exceeds both old 16 limit and kInitialTrackCapacity=64 to test dynamic vector resize!)
+    constexpr int32_t kNumTestTracks = 72;
+    for (int32_t i = 0; i < kNumTestTracks; ++i) {
+        const int32_t idx = engine.addTrack("Track " + std::to_string(i), 0xFF38BDF8u);
+        EXPECT_TRUE(idx == i);
+    }
+    EXPECT_TRUE(engine.getTrackCount() == kNumTestTracks);
+
+    // Attach synth to track 71 (well past 16 and 64) and play a note
+    auto* lastTrk = engine.getTrack(kNumTestTracks - 1);
+    EXPECT_TRUE(lastTrk != nullptr);
+    auto synth = std::make_shared<WavetableSynth>();
+    synth->loadFactoryPreset(FactoryPreset::GlassPluck);
+    lastTrk->setDevice(0, synth);
+
+    engine.sendRealtimeMidi(kNumTestTracks - 1, MidiEvent::noteOn(0, 0, 64, 0.9f));
+    std::vector<float> buf(256 * 2, 0.0f);
+    double energy = 0.0;
+    for (int b = 0; b < 8; ++b) {
+        engine.renderInterleaved(buf.data(), 256);
+        for (float s : buf) {
+            EXPECT_TRUE(std::isfinite(s));
+            energy += static_cast<double>(s) * s;
+        }
+    }
+    EXPECT_TRUE(energy > 0.01);
+
+    std::vector<MeterValues> meters;
+    engine.copyTrackMeters(meters);
+    EXPECT_TRUE(static_cast<int32_t>(meters.size()) == kNumTestTracks);
+    EXPECT_TRUE(meters[kNumTestTracks - 1].peakL > 0.01f || meters[kNumTestTracks - 1].peakR > 0.01f);
+
+    // Verify track removal shifts indices properly
+    EXPECT_TRUE(engine.removeTrack(10));
+    EXPECT_TRUE(engine.getTrackCount() == kNumTestTracks - 1);
+    EXPECT_TRUE(engine.getTrack(kNumTestTracks - 2)->getIndex() == kNumTestTracks - 2);
+
+    engine.setParallelProcessingEnabled(false);
+    std::cout << "[PASS] DynamicTrackGrowthBeyond16 (tracks=" << kNumTestTracks << ", energy=" << energy << ")\n";
+}
+
 int main() {
     std::cout << "=== IridesWave Core Engine Verification Suite ===\n";
     testLockFreeRingBuffer();
@@ -706,6 +754,7 @@ int main() {
     testLoopWrapMultiBpmAndBlockSizes();
     testAudioClipFadesAndCrossfade();
     testOrdinaryParameterAutomationEnvelopes();
+    testDynamicTrackGrowthBeyond16();
 
     if (gFailures == 0) {
         std::cout << "=== ALL TESTS PASSED (0 failures) ===\n";

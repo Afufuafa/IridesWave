@@ -39,6 +39,7 @@ import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.i18n.formatWorkDuration
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.AudioExportConfig
 import com.irideswave.model.AudioExportMetadata
@@ -272,7 +273,7 @@ fun FileExportPopover(
     var rangeEndBar by remember(visible, project.loopEndBeat) {
         mutableIntStateOf(ceil(project.loopEndBeat / beatsPerBar).toInt().coerceIn(rangeStartBar, songTotalBars))
     }
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = StudioRoundedShape(22.dp)
 
     fun currentExportRangeOrNull(): ExportRangeSpec? {
         if (!useRangeExport || selectedFormat == ExportFormat.PROJECT_IRSP) return null
@@ -344,7 +345,7 @@ fun FileExportPopover(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val nameShape = RoundedCornerShape(12.dp)
+                    val nameShape = StudioRoundedShape(12.dp)
                     Box(
                         modifier = Modifier
                             .weight(1f)
@@ -370,7 +371,7 @@ fun FileExportPopover(
                     Row(
                         modifier = Modifier
                             .height(38.dp)
-                            .clip(RoundedCornerShape(12.dp))
+                            .clip(StudioRoundedShape(12.dp))
                             .background(p.accentPrimary.copy(alpha = 0.18f))
                             .clickable { onSaveLocalProject(nameInput.trim().ifBlank { project.name }) }
                             .padding(horizontal = 11.dp),
@@ -386,7 +387,7 @@ fun FileExportPopover(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(p.bgPanel)
                         .padding(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -416,9 +417,9 @@ fun FileExportPopover(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(11.dp))
+                        .clip(StudioRoundedShape(11.dp))
                         .background(p.accentPrimary.copy(alpha = 0.08f))
-                        .border(0.6.dp, p.accentPrimary.copy(alpha = 0.22f), RoundedCornerShape(11.dp))
+                        .border(0.6.dp, p.accentPrimary.copy(alpha = 0.22f), StudioRoundedShape(11.dp))
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     horizontalArrangement = Arrangement.spacedBy(7.dp),
                     verticalAlignment = Alignment.Top
@@ -506,7 +507,7 @@ fun FileExportPopover(
                         modifier = Modifier
                             .weight(1.15f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(StudioRoundedShape(14.dp))
                             .background(p.accentPrimary)
                             .clickable {
                                 val range = currentExportRangeOrNull()
@@ -526,9 +527,9 @@ fun FileExportPopover(
                         modifier = Modifier
                             .weight(0.85f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(StudioRoundedShape(14.dp))
                             .background(p.bgSurface)
-                            .glassBorder(RoundedCornerShape(14.dp))
+                            .glassBorder(StudioRoundedShape(14.dp))
                             .clickable {
                                 val range = currentExportRangeOrNull()
                                 val cfg = buildExportConfig()
@@ -556,7 +557,7 @@ fun FileExportPopover(
                 )
 
                 // 5. Creative Log Card at the BOTTOM (Work Time + Edits + Stats)
-                val logShape = RoundedCornerShape(14.dp)
+                val logShape = StudioRoundedShape(14.dp)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -630,7 +631,7 @@ private fun AudioExportParamsCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(13.dp))
+            .clip(StudioRoundedShape(13.dp))
             .background(p.bgPanel)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -715,7 +716,7 @@ private fun AudioMetadataAccordionCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(13.dp))
+            .clip(StudioRoundedShape(13.dp))
             .background(p.bgPanel)
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
@@ -774,9 +775,9 @@ private fun CompactMetaField(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(28.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(StudioRoundedShape(8.dp))
                 .background(p.bgSurface)
-                .border(0.6.dp, p.borderHairline, RoundedCornerShape(8.dp))
+                .border(0.6.dp, p.borderHairline, StudioRoundedShape(8.dp))
                 .padding(horizontal = 7.dp),
             contentAlignment = Alignment.CenterStart
         ) {
@@ -806,7 +807,7 @@ private fun ProjectFileStructureCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val isZh = s.cancel == "取消"
-    val cardShape = RoundedCornerShape(14.dp)
+    val cardShape = StudioRoundedShape(14.dp)
 
     Column(
         modifier = Modifier
@@ -860,7 +861,7 @@ private fun ProjectFileStructureCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(StudioRoundedShape(9.dp))
                             .background(p.bgSurface.copy(alpha = 0.65f))
                             .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -892,7 +893,7 @@ private fun ProjectFileStructureCard(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(StudioRoundedShape(7.dp))
                                 .clickable(enabled = snap.sampleFiles.isNotEmpty()) { onToggleSamples() }
                                 .padding(vertical = 2.dp),
                             verticalAlignment = Alignment.CenterVertically,
@@ -938,7 +939,7 @@ private fun ProjectFileStructureCard(
                                     Row(
                                         modifier = Modifier
                                             .fillMaxWidth()
-                                            .clip(RoundedCornerShape(6.dp))
+                                            .clip(StudioRoundedShape(6.dp))
                                             .background(p.bgSurface.copy(alpha = 0.5f))
                                             .padding(horizontal = 7.dp, vertical = 4.dp),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -992,7 +993,7 @@ private fun ProjectFileStructureCard(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(9.dp))
+                            .clip(StudioRoundedShape(9.dp))
                             .background(statusTint.copy(alpha = 0.10f))
                             .padding(horizontal = 8.dp, vertical = 5.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1017,9 +1018,9 @@ private fun ProjectFileStructureCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(34.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(p.accentAmber.copy(alpha = if (extCount > 0) 0.22f else 0.12f))
-                            .border(0.7.dp, p.accentAmber.copy(alpha = 0.36f), RoundedCornerShape(10.dp))
+                            .border(0.7.dp, p.accentAmber.copy(alpha = 0.36f), StudioRoundedShape(10.dp))
                             .clickable { onCollectAllMedia() }
                             .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -1128,7 +1129,7 @@ fun TrackExportOverlay(
     var rangeEndBar by remember(tracks.isNotEmpty(), project.loopEndBeat) {
         mutableIntStateOf(ceil(project.loopEndBeat / beatsPerBar).toInt().coerceIn(rangeStartBar, songTotalBars))
     }
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = StudioRoundedShape(22.dp)
     val visible = tracks.isNotEmpty()
 
     fun currentTrackExportRangeOrNull(): ExportRangeSpec? {
@@ -1200,7 +1201,7 @@ fun TrackExportOverlay(
                                 Box(
                                     modifier = Modifier
                                         .size(9.dp)
-                                        .clip(RoundedCornerShape(4.5.dp))
+                                        .clip(StudioRoundedShape(4.5.dp))
                                         .background(Color(tr.colorHex))
                                 )
                             }
@@ -1249,7 +1250,7 @@ fun TrackExportOverlay(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(p.bgPanel)
                         .padding(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -1273,7 +1274,7 @@ fun TrackExportOverlay(
                     lineHeight = 14.sp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.accentPrimary.copy(alpha = 0.08f))
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 )
@@ -1300,7 +1301,7 @@ fun TrackExportOverlay(
                         modifier = Modifier
                             .weight(1.1f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(StudioRoundedShape(14.dp))
                             .background(p.accentPrimary)
                             .clickable {
                                 val range = currentTrackExportRangeOrNull()
@@ -1320,9 +1321,9 @@ fun TrackExportOverlay(
                         modifier = Modifier
                             .weight(0.9f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(StudioRoundedShape(14.dp))
                             .background(p.bgSurface)
-                            .glassBorder(RoundedCornerShape(14.dp))
+                            .glassBorder(StudioRoundedShape(14.dp))
                             .clickable {
                                 val range = currentTrackExportRangeOrNull()
                                 val cfg = buildTrackConfig(activeTracks)
@@ -1382,7 +1383,7 @@ fun HomeProjectExportDialog(
     if (projectMeta != null) rememberedMeta = projectMeta
     val activeMeta = projectMeta ?: rememberedMeta
     val visible = projectMeta != null
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = StudioRoundedShape(22.dp)
 
     fun buildMetaConfig(meta: SavedProjectMeta): AudioExportConfig = AudioExportConfig(
         sampleRate = sampleRate,
@@ -1468,7 +1469,7 @@ fun HomeProjectExportDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(13.dp))
+                        .clip(StudioRoundedShape(13.dp))
                         .background(p.bgPanel)
                         .padding(4.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp)
@@ -1493,7 +1494,7 @@ fun HomeProjectExportDialog(
                     lineHeight = 14.sp,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.accentPrimary.copy(alpha = 0.08f))
                         .padding(horizontal = 10.dp, vertical = 6.dp)
                 )
@@ -1520,7 +1521,7 @@ fun HomeProjectExportDialog(
                         modifier = Modifier
                             .weight(1.1f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(StudioRoundedShape(14.dp))
                             .background(p.accentPrimary)
                             .clickable {
                                 val cfg = buildMetaConfig(activeMeta)
@@ -1539,9 +1540,9 @@ fun HomeProjectExportDialog(
                         modifier = Modifier
                             .weight(0.9f)
                             .height(40.dp)
-                            .clip(RoundedCornerShape(14.dp))
+                            .clip(StudioRoundedShape(14.dp))
                             .background(p.bgSurface)
-                            .glassBorder(RoundedCornerShape(14.dp))
+                            .glassBorder(StudioRoundedShape(14.dp))
                             .clickable {
                                 val cfg = buildMetaConfig(activeMeta)
                                 onDismiss()
@@ -1565,7 +1566,7 @@ private fun LogMetricChip(label: String, value: String, accent: Color, modifier:
     val p = LocalStudioPalette.current
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(10.dp))
+            .clip(StudioRoundedShape(10.dp))
             .background(p.bgSurface.copy(alpha = 0.7f))
             .padding(horizontal = 8.dp, vertical = 6.dp),
         verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -1586,7 +1587,7 @@ private fun FormatPill(
     Box(
         modifier = modifier
             .height(28.dp)
-            .clip(RoundedCornerShape(9.dp))
+            .clip(StudioRoundedShape(9.dp))
             .background(if (selected) p.bgSurfaceHover else Color.Transparent)
             .clickable { onClick() },
         contentAlignment = Alignment.Center
@@ -1633,7 +1634,7 @@ private fun ExportRangeSelectorCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(13.dp))
+            .clip(StudioRoundedShape(13.dp))
             .background(p.bgPanel)
             .padding(8.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
@@ -1641,7 +1642,7 @@ private fun ExportRangeSelectorCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgSurface.copy(alpha = 0.72f))
                 .padding(3.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp)
@@ -1664,9 +1665,9 @@ private fun ExportRangeSelectorCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(48.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.bgCanvas.copy(alpha = 0.92f))
-                        .border(0.75.dp, p.borderHairline, RoundedCornerShape(10.dp))
+                        .border(0.75.dp, p.borderHairline, StudioRoundedShape(10.dp))
                         .pointerInput(safeTotalBars) {
                             var dragTarget = 0
                             var initStart = 1
@@ -1792,7 +1793,7 @@ private fun ExportRangeSelectorCard(
                         modifier = Modifier
                             .align(Alignment.TopEnd)
                             .padding(horizontal = 6.dp, vertical = 3.dp)
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(StudioRoundedShape(6.dp))
                             .background(p.bgElevated.copy(alpha = 0.85f))
                             .padding(horizontal = 5.dp, vertical = 1.dp)
                     )
@@ -1847,7 +1848,7 @@ private fun ExportRangeSelectorCard(
                         modifier = Modifier
                             .weight(1f)
                             .height(28.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(StudioRoundedShape(8.dp))
                             .background(p.bgSurface)
                             .clickable { onPullFromTimelineLoop() }
                             .padding(horizontal = 6.dp),
@@ -1868,7 +1869,7 @@ private fun ExportRangeSelectorCard(
                         modifier = Modifier
                             .weight(1f)
                             .height(28.dp)
-                            .clip(RoundedCornerShape(8.dp))
+                            .clip(StudioRoundedShape(8.dp))
                             .background(p.bgSurface)
                             .clickable { onPushToTimelineLoop() }
                             .padding(horizontal = 6.dp),
@@ -1906,9 +1907,9 @@ private fun ExportBarNumberField(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(30.dp)
-                .clip(RoundedCornerShape(8.dp))
+                .clip(StudioRoundedShape(8.dp))
                 .background(p.bgSurface)
-                .border(0.6.dp, p.borderHairline, RoundedCornerShape(8.dp))
+                .border(0.6.dp, p.borderHairline, StudioRoundedShape(8.dp))
                 .padding(horizontal = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
@@ -1916,7 +1917,7 @@ private fun ExportBarNumberField(
             Box(
                 modifier = Modifier
                     .size(22.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(StudioRoundedShape(6.dp))
                     .clickable { onStep(-1) },
                 contentAlignment = Alignment.Center
             ) {
@@ -1939,7 +1940,7 @@ private fun ExportBarNumberField(
             Box(
                 modifier = Modifier
                     .size(22.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(StudioRoundedShape(6.dp))
                     .clickable { onStep(1) },
                 contentAlignment = Alignment.Center
             ) {

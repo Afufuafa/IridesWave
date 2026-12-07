@@ -28,6 +28,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.AudioProcessAlgorithm
 import com.irideswave.model.AudioProcessTask
 import com.irideswave.model.AudioToMidiAlgorithm
@@ -134,7 +135,7 @@ fun AudioConvertDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(20.dp)
+        val shape = StudioRoundedShape(20.dp)
         Column(
             modifier = Modifier
                 .widthIn(max = 410.dp)
@@ -382,7 +383,7 @@ fun AudioConvertDialog(
                         disabledContainerColor = p.bgSurface,
                         disabledContentColor = p.textMuted
                     ),
-                    shape = RoundedCornerShape(11.dp),
+                    shape = StudioRoundedShape(11.dp),
                     contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp)
                 ) {
                     Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(13.dp))
@@ -413,7 +414,7 @@ private fun AlgorithmOptionCard(
     onDownloadClick: (() -> Unit)?
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = StudioRoundedShape(12.dp)
     val borderColor = if (selected) accent.copy(alpha = 0.85f) else p.borderHairline
     Column(
         modifier = Modifier
@@ -441,7 +442,7 @@ private fun AlgorithmOptionCard(
             )
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
+                    .clip(StudioRoundedShape(5.dp))
                     .background(accent.copy(alpha = 0.14f))
                     .padding(horizontal = 5.dp, vertical = 1.5.dp)
             ) {
@@ -486,7 +487,7 @@ private fun AlgorithmOptionCard(
                         fontSize = 10.sp,
                         fontWeight = FontWeight.Bold,
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(StudioRoundedShape(5.dp))
                             .clickable { onDownloadClick() }
                             .padding(horizontal = 5.dp, vertical = 2.dp)
                     )

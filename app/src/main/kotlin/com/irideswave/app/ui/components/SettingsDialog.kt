@@ -19,6 +19,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
@@ -50,6 +51,7 @@ import com.irideswave.app.storage.DiagnosticLogger
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.app.ui.theme.buildStudioPalette
 import com.irideswave.app.ui.theme.extractMonetPreviewSwatches
@@ -87,6 +89,10 @@ fun SettingsDialog(
     settings: DawSettingsModel,
     initialCategory: SettingsCategory = SettingsCategory.GENERAL,
     audioStats: AudioEngineStats,
+    hardwareTrackLimit: HardwareTrackLimitSpec = TrackLimitAdvisor.evaluate(
+        Runtime.getRuntime().availableProcessors(),
+        8192L
+    ),
     audioOutputDevices: List<AudioDeviceOption> = emptyList(),
     audioInputDevices: List<AudioDeviceOption> = emptyList(),
     discoveredAapPlugins: List<DiscoveredAapPlugin>,
@@ -126,6 +132,7 @@ fun SettingsDialog(
     onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
     onCopyDiagLogs: (String) -> Unit = {},
     onShareDiagLogs: () -> Unit = {},
+    onShowTemporaryInfoHint: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val s = LocalStrings.current
@@ -139,6 +146,45 @@ fun SettingsDialog(
 
     // Draft UI scale while sliding (only applied on finger release!)
     var draftUiScale by remember(settings.uiScale) { mutableFloatStateOf(settings.uiScale) }
+    val lightwaveSelector = remember { LightwaveLyricSelector() }
+    var versionTapCount by remember { mutableIntStateOf(0) }
+    var lastVersionTapMs by remember { mutableLongStateOf(0L) }
+    var lastLightwaveTriggerMs by remember { mutableLongStateOf(0L) }
+    var lightwaveTriggerNonce by remember { mutableLongStateOf(0L) }
+    var activeLightwaveLyric by remember { mutableStateOf("") }
+    var showUnlimitedTrackWarning by remember { mutableStateOf(false) }
+
+    LaunchedEffect(visible) {
+        if (!visible) {
+            versionTapCount = 0
+            lastVersionTapMs = 0L
+            lightwaveTriggerNonce = 0L
+            activeLightwaveLyric = ""
+            showUnlimitedTrackWarning = false
+        }
+    }
+
+    val handleVersionNumberTap: () -> Unit = {
+        val now = android.os.SystemClock.uptimeMillis()
+        if (now - lastLightwaveTriggerMs >= 1500L) {
+            val nextCount = if (lastVersionTapMs > 0L && (now - lastVersionTapMs) <= 2000L) {
+                versionTapCount + 1
+            } else {
+                1
+            }
+            lastVersionTapMs = now
+            if (nextCount >= 7) {
+                versionTapCount = 0
+                lastVersionTapMs = 0L
+                lastLightwaveTriggerMs = now
+                activeLightwaveLyric = lightwaveSelector.nextLine()
+                lightwaveTriggerNonce += 1L
+                onShowTemporaryInfoHint("——🥚🪨🧅")
+            } else {
+                versionTapCount = nextCount
+            }
+        }
+    }
 
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isCompactPortrait = maxWidth < 620.dp
@@ -223,7 +269,7 @@ fun SettingsDialog(
                             Row(
                                 modifier = Modifier
                                     .height(30.dp)
-                                    .clip(RoundedCornerShape(15.dp))
+                                    .clip(StudioRoundedShape(15.dp))
                                     .background(if (selected) p.accentPrimary else p.bgSurface)
                                     .clickable { activeCategory = cat }
                                     .padding(horizontal = 10.dp),
@@ -247,6 +293,8 @@ fun SettingsDialog(
                         draftUiScale = draftUiScale,
                         onDraftUiScaleChange = { draftUiScale = it },
                         audioStats = audioStats,
+                        hardwareTrackLimit = hardwareTrackLimit,
+                        onRequestEnableUnlimitedTracks = { showUnlimitedTrackWarning = true },
                         audioOutputDevices = audioOutputDevices,
                         audioInputDevices = audioInputDevices,
                         discoveredAapPlugins = discoveredAapPlugins,
@@ -286,6 +334,7 @@ fun SettingsDialog(
                         onFetchAiModels = onFetchAiModels,
                         onCopyDiagLogs = onCopyDiagLogs,
                         onShareDiagLogs = onShareDiagLogs,
+                        onVersionNumberTap = handleVersionNumberTap,
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     )
                 }
@@ -381,6 +430,8 @@ fun SettingsDialog(
                         draftUiScale = draftUiScale,
                         onDraftUiScaleChange = { draftUiScale = it },
                         audioStats = audioStats,
+                        hardwareTrackLimit = hardwareTrackLimit,
+                        onRequestEnableUnlimitedTracks = { showUnlimitedTrackWarning = true },
                         audioOutputDevices = audioOutputDevices,
                         audioInputDevices = audioInputDevices,
                         discoveredAapPlugins = discoveredAapPlugins,
@@ -420,11 +471,76 @@ fun SettingsDialog(
                         onFetchAiModels = onFetchAiModels,
                         onCopyDiagLogs = onCopyDiagLogs,
                         onShareDiagLogs = onShareDiagLogs,
+                        onVersionNumberTap = handleVersionNumberTap,
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     )
                 }
             }
             }
+        }
+
+        if (visible && showUnlimitedTrackWarning) {
+            val isZhWarn = settings.language == AppLanguage.ZH_CN
+            SettingsFloatingModal(
+                title = if (isZhWarn) "关闭音轨数量限制警告" else "Disable Track Limit Warning",
+                icon = Icons.Default.WarningAmber,
+                accent = p.accentAmber,
+                onDismiss = { showUnlimitedTrackWarning = false }
+            ) {
+                Text(
+                    text = if (isZhWarn) {
+                        "当前设备检测规格为 ${hardwareTrackLimit.cpuCores} 核 CPU / ${"%.1f".format(hardwareTrackLimit.totalRamMb / 1024.0)} GB 内存（${hardwareTrackLimit.tierLabelZh}），推荐音轨上限为 ${hardwareTrackLimit.recommendedMaxTracks} 轨。"
+                    } else {
+                        "Detected device hardware: ${hardwareTrackLimit.cpuCores} CPU cores / ${"%.1f".format(hardwareTrackLimit.totalRamMb / 1024.0)} GB RAM (${hardwareTrackLimit.tierLabelEn}), recommended cap is ${hardwareTrackLimit.recommendedMaxTracks} tracks."
+                    },
+                    color = p.textPrimary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    fontWeight = FontWeight.Medium
+                )
+                Text(
+                    text = if (isZhWarn) {
+                        "关闭限制后可无限新建音轨，但过多的并发音轨、AAP 外部插件或音频片段可能导致：\n• CPU 持续过载、音频爆音/丢帧或界面卡顿\n• 内存耗尽（OOM）导致应用闪退及未保存工程丢失\n\n建议在多轨大型工程中定期保存并导出 .irsp 备份。"
+                    } else {
+                        "Disabling the limit allows creating unlimited tracks, but too many concurrent tracks, AAP plugins, or audio clips may cause:\n• High CPU load, audio crackling/dropouts, or UI lag\n• Out-of-memory (OOM) crashes and unsaved data loss\n\nPlease save frequently and back up large projects via .irsp."
+                    },
+                    color = p.textSecondary,
+                    fontSize = 11.5.sp,
+                    lineHeight = 17.sp
+                )
+                Spacer(Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    ActionPill(
+                        text = if (isZhWarn) "保持推荐上限" else "Keep Limit",
+                        accent = p.textSecondary,
+                        onClick = { showUnlimitedTrackWarning = false }
+                    )
+                    ActionPill(
+                        text = if (isZhWarn) "知晓风险，关闭限制" else "I Understand, Disable Limit",
+                        accent = p.accentAmber,
+                        onClick = {
+                            onUpdateSettings(settings.copy(unlimitedTrackLimit = true))
+                            showUnlimitedTrackWarning = false
+                        }
+                    )
+                }
+            }
+        }
+
+        if (visible && lightwaveTriggerNonce > 0L && activeLightwaveLyric.isNotEmpty()) {
+            LightwaveResonanceOverlay(
+                triggerNonce = lightwaveTriggerNonce,
+                lyric = activeLightwaveLyric,
+                onFinished = {
+                    lightwaveTriggerNonce = 0L
+                    activeLightwaveLyric = ""
+                },
+                modifier = Modifier.fillMaxSize()
+            )
         }
     }
 }
@@ -436,6 +552,8 @@ private fun SettingsCategoryContent(
     draftUiScale: Float,
     onDraftUiScaleChange: (Float) -> Unit,
     audioStats: AudioEngineStats,
+    hardwareTrackLimit: HardwareTrackLimitSpec,
+    onRequestEnableUnlimitedTracks: () -> Unit,
     audioOutputDevices: List<AudioDeviceOption>,
     audioInputDevices: List<AudioDeviceOption>,
     discoveredAapPlugins: List<DiscoveredAapPlugin>,
@@ -475,6 +593,7 @@ private fun SettingsCategoryContent(
     onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
     onCopyDiagLogs: (String) -> Unit = {},
     onShareDiagLogs: () -> Unit = {},
+    onVersionNumberTap: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -572,7 +691,7 @@ private fun SettingsCategoryContent(
                                                 ) {
                                                     Box(
                                                         modifier = Modifier
-                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .clip(StudioRoundedShape(8.dp))
                                                             .background(p.bgSurface)
                                                             .clickable {
                                                                 val step = if (settings.autoSaveIntervalSec <= 120) 15 else 30
@@ -596,7 +715,7 @@ private fun SettingsCategoryContent(
                                                     )
                                                     Box(
                                                         modifier = Modifier
-                                                            .clip(RoundedCornerShape(8.dp))
+                                                            .clip(StudioRoundedShape(8.dp))
                                                             .background(p.bgSurface)
                                                             .clickable {
                                                                 val step = if (settings.autoSaveIntervalSec < 120) 15 else 30
@@ -660,7 +779,7 @@ private fun SettingsCategoryContent(
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
+                                                .clip(StudioRoundedShape(10.dp))
                                                 .background(p.bgSurface)
                                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -724,10 +843,10 @@ private fun SettingsCategoryContent(
                                                 onUpdateSettings(settings.copy(layout = WorkspaceLayoutConfig()))
                                             }
                                             SegmentedChoice(s.layoutPresetPianoFocus, false, Modifier.weight(1f)) {
-                                                onUpdateSettings(settings.copy(layout = settings.layout.copy(bottomPanelRatio = 0.60f, showBottomDock = true)))
+                                                onUpdateSettings(settings.copy(layout = settings.layout.copy(bottomPanelRatio = 0.60f, pianoRollPanelRatio = 0.60f, showBottomDock = true)))
                                             }
                                             SegmentedChoice(s.layoutPresetSynthFocus, false, Modifier.weight(1f)) {
-                                                onUpdateSettings(settings.copy(layout = settings.layout.copy(bottomPanelRatio = 0.48f, showBottomDock = true)))
+                                                onUpdateSettings(settings.copy(layout = settings.layout.copy(bottomPanelRatio = 0.48f, deviceRackPanelRatio = 0.48f, showBottomDock = true)))
                                             }
                                         }
                                     }
@@ -994,7 +1113,7 @@ private fun SettingsCategoryContent(
                                                                     modifier = Modifier
                                                                         .fillMaxWidth()
                                                                         .height(6.dp)
-                                                                        .clip(RoundedCornerShape(2.dp))
+                                                                        .clip(StudioRoundedShape(2.dp))
                                                                         .background(preview.bgPanel)
                                                                 )
                                                                 Row(
@@ -1017,7 +1136,7 @@ private fun SettingsCategoryContent(
                                                                         modifier = Modifier
                                                                             .weight(1f)
                                                                             .height(4.dp)
-                                                                            .clip(RoundedCornerShape(2.dp))
+                                                                            .clip(StudioRoundedShape(2.dp))
                                                                             .background(preview.bgSurfaceHover)
                                                                     )
                                                                 }
@@ -1291,6 +1410,33 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
+                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = 4.dp))
+                                        val isZhTheme = settings.language == AppLanguage.ZH_CN
+                                        SettingsSwitchRow(
+                                            label = if (isZhTheme) "回到开头与循环回绕平滑动画" else "Smooth Return-to-Start & Loop Wrap",
+                                            checked = settings.smoothReturnAndLoopScrollAnimation
+                                        ) { on ->
+                                            onUpdateSettings(settings.copy(smoothReturnAndLoopScrollAnimation = on))
+                                        }
+                                        Text(
+                                            text = if (isZhTheme) "点击“回到开头”（含播放中）及循环回到起点时，启用时间轴平滑滚动过渡。"
+                                            else "Animate timeline scroll smoothly when returning to start (including during playback) and on loop wrap-around.",
+                                            color = p.textMuted,
+                                            fontSize = 10.sp
+                                        )
+                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = 4.dp))
+                                        SettingsSwitchRow(
+                                            label = if (isZhTheme) "独立记忆设备机架与钢琴卷帘高度" else "Independent Rack & Piano Roll Heights",
+                                            checked = settings.independentDockHeights
+                                        ) { on ->
+                                            onUpdateSettings(settings.copy(independentDockHeights = on))
+                                        }
+                                        Text(
+                                            text = if (isZhTheme) "开启后，底部设备机架与钢琴卷帘各自记住上次调整的高度，切换标签自动恢复。"
+                                            else "When enabled, Device Rack and Piano Roll remember their own heights and restore automatically when switching tabs.",
+                                            color = p.textMuted,
+                                            fontSize = 10.sp
+                                        )
                                     }
 
                                     // Signature IridesWave ("光波") Waveform Style & Detail Customization with Live Preview!
@@ -1307,7 +1453,7 @@ private fun SettingsCategoryContent(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .height(52.dp)
-                                                .clip(RoundedCornerShape(12.dp))
+                                                .clip(StudioRoundedShape(12.dp))
                                                 .background(p.bgDeepest)
                                                 .padding(horizontal = 8.dp, vertical = 4.dp)
                                         ) {
@@ -1350,6 +1496,26 @@ private fun SettingsCategoryContent(
                                         }
                                     }
 
+                                    SettingsCard(title = s.settingsScreenOrientation) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            AppScreenOrientation.entries.forEach { orient ->
+                                                SegmentedChoice(
+                                                    text = s.screenOrientationName(orient),
+                                                    selected = settings.screenOrientation == orient,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(screenOrientation = orient))
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = s.settingsScreenOrientationDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                    }
+
                                     SettingsCard(title = s.settingsClipNotePreviewColor) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             ClipNotePreviewColorMode.entries.forEach { cm ->
@@ -1373,6 +1539,26 @@ private fun SettingsCategoryContent(
 
                                 // ---------- 3. TRACKS & EDITING ----------
                                 SettingsCategory.TRACKS -> {
+                                    SettingsCard(title = s.settingsDefaultBlankTrackType) {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            listOf(TrackType.MIDI, TrackType.AUDIO, TrackType.VOCAL).forEach { tt ->
+                                                SegmentedChoice(
+                                                    text = s.blankTrackTypeName(tt),
+                                                    selected = settings.defaultBlankProjectTrackType == tt,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    onUpdateSettings(settings.copy(defaultBlankProjectTrackType = tt))
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = s.settingsDefaultBlankTrackTypeDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                    }
+
                                     SettingsCard(title = s.settingsTrackColorMode) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             TrackColorMode.entries.forEach { mode ->
@@ -1412,7 +1598,7 @@ private fun SettingsCategoryContent(
                                             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                                 TrackColorPalette.entries.forEach { pal ->
                                                     val active = settings.trackColorPalette == pal
-                                                    val rowShape = RoundedCornerShape(12.dp)
+                                                    val rowShape = StudioRoundedShape(12.dp)
                                                     Row(
                                                         modifier = Modifier
                                                             .fillMaxWidth()
@@ -1610,6 +1796,73 @@ private fun SettingsCategoryContent(
                                         }
                                     }
 
+                                    // Hardware-Adaptive Track Limit & Unlimited Toggle (with Warning)
+                                    SettingsCard(title = s.settingsTrackLimitSection) {
+                                        val isZhLim = settings.language == AppLanguage.ZH_CN
+                                        val ramGbText = "%.1f GB".format(hardwareTrackLimit.totalRamMb / 1024.0)
+                                        val tierName = if (isZhLim) hardwareTrackLimit.tierLabelZh else hardwareTrackLimit.tierLabelEn
+                                        val activeCapText = if (settings.unlimitedTrackLimit) {
+                                            if (isZhLim) "无限制（已解除保护）" else "Unlimited (Guard Off)"
+                                        } else {
+                                            if (isZhLim) "${hardwareTrackLimit.recommendedMaxTracks} 轨（按本机性能自动适配）" else "${hardwareTrackLimit.recommendedMaxTracks} tracks (Auto-matched)"
+                                        }
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .clip(StudioRoundedShape(10.dp))
+                                                .background(p.bgSurface)
+                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                                Text(
+                                                    text = if (isZhLim) "当前音轨上限：$activeCapText" else "Active Track Limit: $activeCapText",
+                                                    color = if (settings.unlimitedTrackLimit) p.accentAmber else p.textPrimary,
+                                                    fontSize = 12.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                Text(
+                                                    text = if (isZhLim) {
+                                                        "本机硬件：${hardwareTrackLimit.cpuCores} 核 CPU · $ramGbText RAM（$tierName）"
+                                                    } else {
+                                                        "Hardware: ${hardwareTrackLimit.cpuCores} cores · $ramGbText RAM ($tierName)"
+                                                    },
+                                                    color = p.textMuted,
+                                                    fontSize = 10.sp
+                                                )
+                                            }
+                                        }
+                                        SettingsSwitchRow(
+                                            label = s.settingsUnlimitedTrackLimit,
+                                            checked = settings.unlimitedTrackLimit
+                                        ) { enableUnlimited ->
+                                            if (enableUnlimited && !settings.unlimitedTrackLimit) {
+                                                onRequestEnableUnlimitedTracks()
+                                            } else if (!enableUnlimited) {
+                                                onUpdateSettings(settings.copy(unlimitedTrackLimit = false))
+                                            }
+                                        }
+                                        Text(
+                                            text = if (settings.unlimitedTrackLimit) {
+                                                if (isZhLim) {
+                                                    "⚠ 已关闭音轨上限保护。超出设备承载能力的音轨/插件数量可能引发爆音、卡顿或内存溢出闪退，请及时保存工程。"
+                                                } else {
+                                                    "⚠ Track limit guard is OFF. Exceeding device capacity may cause audio dropouts, lag, or OOM crashes — save frequently."
+                                                }
+                                            } else {
+                                                if (isZhLim) {
+                                                    "默认根据设备 CPU 核心数与内存自动设定推荐上限（24 / 32 / 48 / 64 轨）；如需更大编曲规模可手动关闭限制。"
+                                                } else {
+                                                    "Automatically scales the recommended cap (24 / 32 / 48 / 64 tracks) from CPU cores & RAM; disable above for unlimited tracks."
+                                                }
+                                            },
+                                            color = if (settings.unlimitedTrackLimit) p.accentAmber else p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                    }
+
                                     // Recording Overdub & Count-In Metronome Settings
                                     SettingsCard(title = s.settingsRecordingSection) {
                                         SettingsSwitchRow(s.recordOverdub, settings.recordOverdub) {
@@ -1713,7 +1966,7 @@ private fun SettingsCategoryContent(
                                             Box {
                                                 Row(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { outExpanded = true }
                                                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1754,7 +2007,7 @@ private fun SettingsCategoryContent(
                                             Box {
                                                 Row(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { inExpanded = true }
                                                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1798,6 +2051,20 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
+
+                                        // Live Monitoring Playback during Audio Recording
+                                        SettingsSwitchRow(
+                                            label = s.audioRecordMonitor,
+                                            checked = settings.recordAudioMonitorEnabled
+                                        ) {
+                                            onUpdateSettings(settings.copy(recordAudioMonitorEnabled = it))
+                                        }
+                                        Text(
+                                            text = s.audioRecordMonitorDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
                                     }
                                 }
 
@@ -1819,7 +2086,7 @@ private fun SettingsCategoryContent(
                                             Box {
                                                 Row(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { midiDevExpanded = true }
                                                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1857,7 +2124,7 @@ private fun SettingsCategoryContent(
                                             Box {
                                                 Row(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { midiChExpanded = true }
                                                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -1893,7 +2160,7 @@ private fun SettingsCategoryContent(
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clip(StudioRoundedShape(10.dp))
                                                     .background(p.bgSurface)
                                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -1924,6 +2191,7 @@ private fun SettingsCategoryContent(
                                         title = if (isZh) "原生 CLAP v1.2 插件（Android ARM64）" else "Native CLAP v1.2 Plugins (ARM64)",
                                         badge = s.betaBadge
                                     ) {
+                                        var clapExpanded by remember { mutableStateOf(false) }
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(6.dp),
@@ -1946,11 +2214,16 @@ private fun SettingsCategoryContent(
                                                 onClick = onRescanClapPlugins
                                             )
                                         }
-                                        discoveredClapPlugins.forEach { clap ->
+                                        val visibleClapPlugins = if (clapExpanded || discoveredClapPlugins.size <= 5) {
+                                            discoveredClapPlugins
+                                        } else {
+                                            discoveredClapPlugins.take(5)
+                                        }
+                                        visibleClapPlugins.forEach { clap ->
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clip(StudioRoundedShape(10.dp))
                                                     .background(p.bgSurface)
                                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -1974,19 +2247,78 @@ private fun SettingsCategoryContent(
                                                 )
                                             }
                                         }
+                                        if (discoveredClapPlugins.size > 5) {
+                                            PluginListCollapseToggleRow(
+                                                expanded = clapExpanded,
+                                                totalCount = discoveredClapPlugins.size,
+                                                hiddenCount = discoveredClapPlugins.size - 5,
+                                                isZh = isZh,
+                                                accent = Color(0xFF7FA8B4L),
+                                                onToggle = { clapExpanded = !clapExpanded }
+                                            )
+                                        }
                                     }
 
                                     // 6B. Android Audio Plugin (AAP v0.12.2)
                                     SettingsCard(title = s.settingsAapSection, badge = s.betaBadge) {
+                                        var aapExpanded by remember { mutableStateOf(false) }
                                         SettingsRow(label = s.settingsAapDiscovered(discoveredAapPlugins.size)) {
                                             ActionPill(text = s.aapRescan, accent = p.accentSecondary, onClick = onRescanAapPlugins)
                                         }
+                                        SettingsSwitchRow(
+                                            label = s.settingsAapAutoEmbedGui,
+                                            checked = settings.autoEmbedAapGuiInRack
+                                        ) {
+                                            onUpdateSettings(settings.copy(autoEmbedAapGuiInRack = it))
+                                        }
+                                        Text(
+                                            text = if (isZh) {
+                                                "开启后，带原生界面的 AAP 插件会自动缩放嵌合进底部机架卡片内；当弹窗或钢琴键盘覆盖时自动暂停渲染以避免遮挡。"
+                                            } else {
+                                                "When enabled, AAP plugins with a native UI auto-fit inside the Device Rack card and automatically pause when modal dialogs or the piano sheet overlap."
+                                            },
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                        SettingsSwitchRow(
+                                            label = s.settingsAapFreeWindowOutsideTouch,
+                                            checked = settings.aapFreeWindowAllowOutsideTouch
+                                        ) {
+                                            onUpdateSettings(settings.copy(aapFreeWindowAllowOutsideTouch = it))
+                                        }
+                                        Text(
+                                            text = if (isZh) {
+                                                "开启后，AAP 自由浮窗打开时可直接操作编曲窗、播放控制与触控钢琴；关闭则以模态方式阻止外部点击。"
+                                            } else {
+                                                "When enabled, you can keep interacting with Transport, Arrangement, and Piano while an AAP floating window is open; disable to block outside touches."
+                                            },
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                        SettingsSwitchRow(
+                                            label = if (isZh) "允许同时打开多个 AAP 自由浮窗" else "Multiple Simultaneous Floating AAP Windows",
+                                            checked = settings.aapMultiWindowEnabled
+                                        ) {
+                                            onUpdateSettings(settings.copy(aapMultiWindowEnabled = it))
+                                        }
+                                        Text(
+                                            text = if (isZh) {
+                                                "开启后可同时打开并自由拖动多个 AAP 插件浮窗；关闭后仅保留单个浮窗，有助于降低显存占用并提升多插件稳定性。"
+                                            } else {
+                                                "Allow opening and dragging multiple AAP plugin windows at once; disable to keep only 1 floating window for improved stability."
+                                            },
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
 
                                         // Built-in Wavetable AAP Plugin Badge
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .clip(RoundedCornerShape(10.dp))
+                                                .clip(StudioRoundedShape(10.dp))
                                                 .background(p.bgSurface)
                                                 .padding(horizontal = 12.dp, vertical = 9.dp),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -2000,11 +2332,16 @@ private fun SettingsCategoryContent(
                                             Text("AAP 0.12", color = p.accentSecondary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                                         }
 
-                                        discoveredAapPlugins.forEach { plug ->
+                                        val visibleAapPlugins = if (aapExpanded || discoveredAapPlugins.size <= 5) {
+                                            discoveredAapPlugins
+                                        } else {
+                                            discoveredAapPlugins.take(5)
+                                        }
+                                        visibleAapPlugins.forEach { plug ->
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clip(StudioRoundedShape(10.dp))
                                                     .background(p.bgSurface)
                                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -2027,6 +2364,16 @@ private fun SettingsCategoryContent(
                                                     fontWeight = FontWeight.Medium
                                                 )
                                             }
+                                        }
+                                        if (discoveredAapPlugins.size > 5) {
+                                            PluginListCollapseToggleRow(
+                                                expanded = aapExpanded,
+                                                totalCount = discoveredAapPlugins.size,
+                                                hiddenCount = discoveredAapPlugins.size - 5,
+                                                isZh = isZh,
+                                                accent = p.accentPrimary,
+                                                onToggle = { aapExpanded = !aapExpanded }
+                                            )
                                         }
                                     }
 
@@ -2056,9 +2403,9 @@ private fun SettingsCategoryContent(
                                                 modifier = Modifier
                                                     .weight(1.7f)
                                                     .height(32.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .clip(StudioRoundedShape(9.dp))
                                                     .background(p.bgSurface)
-                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(9.dp))
                                                     .padding(horizontal = 9.dp),
                                                 contentAlignment = Alignment.CenterStart
                                             ) {
@@ -2078,9 +2425,9 @@ private fun SettingsCategoryContent(
                                                 modifier = Modifier
                                                     .width(68.dp)
                                                     .height(32.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .clip(StudioRoundedShape(9.dp))
                                                     .background(p.bgSurface)
-                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(9.dp))
                                                     .padding(horizontal = 8.dp),
                                                 contentAlignment = Alignment.CenterStart
                                             ) {
@@ -2103,7 +2450,7 @@ private fun SettingsCategoryContent(
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
                                             // One-tap USB-C Direct Connect button (sets 127.0.0.1:24860 bridge + 127.0.0.1:24861 vocal)
-                                            val usbShape = RoundedCornerShape(10.dp)
+                                            val usbShape = StudioRoundedShape(10.dp)
                                             val usbAccent = if (isUsbConnected) p.accentPlay else p.accentPrimary
                                             Row(
                                                 modifier = Modifier
@@ -2190,7 +2537,7 @@ private fun SettingsCategoryContent(
                                                     val isConn = connectedLanServer?.host == srv.host && connectedLanServer.port == srv.port
                                                     Row(
                                                         modifier = Modifier
-                                                            .clip(RoundedCornerShape(9.dp))
+                                                            .clip(StudioRoundedShape(9.dp))
                                                             .background(if (isConn) p.accentPlay.copy(alpha = 0.20f) else p.bgSurface)
                                                             .clickable {
                                                                 draftHost = srv.host
@@ -2222,10 +2569,11 @@ private fun SettingsCategoryContent(
                                         }
 
                                         if (connectedLanServer != null) {
+                                            var lanPluginsExpanded by remember { mutableStateOf(false) }
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .clip(StudioRoundedShape(10.dp))
                                                     .background(p.accentPlay.copy(alpha = 0.12f))
                                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
@@ -2245,11 +2593,16 @@ private fun SettingsCategoryContent(
                                                     fontWeight = FontWeight.Medium
                                                 )
                                             }
-                                            discoveredLanPlugins.forEach { lp ->
+                                            val visibleLanPlugins = if (lanPluginsExpanded || discoveredLanPlugins.size <= 5) {
+                                                discoveredLanPlugins
+                                            } else {
+                                                discoveredLanPlugins.take(5)
+                                            }
+                                            visibleLanPlugins.forEach { lp ->
                                                 Row(
                                                     modifier = Modifier
                                                         .fillMaxWidth()
-                                                        .clip(RoundedCornerShape(10.dp))
+                                                        .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .padding(horizontal = 12.dp, vertical = 7.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
@@ -2272,6 +2625,16 @@ private fun SettingsCategoryContent(
                                                         fontWeight = FontWeight.Medium
                                                     )
                                                 }
+                                            }
+                                            if (discoveredLanPlugins.size > 5) {
+                                                PluginListCollapseToggleRow(
+                                                    expanded = lanPluginsExpanded,
+                                                    totalCount = discoveredLanPlugins.size,
+                                                    hiddenCount = discoveredLanPlugins.size - 5,
+                                                    isZh = isZh,
+                                                    accent = Color(0xFFD4A276L),
+                                                    onToggle = { lanPluginsExpanded = !lanPluginsExpanded }
+                                                )
                                             }
                                         }
                                     }
@@ -2316,9 +2679,9 @@ private fun SettingsCategoryContent(
                                                 modifier = Modifier
                                                     .weight(1.7f)
                                                     .height(32.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .clip(StudioRoundedShape(9.dp))
                                                     .background(p.bgSurface)
-                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(9.dp))
                                                     .padding(horizontal = 9.dp),
                                                 contentAlignment = Alignment.CenterStart
                                             ) {
@@ -2341,9 +2704,9 @@ private fun SettingsCategoryContent(
                                                 modifier = Modifier
                                                     .width(68.dp)
                                                     .height(32.dp)
-                                                    .clip(RoundedCornerShape(9.dp))
+                                                    .clip(StudioRoundedShape(9.dp))
                                                     .background(p.bgSurface)
-                                                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(9.dp))
+                                                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(9.dp))
                                                     .padding(horizontal = 8.dp),
                                                 contentAlignment = Alignment.CenterStart
                                             ) {
@@ -2444,27 +2807,172 @@ private fun SettingsCategoryContent(
                                                 onClick = onImportVocalVoicebank
                                             )
                                         }
+                                        // Default voicebank selector (Auto or specific bank)
+                                        var defaultVbExpanded by remember { mutableStateOf(false) }
+                                        val selectedDefaultVb = vocalVoicebanks.firstOrNull {
+                                            it.id == settings.defaultVocalVoicebankId
+                                        }
+                                        val selectedDefaultVbLabel = selectedDefaultVb?.name ?: s.settingsDefaultVocalAuto
+                                        SettingsRow(label = s.settingsDefaultVocalVoicebank) {
+                                            Box {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(StudioRoundedShape(10.dp))
+                                                        .background(p.bgSurface)
+                                                        .clickable { defaultVbExpanded = true }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                                ) {
+                                                    Text(
+                                                        text = selectedDefaultVbLabel,
+                                                        color = p.accentPrimary,
+                                                        fontSize = 11.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.widthIn(max = 180.dp)
+                                                    )
+                                                    Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(16.dp))
+                                                }
+                                                StudioDropdownMenu(
+                                                    expanded = defaultVbExpanded,
+                                                    onDismissRequest = { defaultVbExpanded = false }
+                                                ) {
+                                                    DropdownMenuItem(
+                                                        text = {
+                                                            Text(
+                                                                text = s.settingsDefaultVocalAuto,
+                                                                color = if (settings.defaultVocalVoicebankId.isBlank()) p.accentPrimary else p.textPrimary,
+                                                                fontSize = 12.sp,
+                                                                fontWeight = if (settings.defaultVocalVoicebankId.isBlank()) FontWeight.SemiBold else FontWeight.Normal
+                                                            )
+                                                        },
+                                                        onClick = {
+                                                            defaultVbExpanded = false
+                                                            onUpdateSettings(settings.copy(defaultVocalVoicebankId = ""))
+                                                        }
+                                                    )
+                                                    vocalVoicebanks.forEach { vb ->
+                                                        val vbTag = when (vb.backend) {
+                                                            VocalBackendKind.OPENUTAU_DIFFSINGER -> "DiffSinger"
+                                                            VocalBackendKind.OPENUTAU_UTAU -> "UTAU"
+                                                            VocalBackendKind.BUILTIN_FORMANT -> if (isZh) "内置歌声" else "Built-in"
+                                                        }
+                                                        val isSelectedVb = settings.defaultVocalVoicebankId == vb.id
+                                                        DropdownMenuItem(
+                                                            text = {
+                                                                Row(
+                                                                    verticalAlignment = Alignment.CenterVertically,
+                                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                                ) {
+                                                                    Text(
+                                                                        text = vb.name,
+                                                                        color = if (isSelectedVb) p.accentPrimary else p.textPrimary,
+                                                                        fontSize = 12.sp,
+                                                                        fontWeight = if (isSelectedVb) FontWeight.SemiBold else FontWeight.Normal,
+                                                                        maxLines = 1,
+                                                                        overflow = TextOverflow.Ellipsis,
+                                                                        modifier = Modifier.weight(1f, fill = false)
+                                                                    )
+                                                                    Box(
+                                                                        modifier = Modifier
+                                                                            .clip(StudioRoundedShape(5.dp))
+                                                                            .background(Color(vb.accentHex).copy(alpha = 0.16f))
+                                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                                    ) {
+                                                                        Text(
+                                                                            text = vbTag,
+                                                                            color = Color(vb.accentHex),
+                                                                            fontFamily = FontFamily.Monospace,
+                                                                            fontSize = 9.sp,
+                                                                            fontWeight = FontWeight.SemiBold
+                                                                        )
+                                                                    }
+                                                                }
+                                                            },
+                                                            onClick = {
+                                                                defaultVbExpanded = false
+                                                                onUpdateSettings(settings.copy(defaultVocalVoicebankId = vb.id))
+                                                            }
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
                                         vocalVoicebanks.forEach { vb ->
                                             val tag = when (vb.backend) {
                                                 VocalBackendKind.OPENUTAU_DIFFSINGER -> "DiffSinger"
                                                 VocalBackendKind.OPENUTAU_UTAU -> "UTAU"
                                                 VocalBackendKind.BUILTIN_FORMANT -> if (isZh) "内置歌声" else "Built-in"
                                             }
+                                            val isDefaultVb = settings.defaultVocalVoicebankId == vb.id
                                             Row(
                                                 modifier = Modifier
                                                     .fillMaxWidth()
-                                                    .clip(RoundedCornerShape(10.dp))
-                                                    .background(p.bgSurface)
+                                                    .clip(StudioRoundedShape(10.dp))
+                                                    .background(if (isDefaultVb) p.accentPrimary.copy(alpha = 0.10f) else p.bgSurface)
+                                                    .then(
+                                                        if (isDefaultVb) Modifier.border(0.75.dp, p.accentPrimary.copy(alpha = 0.45f), StudioRoundedShape(10.dp))
+                                                        else Modifier
+                                                    )
+                                                    .clickable {
+                                                        val nextId = if (isDefaultVb) "" else vb.id
+                                                        onUpdateSettings(settings.copy(defaultVocalVoicebankId = nextId))
+                                                    }
                                                     .padding(horizontal = 12.dp, vertical = 8.dp),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
                                                 Icon(Icons.Default.RecordVoiceOver, null, tint = Color(vb.accentHex), modifier = Modifier.size(15.dp))
                                                 Column(modifier = Modifier.weight(1f)) {
-                                                    Text(vb.name, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                                    Row(
+                                                        verticalAlignment = Alignment.CenterVertically,
+                                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                    ) {
+                                                        Text(
+                                                            text = vb.name,
+                                                            color = p.textPrimary,
+                                                            fontSize = 12.sp,
+                                                            fontWeight = FontWeight.Medium,
+                                                            maxLines = 1,
+                                                            overflow = TextOverflow.Ellipsis,
+                                                            modifier = Modifier.weight(1f, fill = false)
+                                                        )
+                                                        if (isDefaultVb) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .clip(StudioRoundedShape(5.dp))
+                                                                    .background(p.accentPrimary.copy(alpha = 0.18f))
+                                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                            ) {
+                                                                Text(
+                                                                    text = if (isZh) "默认" else "Default",
+                                                                    color = p.accentPrimary,
+                                                                    fontSize = 9.sp,
+                                                                    fontWeight = FontWeight.SemiBold
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                     Text("${vb.author} · ${vb.language}", color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                                                 }
                                                 Text(tag, color = Color(vb.accentHex), fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold)
+                                                IconToolButton(
+                                                    width = 22.dp,
+                                                    height = 22.dp,
+                                                    onClick = {
+                                                        val nextId = if (isDefaultVb) "" else vb.id
+                                                        onUpdateSettings(settings.copy(defaultVocalVoicebankId = nextId))
+                                                    }
+                                                ) { _ ->
+                                                    Icon(
+                                                        imageVector = if (isDefaultVb) Icons.Default.Star else Icons.Default.StarOutline,
+                                                        contentDescription = null,
+                                                        tint = if (isDefaultVb) p.accentPrimary else p.textMuted,
+                                                        modifier = Modifier.size(13.dp)
+                                                    )
+                                                }
                                                 if (!vb.isBundled) {
                                                     IconToolButton(width = 22.dp, height = 22.dp, onClick = { onDeleteVocalVoicebank(vb) }) { fg ->
                                                         Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(13.dp))
@@ -2614,9 +3122,7 @@ private fun SettingsCategoryContent(
                                             painter = painterResource(R.drawable.ic_irides_logo),
                                             contentDescription = s.appName,
                                             contentScale = ContentScale.Fit,
-                                            modifier = Modifier
-                                                .size(56.dp)
-                                                .clip(RoundedCornerShape(14.dp))
+                                            modifier = Modifier.size(56.dp)
                                         )
                                         Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
                                             Row(
@@ -2626,8 +3132,13 @@ private fun SettingsCategoryContent(
                                                 Text(s.appName, color = p.textPrimary, fontSize = 18.sp, fontWeight = FontWeight.Bold)
                                                 Box(
                                                     modifier = Modifier
-                                                        .clip(RoundedCornerShape(8.dp))
+                                                        .clip(StudioRoundedShape(8.dp))
                                                         .background(p.accentPrimary.copy(alpha = 0.16f))
+                                                        .clickable(
+                                                            interactionSource = remember { MutableInteractionSource() },
+                                                            indication = null,
+                                                            onClick = onVersionNumberTap
+                                                        )
                                                         .padding(horizontal = 7.dp, vertical = 2.dp)
                                                 ) {
                                                     Text("v${BuildConfig.VERSION_NAME}", color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
@@ -2639,7 +3150,11 @@ private fun SettingsCategoryContent(
 
                                     // Compact Core Specs Card
                                     SettingsCard(title = s.catAbout) {
-                                        AboutInfoRow(s.aboutVersionLabel, "${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})")
+                                        AboutInfoRow(
+                                            label = s.aboutVersionLabel,
+                                            value = "${BuildConfig.VERSION_NAME} (Build ${BuildConfig.VERSION_CODE})",
+                                            onValueClick = onVersionNumberTap
+                                        )
                                         AboutInfoRow(s.aboutPackageLabel, "com.irideswave.daw")
                                         AboutInfoRow(if (isZh) "开源协议" else "License", "GNU GPL v3.0 (github.com/Afufuafa/IridesWave)")
                                         AboutInfoRow(s.aboutEngineLabel, "C++17 RT Core · DeferredReclaimer · Oboe 1.11.0 · ONNX")
@@ -2708,6 +3223,54 @@ private fun SettingsCategoryContent(
                                             accent = p.accentPrimary,
                                             onDismiss = { showChangelogModal = false }
                                         ) {
+                                            ChangelogEntryRow(
+                                                version = "v0.4.4",
+                                                notes = if (isZh) {
+                                                    "【新增特性】① 动态音轨扩容与并行 DSP 引擎：移除 16 轨硬编码上限并按本机 CPU/RAM 自适应推荐（24/32/48/64 轨，音轨设置支持无限制开关），新增 C++17 多轨并行线程池、静音轨零消耗跳过、AAP/Return 空闲休眠与后台关闭 Oboe 音频流；② AAP 多自由浮窗、机架内嵌与双向预设同步：支持同时打开多个无阻挡 AAP 自由浮窗、机架内自动内嵌（支持双指缩放/手动调宽/SurfaceControl 硬件裁切）、原生预设浏览器与保参重载、插件内切预设自动回传宿主（Presets 扩展回调 + UMP Program Change + 状态推断）及基于 PixelCopy 的内容边距与纯色留白双检自适应缩放；③ OpenUtau 增强：新增 .7z 与 Shift-JIS/MS932/GBK 智能解压、多层根目录识别及默认声库配置；④ 交互与调式升级：和声生成器内联按住试听标签与可移动光标、编曲窗/钢琴卷帘 60fps 边缘自动滚屏、钢琴卷帘音符左边缘拉伸与琴键按住刮奏、全部 12 种七声音阶 7 白键严格依次映射完整 7 音级、全局调式窗口纯图标吸附/闭合八度/滑动复位（C5→C4 回绕）与 12 槽位弹性滑移发光；⑤ 新增新建空白工程默认音轨、默认屏幕方向、回到开头平滑滚动、机架/钢琴卷帘独立高度、录音实时回放监听与 Irides 编曲助手插件调参。；【缺陷修复】① 彻底修复打开和声生成器闪退、AAP 原生窗口调参后撤销崩溃与外接鼠标热插拔重建；② 根治插件参数撤回后重做无反应、加载 AAP 效果器丢预设、保参重载未同步宿主预设、浮窗持续变大循环、多窗焦点层序、聚焦边框遮挡、暂挂框体残留及机架内嵌溢出覆盖 AI 助手；③ 补齐 Release R8 压缩库保留规则修复重音 Teto 等日语声库导入，修复日语 CV/VCV 播放静音、CV/VCV/英语音头 D4/G5 杂音及 OpenUtau 相邻音符不渲染；④ 根治外接 MIDI 键盘录出重叠短/长音符与 SoundFont 异常（录制自动暂停循环回绕），修复起点（startBeat=0）Clip 无法拖左边缘、超长 Clip 起拖误滚屏、全局调式下拉菜单漂移至最左、输入框失焦困难、多选音轨缺批量删除与利底亚 #4 吸附偏移。；【体验优化与调整】① 横屏工作区向右侧挖孔区延伸，竖屏 AI 助手改为右侧悬浮抽屉，编曲窗新增音轨视口虚拟化懒渲染，跟随播放头下长按/循环菜单视口固定锚定，归零与循环回绕平滑滚动，导入占位片段即时自适应时长；② 移除 AAP 自由浮窗底部尺寸提示栏（保留缩放手柄），打开触控钢琴不挂起自由浮窗并优化钢琴乐器切换菜单与预设栏统一风格；③ 主题圆角全局生效、内部 UI 图标换为透明底光波 PNG、扩大音轨折叠热区、资源库插件按来源 APP 分组且筛选改为全部/乐器/效果器、删除当前工程自动切换新建空白工程、设置页插件列表超 5 项自动折叠、精简 AI 助手顶栏并新增 UI 设计规范文档。；光波正在微微荡漾"
+                                                } else {
+                                                    "[New Features] 1) Dynamic track tables (hardware-adaptive 24/32/48/64 + Unlimited toggle), C++17 parallel track DSP pool, zero-cost muted/non-solo skip, smart AAP/Return idle sleep & background Oboe stream close; 2) Multi-window non-blocking AAP floating windows, embedded rack AAP GUI (pinch-zoom, drag width, hardware SurfaceControl crop), searchable preset browser, plugin-to-host preset sync (Presets host callback + UMP Program Change + state inference), and PixelCopy content-inset + flat-color smart auto-fit; 3) OpenUtau .7z / Shift-JIS / MS932 / GBK archive extraction & Default Voicebank setting; 4) Inline press-to-audition chord tags with movable cursor, 60fps edge auto-scroll across Arrangement & Piano Roll, Piano Roll left-edge note resize & hold/glissando keys, monotonic 1-to-1 white-key mapping for all 12 heptatonic scales, and Global Scale sliding piano (C5->C4 wrap) with 12-slot spring-gliding glow; 5) Added Default New Project Track Type, Default Screen Orientation, Smooth Return/Loop Scroll, Independent Rack/Piano Roll heights, Live Audio Record Monitoring, and AI Assistant plugin parameter tuning.; [Bug Fixes] 1) Fixed Chord Generator startup crash, AAP edit + Undo crash, and external mouse hot-plug Activity recreation; 2) Fixed AAP parameter Redo after Undo, FX preset loss on load, keep-params preset sync (e.g. fablesynth), floating window resize growth loop, multi-window focus Z-order, focused border occlusion, suspended frame overlay, and embedded rack AAP overflow over AI Assistant; 3) Added R8 keep rules for commons-compress/xz (fixing Kasane Teto JP import), fixed Japanese CV/VCV silent playback, D4/G5 onset pitch glitches, and adjacent OpenUtau notes failing to render; 4) Fixed external MIDI double short+long note recording & SoundFont playback (pausing loop wrap while recording), startBeat=0 clip left-edge drag, long-clip drag auto-scroll trigger, Global Scale dropdown anchor drift, keyboard blur dismissal, missing batch track delete, and Lydian #4 snap.; [Optimizations & Adjustments] 1) Landscape extends into right display cutout, portrait AI Assistant uses a floating right drawer, Arrangement adds off-screen track virtualization, viewport-anchored Clip/Loop menus during Follow Playhead, smooth return-to-start/loop wrap, and instant placeholder clip duration; 2) Removed AAP free-window bottom size hint bar (keeping resize grip), kept floating AAP windows active when Piano Overlay opens, and unified Piano Overlay instrument/preset UI; 3) Global theme corner radius, transparent-background lightwave PNG UI icons, larger track collapse touch targets, Library plugin grouping by source App/APK with All/Instrument/Effect filter, auto-switch to blank project on active project delete, auto-collapsed Settings plugin lists, streamlined AI header, and UI design guidelines doc.; 光波正在微微荡漾"
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.4dev5",
+                                                notes = if (isZh) {
+                                                    "AAP 预设回传与智能裁切缩放 + UTAU VCV 音头/邻接音符修复 + 调内修音/全局调式/编曲与横竖屏体验全面打磨：① 接入 AAP Presets 宿主扩展回调、UMP Program Change 解析与插件状态智能识别，在 AAP 插件原生界面内部切换预设后自动同步回宿主 DeviceRack、浮窗与触控钢琴；② 全局调式窗口滑动到 C5 即平滑回绕至 C4，琴键调式发光升级为与钢琴卷帘一致的弹性滑移过渡动画，调式下拉改为按钮正下方内联展开彻底解决弹出偏左问题；③ 编曲窗拖拽超长 Clip 改为严格按手指当前停留位置触发边缘自动滚屏，不再一拖即误滚；④ 修复 UTAU VCV 连续音元音音头约 G5 杂音（稳态元音双向锚定音高标记 + 共振峰倍频防误锁 + 纯元音 100% 移调）与 OpenUtau 相邻音符不渲染问题（单音重叠防吞、空切片回退与平滑 VCV 交叉淡化）；⑤ 升级 AAP 插件自适应缩放为 PixelCopy 内容边距 + 大面积纯色留白双检并自动裁切缩放，同时移除 AAP 自由浮窗底部尺寸栏（保留右下角缩放手柄）；⑥ 升级全部七声音阶调内修音逻辑，7 个白键依次严格映射至当前调式 7 个完整音级；⑦ 修复贴近时间轴起点（startBeat=0）的 Clip 无法向左/内边缘拖拽问题，并为钢琴卷帘音符新增左边缘拖拽拉伸；⑧ 音轨设置新增「新建空白工程默认音轨」，外观设置新增「默认屏幕方向」（自动/横屏/竖屏），横屏向右侧挖孔区延伸、竖屏 AI 助手改为悬浮抽屉；⑨ 音频设置新增「录音实时回放监听」低延迟开关。"
+                                                } else {
+                                                    "AAP Preset Sync & Smart Auto-Fit + UTAU VCV/Adjacent-Note Fixes + Scale/Timeline/Layout Polish: 1) Added AAP Presets host callbacks, UMP Program Change parsing, and state preset inference so preset changes inside AAP plugin GUIs sync back to DeviceRack, floating windows, and Piano Overlay; 2) Global Scale piano now wraps at C5 -> C4, uses spring-gliding scale glow matching PianoRollEditor, and opens its scale picker directly beneath the button; 3) Clip drag auto-scroll now tracks the actual finger position instead of clip edges; 4) Fixed ~G5 VCV vowel-onset noise (steady-vowel bidirectional pitch-mark anchoring, formant subharmonic guard, full voiced onset shift) and adjacent OpenUtau notes failing to render (monophonic overlap sanitization, audible oto fallback, clean VCV crossfade); 5) Upgraded AAP auto-fit with PixelCopy content-inset + large flat-color padding detection and removed the AAP free-window bottom size hint bar (keeping the resize grip); 6) Upgraded all 7-note scales so the 7 white keys map monotonically 1-to-1 to all 7 scale degrees; 7) Fixed left-edge drag resize on clips at startBeat=0 and added left-edge note resizing in PianoRollEditor; 8) Added Default New Project Track Type (Tracks Settings), Default Screen Orientation (Appearance Settings), landscape right-cutout canvas extension, and portrait floating AI Assistant drawer; 9) Added Live Input Monitoring toggle for audio recording in Audio Settings."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.4dev4",
+                                                notes = if (isZh) {
+                                                    "AAP 撤回重做/预设同步/自由窗与机架硬件裁切修复 + OpenUtau 音头音准与重音 Teto 导入修复 + 交互全面升级：① 修复插件参数撤回后「重做」无反应（根治 AAP 轮询反馈误提交清空重做栈、打通原生缓存同步并补齐机架旋钮撤回检查点），以及 fablesynth 等插件保参重载后预设名称未同步的问题；② 修复多 AAP 自由浮窗切换焦点时图层堆叠未置顶、聚焦边框左右边缘被 SurfaceView 遮挡、浮层自动暂挂时自由窗框体仍盖在浮层上方的问题；③ 使用 SurfaceControl.Transaction 硬件裁切与可视控制彻底根治机架内嵌 AAP 画面溢出；④ 修复 UTAU 日语连续音/单独音/英语合成音头残留 D4 杂音（全片段 TD-PSOLA + 清浊音掩码），并为 Release 构建补齐 commons-compress/xz 的 R8 保留规则与多路径容错解压，彻底修复重音 Teto 官网 OpenUTAU 日语声库导入；⑤ 全面升级和声/律动输入框（显式编辑态+焦点吸收宿彻底解决失焦困难，移除标签内 × 防误触，支持在标签间自由落点光标，统一 √/退格/清空按钮样式）；⑥ 浮层钢琴乐器菜单改为插件名采用内置乐器样式点击直达预设弹窗，右侧放置纯图标打开插件界面按钮；⑦ 编曲窗（播放头/循环区/片段）与钢琴卷帘（播放头/音符拖动缩放）全面支持边缘自动滚动；⑧ 全局调式窗口新增纯图标调内吸附开关、补齐闭合八度（+1 半音）并升级为左滑复位动态钢琴键盘（支持持续右移升八度及高音域经 C 回绕原八度）。"
+                                                } else {
+                                                    "AAP Redo/Preset/Floating Window & Hardware Crop Fixes + UTAU Onset Pitch & Kasane Teto Import + Major UX Upgrades: 1) Fixed plugin parameter Redo failing after Undo (prevented post-restore AAP poll feedback from clearing redo history, wired native param cache sync, added rack knob checkpoints) and synced host-saved preset before state restore on keep-params reload (e.g. fablesynth); 2) Fixed multi-window AAP focus Z-order promotion, horizontal border inset so focused edges stay unoccluded, and hiding the entire floating frame/Popup while suspended; 3) Applied hardware SurfaceControl.Transaction crop & visibility to embedded rack AAP surfaces; 4) Fixed ~D4 pitch glitch on UTAU note onsets via full-clip TD-PSOLA with autocorrelation voicing mask, and added R8 keep rules for commons-compress/xz plus hardened archive extraction so official Kasane Teto OpenUTAU JP voicebank imports cleanly; 5) Rebuilt Chord/Groove input with explicit edit mode + focus sink for effortless blur, removed in-chip X buttons, added movable cursor between tags, and unified Check/Backspace/Clear buttons; 6) Redesigned Piano Overlay instrument menu with built-in style plugin row opening the preset dialog and an icon-only Open GUI button on the right; 7) Added 60fps edge auto-scroll for playhead/loop/clip drags & trims in ArrangementView and playhead/note drags & resizes in PianoRollEditor; 8) Added icon-only in-key snap toggle to Global Scale popover, closed-octave +1 semitone key, and sliding-animation piano with octave progression and high-range C wrap-around."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.4dev3",
+                                                notes = if (isZh) {
+                                                    "崩溃根治、OpenUtau 日语声库修复、多 AAP 自由浮窗与交互全面精修：① 移除冲突依赖彻底修复打开「和声与律动生成器」闪退；C++17 引擎静默安全卸载 + 原地 Undo/Redo 状态同步彻底修复 AAP 原生窗口调参后撤销崩溃；② 新增 .7z 与 Shift-JIS/MS932 压缩包智能编码解压及多层根目录识别（修复重音 Teto 等日语声库无法导入），并重构 UTAU 路径/编码匹配与 WAV 解析修复日语 CV/VCV 声库回放静音；③ 新增支持同时打开多个独立 AAP 自由浮窗（设置页可开关以提升多插件稳定性），打开触控钢琴浮层不再挂起 AAP 自由浮窗，放宽机架内嵌 AAP 宽度上限并新增右侧手动拖拽调宽，新增机架视口硬件裁切彻底防止多 AAP 内嵌界面向右溢出遮挡右侧 AI 助手，统一浮窗标题栏「自适应」与「外部」为纯图标按钮；④ 新增音轨视口虚拟化懒渲染、音轨栏折叠动画遵循动画速度、主题圆角全局生效、修复多选音轨缺失批量删除、支持机架与钢琴卷帘独立记忆高度（外观设置可开关）；⑤ 播放中回到开头与循环回绕共享平滑滚动动画（外观设置可开关），钢琴卷帘左侧琴键支持按住持续发声与上下滑动刮奏，跟随播放头模式下片段/循环菜单固定不随画面漂移；⑥ 资源库插件页顶部筛选改为乐器/效果器并保留格式文件夹、AAP 按来源 APP/APK 自动分组，删除当前工程自动切换至新建工程，隐藏 AI 助手实时上下文栏与 Token/余额显示。"
+                                                } else {
+                                                    "Crash Fixes, Japanese OpenUtau Fix, Multi-Window AAP & Interaction Polish: 1) Fixed immediate crash when opening Chord/Groove Generator (removed conflicting compose transitive dep) and fixed AAP native param edit + Undo crash via C++ quiesced detach and in-place Undo/Redo sync; 2) Added .7z & Shift-JIS/MS932 archive import + nested root detection (fixes Kasane Teto JP voicebank import) and fixed Japanese CV/VCV UTAU silent playback via resilient oto/WAV encoding resolution and extended WAV format support; 3) Added Multi-Window free-floating AAP plugin support (with stability toggle in Plugin Settings), kept floating AAP windows active when Piano Overlay opens, relaxed embedded AAP width with a right-edge drag handle, clipped embedded AAP surfaces against the rack viewport so they never cover the AI Assistant, and unified Auto-Fit & External titlebar buttons to icon-only style; 4) Added off-screen track lazy virtualization, Animation Speed obedience for track-header collapse, global Theme corner-radius propagation, fixed missing batch Delete in track multi-select, and added independent remembered heights for Device Rack vs Piano Roll (toggleable in Theme Settings); 5) Added smooth return-to-start (even while playing) and loop-wrap scroll animation (toggleable in Theme Settings), Piano Roll hold-sustain & glissando keys, and viewport-anchored Clip/Loop menus that never drift during Follow Playhead; 6) Switched Library Plugins filter to All/Instrument/Effect while keeping format folders and grouping AAP plugins by source App/APK, auto-switched to a new blank project when deleting the active project, and hid AI live context bar & token/balance telemetry."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.4dev2",
+                                                notes = if (isZh) {
+                                                    "AAP 多轨性能重构、无限动态音轨架构、MIDI 录制根治与全链路交互升级：① 多轨并发 DSP 池 + AAP 智能静音休眠 + 静音轨零消耗跳过 + 后台自动关闭 Oboe 音频流，彻底消除同时运行 3 个 AAP 合成器时的爆音与高负载，停止播放/静音轨道后 CPU 负载立即骤降；② 彻底移除原生引擎 16 轨硬编码上限并重构为动态扩容架构，默认按本机 CPU 核心与内存自适应推荐上限（24/32/48/64 轨），并在「设置 → 音轨」新增带风险警示的「关闭音轨数量限制（无限制）」开关；③ 双层去重根治外接 MIDI 键盘多端口/触点抖动导致录制出重叠短音符与长音符的问题；④ 和声与律动生成器输入框重构为内联和弦标签按钮（支持按住持续发声试听），并根治点击外部及按键无法失焦收起键盘的问题；⑤ 放大音轨标题栏与轨道组折叠/展开按钮触控热区，点击归零自动滚动时间轴至起点；⑥ 修复 AAP 自由浮窗自适应计算引发窗口不断变大的循环缺陷，新增可开关的「AAP 自由窗口不阻止外部交互」模式；⑦ 加宽机架内嵌 AAP 视图并适配插件宽高比、支持双指缩放与平移，统一 AAP 预设栏为内置乐器同款样式并新增预设试听弹窗，优化机架垂直居中与保参重载布局；⑧ 设置页插件列表超过 5 项自动折叠并支持一键展开/收起，应用内部 UI 图标全面替换为透明底光波 PNG 图标。"
+                                                } else {
+                                                    "AAP Multi-Track Performance Overhaul, Dynamic Track Limit, MIDI Fix & UI Polish: 1) Added parallel track DSP worker pool, smart AAP idle auto-sleep, zero-cost muted/non-solo track skip, and automatic Oboe stream close in background — eliminating crackle with 3 concurrent AAP synths and dropping CPU immediately on stop/mute; 2) Removed the hardcoded 16-track native engine cap in favor of dynamic track tables with hardware-adaptive recommended limits (24/32/48/64 tracks) plus a warning-gated Unlimited Track toggle in Settings → Tracks; 3) Two-layer MIDI deduplication & bounce filtering eliminates overlapping short+long ghost notes when recording from external MIDI keyboards; 4) Rebuilt Chord Generator input into inline playable chord tag buttons with press-and-hold sustain audition and reliable click-outside/key focus dismissal; 5) Enlarged Track Header & Group collapse/expand touch targets and added automatic timeline scroll-to-start on Return-to-Zero; 6) Fixed AAP auto-fit continuous window growth loop and added toggleable non-blocking AAP free window mode; 7) Widened embedded AAP rack views with aspect-ratio adaptation and two-finger pinch-zoom/pan, unified AAP preset bar with built-in instruments plus a searchable preset browser with auditioning, and vertically centered AAP rack cards; 8) Auto-collapsed Settings plugin lists beyond 5 items with expand/collapse toggle and switched internal UI icons to transparent-background PNG."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.4dev1",
+                                                notes = if (isZh) {
+                                                    "AAP 宿主稳定化与编曲体验精修版：① AAP 插件宿主全面加固——加载 AAP 效果器不再覆盖既有预设状态，新增自由浮窗自适应缩放与设置页「机架内自动内嵌 AAP 原生界面」开关（弹窗/钢琴键盘覆盖时自动暂停渲染），修复原生界面与 DeviceRack 参数实时双向同步及调节未即时下发问题，接入 AAP 原生预设切换与重新加载保留参数，并加固宿主并发与生命周期稳定性；② 88 键触控钢琴新增 AAP 插件音色信息展示；③ 音频导入与处理占位片段支持快速读取时长并即时自适应片段宽度；④ 设置页歌声引擎新增「默认声库」配置（同步作用于新建歌声轨与 AI 编曲助手，列表支持点按/星标一键设为默认），AI 编曲助手新增插件参数直接调节能力；⑤ 和声与律动生成器扩展弹窗宽度、新增进行试听播放与可点击和弦胶囊，并修复资源库与和弦输入框点击外部无法失焦收起键盘的问题；⑥ 修复利底亚调式（Lydian）升四度（#4）音阶吸附偏移缺陷；⑦ 修复外接 MIDI 键盘触发 SoundFont 音色与 MIDI 录制异常，录制期间自动暂停循环回绕防止覆盖，并修复外接鼠标热插拔触发界面重建问题。"
+                                                } else {
+                                                    "AAP Host Hardening & Workflow Polish: 1) Comprehensive AAP host upgrades — loading AAP FX preserves existing presets, added auto-fit floating window & Settings toggle to auto-embed AAP native GUI in Device Rack (auto-pausing under modals/piano sheet), fixed real-time parameter sync & DeviceRack parameter apply, added native AAP preset switching with parameter preservation across reloads, and hardened host stability; 2) Added active AAP plugin display on the touch piano keyboard; 3) Fast audio placeholder duration probing so newly imported/processed clips adapt length immediately; 4) Added Default Voicebank setting (used by new vocal tracks & Irides AI Assistant, with one-tap default badge/star in the bank list) and AI plugin parameter adjustment; 5) Widened the Chord & Groove Generator dialog with progression preview playback and clickable chord chips, plus fixed click-outside focus dismissal for Library & Chord inputs; 6) Fixed Lydian #4 scale snapping; 7) Fixed external MIDI SoundFont playback & MIDI recording issues, automatically disabled loop wrap while recording, and fixed mouse hot-plug configChanges recreation."
+                                                }
+                                            )
                                             ChangelogEntryRow(
                                                 version = "v0.4.3",
                                                 notes = if (isZh) {
@@ -2966,7 +3529,7 @@ private fun SettingsCategoryContent(
                                             modifier = Modifier
                                                 .fillMaxWidth()
                                                 .heightIn(min = 60.dp, max = 180.dp)
-                                                .clip(RoundedCornerShape(10.dp))
+                                                .clip(StudioRoundedShape(10.dp))
                                                 .background(p.bgCanvas)
                                                 .padding(10.dp)
                                         ) {
@@ -3004,7 +3567,7 @@ private fun GestureActionDropdownRow(
         Box {
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(StudioRoundedShape(10.dp))
                     .background(p.bgSurface)
                     .clickable { expanded = true }
                     .padding(horizontal = 12.dp, vertical = 7.dp),
@@ -3034,14 +3597,69 @@ private fun GestureActionDropdownRow(
 }
 
 @Composable
-private fun AboutInfoRow(label: String, value: String) {
+private fun PluginListCollapseToggleRow(
+    expanded: Boolean,
+    totalCount: Int,
+    hiddenCount: Int,
+    isZh: Boolean,
+    accent: Color,
+    onToggle: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(10.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(shape)
+            .background(accent.copy(alpha = 0.10f))
+            .border(0.75.dp, accent.copy(alpha = 0.35f), shape)
+            .clickable { onToggle() }
+            .padding(horizontal = 12.dp, vertical = 7.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = if (expanded) Icons.Default.ExpandLess else Icons.Default.ExpandMore,
+            contentDescription = null,
+            tint = accent,
+            modifier = Modifier.size(15.dp)
+        )
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = if (expanded) {
+                if (isZh) "收起列表（仅显示前 5 项）" else "Collapse (show first 5)"
+            } else {
+                if (isZh) "展开其余 $hiddenCount 项（共 $totalCount 项）" else "Show $hiddenCount more ($totalCount total)"
+            },
+            color = accent,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold
+        )
+    }
+}
+
+@Composable
+private fun AboutInfoRow(
+    label: String,
+    value: String,
+    onValueClick: (() -> Unit)? = null
+) {
     val p = LocalStudioPalette.current
     val stackVertically = label.length + value.length > 36 || value.length > 28
+    val valueTapMod = if (onValueClick != null) {
+        Modifier.clickable(
+            interactionSource = remember { MutableInteractionSource() },
+            indication = null,
+            onClick = onValueClick
+        )
+    } else {
+        Modifier
+    }
     if (stackVertically) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgSurface.copy(alpha = 0.72f))
                 .padding(horizontal = 11.dp, vertical = 7.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
@@ -3058,14 +3676,15 @@ private fun AboutInfoRow(label: String, value: String) {
                 fontFamily = FontFamily.Monospace,
                 fontSize = 10.5.sp,
                 fontWeight = FontWeight.Medium,
-                softWrap = true
+                softWrap = true,
+                modifier = valueTapMod
             )
         }
     } else {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(10.dp))
+                .clip(StudioRoundedShape(10.dp))
                 .background(p.bgSurface.copy(alpha = 0.72f))
                 .padding(horizontal = 11.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -3086,7 +3705,9 @@ private fun AboutInfoRow(label: String, value: String) {
                 fontWeight = FontWeight.Medium,
                 softWrap = true,
                 textAlign = androidx.compose.ui.text.style.TextAlign.End,
-                modifier = Modifier.weight(1f, fill = false)
+                modifier = Modifier
+                    .weight(1f, fill = false)
+                    .then(valueTapMod)
             )
         }
     }
@@ -3120,7 +3741,7 @@ private fun AboutModalTriggerButton(
             Box(
                 modifier = Modifier
                     .size(28.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(StudioRoundedShape(8.dp))
                     .background(accent.copy(alpha = 0.16f)),
                 contentAlignment = Alignment.Center
             ) {
@@ -3207,7 +3828,7 @@ private fun SettingsFloatingModal(
                         Box(
                             modifier = Modifier
                                 .size(26.dp)
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(StudioRoundedShape(8.dp))
                                 .background(accent.copy(alpha = 0.16f)),
                             contentAlignment = Alignment.Center
                         ) {
@@ -3274,7 +3895,7 @@ private fun CategoryNavItem(
     onClick: () -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3307,9 +3928,9 @@ private fun CategoryNavItem(
 private fun SettingsBetaPill(label: String, accent: Color) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(StudioRoundedShape(6.dp))
             .background(accent.copy(alpha = 0.16f))
-            .border(0.6.dp, accent.copy(alpha = 0.55f), RoundedCornerShape(6.dp))
+            .border(0.6.dp, accent.copy(alpha = 0.55f), StudioRoundedShape(6.dp))
             .padding(horizontal = 5.dp, vertical = 1.dp)
     ) {
         Text(
@@ -3486,7 +4107,7 @@ private fun SegmentedChoice(
 
 @Composable
 private fun ActionPill(text: String, accent: Color, onClick: () -> Unit) {
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
     Box(
         modifier = Modifier
             .clip(shape)
@@ -3501,7 +4122,7 @@ private fun ActionPill(text: String, accent: Color, onClick: () -> Unit) {
 @Composable
 private fun StatBadge(label: String, value: String, modifier: Modifier = Modifier) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(12.dp)
+    val shape = StudioRoundedShape(12.dp)
     Column(
         modifier = modifier
             .clip(shape)
@@ -3530,7 +4151,7 @@ private fun ChangelogEntryRow(version: String, notes: String) {
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(12.dp))
+            .clip(StudioRoundedShape(12.dp))
             .background(p.bgSurface.copy(alpha = 0.52f))
             .padding(horizontal = 10.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(5.dp)
@@ -3541,7 +4162,7 @@ private fun ChangelogEntryRow(version: String, notes: String) {
         ) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(StudioRoundedShape(6.dp))
                     .background(p.accentPrimary.copy(alpha = 0.16f))
                     .padding(horizontal = 6.dp, vertical = 2.dp)
             ) {

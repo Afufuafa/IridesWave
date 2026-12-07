@@ -4,10 +4,13 @@ import android.graphics.Paint
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.view.HapticFeedbackConstants
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -19,6 +22,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.DragInteraction
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -56,6 +60,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
@@ -69,9 +74,16 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.roundedShape
+import com.irideswave.app.ui.theme.scaledRadius
 import com.irideswave.model.*
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.floor
@@ -91,11 +103,32 @@ private data class DraggingClipsState(
     val anchorTrackIndex: Int,
     val anchorClipId: String,
     val entries: List<DragClipEntry>,
+    val grabOffsetXPx: Float,
+    val grabOffsetYPx: Float,
     val deltaX: Float,
     val deltaY: Float,
     val totalDragDist: Float,
     val deltaBeats: Double,
     val deltaTracks: Int
+)
+
+private data class FixedClipMenuState(
+    val trackIndex: Int,
+    val clipId: String,
+    val anchorViewportXPx: Float,
+    val anchorViewportYPx: Float
+)
+
+private data class FixedLoopMenuState(
+    val barIdx: Int,
+    val anchorViewportXPx: Float
+)
+
+private data class FixedEmptyLaneMenuState(
+    val trackIndex: Int,
+    val beat: Double,
+    val anchorViewportXPx: Float,
+    val anchorViewportYPx: Float
 )
 
 private enum class LoopDragMode {
@@ -118,8 +151,10 @@ fun ArrangementView(
     project: DawProjectModel,
     playheadBeat: Double = 0.0,
     playheadBeatProvider: () -> Double = { playheadBeat },
+    scrollToBeatEvent: Pair<Long, Double>? = null,
     isPlaying: Boolean = false,
     playheadFollowMode: PlayheadFollowMode = PlayheadFollowMode.PAGE_TURN,
+    smoothReturnAndLoopScrollAnimation: Boolean = true,
     trackMeters: List<TrackPeakStereo> = emptyList(),
     trackMetersProvider: () -> List<TrackPeakStereo> = { trackMeters },
     recordingPreviews: List<ActiveRecordingPreview> = emptyList(),
@@ -214,6 +249,8 @@ fun ArrangementView(
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
+    val animSpeed = LocalAnimationSpeed.current
+    val scope = rememberCoroutineScope()
     val density = LocalDensity.current
     val view = LocalView.current
     val verticalScroll = rememberScrollState()
@@ -283,12 +320,47 @@ fun ArrangementView(
 
     var draggingClips by remember { mutableStateOf<DraggingClipsState?>(null) }
     var isResizingClip by remember { mutableStateOf(false) }
-    var contextMenuClipKey by remember { mutableStateOf<Pair<Int, String>?>(null) }
+    var fixedClipMenu by remember { mutableStateOf<FixedClipMenuState?>(null) }
+    var fixedLoopMenu by remember { mutableStateOf<FixedLoopMenuState?>(null) }
+    var fixedEmptyLaneMenu by remember { mutableStateOf<FixedEmptyLaneMenuState?>(null) }
+    val contextMenuClipKey = fixedClipMenu?.let { it.trackIndex to it.clipId }
 
     var draggingTrackFrom by remember { mutableStateOf<Int?>(null) }
     var draggingTrackOffsetY by remember { mutableFloatStateOf(0f) }
     var draggingTrackTarget by remember { mutableStateOf<Int?>(null) }
     var tracksViewportBounds by remember { mutableStateOf<Rect?>(null) }
+    val validCheckedTrackIndices = remember(project.tracks, checkedTrackIndices) {
+        checkedTrackIndices.filter { it in project.tracks.indices }.toSet()
+    }
+    val visibleTrackRange by remember(visibleTracks.size, rowPx) {
+        derivedStateOf {
+            val total = visibleTracks.size
+            if (total <= 0) return@derivedStateOf IntRange.EMPTY
+            if (total <= 10 || rowPx <= 1f) return@derivedStateOf 0 until total
+            val vpH = tracksViewportBounds?.height?.takeIf { it > 40f } ?: (rowPx * 8f)
+            val scrollY = verticalScroll.value.toFloat()
+            val overscan = 3
+            val first = (floor(scrollY / rowPx).toInt() - overscan).coerceIn(0, total - 1)
+            val last = (ceil((scrollY + vpH) / rowPx).toInt() + overscan).coerceIn(first, total - 1)
+            first..last
+        }
+    }
+    val pinnedTrackVisIndices = remember(visibleTracks, draggingTrackFrom, draggingClips, contextMenuClipKey) {
+        buildSet {
+            draggingTrackFrom?.let { idx ->
+                val v = visibleTracks.indexOfFirst { it.index == idx }
+                if (v >= 0) add(v)
+            }
+            draggingClips?.let { dc ->
+                val v = visibleTracks.indexOfFirst { it.index == dc.anchorTrackIndex }
+                if (v >= 0) add(v)
+            }
+            contextMenuClipKey?.let { (ti, _) ->
+                val v = visibleTracks.indexOfFirst { it.index == ti }
+                if (v >= 0) add(v)
+            }
+        }
+    }
     val latestExternalDragPos by rememberUpdatedState(externalDragRootPos)
     val latestProject by rememberUpdatedState(project)
     val latestVisibleTracks by rememberUpdatedState(visibleTracks)
@@ -388,7 +460,7 @@ fun ArrangementView(
         )
     }
 
-    val containerShape = RoundedCornerShape(18.dp)
+    val containerShape = p.roundedShape(18.dp)
 
     BoxWithConstraints(
         modifier = modifier
@@ -402,325 +474,60 @@ fun ArrangementView(
         var draggingHeaderWidthDp by remember { mutableStateOf<Float?>(null) }
         val expandedHeaderWidth = (draggingHeaderWidthDp ?: layout.trackHeaderWidthDp)
             .coerceIn(116f, maxHeaderForScreen.coerceAtLeast(116f)).dp
+        val headerCollapseMs = StudioMotion.durationMs(220, animSpeed)
         val animatedHeaderWidth by animateDpAsState(
             targetValue = if (isHeaderCollapsed) 40.dp else expandedHeaderWidth,
-            animationSpec = tween(durationMillis = 220),
+            animationSpec = if (headerCollapseMs <= 0) snap() else tween(durationMillis = headerCollapseMs, easing = FastOutSlowInEasing),
             label = "TrackHeaderWidth"
         )
         val headerWidth = if (draggingHeaderWidthDp != null && !isHeaderCollapsed) expandedHeaderWidth else animatedHeaderWidth
 
         Column(modifier = Modifier.fillMaxSize()) {
         // ================= SLEEK SUB-TOOLBAR (34dp, SCROLLABLE ON PHONES!) =================
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(34.dp)
-                .background(p.bgPanel)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Text(
-                text = project.name,
-                color = p.textPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 120.dp)
-            )
-
-            if (checkedClipKeys.size >= 2) {
-                Row(
-                    modifier = Modifier
-                        .height(24.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(p.accentPrimary.copy(alpha = 0.16f))
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Text(
-                        text = s.menuSelectedCount(checkedClipKeys.size),
-                        color = p.accentPrimary,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    if (hasCheckedNoteClips) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onMergeClips(checkedClipKeys) }) { _ ->
-                            Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = s.menuMergeClips, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
-                        }
-                    }
-                    if (hasCheckedMidiClips) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onRenderMidiClipsToAudio(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.GraphicEq, contentDescription = s.menuMidiToAudio, tint = p.accentPlay, modifier = Modifier.size(12.dp))
-                        }
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertMidiClipsToVocal(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuMidiToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    if (hasCheckedVocalClips) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportVocalClipsToAudio(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.GraphicEq, contentDescription = s.menuVocalToAudio, tint = p.accentPlay, modifier = Modifier.size(12.dp))
-                        }
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportVocalClipsToMidi(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.MusicNote, contentDescription = s.menuVocalToMidi, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    if (hasCheckedAudioClips) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToMidi(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.MusicNote, contentDescription = s.menuAudioToMidi, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
-                        }
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToVocal(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuAudioToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
-                        }
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onProcessAudioClips(checkedClipKeys) }) { _ ->
-                            Icon(Icons.Default.AutoFixHigh, contentDescription = s.menuAudioProcess, tint = p.accentPlay, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(checkedClipKeys) }) { _ ->
-                        Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = p.textPrimary, modifier = Modifier.size(12.dp))
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCopyClips(checkedClipKeys) }) { _ ->
-                        Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = p.textPrimary, modifier = Modifier.size(12.dp))
-                    }
-                    if (hasClipClipboard) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onPasteClipsAt(selectedTrackIndex, playheadBeatProvider()) }) { _ ->
-                            Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onSplitClipsAtPlayhead(checkedClipKeys) }) { _ ->
-                        SplitClipIcon(tint = p.accentPrimary, modifier = Modifier.size(13.dp))
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleClipsMuted(checkedClipKeys) }) { _ ->
-                        Icon(Icons.Default.DoNotDisturbOn, contentDescription = s.menuDeactivateClip, tint = p.accentAmber, modifier = Modifier.size(12.dp))
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteClips(checkedClipKeys) }) { _ ->
-                        Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(12.dp))
-                    }
-                    IconToolButton(width = 18.dp, height = 18.dp, cornerRadius = 6.dp, onClick = onClearSelections) { fg ->
-                        Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
-                    }
-                }
-            } else if (selectedTrack != null && selectedClip != null) {
-                Row(
-                    modifier = Modifier
-                        .height(24.dp)
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(p.bgSurface)
-                        .padding(horizontal = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(Color(selectedClip.colorHex)))
-                    Text(
-                        text = selectedClip.name,
-                        color = p.textPrimary,
-                        fontSize = 10.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 90.dp)
-                    )
-                    if (!selectedClip.isAudioClip) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onOpenPianoRoll(selectedTrack.index, selectedClip.id) }) { _ ->
-                            Icon(Icons.Default.EditNote, contentDescription = s.menuOpenPianoRoll, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
-                        }
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
-                        Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = fg, modifier = Modifier.size(12.dp))
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCopyClips(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
-                        Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = fg, modifier = Modifier.size(12.dp))
-                    }
-                    if (hasClipClipboard) {
-                        IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onPasteClipsAt(selectedTrack.index, playheadBeatProvider()) }) { _ ->
-                            Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
-                        }
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onSplitClipsAtPlayhead(setOf(selectedTrack.index to selectedClip.id)) }) { _ ->
-                        SplitClipIcon(tint = p.accentPrimary, modifier = Modifier.size(13.dp))
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleClipsMuted(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
-                        Icon(
-                            if (selectedClip.muted) Icons.Default.VisibilityOff else Icons.Default.DoNotDisturbOn,
-                            contentDescription = s.menuDeactivateClip,
-                            tint = if (selectedClip.muted) p.accentAmber else fg,
-                            modifier = Modifier.size(12.dp)
-                        )
-                    }
-                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteClips(setOf(selectedTrack.index to selectedClip.id)) }) { _ ->
-                        Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(12.dp))
-                    }
-                }
-            }
-
-            Spacer(Modifier.width(8.dp))
-
-            // Clip Snap Magnet Toggle + Grid Selector (1B, 1/4, 1/8, 1/16, 1/32, ∞ Free)
-            Row(
-                modifier = Modifier
-                    .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(p.bgSurface)
-                    .padding(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                IconToolButton(
-                    active = clipSnapEnabled && clipGridSnap != ClipGridSnap.FREE,
-                    activeColor = p.accentAmber,
-                    width = 22.dp,
-                    height = 20.dp,
-                    cornerRadius = 10.dp,
-                    onClick = { onToggleClipSnap(!clipSnapEnabled) }
-                ) { fg ->
-                    Icon(Icons.Default.GridOn, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
-                }
-                ClipGridSnap.entries.forEach { snap ->
-                    val active = clipGridSnap == snap
-                    Box(
-                        modifier = Modifier
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(
-                                when {
-                                    active && snap == ClipGridSnap.FREE -> p.accentPrimary
-                                    active && clipSnapEnabled -> p.accentAmber
-                                    active -> p.bgElevated
-                                    else -> Color.Transparent
-                                }
-                            )
-                            .clickable {
-                                onChangeClipGridSnap(snap)
-                                if (snap != ClipGridSnap.FREE && !clipSnapEnabled) onToggleClipSnap(true)
-                            }
-                            .padding(horizontal = 5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = snap.label,
-                            color = when {
-                                active && (snap == ClipGridSnap.FREE || clipSnapEnabled) -> p.onAccent
-                                active -> p.textPrimary
-                                else -> p.textSecondary
-                            },
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
-                    }
-                }
-            }
-
-            if (selectedTrack != null && !selectedTrack.isGroupTrack) {
-                ElevatedIconToolButton(
-                    width = 24.dp,
-                    height = 24.dp,
-                    onClick = {
-                        if (selectedTrack.isAudioTrack) {
-                            onImportAudioToTrack(selectedTrack.index)
-                        } else {
-                            val nextStart = (selectedTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0)
-                            onCreateClipAt(selectedTrack.index, nextStart)
-                        }
-                    }
-                ) { _ ->
-                    Icon(
-                        if (selectedTrack.isAudioTrack) Icons.Default.AudioFile else Icons.Default.LibraryAdd,
-                        contentDescription = s.menuAddClip,
-                        tint = p.accentPlay,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
-            }
-
-            // Timeline Horizontal Zoom Slider (unified width & clickable step icons with Vertical Zoom)
-            Row(
-                modifier = Modifier
-                    .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(p.bgSurface)
-                    .padding(horizontal = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .clickable { beatWidthDp = (beatWidthDp - 8f).coerceIn(18f, 88f) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.ZoomOut, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
-                }
-                StudioHorizontalSlider(
-                    value = beatWidthDp,
-                    valueRange = 18f..88f,
-                    accentColor = p.accentPrimary,
-                    onValueChange = { beatWidthDp = it },
-                    trackHeight = 4.dp,
-                    modifier = Modifier.width(64.dp)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .clickable { beatWidthDp = (beatWidthDp + 8f).coerceIn(18f, 88f) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(Icons.Default.ZoomIn, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
-                }
-            }
-
-            // Track Row Height Vertical Zoom Slider (identical length & stepper ergonomics)
-            Row(
-                modifier = Modifier
-                    .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
-                    .background(p.bgSurface)
-                    .padding(horizontal = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Box(
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp - 16f).coerceIn(24f, 150f)) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Default.UnfoldLess,
-                        contentDescription = s.settingsTrackHeight,
-                        tint = if (isMicroRow) p.accentPrimary else p.textMuted,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
-                StudioHorizontalSlider(
-                    value = clampedTrackHeightDp,
-                    valueRange = 24f..150f,
-                    accentColor = p.accentSecondary,
-                    onValueChange = { onChangeTrackHeightDp(it.coerceIn(24f, 150f)) },
-                    trackHeight = 4.dp,
-                    modifier = Modifier.width(64.dp)
-                )
-                Box(
-                    modifier = Modifier
-                        .size(18.dp)
-                        .clip(CircleShape)
-                        .clickable { onChangeTrackHeightDp((clampedTrackHeightDp + 16f).coerceIn(24f, 150f)) },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        Icons.Default.UnfoldMore,
-                        contentDescription = s.settingsTrackHeight,
-                        tint = p.textMuted,
-                        modifier = Modifier.size(13.dp)
-                    )
-                }
-            }
-        }
+        ArrangementSubToolbar(
+            projectName = project.name,
+            validCheckedTrackIndices = validCheckedTrackIndices,
+            checkedClipKeys = checkedClipKeys,
+            hasCheckedNoteClips = hasCheckedNoteClips,
+            hasCheckedMidiClips = hasCheckedMidiClips,
+            hasCheckedVocalClips = hasCheckedVocalClips,
+            hasCheckedAudioClips = hasCheckedAudioClips,
+            hasClipClipboard = hasClipClipboard,
+            selectedTrackIndex = selectedTrackIndex,
+            selectedTrack = selectedTrack,
+            selectedClip = selectedClip,
+            playheadBeatProvider = playheadBeatProvider,
+            clipSnapEnabled = clipSnapEnabled,
+            clipGridSnap = clipGridSnap,
+            beatWidthDp = beatWidthDp,
+            onBeatWidthDpChange = { beatWidthDp = it },
+            clampedTrackHeightDp = clampedTrackHeightDp,
+            isMicroRow = isMicroRow,
+            onToggleMuteTracksBatch = onToggleMuteTracksBatch,
+            onExportTracksBatch = onExportTracksBatch,
+            onDeleteTracksBatch = onDeleteTracksBatch,
+            onClearSelections = onClearSelections,
+            onMergeClips = onMergeClips,
+            onRenderMidiClipsToAudio = onRenderMidiClipsToAudio,
+            onConvertMidiClipsToVocal = onConvertMidiClipsToVocal,
+            onExportVocalClipsToAudio = onExportVocalClipsToAudio,
+            onExportVocalClipsToMidi = onExportVocalClipsToMidi,
+            onConvertAudioClipsToMidi = onConvertAudioClipsToMidi,
+            onConvertAudioClipsToVocal = onConvertAudioClipsToVocal,
+            onProcessAudioClips = onProcessAudioClips,
+            onCutClips = onCutClips,
+            onCopyClips = onCopyClips,
+            onPasteClipsAt = onPasteClipsAt,
+            onSplitClipsAtPlayhead = onSplitClipsAtPlayhead,
+            onToggleClipsMuted = onToggleClipsMuted,
+            onDeleteClips = onDeleteClips,
+            onOpenPianoRoll = onOpenPianoRoll,
+            onToggleClipSnap = onToggleClipSnap,
+            onChangeClipGridSnap = onChangeClipGridSnap,
+            onImportAudioToTrack = onImportAudioToTrack,
+            onCreateClipAt = onCreateClipAt,
+            onChangeTrackHeightDp = onChangeTrackHeightDp
+        )
 
         Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
 
@@ -739,45 +546,73 @@ fun ArrangementView(
                 // Opposite-End Header Corner:
                 //  - Expanded: [Collapse Rail (<<)] <--- [Track/Bar Count] ---> [Add Track (+)]
                 //  - Collapsed: [Expand Rail (>>)] centered alone (Add Track hidden!)
+                val latestToggleHeaderCollapsed by rememberUpdatedState(onToggleTrackHeaderCollapsed)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(rulerHeight)
                         .background(p.bgCanvasAlt)
-                        .padding(horizontal = if (isHeaderCollapsed) 2.dp else 8.dp),
+                        .padding(
+                            start = 0.dp,
+                            end = if (isHeaderCollapsed) 0.dp else 8.dp
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = if (isHeaderCollapsed) Arrangement.Center else Arrangement.SpaceBetween
                 ) {
                     if (isHeaderCollapsed) {
-                        val miniShape = RoundedCornerShape(6.dp)
+                        val miniShape = StudioRoundedShape(6.dp)
                         Box(
                             modifier = Modifier
-                                .size(width = 24.dp, height = 24.dp)
-                                .clip(miniShape)
-                                .background(p.accentPrimary.copy(alpha = 0.16f))
-                                .border(0.75.dp, p.accentPrimary.copy(alpha = 0.45f), miniShape)
-                                .clickable { onToggleTrackHeaderCollapsed() },
+                                .fillMaxSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { latestToggleHeaderCollapsed() },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                Icons.Default.KeyboardDoubleArrowRight,
-                                contentDescription = "Expand track headers",
-                                tint = p.accentPrimary,
-                                modifier = Modifier.size(14.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 28.dp, height = 24.dp)
+                                    .clip(miniShape)
+                                    .background(p.accentPrimary.copy(alpha = 0.16f))
+                                    .border(0.75.dp, p.accentPrimary.copy(alpha = 0.45f), miniShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.KeyboardDoubleArrowRight,
+                                    contentDescription = "Expand track headers",
+                                    tint = p.accentPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                     } else {
-                        ElevatedIconToolButton(
-                            width = 24.dp,
-                            height = 22.dp,
-                            onClick = { onToggleTrackHeaderCollapsed() }
-                        ) { fg ->
-                            Icon(
-                                Icons.Default.KeyboardDoubleArrowLeft,
-                                contentDescription = "Collapse track headers",
-                                tint = fg,
-                                modifier = Modifier.size(14.dp)
-                            )
+                        val collapsePillShape = StudioRoundedShape(10.dp)
+                        Box(
+                            modifier = Modifier
+                                .width(38.dp)
+                                .fillMaxHeight()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null
+                                ) { latestToggleHeaderCollapsed() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(width = 26.dp, height = 22.dp)
+                                    .clip(collapsePillShape)
+                                    .background(p.bgSurface.copy(alpha = 0.9f))
+                                    .glassBorder(collapsePillShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    Icons.Default.KeyboardDoubleArrowLeft,
+                                    contentDescription = "Collapse track headers",
+                                    tint = p.textPrimary,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
 
                         if (headerWidth >= 112.dp) {
@@ -845,10 +680,24 @@ fun ArrangementView(
                 ) {
                     Column(modifier = Modifier.fillMaxWidth()) {
                         val draggingBatchSet: Set<Int> = draggingTrackFrom?.let { fromIdx ->
-                            if (fromIdx in checkedTrackIndices && checkedTrackIndices.size > 1) checkedTrackIndices
+                            if (fromIdx in validCheckedTrackIndices && validCheckedTrackIndices.size > 1) validCheckedTrackIndices
                             else setOf(fromIdx)
                         } ?: emptySet()
-                        visibleTracks.forEachIndexed { visIdx, track ->
+                        var visIdx = 0
+                        while (visIdx < visibleTracks.size) {
+                            if (visIdx !in visibleTrackRange && visIdx !in pinnedTrackVisIndices) {
+                                var skipCount = 0
+                                while (visIdx < visibleTracks.size && visIdx !in visibleTrackRange && visIdx !in pinnedTrackVisIndices) {
+                                    skipCount++
+                                    visIdx++
+                                }
+                                Spacer(modifier = Modifier.fillMaxWidth().height(rowHeight * skipCount))
+                                continue
+                            }
+                            val track = visibleTracks[visIdx]
+                            val currentVisIdx = visIdx
+                            visIdx++
+                            key(track.trackUid) {
                             val isBeingReordered = track.index in draggingBatchSet
                             val draggedTrackObj = draggingTrackFrom?.let { idx -> project.tracks.getOrNull(idx) }
                             val isGroupDropHover = draggingTrackTarget == track.index &&
@@ -862,7 +711,7 @@ fun ArrangementView(
                                 track.index !in draggingBatchSet &&
                                 !isGroupDropHover
                             val parentGroup = track.groupId?.let { groupByUid[it] }
-                            val isMultiTrackMenuMode = (track.index in checkedTrackIndices) && checkedTrackIndices.size > 1
+                            val isMultiTrackMenuMode = (track.index in validCheckedTrackIndices) && validCheckedTrackIndices.size > 1
 
                             Box(
                                 modifier = Modifier
@@ -878,13 +727,13 @@ fun ArrangementView(
                                     availableGroups = groupTracks,
                                     meterProvider = { trackMetersProvider().getOrElse(track.index) { TrackPeakStereo() } },
                                     isSelected = track.index == selectedTrackIndex,
-                                    isChecked = track.index in checkedTrackIndices,
-                                    multiSelectCount = if (isMultiTrackMenuMode) checkedTrackIndices.size else 1,
+                                    isChecked = track.index in validCheckedTrackIndices,
+                                    multiSelectCount = if (isMultiTrackMenuMode) validCheckedTrackIndices.size else 1,
                                     isDropTarget = isGroupDropHover || (resourceDropTrackIndex == track.index) || (draggingClips?.let { dc ->
                                         !track.isGroupTrack && dc.entries.any { e ->
                                             val compatible = (e.sourceTrackType == track.trackType)
                                             val sv = visibleTracks.indexOfFirst { it.index == e.sourceTrackIndex }
-                                            compatible && sv >= 0 && (sv + dc.deltaTracks).coerceIn(0, visibleTracks.lastIndex) == visIdx
+                                            compatible && sv >= 0 && (sv + dc.deltaTracks).coerceIn(0, visibleTracks.lastIndex) == currentVisIdx
                                         }
                                     } ?: false),
                                     isDraggingReorder = isBeingReordered,
@@ -893,7 +742,7 @@ fun ArrangementView(
                                     isCollapsed = isHeaderCollapsed,
                                     showPan = layout.showMixerPanSliders,
                                     showMeters = layout.showStereoMeters,
-                                    canDelete = if (isMultiTrackMenuMode) checkedTrackIndices.size < project.tracks.size else project.tracks.size > 1,
+                                    canDelete = if (isMultiTrackMenuMode) validCheckedTrackIndices.isNotEmpty() else project.tracks.size > 1,
                                     onSelect = { onSelectTrack(track.index) },
                                     onToggleChecked = { onToggleTrackChecked(track.index) },
                                     onToggleGroupCollapsed = { onToggleGroupCollapsed(track.index) },
@@ -951,10 +800,10 @@ fun ArrangementView(
                                     onToggleMute = { onToggleMute(track.index) },
                                     onToggleSolo = { onToggleSolo(track.index) },
                                     onToggleArm = { onToggleArm(track.index) },
-                                    onToggleMuteBatch = { onToggleMuteTracksBatch(checkedTrackIndices) },
+                                    onToggleMuteBatch = { onToggleMuteTracksBatch(validCheckedTrackIndices) },
                                     onRename = { onRequestRenameTrack(track.index) },
                                     onColorChange = { c ->
-                                        if (isMultiTrackMenuMode) onChangeTracksColorBatch(checkedTrackIndices, c)
+                                        if (isMultiTrackMenuMode) onChangeTracksColorBatch(validCheckedTrackIndices, c)
                                         else onChangeTrackColor(track.index, c)
                                     },
                                     onDuplicate = { onDuplicateTrack(track.index) },
@@ -967,13 +816,13 @@ fun ArrangementView(
                                         }
                                     },
                                     onExportTrack = {
-                                        if (isMultiTrackMenuMode) onExportTracksBatch(checkedTrackIndices)
+                                        if (isMultiTrackMenuMode) onExportTracksBatch(validCheckedTrackIndices)
                                         else onExportTrack(track.index)
                                     },
                                     onExportTrackMidi = { onExportTrackMidi(track.index) },
                                     onResetMixer = { onResetTrackMixer(track.index) },
                                     onDelete = {
-                                        if (isMultiTrackMenuMode) onDeleteTracksBatch(checkedTrackIndices)
+                                        if (isMultiTrackMenuMode) onDeleteTracksBatch(validCheckedTrackIndices)
                                         else onDeleteTrack(track.index)
                                     }
                                 )
@@ -1006,7 +855,7 @@ fun ArrangementView(
                                         modifier = Modifier
                                             .align(Alignment.BottomCenter)
                                             .padding(bottom = 4.dp)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(p.roundedShape(8.dp))
                                             .background(p.accentPlay.copy(alpha = 0.94f))
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
                                     ) {
@@ -1019,6 +868,7 @@ fun ArrangementView(
                                     }
                                 }
                             }
+                            }
                         }
                         if (isDropEmptyCreateTrack) {
                             Box(
@@ -1026,9 +876,9 @@ fun ArrangementView(
                                     .fillMaxWidth()
                                     .padding(horizontal = if (isHeaderCollapsed) 3.dp else 6.dp, vertical = 6.dp)
                                     .height(if (isMicroRow) 30.dp else 48.dp)
-                                    .clip(RoundedCornerShape(if (isHeaderCollapsed) 8.dp else 12.dp))
+                                    .clip(StudioRoundedShape(if (isHeaderCollapsed) 8.dp else 12.dp))
                                     .background(p.accentPlay.copy(alpha = 0.18f))
-                                    .border(1.4.dp, p.accentPlay, RoundedCornerShape(if (isHeaderCollapsed) 8.dp else 12.dp)),
+                                    .border(1.4.dp, p.accentPlay, StudioRoundedShape(if (isHeaderCollapsed) 8.dp else 12.dp)),
                                 contentAlignment = Alignment.Center
                             ) {
                                 if (isHeaderCollapsed) {
@@ -1080,13 +930,46 @@ fun ArrangementView(
             // ================= RIGHT COLUMN: INFINITE ARRANGEMENT TIMELINE =================
             val playheadFollowGuard = remember { PlayheadFollowGuard(gracePeriodMs = 2000L) }
             var isProgrammaticTimelineScroll by remember { mutableStateOf(false) }
+            var isSmoothAnimatingScroll by remember { mutableStateOf(false) }
+            var smoothScrollJob by remember { mutableStateOf<Job?>(null) }
             var isTimelinePointerDragging by remember { mutableStateOf(false) }
             var isTimelineFlingOrScroll by remember { mutableStateOf(false) }
+            val latestSmoothReturnAnim by rememberUpdatedState(smoothReturnAndLoopScrollAnimation)
+            val latestAnimSpeed by rememberUpdatedState(animSpeed)
+
+            fun launchTimelineJumpScroll(targetPx: Int) {
+                val clamped = targetPx.coerceIn(0, horizontalScroll.maxValue)
+                smoothScrollJob?.cancel()
+                val shouldAnimate = latestSmoothReturnAnim &&
+                    latestAnimSpeed != AnimationSpeed.OFF &&
+                    abs(clamped - horizontalScroll.value) >= 8
+                smoothScrollJob = scope.launch {
+                    isProgrammaticTimelineScroll = true
+                    isSmoothAnimatingScroll = shouldAnimate
+                    try {
+                        if (shouldAnimate) {
+                            val durMs = StudioMotion.durationMs(340, latestAnimSpeed).coerceIn(110, 650)
+                            horizontalScroll.animateScrollTo(
+                                value = clamped,
+                                animationSpec = tween(durationMillis = durMs, easing = FastOutSlowInEasing)
+                            )
+                        } else {
+                            horizontalScroll.scrollTo(clamped)
+                        }
+                    } finally {
+                        isSmoothAnimatingScroll = false
+                        isProgrammaticTimelineScroll = false
+                    }
+                }
+            }
 
             LaunchedEffect(horizontalScroll.interactionSource) {
                 horizontalScroll.interactionSource.interactions.collect { interaction ->
                     when (interaction) {
-                        is DragInteraction.Start -> isTimelinePointerDragging = true
+                        is DragInteraction.Start -> {
+                            isTimelinePointerDragging = true
+                            smoothScrollJob?.cancel()
+                        }
                         is DragInteraction.Stop, is DragInteraction.Cancel -> isTimelinePointerDragging = false
                     }
                 }
@@ -1116,12 +999,36 @@ fun ArrangementView(
                 if (!isPlaying) playheadFollowGuard.onPlaybackStopped()
             }
 
+            val latestBeatPx by rememberUpdatedState(beatPx)
+            val latestIsPlaying by rememberUpdatedState(isPlaying)
+            val latestFollowMode by rememberUpdatedState(playheadFollowMode)
+            LaunchedEffect(scrollToBeatEvent) {
+                val evt = scrollToBeatEvent ?: return@LaunchedEffect
+                val targetBeat = evt.second.coerceAtLeast(0.0)
+                val targetPx = if (targetBeat <= 1e-4) {
+                    0
+                } else if (latestIsPlaying && latestFollowMode == PlayheadFollowMode.SMOOTH_FOLLOW && timelineViewportWidthPx > 0) {
+                    ((targetBeat * latestBeatPx) - timelineViewportWidthPx * 0.35f).roundToInt().coerceIn(0, horizontalScroll.maxValue)
+                } else {
+                    ((targetBeat * latestBeatPx) - 24f).roundToInt().coerceIn(0, horizontalScroll.maxValue)
+                }
+                playheadFollowGuard.onPlaybackStopped()
+                launchTimelineJumpScroll(targetPx)
+            }
+
             val latestPlayheadProvider by rememberUpdatedState(playheadBeatProvider)
             LaunchedEffect(isPlaying, playheadFollowMode, beatPx, timelineViewportWidthPx) {
                 if (!isPlaying || playheadFollowMode == PlayheadFollowMode.OFF) return@LaunchedEffect
+                var prevBeat = Double.NaN
                 while (true) {
                     withFrameNanos {
                         val beatNow = latestPlayheadProvider()
+                        if (isSmoothAnimatingScroll) {
+                            prevBeat = beatNow
+                            return@withFrameNanos
+                        }
+                        val wrappedBack = !prevBeat.isNaN() && beatNow < prevBeat - 0.25
+                        prevBeat = beatNow
                         val target = playheadFollowGuard.computeTargetScrollPx(
                             isPlaying = true,
                             mode = playheadFollowMode,
@@ -1132,15 +1039,33 @@ fun ArrangementView(
                             nowMs = SystemClock.uptimeMillis()
                         )
                         if (target != null && target != horizontalScroll.value) {
-                            isProgrammaticTimelineScroll = true
-                            try {
-                                horizontalScroll.dispatchRawDelta((target - horizontalScroll.value).toFloat())
-                            } finally {
-                                isProgrammaticTimelineScroll = false
+                            if (wrappedBack && latestSmoothReturnAnim && latestAnimSpeed != AnimationSpeed.OFF && abs(target - horizontalScroll.value) > 20) {
+                                launchTimelineJumpScroll(target)
+                            } else {
+                                isProgrammaticTimelineScroll = true
+                                try {
+                                    horizontalScroll.dispatchRawDelta((target - horizontalScroll.value).toFloat())
+                                } finally {
+                                    isProgrammaticTimelineScroll = false
+                                }
                             }
                         }
                     }
                 }
+            }
+
+            val rulerPx = with(density) { rulerHeight.toPx() }
+            fun openFixedClipMenu(trackIdx: Int, clipId: String) {
+                val trk = latestProject.tracks.getOrNull(trackIdx) ?: return
+                val clp = trk.clips.firstOrNull { it.id == clipId } ?: return
+                val visIdx = latestVisibleTracks.indexOfFirst { it.index == trackIdx }.coerceAtLeast(0)
+                val maxX = (timelineViewportWidthPx - 196f).coerceAtLeast(8f)
+                val anchorX = ((clp.startBeat * beatPx).toFloat() - horizontalScroll.value).coerceIn(8f, maxX)
+                val vpH = tracksViewportBounds?.height?.takeIf { it > 40f } ?: (rowPx * 6f)
+                val anchorY = (rulerPx + visIdx * rowPx + rowPx * 0.45f - verticalScroll.value).coerceIn(rulerPx, rulerPx + vpH)
+                fixedLoopMenu = null
+                fixedEmptyLaneMenu = null
+                fixedClipMenu = FixedClipMenuState(trackIdx, clipId, anchorX, anchorY)
             }
 
             Box(
@@ -1149,6 +1074,10 @@ fun ArrangementView(
                     .fillMaxHeight()
                     .background(p.bgCanvas)
                     .onSizeChanged { timelineViewportWidthPx = it.width }
+            ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
                     .horizontalScroll(horizontalScroll, enabled = draggingClips == null && !isResizingClip)
             ) {
                 Column(modifier = Modifier.width(timelineWidthDp).fillMaxHeight()) {
@@ -1163,9 +1092,19 @@ fun ArrangementView(
                         loopEndBeat = project.loopEndBeat,
                         playheadBeatProvider = playheadBeatProvider,
                         rulerHeight = rulerHeight,
+                        horizontalScroll = horizontalScroll,
+                        viewportWidthPx = timelineViewportWidthPx,
+                        onExpandBars = { extraBars = visibleBars + 16 },
                         onSeekBeat = onSeekBeat,
                         onLoopDragStart = onLoopDragStart,
-                        onLoopRangeChange = onLoopRangeChange
+                        onLoopRangeChange = onLoopRangeChange,
+                        onOpenLoopMenu = { barIdx, rawX ->
+                            val maxX = (timelineViewportWidthPx - 196f).coerceAtLeast(8f)
+                            val anchorX = (rawX - horizontalScroll.value).coerceIn(8f, maxX)
+                            fixedClipMenu = null
+                            fixedEmptyLaneMenu = null
+                            fixedLoopMenu = FixedLoopMenuState(barIdx, anchorX)
+                        }
                     )
 
                     Box(
@@ -1175,7 +1114,20 @@ fun ArrangementView(
                             .verticalScroll(verticalScroll, enabled = draggingClips == null && draggingTrackFrom == null && !isResizingClip)
                     ) {
                         Column(modifier = Modifier.width(timelineWidthDp)) {
-                            visibleTracks.forEach { track ->
+                            var laneVisIdx = 0
+                            while (laneVisIdx < visibleTracks.size) {
+                                if (laneVisIdx !in visibleTrackRange && laneVisIdx !in pinnedTrackVisIndices) {
+                                    var skipCount = 0
+                                    while (laneVisIdx < visibleTracks.size && laneVisIdx !in visibleTrackRange && laneVisIdx !in pinnedTrackVisIndices) {
+                                        skipCount++
+                                        laneVisIdx++
+                                    }
+                                    Spacer(modifier = Modifier.width(timelineWidthDp).height(rowHeight * skipCount))
+                                    continue
+                                }
+                                val track = visibleTracks[laneVisIdx]
+                                laneVisIdx++
+                                key(track.trackUid) {
                                 TrackTimelineLane(
                                     track = track,
                                     groupMemberClips = if (track.isGroupTrack) {
@@ -1189,6 +1141,8 @@ fun ArrangementView(
                                     beatPx = beatPx,
                                     viewportScrollXPx = horizontalScroll.value.toFloat(),
                                     viewportWidthPx = timelineViewportWidthPx.toFloat(),
+                                    horizontalScroll = horizontalScroll,
+                                    onExpandBars = { extraBars = visibleBars + 16 },
                                     rowHeight = rowHeight,
                                     isTrackSelected = track.index == selectedTrackIndex,
                                     isResourceDropLane = resourceDropTrackIndex == track.index,
@@ -1203,8 +1157,18 @@ fun ArrangementView(
                                     playheadBeatProvider = playheadBeatProvider,
                                     draggingClips = draggingClips,
                                     contextMenuClipId = contextMenuClipKey?.takeIf { it.first == track.index }?.second,
-                                    onDismissContextMenu = { contextMenuClipKey = null },
-                                    onOpenContextMenu = { clipId -> contextMenuClipKey = track.index to clipId },
+                                    onDismissContextMenu = { fixedClipMenu = null },
+                                    onOpenContextMenu = { clipId -> openFixedClipMenu(track.index, clipId) },
+                                    onOpenEmptyMenu = { beat, rawX ->
+                                        val visIdx = visibleTracks.indexOfFirst { it.index == track.index }.coerceAtLeast(0)
+                                        val maxX = (timelineViewportWidthPx - 196f).coerceAtLeast(8f)
+                                        val anchorX = (rawX - horizontalScroll.value).coerceIn(8f, maxX)
+                                        val vpH = tracksViewportBounds?.height?.takeIf { it > 40f } ?: (rowPx * 6f)
+                                        val anchorY = (rulerPx + visIdx * rowPx + rowPx * 0.45f - verticalScroll.value).coerceIn(rulerPx, rulerPx + vpH)
+                                        fixedClipMenu = null
+                                        fixedLoopMenu = null
+                                        fixedEmptyLaneMenu = FixedEmptyLaneMenuState(track.index, beat, anchorX, anchorY)
+                                    },
                                     recordingPreview = recordingPreviews.firstOrNull { it.trackIndex == track.index },
                                     vocalClipRenderProgress = vocalClipRenderProgress,
                                     clipLoadingProgress = clipLoadingProgress,
@@ -1253,7 +1217,7 @@ fun ArrangementView(
                                     },
                                     onDeleteClips = onDeleteClips,
                                     snapBeat = ::snapClipBeat,
-                                    onClipLongPressDragStart = { clip ->
+                                    onClipLongPressDragStart = { clip, grabOffX, grabOffY ->
                                         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                                         onSelectClip(track.index, clip.id)
                                         val thisKey = track.index to clip.id
@@ -1271,6 +1235,8 @@ fun ArrangementView(
                                             anchorTrackIndex = track.index,
                                             anchorClipId = clip.id,
                                             entries = entries,
+                                            grabOffsetXPx = grabOffX,
+                                            grabOffsetYPx = grabOffY,
                                             deltaX = 0f,
                                             deltaY = 0f,
                                             totalDragDist = 0f,
@@ -1319,7 +1285,7 @@ fun ArrangementView(
                                                 val keys = cur.entries.map { it.sourceTrackIndex to it.clip.id }.toSet()
                                                 latestMoveBatchCb(keys, cur.deltaBeats, cur.deltaTracks)
                                             } else {
-                                                contextMenuClipKey = cur.anchorTrackIndex to cur.anchorClipId
+                                                openFixedClipMenu(cur.anchorTrackIndex, cur.anchorClipId)
                                             }
                                         }
                                     },
@@ -1327,6 +1293,7 @@ fun ArrangementView(
                                         draggingClips = null
                                     }
                                 )
+                                }
                             }
                             if (isDropEmptyCreateTrack) {
                                 Box(
@@ -1334,9 +1301,9 @@ fun ArrangementView(
                                         .width(timelineWidthDp)
                                         .padding(vertical = 6.dp, horizontal = 8.dp)
                                         .height(48.dp)
-                                        .clip(RoundedCornerShape(12.dp))
+                                        .clip(StudioRoundedShape(12.dp))
                                         .background(p.accentPlay.copy(alpha = 0.12f))
-                                        .border(1.2.dp, p.accentPlay.copy(alpha = 0.85f), RoundedCornerShape(12.dp)),
+                                        .border(1.2.dp, p.accentPlay.copy(alpha = 0.85f), StudioRoundedShape(12.dp)),
                                     contentAlignment = Alignment.CenterStart
                                 ) {
                                     Text(
@@ -1352,10 +1319,53 @@ fun ArrangementView(
                         }
 
                         // Synchronized Drop Slot Ghosts + Lifted Floating Clips Overlay
+                        if (draggingClips != null) {
+                            ArrangementClipDragAutoScroll(
+                                draggingClipsProvider = { draggingClips },
+                                visibleTracks = visibleTracks,
+                                beatPx = beatPx,
+                                rowPx = rowPx,
+                                horizontalScroll = horizontalScroll,
+                                verticalScroll = verticalScroll,
+                                viewportWidthPx = timelineViewportWidthPx.toFloat(),
+                                viewportHeightPx = tracksViewportBounds?.height ?: (rowPx * 6f),
+                                onExpandBars = { extraBars = visibleBars + 16 },
+                                onScrolledDelta = { dx, dy ->
+                                    draggingClips?.let { cur ->
+                                        val ndx = cur.deltaX + dx
+                                        val ndy = cur.deltaY + dy
+                                        val rawDeltaBeats = (ndx / beatPx).toDouble()
+                                        val anchorClip = cur.entries.firstOrNull {
+                                            it.sourceTrackIndex == cur.anchorTrackIndex && it.clip.id == cur.anchorClipId
+                                        }?.clip ?: cur.entries.first().clip
+                                        val minStartAcrossGroup = cur.entries.minOf { it.clip.startBeat }
+                                        val snappedAnchorStart = snapClipBeat((anchorClip.startBeat + rawDeltaBeats).coerceAtLeast(0.0))
+                                        val clampedDeltaBeats = (snappedAnchorStart - anchorClip.startBeat)
+                                            .coerceAtLeast(-minStartAcrossGroup)
+                                        val rawDeltaTracks = (ndy / rowPx).roundToInt()
+                                        val minTrack = cur.entries.minOf { it.sourceTrackIndex }
+                                        val maxTrack = cur.entries.maxOf { it.sourceTrackIndex }
+                                        val maxTrackIdx = (latestProject.tracks.size - 1).coerceAtLeast(0)
+                                        val clampedDeltaTracks = rawDeltaTracks.coerceIn(-minTrack, maxTrackIdx - maxTrack)
+                                        val maxEnd = cur.entries.maxOf { it.clip.endBeat + clampedDeltaBeats }
+                                        if (maxEnd > (visibleBars - 4) * 4.0) {
+                                            extraBars = ceil(maxEnd / 4.0).toInt() + 12
+                                        }
+                                        draggingClips = cur.copy(
+                                            deltaX = ndx,
+                                            deltaY = ndy,
+                                            totalDragDist = cur.totalDragDist + abs(dx) + abs(dy),
+                                            deltaBeats = clampedDeltaBeats,
+                                            deltaTracks = clampedDeltaTracks
+                                        )
+                                    }
+                                }
+                            )
+                        }
                         draggingClips?.let { drag ->
                             val dragClipVertPad = if (isMicroRow) 2.dp else 5.dp
                             val dragClipH = (rowHeight - dragClipVertPad * 2).coerceAtLeast(18.dp)
-                            val shape = RoundedCornerShape(if (isMicroRow) 6.dp else 10.dp)
+                            val shape = StudioRoundedShape(if (isMicroRow) 6.dp else 10.dp)
                             for (entry in drag.entries) {
                                 val clip = entry.clip
                                 val clipColor = Color(clip.colorHex)
@@ -1468,77 +1478,744 @@ fun ArrangementView(
                     }
                 }
             }
+
+            // Viewport-fixed menus (sibling of horizontalScroll so Follow Playhead NEVER drags menus!)
+            ArrangementViewportMenus(
+                project = project,
+                beatsPerBar = beatsPerBar,
+                rulerPx = rulerPx,
+                fixedLoopMenu = fixedLoopMenu,
+                fixedEmptyLaneMenu = fixedEmptyLaneMenu,
+                fixedClipMenu = fixedClipMenu,
+                onDismissLoopMenu = { fixedLoopMenu = null },
+                onDismissEmptyLaneMenu = { fixedEmptyLaneMenu = null },
+                onDismissClipMenu = { fixedClipMenu = null },
+                checkedClipKeys = checkedClipKeys,
+                hasClipClipboard = hasClipClipboard,
+                missingAudioClipKeys = missingAudioClipKeys,
+                hasCheckedAudioClips = hasCheckedAudioClips,
+                hasCheckedMidiClips = hasCheckedMidiClips,
+                hasCheckedVocalClips = hasCheckedVocalClips,
+                playheadBeatProvider = playheadBeatProvider,
+                onLoopDragStart = onLoopDragStart,
+                onLoopRangeChange = onLoopRangeChange,
+                onPasteClipsAt = onPasteClipsAt,
+                onOpenPianoRoll = onOpenPianoRoll,
+                onRequestRenameClip = onRequestRenameClip,
+                onChangeClipsColor = onChangeClipsColor,
+                onCutClips = onCutClips,
+                onCopyClips = onCopyClips,
+                onDuplicateClips = onDuplicateClips,
+                onSplitClipsAtPlayhead = onSplitClipsAtPlayhead,
+                onToggleClipsMuted = onToggleClipsMuted,
+                onMergeClips = onMergeClips,
+                onConvertAudioClipsToMidi = onConvertAudioClipsToMidi,
+                onProcessAudioClips = onProcessAudioClips,
+                onRenderMidiClipsToAudio = onRenderMidiClipsToAudio,
+                onConvertMidiClipsToVocal = onConvertMidiClipsToVocal,
+                onConvertAudioClipsToVocal = onConvertAudioClipsToVocal,
+                onExportVocalClipsToAudio = onExportVocalClipsToAudio,
+                onExportVocalClipsToMidi = onExportVocalClipsToMidi,
+                onChangeClipLength = onChangeClipLength,
+                onChangeClipFades = onChangeClipFades,
+                onClearAllBrokenClips = onClearAllBrokenClips,
+                onDeleteClips = onDeleteClips
+            )
+            }
         }
         }
 
         // Unified Morandi Floating Clip Cut/Copy/Paste Batch Bar (only when clips are checked!)
         if (checkedClipKeys.isNotEmpty()) {
-            val barShape = RoundedCornerShape(18.dp)
+            ArrangementFloatingClipBatchBar(
+                checkedClipKeys = checkedClipKeys,
+                hasClipClipboard = hasClipClipboard,
+                selectedTrackIndex = selectedTrackIndex,
+                playheadBeatProvider = playheadBeatProvider,
+                onCutClips = onCutClips,
+                onCopyClips = onCopyClips,
+                onPasteClipsAt = onPasteClipsAt,
+                onDeleteClips = onDeleteClips,
+                onClearSelections = onClearSelections,
+                modifier = Modifier.align(Alignment.BottomCenter)
+            )
+        }
+    }
+}
+
+@Composable
+private fun ArrangementSubToolbar(
+    projectName: String,
+    validCheckedTrackIndices: Set<Int>,
+    checkedClipKeys: Set<Pair<Int, String>>,
+    hasCheckedNoteClips: Boolean,
+    hasCheckedMidiClips: Boolean,
+    hasCheckedVocalClips: Boolean,
+    hasCheckedAudioClips: Boolean,
+    hasClipClipboard: Boolean,
+    selectedTrackIndex: Int,
+    selectedTrack: TrackModel?,
+    selectedClip: MidiClipModel?,
+    playheadBeatProvider: () -> Double,
+    clipSnapEnabled: Boolean,
+    clipGridSnap: ClipGridSnap,
+    beatWidthDp: Float,
+    onBeatWidthDpChange: (Float) -> Unit,
+    clampedTrackHeightDp: Float,
+    isMicroRow: Boolean,
+    onToggleMuteTracksBatch: (Set<Int>) -> Unit,
+    onExportTracksBatch: (Set<Int>) -> Unit,
+    onDeleteTracksBatch: (Set<Int>) -> Unit,
+    onClearSelections: () -> Unit,
+    onMergeClips: (Set<Pair<Int, String>>) -> Unit,
+    onRenderMidiClipsToAudio: (Set<Pair<Int, String>>) -> Unit,
+    onConvertMidiClipsToVocal: (Set<Pair<Int, String>>) -> Unit,
+    onExportVocalClipsToAudio: (Set<Pair<Int, String>>) -> Unit,
+    onExportVocalClipsToMidi: (Set<Pair<Int, String>>) -> Unit,
+    onConvertAudioClipsToMidi: (Set<Pair<Int, String>>) -> Unit,
+    onConvertAudioClipsToVocal: (Set<Pair<Int, String>>) -> Unit,
+    onProcessAudioClips: (Set<Pair<Int, String>>) -> Unit,
+    onCutClips: (Set<Pair<Int, String>>) -> Unit,
+    onCopyClips: (Set<Pair<Int, String>>) -> Unit,
+    onPasteClipsAt: (Int, Double) -> Unit,
+    onSplitClipsAtPlayhead: (Set<Pair<Int, String>>) -> Unit,
+    onToggleClipsMuted: (Set<Pair<Int, String>>) -> Unit,
+    onDeleteClips: (Set<Pair<Int, String>>) -> Unit,
+    onOpenPianoRoll: (Int, String) -> Unit,
+    onToggleClipSnap: (Boolean) -> Unit,
+    onChangeClipGridSnap: (ClipGridSnap) -> Unit,
+    onImportAudioToTrack: (Int) -> Unit,
+    onCreateClipAt: (Int, Double) -> Unit,
+    onChangeTrackHeightDp: (Float) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val s = LocalStrings.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(34.dp)
+            .background(p.bgPanel)
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(7.dp)
+    ) {
+        Text(
+            text = projectName,
+            color = p.textPrimary,
+            fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.widthIn(max = 120.dp)
+        )
+
+        if (validCheckedTrackIndices.size >= 2) {
             Row(
                 modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .padding(bottom = 10.dp)
-                    .shadow(8.dp, barShape)
-                    .clip(barShape)
-                    .background(p.bgElevated.copy(alpha = 0.96f))
-                    .glassBorder(barShape)
-                    .padding(horizontal = 8.dp, vertical = 5.dp),
+                    .height(24.dp)
+                    .clip(p.roundedShape(12.dp))
+                    .background(p.accentSecondary.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                Text(
+                    text = s.menuSelectedCount(validCheckedTrackIndices.size),
+                    color = p.accentSecondary,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleMuteTracksBatch(validCheckedTrackIndices) }) { _ ->
+                    Icon(Icons.Default.VolumeOff, contentDescription = s.menuBatchMuteTracks, tint = p.accentAmber, modifier = Modifier.size(12.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportTracksBatch(validCheckedTrackIndices) }) { _ ->
+                    Icon(Icons.Default.IosShare, contentDescription = s.menuMixExportTracks, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteTracksBatch(validCheckedTrackIndices) }) { _ ->
+                    Icon(Icons.Default.DeleteSweep, contentDescription = s.menuDeleteSelectedTracks, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                }
+                IconToolButton(width = 18.dp, height = 18.dp, cornerRadius = 6.dp, onClick = onClearSelections) { fg ->
+                    Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
+                }
+            }
+        } else if (checkedClipKeys.size >= 2) {
+            Row(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(StudioRoundedShape(12.dp))
+                    .background(p.accentPrimary.copy(alpha = 0.16f))
+                    .padding(horizontal = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Text(
                     text = s.menuSelectedCount(checkedClipKeys.size),
                     color = p.accentPrimary,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.padding(horizontal = 4.dp)
+                    fontWeight = FontWeight.SemiBold
                 )
-                Box(modifier = Modifier.width(1.dp).height(14.dp).background(p.borderHairline))
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(p.bgSurface)
-                        .clickable { onCutClips(checkedClipKeys) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = p.textPrimary, modifier = Modifier.size(13.dp))
-                    Text(s.menuCut, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
-                }
-                Row(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(p.bgSurface)
-                        .clickable { onCopyClips(checkedClipKeys) }
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                ) {
-                    Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = p.textPrimary, modifier = Modifier.size(13.dp))
-                    Text(s.menuCopy, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
-                }
-                if (hasClipClipboard) {
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(p.accentPrimary.copy(alpha = 0.18f))
-                            .clickable { onPasteClipsAt(selectedTrackIndex, playheadBeatProvider()) }
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
-                        Text(s.menuPaste, color = p.accentPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                if (hasCheckedNoteClips) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onMergeClips(checkedClipKeys) }) { _ ->
+                        Icon(Icons.AutoMirrored.Filled.MergeType, contentDescription = s.menuMergeClips, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
                     }
                 }
-                IconToolButton(width = 24.dp, height = 22.dp, cornerRadius = 8.dp, onClick = { onDeleteClips(checkedClipKeys) }) { _ ->
-                    Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                if (hasCheckedMidiClips) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onRenderMidiClipsToAudio(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.GraphicEq, contentDescription = s.menuMidiToAudio, tint = p.accentPlay, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertMidiClipsToVocal(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuMidiToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                    }
                 }
-                IconToolButton(width = 22.dp, height = 22.dp, cornerRadius = 8.dp, onClick = onClearSelections) { fg ->
-                    Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(12.dp))
+                if (hasCheckedVocalClips) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportVocalClipsToAudio(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.GraphicEq, contentDescription = s.menuVocalToAudio, tint = p.accentPlay, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onExportVocalClipsToMidi(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.MusicNote, contentDescription = s.menuVocalToMidi, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
+                    }
+                }
+                if (hasCheckedAudioClips) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToMidi(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.MusicNote, contentDescription = s.menuAudioToMidi, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onConvertAudioClipsToVocal(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.RecordVoiceOver, contentDescription = s.menuAudioToVocal, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                    }
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onProcessAudioClips(checkedClipKeys) }) { _ ->
+                        Icon(Icons.Default.AutoFixHigh, contentDescription = s.menuAudioProcess, tint = p.accentPlay, modifier = Modifier.size(12.dp))
+                    }
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(checkedClipKeys) }) { _ ->
+                    Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = p.textPrimary, modifier = Modifier.size(12.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCopyClips(checkedClipKeys) }) { _ ->
+                    Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = p.textPrimary, modifier = Modifier.size(12.dp))
+                }
+                if (hasClipClipboard) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onPasteClipsAt(selectedTrackIndex, playheadBeatProvider()) }) { _ ->
+                        Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                    }
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onSplitClipsAtPlayhead(checkedClipKeys) }) { _ ->
+                    SplitClipIcon(tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleClipsMuted(checkedClipKeys) }) { _ ->
+                    Icon(Icons.Default.DoNotDisturbOn, contentDescription = s.menuDeactivateClip, tint = p.accentAmber, modifier = Modifier.size(12.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteClips(checkedClipKeys) }) { _ ->
+                    Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(12.dp))
+                }
+                IconToolButton(width = 18.dp, height = 18.dp, cornerRadius = 6.dp, onClick = onClearSelections) { fg ->
+                    Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
                 }
             }
+        } else if (selectedTrack != null && selectedClip != null) {
+            Row(
+                modifier = Modifier
+                    .height(24.dp)
+                    .clip(StudioRoundedShape(12.dp))
+                    .background(p.bgSurface)
+                    .padding(horizontal = 7.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(Color(selectedClip.colorHex)))
+                Text(
+                    text = selectedClip.name,
+                    color = p.textPrimary,
+                    fontSize = 10.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.widthIn(max = 90.dp)
+                )
+                if (!selectedClip.isAudioClip) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onOpenPianoRoll(selectedTrack.index, selectedClip.id) }) { _ ->
+                        Icon(Icons.Default.EditNote, contentDescription = s.menuOpenPianoRoll, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                    }
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCutClips(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
+                    Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = fg, modifier = Modifier.size(12.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onCopyClips(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
+                    Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = fg, modifier = Modifier.size(12.dp))
+                }
+                if (hasClipClipboard) {
+                    IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onPasteClipsAt(selectedTrack.index, playheadBeatProvider()) }) { _ ->
+                        Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(12.dp))
+                    }
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onSplitClipsAtPlayhead(setOf(selectedTrack.index to selectedClip.id)) }) { _ ->
+                    SplitClipIcon(tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onToggleClipsMuted(setOf(selectedTrack.index to selectedClip.id)) }) { fg ->
+                    Icon(
+                        if (selectedClip.muted) Icons.Default.VisibilityOff else Icons.Default.DoNotDisturbOn,
+                        contentDescription = s.menuDeactivateClip,
+                        tint = if (selectedClip.muted) p.accentAmber else fg,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+                IconToolButton(width = 20.dp, height = 18.dp, cornerRadius = 6.dp, onClick = { onDeleteClips(setOf(selectedTrack.index to selectedClip.id)) }) { _ ->
+                    Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(12.dp))
+                }
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        Row(
+            modifier = Modifier
+                .height(24.dp)
+                .clip(StudioRoundedShape(12.dp))
+                .background(p.bgSurface)
+                .padding(2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            IconToolButton(
+                active = clipSnapEnabled && clipGridSnap != ClipGridSnap.FREE,
+                activeColor = p.accentAmber,
+                width = 22.dp,
+                height = 20.dp,
+                cornerRadius = 10.dp,
+                onClick = { onToggleClipSnap(!clipSnapEnabled) }
+            ) { fg ->
+                Icon(Icons.Default.GridOn, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
+            }
+            ClipGridSnap.entries.forEach { snap ->
+                val active = clipGridSnap == snap
+                Box(
+                    modifier = Modifier
+                        .height(20.dp)
+                        .clip(StudioRoundedShape(10.dp))
+                        .background(
+                            when {
+                                active && snap == ClipGridSnap.FREE -> p.accentPrimary
+                                active && clipSnapEnabled -> p.accentAmber
+                                active -> p.bgElevated
+                                else -> Color.Transparent
+                            }
+                        )
+                        .clickable {
+                            onChangeClipGridSnap(snap)
+                            if (snap != ClipGridSnap.FREE && !clipSnapEnabled) onToggleClipSnap(true)
+                        }
+                        .padding(horizontal = 5.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = snap.label,
+                        color = when {
+                            active && (snap == ClipGridSnap.FREE || clipSnapEnabled) -> p.onAccent
+                            active -> p.textPrimary
+                            else -> p.textSecondary
+                        },
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+
+        if (selectedTrack != null && !selectedTrack.isGroupTrack) {
+            ElevatedIconToolButton(
+                width = 24.dp,
+                height = 24.dp,
+                onClick = {
+                    if (selectedTrack.isAudioTrack) {
+                        onImportAudioToTrack(selectedTrack.index)
+                    } else {
+                        val nextStart = (selectedTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0)
+                        onCreateClipAt(selectedTrack.index, nextStart)
+                    }
+                }
+            ) { _ ->
+                Icon(
+                    if (selectedTrack.isAudioTrack) Icons.Default.AudioFile else Icons.Default.LibraryAdd,
+                    contentDescription = s.menuAddClip,
+                    tint = p.accentPlay,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .height(24.dp)
+                .clip(StudioRoundedShape(12.dp))
+                .background(p.bgSurface)
+                .padding(horizontal = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .clickable { onBeatWidthDpChange((beatWidthDp - 8f).coerceIn(18f, 88f)) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.ZoomOut, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+            }
+            StudioHorizontalSlider(
+                value = beatWidthDp,
+                valueRange = 18f..88f,
+                accentColor = p.accentPrimary,
+                onValueChange = onBeatWidthDpChange,
+                trackHeight = 4.dp,
+                modifier = Modifier.width(64.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .clickable { onBeatWidthDpChange((beatWidthDp + 8f).coerceIn(18f, 88f)) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(Icons.Default.ZoomIn, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .height(24.dp)
+                .clip(StudioRoundedShape(12.dp))
+                .background(p.bgSurface)
+                .padding(horizontal = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .clickable { onChangeTrackHeightDp((clampedTrackHeightDp - 16f).coerceIn(24f, 150f)) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.UnfoldLess,
+                    contentDescription = s.settingsTrackHeight,
+                    tint = if (isMicroRow) p.accentPrimary else p.textMuted,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+            StudioHorizontalSlider(
+                value = clampedTrackHeightDp,
+                valueRange = 24f..150f,
+                accentColor = p.accentSecondary,
+                onValueChange = { onChangeTrackHeightDp(it.coerceIn(24f, 150f)) },
+                trackHeight = 4.dp,
+                modifier = Modifier.width(64.dp)
+            )
+            Box(
+                modifier = Modifier
+                    .size(18.dp)
+                    .clip(CircleShape)
+                    .clickable { onChangeTrackHeightDp((clampedTrackHeightDp + 16f).coerceIn(24f, 150f)) },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    Icons.Default.UnfoldMore,
+                    contentDescription = s.settingsTrackHeight,
+                    tint = p.textMuted,
+                    modifier = Modifier.size(13.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArrangementViewportMenus(
+    project: DawProjectModel,
+    beatsPerBar: Double,
+    rulerPx: Float,
+    fixedLoopMenu: FixedLoopMenuState?,
+    fixedEmptyLaneMenu: FixedEmptyLaneMenuState?,
+    fixedClipMenu: FixedClipMenuState?,
+    onDismissLoopMenu: () -> Unit,
+    onDismissEmptyLaneMenu: () -> Unit,
+    onDismissClipMenu: () -> Unit,
+    checkedClipKeys: Set<Pair<Int, String>>,
+    hasClipClipboard: Boolean,
+    missingAudioClipKeys: Set<Pair<Int, String>>,
+    hasCheckedAudioClips: Boolean,
+    hasCheckedMidiClips: Boolean,
+    hasCheckedVocalClips: Boolean,
+    playheadBeatProvider: () -> Double,
+    onLoopDragStart: () -> Unit,
+    onLoopRangeChange: (Double, Double) -> Unit,
+    onPasteClipsAt: (Int, Double) -> Unit,
+    onOpenPianoRoll: (Int, String) -> Unit,
+    onRequestRenameClip: (Int, String) -> Unit,
+    onChangeClipsColor: (Set<Pair<Int, String>>, Long) -> Unit,
+    onCutClips: (Set<Pair<Int, String>>) -> Unit,
+    onCopyClips: (Set<Pair<Int, String>>) -> Unit,
+    onDuplicateClips: (Set<Pair<Int, String>>) -> Unit,
+    onSplitClipsAtPlayhead: (Set<Pair<Int, String>>) -> Unit,
+    onToggleClipsMuted: (Set<Pair<Int, String>>) -> Unit,
+    onMergeClips: (Set<Pair<Int, String>>) -> Unit,
+    onConvertAudioClipsToMidi: (Set<Pair<Int, String>>) -> Unit,
+    onProcessAudioClips: (Set<Pair<Int, String>>) -> Unit,
+    onRenderMidiClipsToAudio: (Set<Pair<Int, String>>) -> Unit,
+    onConvertMidiClipsToVocal: (Set<Pair<Int, String>>) -> Unit,
+    onConvertAudioClipsToVocal: (Set<Pair<Int, String>>) -> Unit,
+    onExportVocalClipsToAudio: (Set<Pair<Int, String>>) -> Unit,
+    onExportVocalClipsToMidi: (Set<Pair<Int, String>>) -> Unit,
+    onChangeClipLength: (Int, String, Double) -> Unit,
+    onChangeClipFades: (Int, String, Double, Double, Boolean) -> Unit,
+    onClearAllBrokenClips: () -> Unit,
+    onDeleteClips: (Set<Pair<Int, String>>) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val s = LocalStrings.current
+
+    fixedLoopMenu?.let { lm ->
+        val barNum = lm.barIdx + 1
+        val barStartBeat = lm.barIdx * beatsPerBar
+        val barEndBeat = (lm.barIdx + 1) * beatsPerBar
+        val songTotalBeats = ClipArrangementOps.computeProjectLengthBeats(project)
+        Box(
+            modifier = Modifier
+                .offset { IntOffset(lm.anchorViewportXPx.roundToInt(), rulerPx.roundToInt()) }
+                .size(1.dp)
+        ) {
+            StudioDropdownMenu(
+                expanded = true,
+                onDismissRequest = onDismissLoopMenu
+            ) {
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            s.rulerSetRangeStart(barNum),
+                            color = p.accentAmber,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Default.FirstPage, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                    onClick = {
+                        onDismissLoopMenu()
+                        onLoopDragStart()
+                        val newStart = barStartBeat
+                        val newEnd = if (project.loopEndBeat <= newStart + 0.5) (newStart + beatsPerBar * 4.0) else project.loopEndBeat
+                        onLoopRangeChange(newStart, newEnd)
+                    }
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            s.rulerSetRangeEnd(barNum),
+                            color = p.accentPrimary,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Default.LastPage, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                    onClick = {
+                        onDismissLoopMenu()
+                        onLoopDragStart()
+                        val newEnd = barEndBeat
+                        val newStart = if (project.loopStartBeat >= newEnd - 0.5) (newEnd - beatsPerBar * 4.0).coerceAtLeast(0.0) else project.loopStartBeat
+                        onLoopRangeChange(newStart, newEnd)
+                    }
+                )
+                DropdownMenuItem(
+                    text = {
+                        Text(
+                            s.rulerSelect4Bars(barNum, barNum + 3),
+                            color = p.textPrimary,
+                            fontSize = 12.sp
+                        )
+                    },
+                    leadingIcon = { Icon(Icons.Default.LinearScale, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = {
+                        onDismissLoopMenu()
+                        onLoopDragStart()
+                        onLoopRangeChange(barStartBeat, barStartBeat + beatsPerBar * 4.0)
+                    }
+                )
+                HorizontalDivider(color = p.borderHairline)
+                DropdownMenuItem(
+                    text = { Text(s.rulerSelectFullSong, color = p.textSecondary, fontSize = 12.sp) },
+                    leadingIcon = { Icon(Icons.Default.SelectAll, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
+                    onClick = {
+                        onDismissLoopMenu()
+                        onLoopDragStart()
+                        onLoopRangeChange(0.0, songTotalBeats.coerceAtLeast(beatsPerBar))
+                    }
+                )
+            }
+        }
+    }
+
+    fixedEmptyLaneMenu?.let { em ->
+        if (hasClipClipboard) {
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(em.anchorViewportXPx.roundToInt(), em.anchorViewportYPx.roundToInt()) }
+                    .size(1.dp)
+            ) {
+                StudioDropdownMenu(
+                    expanded = true,
+                    onDismissRequest = onDismissEmptyLaneMenu
+                ) {
+                    DropdownMenuItem(
+                        text = {
+                            Text(
+                                s.menuPasteHere,
+                                color = p.accentPrimary,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.SemiBold
+                            )
+                        },
+                        leadingIcon = {
+                            Icon(Icons.Default.ContentPaste, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp))
+                        },
+                        onClick = {
+                            onDismissEmptyLaneMenu()
+                            onPasteClipsAt(em.trackIndex, em.beat)
+                        }
+                    )
+                }
+            }
+        }
+    }
+
+    fixedClipMenu?.let { cm ->
+        val trk = project.tracks.getOrNull(cm.trackIndex)
+        val clp = trk?.clips?.firstOrNull { it.id == cm.clipId }
+        if (trk != null && clp != null) {
+            val thisKey = trk.index to clp.id
+            val isChecked = thisKey in checkedClipKeys
+            val menuTargetKeys = if (isChecked && checkedClipKeys.size > 1) checkedClipKeys else setOf(thisKey)
+            Box(
+                modifier = Modifier
+                    .offset { IntOffset(cm.anchorViewportXPx.roundToInt(), cm.anchorViewportYPx.roundToInt()) }
+                    .size(1.dp)
+            ) {
+                ArrangementClipContextMenu(
+                    clip = clp,
+                    isVocalTrack = trk.isVocalTrack,
+                    hasClipClipboard = hasClipClipboard,
+                    isMissingMedia = thisKey in missingAudioClipKeys,
+                    multiSelectCount = menuTargetKeys.size,
+                    onDismissMenu = onDismissClipMenu,
+                    onOpenEditor = { onOpenPianoRoll(trk.index, clp.id) },
+                    onRename = { onRequestRenameClip(trk.index, clp.id) },
+                    onColorChange = { col -> onChangeClipsColor(menuTargetKeys, col) },
+                    onCut = { onCutClips(menuTargetKeys) },
+                    onCopy = { onCopyClips(menuTargetKeys) },
+                    onPasteAtPlayhead = { onPasteClipsAt(trk.index, playheadBeatProvider()) },
+                    onDuplicate = { onDuplicateClips(menuTargetKeys) },
+                    onSplitAtPlayhead = { onSplitClipsAtPlayhead(menuTargetKeys) },
+                    onToggleMuted = { onToggleClipsMuted(menuTargetKeys) },
+                    onMerge = { onMergeClips(menuTargetKeys) },
+                    canConvertAudioToMidi = if (menuTargetKeys.size > 1) hasCheckedAudioClips else (trk.isAudioTrack || clp.isAudioClip),
+                    canProcessAudio = if (menuTargetKeys.size > 1) hasCheckedAudioClips else (trk.isAudioTrack || clp.isAudioClip),
+                    canRenderMidiToAudio = if (menuTargetKeys.size > 1) hasCheckedMidiClips else (trk.isMidiTrack && !clp.isAudioClip),
+                    canConvertMidiToVocal = if (menuTargetKeys.size > 1) hasCheckedMidiClips else (trk.isMidiTrack && !clp.isAudioClip),
+                    canConvertAudioToVocal = if (menuTargetKeys.size > 1) hasCheckedAudioClips else (trk.isAudioTrack || clp.isAudioClip),
+                    canExportVocalToAudio = if (menuTargetKeys.size > 1) hasCheckedVocalClips else (trk.isVocalTrack && !clp.isAudioClip),
+                    canExportVocalToMidi = if (menuTargetKeys.size > 1) hasCheckedVocalClips else (trk.isVocalTrack && !clp.isAudioClip),
+                    onConvertAudioToMidi = { onConvertAudioClipsToMidi(menuTargetKeys) },
+                    onProcessAudio = { onProcessAudioClips(menuTargetKeys) },
+                    onRenderMidiToAudio = { onRenderMidiClipsToAudio(menuTargetKeys) },
+                    onConvertMidiToVocal = { onConvertMidiClipsToVocal(menuTargetKeys) },
+                    onConvertAudioToVocal = { onConvertAudioClipsToVocal(menuTargetKeys) },
+                    onExportVocalToAudio = { onExportVocalClipsToAudio(menuTargetKeys) },
+                    onExportVocalToMidi = { onExportVocalClipsToMidi(menuTargetKeys) },
+                    onResizeLength = { len -> onChangeClipLength(trk.index, clp.id, len) },
+                    onChangeFades = { fi, fo, commit -> onChangeClipFades(trk.index, clp.id, fi, fo, commit) },
+                    onClearAllBrokenClips = onClearAllBrokenClips,
+                    onDelete = { onDeleteClips(menuTargetKeys) }
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ArrangementFloatingClipBatchBar(
+    checkedClipKeys: Set<Pair<Int, String>>,
+    hasClipClipboard: Boolean,
+    selectedTrackIndex: Int,
+    playheadBeatProvider: () -> Double,
+    onCutClips: (Set<Pair<Int, String>>) -> Unit,
+    onCopyClips: (Set<Pair<Int, String>>) -> Unit,
+    onPasteClipsAt: (Int, Double) -> Unit,
+    onDeleteClips: (Set<Pair<Int, String>>) -> Unit,
+    onClearSelections: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val s = LocalStrings.current
+    val barShape = StudioRoundedShape(18.dp)
+    Row(
+        modifier = modifier
+            .padding(bottom = 10.dp)
+            .shadow(8.dp, barShape)
+            .clip(barShape)
+            .background(p.bgElevated.copy(alpha = 0.96f))
+            .glassBorder(barShape)
+            .padding(horizontal = 8.dp, vertical = 5.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        Text(
+            text = s.menuSelectedCount(checkedClipKeys.size),
+            color = p.accentPrimary,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            modifier = Modifier.padding(horizontal = 4.dp)
+        )
+        Box(modifier = Modifier.width(1.dp).height(14.dp).background(p.borderHairline))
+        Row(
+            modifier = Modifier
+                .clip(StudioRoundedShape(11.dp))
+                .background(p.bgSurface)
+                .clickable { onCutClips(checkedClipKeys) }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(Icons.Default.ContentCut, contentDescription = s.menuCut, tint = p.textPrimary, modifier = Modifier.size(13.dp))
+            Text(s.menuCut, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+        }
+        Row(
+            modifier = Modifier
+                .clip(StudioRoundedShape(11.dp))
+                .background(p.bgSurface)
+                .clickable { onCopyClips(checkedClipKeys) }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            Icon(Icons.Default.ContentCopy, contentDescription = s.menuCopy, tint = p.textPrimary, modifier = Modifier.size(13.dp))
+            Text(s.menuCopy, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+        }
+        if (hasClipClipboard) {
+            Row(
+                modifier = Modifier
+                    .clip(StudioRoundedShape(11.dp))
+                    .background(p.accentPrimary.copy(alpha = 0.18f))
+                    .clickable { onPasteClipsAt(selectedTrackIndex, playheadBeatProvider()) }
+                    .padding(horizontal = 8.dp, vertical = 4.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Icon(Icons.Default.ContentPaste, contentDescription = s.menuPaste, tint = p.accentPrimary, modifier = Modifier.size(13.dp))
+                Text(s.menuPaste, color = p.accentPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
+        IconToolButton(width = 24.dp, height = 22.dp, cornerRadius = 8.dp, onClick = { onDeleteClips(checkedClipKeys) }) { _ ->
+            Icon(Icons.Default.DeleteOutline, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(13.dp))
+        }
+        IconToolButton(width = 22.dp, height = 22.dp, cornerRadius = 8.dp, onClick = onClearSelections) { fg ->
+            Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(12.dp))
         }
     }
 }
@@ -1595,6 +2272,7 @@ private fun TrackHeaderRow(
     val endReorderCb by rememberUpdatedState(onReorderDragEnd)
     val selectCb by rememberUpdatedState(onSelect)
     val toggleCheckedCb by rememberUpdatedState(onToggleChecked)
+    val toggleGroupCollapsedCb by rememberUpdatedState(onToggleGroupCollapsed)
     val latestDblAction by rememberUpdatedState(doubleTapAction)
     var lastTapMs by remember(track.index) { mutableLongStateOf(0L) }
 
@@ -1649,7 +2327,7 @@ private fun TrackHeaderRow(
                     top = cardVertPad,
                     bottom = cardVertPad
                 )
-                .clip(RoundedCornerShape(cardCorner))
+                .clip(StudioRoundedShape(cardCorner))
                 .background(
                     when {
                         isDraggingReorder -> p.bgElevated
@@ -1673,7 +2351,7 @@ private fun TrackHeaderRow(
                         isSelected -> trackColor.copy(alpha = 0.55f)
                         else -> Color.Transparent
                     },
-                    shape = RoundedCornerShape(cardCorner)
+                    shape = StudioRoundedShape(cardCorner)
                 )
                 // Tap selects; Right-click opens menu; Long-press in place opens menu; Long-press + drag reorders or drops into Group!
                 .pointerInput(track.index) {
@@ -1860,18 +2538,25 @@ private fun TrackHeaderRow(
                     if (track.isGroupTrack) {
                         Box(
                             modifier = Modifier
-                                .size(14.dp)
-                                .clip(CircleShape)
-                                .background(trackColor.copy(alpha = 0.25f))
-                                .clickable { onToggleGroupCollapsed() },
+                                .width(24.dp)
+                                .fillMaxHeight()
+                                .clickable { toggleGroupCollapsedCb() },
                             contentAlignment = Alignment.Center
                         ) {
-                            Icon(
-                                if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
-                                contentDescription = null,
-                                tint = trackColor,
-                                modifier = Modifier.size(11.dp)
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .size(14.dp)
+                                    .clip(CircleShape)
+                                    .background(trackColor.copy(alpha = 0.25f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
+                                    contentDescription = null,
+                                    tint = trackColor,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                            }
                         }
                     }
 
@@ -1950,18 +2635,25 @@ private fun TrackHeaderRow(
                         if (track.isGroupTrack) {
                             Box(
                                 modifier = Modifier
-                                    .size(15.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
-                                    .background(trackColor.copy(alpha = 0.25f))
-                                    .clickable { onToggleGroupCollapsed() },
+                                    .clickable { toggleGroupCollapsedCb() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
-                                    contentDescription = null,
-                                    tint = trackColor,
-                                    modifier = Modifier.size(12.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(15.dp)
+                                        .clip(CircleShape)
+                                        .background(trackColor.copy(alpha = 0.25f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
+                                        contentDescription = null,
+                                        tint = trackColor,
+                                        modifier = Modifier.size(12.dp)
+                                    )
+                                }
                             }
                         } else {
                             StudioCheckBadge(
@@ -2039,18 +2731,25 @@ private fun TrackHeaderRow(
                         if (track.isGroupTrack) {
                             Box(
                                 modifier = Modifier
-                                    .size(18.dp)
+                                    .size(26.dp)
                                     .clip(CircleShape)
-                                    .background(trackColor.copy(alpha = 0.25f))
-                                    .clickable { onToggleGroupCollapsed() },
+                                    .clickable { toggleGroupCollapsedCb() },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Icon(
-                                    if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
-                                    contentDescription = null,
-                                    tint = trackColor,
-                                    modifier = Modifier.size(14.dp)
-                                )
+                                Box(
+                                    modifier = Modifier
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(trackColor.copy(alpha = 0.25f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        if (track.groupCollapsed) Icons.Default.ChevronRight else Icons.Default.ExpandMore,
+                                        contentDescription = null,
+                                        tint = trackColor,
+                                        modifier = Modifier.size(14.dp)
+                                    )
+                                }
                             }
                         } else {
                             StudioCheckBadge(
@@ -2303,7 +3002,7 @@ private fun MicroTogglePill(
     onClick: () -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(5.dp)
+    val shape = StudioRoundedShape(5.dp)
     Box(
         modifier = Modifier
             .size(width = 17.dp, height = 16.dp)
@@ -2376,7 +3075,7 @@ private fun CompactVolumeBar(
     val maxVol = 1.25f
     val startCb by rememberUpdatedState(onDragStart)
     val volCb by rememberUpdatedState(onVolumeChange)
-    val shape = RoundedCornerShape(barHeight / 2)
+    val shape = StudioRoundedShape(barHeight / 2)
 
     Box(
         modifier = modifier
@@ -2437,6 +3136,61 @@ private fun CompactVolumeBar(
 }
 
 @Composable
+private fun ArrangementClipDragAutoScroll(
+    draggingClipsProvider: () -> DraggingClipsState?,
+    visibleTracks: List<TrackModel>,
+    beatPx: Float,
+    rowPx: Float,
+    horizontalScroll: ScrollState,
+    verticalScroll: ScrollState,
+    viewportWidthPx: Float,
+    viewportHeightPx: Float,
+    onExpandBars: () -> Unit,
+    onScrolledDelta: (Float, Float) -> Unit
+) {
+    val density = LocalDensity.current
+    val latestDragProvider by rememberUpdatedState(draggingClipsProvider)
+    val latestTracks by rememberUpdatedState(visibleTracks)
+    val latestBeatPx by rememberUpdatedState(beatPx)
+    val latestRowPx by rememberUpdatedState(rowPx)
+    val latestVpW by rememberUpdatedState(viewportWidthPx)
+    val latestVpH by rememberUpdatedState(viewportHeightPx)
+    val latestOnExpand by rememberUpdatedState(onExpandBars)
+    val latestOnScrolled by rememberUpdatedState(onScrolledDelta)
+
+    LaunchedEffect(Unit) {
+        val edgeZonePx = with(density) { 46.dp.toPx() }
+        val minSpeed = with(density) { 170.dp.toPx() }
+        val maxSpeed = with(density) { 920.dp.toPx() }
+        runEdgeAutoScrollLoop(
+            horizontalScroll = horizontalScroll,
+            viewportWidthProvider = { latestVpW },
+            pointerViewportXProvider = {
+                val drag = latestDragProvider() ?: return@runEdgeAutoScrollLoop Float.NaN
+                val anchorClip = drag.entries.firstOrNull {
+                    it.sourceTrackIndex == drag.anchorTrackIndex && it.clip.id == drag.anchorClipId
+                }?.clip ?: drag.entries.firstOrNull()?.clip ?: return@runEdgeAutoScrollLoop Float.NaN
+                val fingerContentX = (anchorClip.startBeat * latestBeatPx).toFloat() + drag.grabOffsetXPx + drag.deltaX
+                fingerContentX - horizontalScroll.value.toFloat()
+            },
+            edgeZonePx = edgeZonePx,
+            minSpeedPxPerSec = minSpeed,
+            maxSpeedPxPerSec = maxSpeed,
+            verticalScroll = verticalScroll,
+            viewportHeightProvider = { latestVpH },
+            pointerViewportYProvider = {
+                val drag = latestDragProvider() ?: return@runEdgeAutoScrollLoop Float.NaN
+                val srcVisIdx = latestTracks.indexOfFirst { it.index == drag.anchorTrackIndex }.coerceAtLeast(0)
+                val fingerContentY = srcVisIdx * latestRowPx + drag.grabOffsetYPx + drag.deltaY
+                fingerContentY - verticalScroll.value.toFloat()
+            },
+            onNearRightEnd = { latestOnExpand() },
+            onScrolled = { dx, dy -> latestOnScrolled(dx, dy) }
+        )
+    }
+}
+
+@Composable
 private fun TimelineRuler(
     totalBars: Int,
     songTotalBeats: Double,
@@ -2448,14 +3202,19 @@ private fun TimelineRuler(
     loopEndBeat: Double,
     playheadBeatProvider: () -> Double,
     rulerHeight: Dp,
+    horizontalScroll: ScrollState? = null,
+    viewportWidthPx: Int = 0,
+    onExpandBars: () -> Unit = {},
     onSeekBeat: (Double) -> Unit,
     onLoopDragStart: () -> Unit,
-    onLoopRangeChange: (Double, Double) -> Unit
+    onLoopRangeChange: (Double, Double) -> Unit,
+    onOpenLoopMenu: (barIdx: Int, rawXPx: Float) -> Unit = { _, _ -> }
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val view = LocalView.current
     val density = LocalDensity.current
+    val rulerScope = rememberCoroutineScope()
     val beatPx = with(density) { beatWidthDp.dp.toPx() }
     val totalBeats = totalBars * beatsPerBar
 
@@ -2464,9 +3223,11 @@ private fun TimelineRuler(
     val latestSeekCb by rememberUpdatedState(onSeekBeat)
     val latestLoopStartCb by rememberUpdatedState(onLoopDragStart)
     val latestLoopChangeCb by rememberUpdatedState(onLoopRangeChange)
+    val latestOpenLoopMenuCb by rememberUpdatedState(onOpenLoopMenu)
     val latestBeatsPerBar by rememberUpdatedState(beatsPerBar)
-
-    var longPressMenuBar by remember { mutableStateOf<Int?>(null) }
+    val latestVpW by rememberUpdatedState(viewportWidthPx.toFloat())
+    val latestTotalBeats by rememberUpdatedState(totalBeats)
+    val latestOnExpand by rememberUpdatedState(onExpandBars)
 
     Box(
         modifier = Modifier
@@ -2484,14 +3245,47 @@ private fun TimelineRuler(
                         view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
                         val rawBeat = (offset.x / beatPx).toDouble().coerceAtLeast(0.0)
                         val barIdx = floor(rawBeat / latestBeatsPerBar).toInt().coerceIn(0, (totalBars - 1).coerceAtLeast(0))
-                        longPressMenuBar = barIdx
+                        latestOpenLoopMenuCb(barIdx, offset.x)
                     }
                 )
             }
-            .pointerInput(beatPx, totalBars) {
+            .pointerInput(beatPx, horizontalScroll) {
                 var dragMode = LoopDragMode.NONE
                 var grabOffsetBeats = 0.0
                 var initialLoopLen = 4.0
+                var lastViewportX = Float.NaN
+                var autoScrollJob: kotlinx.coroutines.Job? = null
+                val edgeZonePx = 44.dp.toPx()
+                val minSpeedPx = 170.dp.toPx()
+                val maxSpeedPx = 920.dp.toPx()
+
+                fun applyRulerDragAtContentX(contentX: Float) {
+                    val beatAtPointer = (contentX / beatPx).toDouble()
+                    when (dragMode) {
+                        LoopDragMode.LEFT_EDGE -> {
+                            val snapped = round(beatAtPointer).coerceIn(0.0, (latestLoopEnd - 1.0).coerceAtLeast(0.0))
+                            if (abs(snapped - latestLoopStart) >= 0.01) {
+                                latestLoopChangeCb(snapped, latestLoopEnd)
+                            }
+                        }
+                        LoopDragMode.RIGHT_EDGE -> {
+                            val snapped = round(beatAtPointer).coerceIn(latestLoopStart + 1.0, latestTotalBeats)
+                            if (abs(snapped - latestLoopEnd) >= 0.01) {
+                                latestLoopChangeCb(latestLoopStart, snapped)
+                            }
+                        }
+                        LoopDragMode.MOVE_BODY -> {
+                            val newStart = round(beatAtPointer - grabOffsetBeats).coerceAtLeast(0.0)
+                            val newEnd = newStart + initialLoopLen
+                            if (abs(newStart - latestLoopStart) >= 0.01) {
+                                latestLoopChangeCb(newStart, newEnd)
+                            }
+                        }
+                        LoopDragMode.NONE -> {
+                            latestSeekCb(beatAtPointer.coerceAtLeast(0.0))
+                        }
+                    }
+                }
 
                 detectHorizontalDragGestures(
                     onDragStart = { startOffset ->
@@ -2514,37 +3308,49 @@ private fun TimelineRuler(
                             val b = (startOffset.x / beatPx).toDouble().coerceAtLeast(0.0)
                             latestSeekCb(b)
                         }
-                    },
-                    onHorizontalDrag = { change, _ ->
-                        change.consume()
-                        val beatAtPointer = (change.position.x / beatPx).toDouble()
-                        when (dragMode) {
-                            LoopDragMode.LEFT_EDGE -> {
-                                val snapped = round(beatAtPointer).coerceIn(0.0, (latestLoopEnd - 1.0).coerceAtLeast(0.0))
-                                if (abs(snapped - latestLoopStart) >= 0.01) {
-                                    latestLoopChangeCb(snapped, latestLoopEnd)
-                                }
-                            }
-                            LoopDragMode.RIGHT_EDGE -> {
-                                val snapped = round(beatAtPointer).coerceIn(latestLoopStart + 1.0, totalBeats)
-                                if (abs(snapped - latestLoopEnd) >= 0.01) {
-                                    latestLoopChangeCb(latestLoopStart, snapped)
-                                }
-                            }
-                            LoopDragMode.MOVE_BODY -> {
-                                val newStart = round(beatAtPointer - grabOffsetBeats).coerceAtLeast(0.0)
-                                val newEnd = newStart + initialLoopLen
-                                if (abs(newStart - latestLoopStart) >= 0.01) {
-                                    latestLoopChangeCb(newStart, newEnd)
-                                }
-                            }
-                            LoopDragMode.NONE -> {
-                                latestSeekCb(beatAtPointer.coerceAtLeast(0.0))
+
+                        val hScroll = horizontalScroll
+                        if (hScroll != null) {
+                            lastViewportX = startOffset.x - hScroll.value.toFloat()
+                            autoScrollJob?.cancel()
+                            autoScrollJob = rulerScope.launch {
+                                runEdgeAutoScrollLoop(
+                                    horizontalScroll = hScroll,
+                                    viewportWidthProvider = { latestVpW },
+                                    pointerViewportXProvider = { lastViewportX },
+                                    edgeZonePx = edgeZonePx,
+                                    minSpeedPxPerSec = minSpeedPx,
+                                    maxSpeedPxPerSec = maxSpeedPx,
+                                    onNearRightEnd = { latestOnExpand() },
+                                    onScrolled = { _, _ ->
+                                        if (lastViewportX.isFinite()) {
+                                            applyRulerDragAtContentX(lastViewportX + hScroll.value.toFloat())
+                                        }
+                                    }
+                                )
                             }
                         }
                     },
-                    onDragEnd = { dragMode = LoopDragMode.NONE },
-                    onDragCancel = { dragMode = LoopDragMode.NONE }
+                    onHorizontalDrag = { change, _ ->
+                        change.consume()
+                        val hScroll = horizontalScroll
+                        if (hScroll != null) {
+                            lastViewportX = change.position.x - hScroll.value.toFloat()
+                        }
+                        applyRulerDragAtContentX(change.position.x)
+                    },
+                    onDragEnd = {
+                        autoScrollJob?.cancel()
+                        autoScrollJob = null
+                        lastViewportX = Float.NaN
+                        dragMode = LoopDragMode.NONE
+                    },
+                    onDragCancel = {
+                        autoScrollJob?.cancel()
+                        autoScrollJob = null
+                        lastViewportX = Float.NaN
+                        dragMode = LoopDragMode.NONE
+                    }
                 )
             }
     ) {
@@ -2610,83 +3416,6 @@ private fun TimelineRuler(
                 modifier = Modifier.offset(x = (bar * beatsPerBar * beatWidthDp + 4.0).dp, y = 14.dp)
             )
         }
-
-        // Long-Press Loop / Export Selection Context Menu anchored right at the pressed bar!
-        longPressMenuBar?.let { barIdx ->
-            val barNum = barIdx + 1
-            val barStartBeat = barIdx * beatsPerBar
-            val barEndBeat = (barIdx + 1) * beatsPerBar
-            Box(
-                modifier = Modifier.offset(x = (barStartBeat * beatWidthDp).dp, y = rulerHeight)
-            ) {
-                StudioDropdownMenu(
-                    expanded = true,
-                    onDismissRequest = { longPressMenuBar = null }
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                s.rulerSetRangeStart(barNum),
-                                color = p.accentAmber,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Default.FirstPage, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
-                        onClick = {
-                            longPressMenuBar = null
-                            onLoopDragStart()
-                            val newStart = barStartBeat
-                            val newEnd = if (loopEndBeat <= newStart + 0.5) (newStart + beatsPerBar * 4.0) else loopEndBeat
-                            onLoopRangeChange(newStart, newEnd)
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                s.rulerSetRangeEnd(barNum),
-                                color = p.accentPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Default.LastPage, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
-                        onClick = {
-                            longPressMenuBar = null
-                            onLoopDragStart()
-                            val newEnd = barEndBeat
-                            val newStart = if (loopStartBeat >= newEnd - 0.5) (newEnd - beatsPerBar * 4.0).coerceAtLeast(0.0) else loopStartBeat
-                            onLoopRangeChange(newStart, newEnd)
-                        }
-                    )
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                s.rulerSelect4Bars(barNum, barNum + 3),
-                                color = p.textPrimary,
-                                fontSize = 12.sp
-                            )
-                        },
-                        leadingIcon = { Icon(Icons.Default.LinearScale, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
-                        onClick = {
-                            longPressMenuBar = null
-                            onLoopDragStart()
-                            onLoopRangeChange(barStartBeat, barStartBeat + beatsPerBar * 4.0)
-                        }
-                    )
-                    HorizontalDivider(color = p.borderHairline)
-                    DropdownMenuItem(
-                        text = { Text(s.rulerSelectFullSong, color = p.textSecondary, fontSize = 12.sp) },
-                        leadingIcon = { Icon(Icons.Default.SelectAll, null, tint = p.textSecondary, modifier = Modifier.size(16.dp)) },
-                        onClick = {
-                            longPressMenuBar = null
-                            onLoopDragStart()
-                            onLoopRangeChange(0.0, songTotalBeats.coerceAtLeast(beatsPerBar))
-                        }
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -2702,6 +3431,8 @@ private fun TrackTimelineLane(
     beatPx: Float,
     viewportScrollXPx: Float = 0f,
     viewportWidthPx: Float = 0f,
+    horizontalScroll: ScrollState? = null,
+    onExpandBars: () -> Unit = {},
     rowHeight: Dp,
     isTrackSelected: Boolean,
     isResourceDropLane: Boolean,
@@ -2718,6 +3449,7 @@ private fun TrackTimelineLane(
     contextMenuClipId: String?,
     onDismissContextMenu: () -> Unit,
     onOpenContextMenu: (String) -> Unit,
+    onOpenEmptyMenu: (beat: Double, rawXPx: Float) -> Unit = { _, _ -> },
     recordingPreview: ActiveRecordingPreview?,
     vocalClipRenderProgress: Map<Pair<Int, String>, Float> = emptyMap(),
     clipLoadingProgress: Map<Pair<Int, String>, Float> = emptyMap(),
@@ -2752,7 +3484,7 @@ private fun TrackTimelineLane(
     onChangeClipFades: (String, Double, Double, Boolean) -> Unit = { _, _, _, _ -> },
     onDeleteClips: (Set<Pair<Int, String>>) -> Unit,
     snapBeat: (Double) -> Double,
-    onClipLongPressDragStart: (MidiClipModel) -> Unit,
+    onClipLongPressDragStart: (MidiClipModel, Float, Float) -> Unit,
     onClipLongPressDragDelta: (Float, Float) -> Unit,
     onClipLongPressDragEnd: () -> Unit,
     onClipLongPressDragCancel: () -> Unit
@@ -2762,8 +3494,7 @@ private fun TrackTimelineLane(
     val latestClips by rememberUpdatedState(track.clips)
     val latestHasClipboard by rememberUpdatedState(hasClipClipboard)
     val latestSnapBeat by rememberUpdatedState(snapBeat)
-    var emptyMenuBeat by remember { mutableStateOf<Double?>(null) }
-    var emptyMenuOffsetPx by remember { mutableStateOf(Offset.Zero) }
+    val latestOpenEmptyMenu by rememberUpdatedState(onOpenEmptyMenu)
     val isDropLane = isResourceDropLane ||
         (!track.isGroupTrack && draggingClips?.entries?.any {
             (it.sourceTrackType == track.trackType) &&
@@ -2791,8 +3522,7 @@ private fun TrackTimelineLane(
                             val hitExisting = latestClips.any { rawBeat >= it.startBeat && rawBeat <= it.endBeat }
                             if (!track.isGroupTrack && latestHasClipboard && !hitExisting) {
                                 ev.changes.forEach { it.consume() }
-                                emptyMenuOffsetPx = pos
-                                emptyMenuBeat = latestSnapBeat(rawBeat)
+                                latestOpenEmptyMenu(latestSnapBeat(rawBeat), pos.x)
                             }
                         }
                     }
@@ -2813,8 +3543,7 @@ private fun TrackTimelineLane(
                             val rawBeat = (offset.x / beatPx).toDouble().coerceAtLeast(0.0)
                             val hitExisting = latestClips.any { rawBeat >= it.startBeat && rawBeat <= it.endBeat }
                             if (!hitExisting) {
-                                emptyMenuOffsetPx = offset
-                                emptyMenuBeat = latestSnapBeat(rawBeat)
+                                latestOpenEmptyMenu(latestSnapBeat(rawBeat), offset.x)
                             }
                         }
                     }
@@ -2878,6 +3607,8 @@ private fun TrackTimelineLane(
                 beatPx = beatPx,
                 viewportScrollXPx = viewportScrollXPx,
                 viewportWidthPx = viewportWidthPx,
+                horizontalScroll = horizontalScroll,
+                onExpandBars = onExpandBars,
                 rowHeight = rowHeight,
                 waveformStyle = waveformStyle,
                 waveformDetail = waveformDetail,
@@ -2938,7 +3669,7 @@ private fun TrackTimelineLane(
                 },
                 onDelete = { onDeleteClips(menuTargetKeys) },
                 snapBeat = snapBeat,
-                onLongPressDragStart = { onClipLongPressDragStart(clip) },
+                onLongPressDragStart = { ox, oy -> onClipLongPressDragStart(clip, ox, oy) },
                 onLongPressDragDelta = onClipLongPressDragDelta,
                 onLongPressDragEnd = onClipLongPressDragEnd,
                 onLongPressDragCancel = onClipLongPressDragCancel
@@ -2953,7 +3684,7 @@ private fun TrackTimelineLane(
             val xDp = (recordingPreview.startBeat * beatWidthDp).dp
             val lenBeats = (recordingPreview.currentEndBeat - recordingPreview.startBeat).coerceAtLeast(1.0)
             val wDp = (lenBeats * beatWidthDp).dp
-            val shape = RoundedCornerShape(if (isMicroRec) 6.dp else 10.dp)
+            val shape = StudioRoundedShape(if (isMicroRec) 6.dp else 10.dp)
 
             if (isMicroRec) {
                 Box(
@@ -3041,44 +3772,6 @@ private fun TrackTimelineLane(
                 }
             }
         }
-
-        // Empty Timeline Lane Long-Press / Right-Click Paste Menu
-        if (emptyMenuBeat != null && hasClipClipboard) {
-            val tappedBeat = emptyMenuBeat!!
-            Box(
-                modifier = Modifier
-                    .offset { IntOffset(emptyMenuOffsetPx.x.roundToInt(), emptyMenuOffsetPx.y.roundToInt()) }
-                    .size(1.dp)
-            ) {
-                StudioDropdownMenu(
-                    expanded = true,
-                    onDismissRequest = { emptyMenuBeat = null }
-                ) {
-                    DropdownMenuItem(
-                        text = {
-                            Text(
-                                s.menuPasteHere,
-                                color = p.accentPrimary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold
-                            )
-                        },
-                        leadingIcon = {
-                            Icon(
-                                Icons.Default.ContentPaste,
-                                null,
-                                tint = p.accentPrimary,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        onClick = {
-                            emptyMenuBeat = null
-                            onPasteClipsAt(tappedBeat)
-                        }
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -3090,6 +3783,8 @@ private fun ArrangementClipBox(
     beatPx: Float,
     viewportScrollXPx: Float = 0f,
     viewportWidthPx: Float = 0f,
+    horizontalScroll: ScrollState? = null,
+    onExpandBars: () -> Unit = {},
     rowHeight: Dp,
     waveformStyle: WaveformStyle = WaveformStyle.IRIDES_GLOW,
     waveformDetail: WaveformDetail = WaveformDetail.HIGH,
@@ -3140,7 +3835,7 @@ private fun ArrangementClipBox(
     onChangeFades: (fadeInBeats: Double, fadeOutBeats: Double, commit: Boolean) -> Unit = { _, _, _ -> },
     onDelete: () -> Unit,
     snapBeat: (Double) -> Double,
-    onLongPressDragStart: () -> Unit,
+    onLongPressDragStart: (Float, Float) -> Unit,
     onLongPressDragDelta: (Float, Float) -> Unit,
     onLongPressDragEnd: () -> Unit,
     onLongPressDragCancel: () -> Unit
@@ -3177,7 +3872,7 @@ private fun ArrangementClipBox(
     val isMicroRow = rowHeight <= 38.dp
     val clipVertPad = if (isMicroRow) 2.dp else 5.dp
     val clipHeight = (rowHeight - clipVertPad * 2).coerceAtLeast(18.dp)
-    val shape = RoundedCornerShape(if (isMicroRow) 6.dp else 10.dp)
+    val shape = StudioRoundedShape(if (isMicroRow) 6.dp else 10.dp)
     val xDp = (clip.startBeat * beatWidthDp).dp
     val wDp = (clip.lengthBeats * beatWidthDp).coerceAtLeast(42.0).dp
 
@@ -3193,6 +3888,9 @@ private fun ArrangementClipBox(
     val latestDragEnd by rememberUpdatedState(onLongPressDragEnd)
     val latestDragCancel by rememberUpdatedState(onLongPressDragCancel)
     val latestSnap by rememberUpdatedState(snapBeat)
+    val latestVpWidthPx by rememberUpdatedState(viewportWidthPx)
+    val latestOnExpand by rememberUpdatedState(onExpandBars)
+    val clipTrimScope = rememberCoroutineScope()
 
     var lastTapMs by remember(clip.id) { mutableLongStateOf(0L) }
 
@@ -3321,7 +4019,10 @@ private fun ArrangementClipBox(
                     // and cancels long-press/parent TrackTimelineLane on crisp taps!
                     .pointerInput(clip.id) {
                         detectDragGesturesAfterLongPress(
-                            onDragStart = { latestDragStart() },
+                            onDragStart = { startOffset ->
+                                val vertPadPx = clipVertPad.toPx()
+                                latestDragStart(startOffset.x, startOffset.y + vertPadPx)
+                            },
                             onDrag = { change, dragAmount ->
                                 change.consume()
                                 latestDragDelta(dragAmount.x, dragAmount.y)
@@ -3433,7 +4134,7 @@ private fun ArrangementClipBox(
                                     platformStyle = PlatformTextStyle(includeFontPadding = false)
                                 ),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(StudioRoundedShape(4.dp))
                                     .background(Color(0xFF1A1E28).copy(alpha = 0.72f))
                                     .padding(horizontal = 3.5.dp, vertical = 1.dp)
                             )
@@ -3450,7 +4151,7 @@ private fun ArrangementClipBox(
                                 ),
                                 maxLines = 1,
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(StudioRoundedShape(4.dp))
                                     .background(missingCrimson.copy(alpha = 0.94f))
                                     .padding(horizontal = 3.5.dp, vertical = 1.dp)
                             )
@@ -3515,7 +4216,7 @@ private fun ArrangementClipBox(
                                     platformStyle = PlatformTextStyle(includeFontPadding = false)
                                 ),
                                 modifier = Modifier
-                                    .clip(RoundedCornerShape(4.dp))
+                                    .clip(StudioRoundedShape(4.dp))
                                     .background(Color(0xFF1A1E28).copy(alpha = 0.72f))
                                     .padding(horizontal = 4.dp, vertical = 1.dp)
                             )
@@ -3564,9 +4265,9 @@ private fun ArrangementClipBox(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(4.dp),
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(StudioRoundedShape(6.dp))
                                         .background(missingCrimson.copy(alpha = if (p.isLight) 0.16f else 0.30f))
-                                        .border(0.85.dp, missingCrimson.copy(alpha = 0.85f), RoundedCornerShape(6.dp))
+                                        .border(0.85.dp, missingCrimson.copy(alpha = 0.85f), StudioRoundedShape(6.dp))
                                         .padding(horizontal = 6.dp, vertical = 2.dp)
                                 ) {
                                     Icon(Icons.Default.WarningAmber, contentDescription = null, tint = missingCrimson, modifier = Modifier.size(12.dp))
@@ -3613,13 +4314,28 @@ private fun ArrangementClipBox(
                 (if (isSelected) 22.dp else 13.dp).coerceAtMost(maxPill)
             }
 
-            // LEFT EDGE TRIM HANDLE (eager capture + locks horizontalScroll so it ALWAYS drags smoothly!)
+            // LEFT EDGE TRIM HANDLE (root-coord tracking so moving clip offset never fights local positionChange,
+            // works seamlessly even when clip is glued at startBeat == 0.0!)
+            var leftHandleRootX by remember(clip.id) { mutableFloatStateOf(Float.NaN) }
+            val latestLeftHandleRootX by rememberUpdatedState(leftHandleRootX)
+            val isAtTimelineStart = clip.startBeat <= 1e-4
+            val leftHandleWidthDp = when {
+                isMicroRow -> if (isAtTimelineStart) 14.dp else 10.dp
+                isAtTimelineStart -> 24.dp
+                else -> 20.dp
+            }
             Box(
                 modifier = Modifier
                     .align(if (isMicroRow) Alignment.CenterStart else Alignment.BottomStart)
-                    .width(if (isMicroRow) 10.dp else 20.dp)
+                    .width(leftHandleWidthDp)
                     .height(handleHeight)
-                    .pointerInput(clip.id, beatPx) {
+                    .onGloballyPositioned { coords ->
+                        leftHandleRootX = coords.positionInRoot().x
+                    }
+                    .pointerInput(clip.id, beatPx, horizontalScroll) {
+                        val edgeZonePx = 44.dp.toPx()
+                        val minSpeedPx = 170.dp.toPx()
+                        val maxSpeedPx = 920.dp.toPx()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
@@ -3628,27 +4344,72 @@ private fun ArrangementClipBox(
                             var accumPx = 0f
                             val origStart = latestClip.startBeat
                             val origEnd = latestClip.endBeat
+                            val hScroll = horizontalScroll
+                            val downScrollX = hScroll?.value?.toFloat() ?: 0f
+                            val downRootX = if (latestLeftHandleRootX.isFinite()) {
+                                latestLeftHandleRootX + down.position.x
+                            } else {
+                                Float.NaN
+                            }
+                            var lastFingerViewportX = (origStart * beatPx).toFloat() + down.position.x - downScrollX
                             var started = false
+                            var trimAutoScrollJob: kotlinx.coroutines.Job? = null
+                            fun applyLeftTrim() {
+                                if (!started) {
+                                    started = true
+                                    latestResizeBounds(origStart, latestClip.lengthBeats, true)
+                                }
+                                val rawStart = (origStart + (accumPx / beatPx).toDouble()).coerceIn(0.0, (origEnd - 0.25).coerceAtLeast(0.0))
+                                val newStart = latestSnap(rawStart).coerceIn(0.0, (origEnd - 0.25).coerceAtLeast(0.0))
+                                val newLen = (origEnd - newStart).coerceAtLeast(0.25)
+                                latestResizeBounds(newStart, newLen, false)
+                            }
+                            if (hScroll != null) {
+                                trimAutoScrollJob = clipTrimScope.launch {
+                                    runEdgeAutoScrollLoop(
+                                        horizontalScroll = hScroll,
+                                        viewportWidthProvider = { latestVpWidthPx },
+                                        pointerViewportXProvider = {
+                                            // Avoid false left-edge auto-scroll when grabbing a clip at startBeat == 0.0
+                                            if (lastFingerViewportX < edgeZonePx && accumPx >= -2f && hScroll.value <= 0) {
+                                                Float.NaN
+                                            } else {
+                                                lastFingerViewportX
+                                            }
+                                        },
+                                        edgeZonePx = edgeZonePx,
+                                        minSpeedPxPerSec = minSpeedPx,
+                                        maxSpeedPxPerSec = maxSpeedPx,
+                                        onNearRightEnd = { latestOnExpand() },
+                                        onScrolled = { dx, _ ->
+                                            accumPx += dx
+                                            applyLeftTrim()
+                                        }
+                                    )
+                                }
+                            }
                             try {
                                 while (true) {
                                     val ev = awaitPointerEvent()
                                     val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
                                     if (!ch.pressed) break
-                                    val dx = ch.positionChange().x
-                                    if (abs(dx) > 0.1f) {
+                                    val curScrollX = hScroll?.value?.toFloat() ?: 0f
+                                    val nextAccumPx = if (downRootX.isFinite() && latestLeftHandleRootX.isFinite()) {
+                                        val curRootX = latestLeftHandleRootX + ch.position.x
+                                        (curRootX - downRootX) + (curScrollX - downScrollX)
+                                    } else {
+                                        val curContentX = (latestClip.startBeat * beatPx).toFloat() + ch.position.x
+                                        curContentX - ((origStart * beatPx).toFloat() + down.position.x)
+                                    }
+                                    lastFingerViewportX = (origStart * beatPx).toFloat() + down.position.x + nextAccumPx - curScrollX
+                                    if (abs(nextAccumPx - accumPx) > 0.1f) {
                                         ch.consume()
-                                        if (!started) {
-                                            started = true
-                                            latestResizeBounds(origStart, latestClip.lengthBeats, true)
-                                        }
-                                        accumPx += dx
-                                        val rawStart = (origStart + (accumPx / beatPx).toDouble()).coerceIn(0.0, (origEnd - 0.25).coerceAtLeast(0.0))
-                                        val newStart = latestSnap(rawStart).coerceIn(0.0, (origEnd - 0.25).coerceAtLeast(0.0))
-                                        val newLen = (origEnd - newStart).coerceAtLeast(0.25)
-                                        latestResizeBounds(newStart, newLen, false)
+                                        accumPx = nextAccumPx
+                                        applyLeftTrim()
                                     }
                                 }
                             } finally {
+                                trimAutoScrollJob?.cancel()
                                 latestResizeActive(false)
                             }
                         }
@@ -3665,13 +4426,16 @@ private fun ArrangementClipBox(
                 )
             }
 
-            // RIGHT EDGE RESIZE HANDLE (eager capture + locks horizontalScroll so it ALWAYS drags smoothly!)
+            // RIGHT EDGE RESIZE HANDLE (eager capture + locks horizontalScroll + edge auto-scroll!)
             Box(
                 modifier = Modifier
                     .align(if (isMicroRow) Alignment.CenterEnd else Alignment.BottomEnd)
                     .width(if (isMicroRow) 10.dp else 22.dp)
                     .height(handleHeight)
-                    .pointerInput(clip.id, beatPx) {
+                    .pointerInput(clip.id, beatPx, horizontalScroll) {
+                        val edgeZonePx = 44.dp.toPx()
+                        val minSpeedPx = 170.dp.toPx()
+                        val maxSpeedPx = 920.dp.toPx()
                         awaitEachGesture {
                             val down = awaitFirstDown(requireUnconsumed = false)
                             down.consume()
@@ -3681,6 +4445,38 @@ private fun ArrangementClipBox(
                             val origStart = latestClip.startBeat
                             val origLen = latestClip.lengthBeats
                             var started = false
+                            var trimAutoScrollJob: kotlinx.coroutines.Job? = null
+                            fun applyRightTrim() {
+                                if (!started) {
+                                    started = true
+                                    latestResizeBounds(origStart, origLen, true)
+                                }
+                                val rawEnd = (origStart + origLen + (accumPx / beatPx).toDouble()).coerceAtLeast(origStart + 0.25)
+                                val snappedEnd = latestSnap(rawEnd).coerceAtLeast(origStart + 0.25)
+                                val newLen = (snappedEnd - origStart).coerceAtLeast(0.25)
+                                latestResizeBounds(origStart, newLen, false)
+                            }
+                            val hScroll = horizontalScroll
+                            if (hScroll != null) {
+                                trimAutoScrollJob = clipTrimScope.launch {
+                                    runEdgeAutoScrollLoop(
+                                        horizontalScroll = hScroll,
+                                        viewportWidthProvider = { latestVpWidthPx },
+                                        pointerViewportXProvider = {
+                                            val edgeContentX = ((origStart + origLen) * beatPx).toFloat() + accumPx
+                                            edgeContentX - hScroll.value.toFloat()
+                                        },
+                                        edgeZonePx = edgeZonePx,
+                                        minSpeedPxPerSec = minSpeedPx,
+                                        maxSpeedPxPerSec = maxSpeedPx,
+                                        onNearRightEnd = { latestOnExpand() },
+                                        onScrolled = { dx, _ ->
+                                            accumPx += dx
+                                            applyRightTrim()
+                                        }
+                                    )
+                                }
+                            }
                             try {
                                 while (true) {
                                     val ev = awaitPointerEvent()
@@ -3689,18 +4485,12 @@ private fun ArrangementClipBox(
                                     val dx = ch.positionChange().x
                                     if (abs(dx) > 0.1f) {
                                         ch.consume()
-                                        if (!started) {
-                                            started = true
-                                            latestResizeBounds(origStart, origLen, true)
-                                        }
                                         accumPx += dx
-                                        val rawEnd = (origStart + origLen + (accumPx / beatPx).toDouble()).coerceAtLeast(origStart + 0.25)
-                                        val snappedEnd = latestSnap(rawEnd).coerceAtLeast(origStart + 0.25)
-                                        val newLen = (snappedEnd - origStart).coerceAtLeast(0.25)
-                                        latestResizeBounds(origStart, newLen, false)
+                                        applyRightTrim()
                                     }
                                 }
                             } finally {
+                                trimAutoScrollJob?.cancel()
                                 latestResizeActive(false)
                             }
                         }
@@ -3851,7 +4641,7 @@ private fun ArrangementClipBox(
                         modifier = Modifier
                             .align(Alignment.BottomCenter)
                             .padding(bottom = 3.dp)
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(StudioRoundedShape(5.dp))
                             .background(Color(0xFF101218).copy(alpha = 0.85f))
                             .padding(horizontal = 5.dp, vertical = 1.dp)
                     ) {
@@ -3860,11 +4650,52 @@ private fun ArrangementClipBox(
                 }
             }
         }
+    }
+}
 
-        StudioDropdownMenu(
-            expanded = menuExpanded,
-            onDismissRequest = onDismissMenu
-        ) {
+@Composable
+private fun ArrangementClipContextMenu(
+    clip: MidiClipModel,
+    isVocalTrack: Boolean,
+    hasClipClipboard: Boolean,
+    isMissingMedia: Boolean,
+    multiSelectCount: Int,
+    onDismissMenu: () -> Unit,
+    onOpenEditor: () -> Unit,
+    onRename: () -> Unit,
+    onColorChange: (Long) -> Unit,
+    onCut: () -> Unit,
+    onCopy: () -> Unit,
+    onPasteAtPlayhead: () -> Unit,
+    onDuplicate: () -> Unit,
+    onSplitAtPlayhead: () -> Unit,
+    onToggleMuted: () -> Unit,
+    onMerge: () -> Unit,
+    canConvertAudioToMidi: Boolean,
+    canProcessAudio: Boolean,
+    canRenderMidiToAudio: Boolean,
+    canConvertMidiToVocal: Boolean,
+    canConvertAudioToVocal: Boolean,
+    canExportVocalToAudio: Boolean,
+    canExportVocalToMidi: Boolean,
+    onConvertAudioToMidi: () -> Unit,
+    onProcessAudio: () -> Unit,
+    onRenderMidiToAudio: () -> Unit,
+    onConvertMidiToVocal: () -> Unit,
+    onConvertAudioToVocal: () -> Unit,
+    onExportVocalToAudio: () -> Unit,
+    onExportVocalToMidi: () -> Unit,
+    onResizeLength: (Double) -> Unit,
+    onChangeFades: (fadeInBeats: Double, fadeOutBeats: Double, commit: Boolean) -> Unit,
+    onClearAllBrokenClips: () -> Unit,
+    onDelete: () -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    StudioDropdownMenu(
+        expanded = true,
+        onDismissRequest = onDismissMenu
+    ) {
             if (multiSelectCount > 1) {
                 Text(
                     text = s.menuSelectedCount(multiSelectCount),
@@ -4045,7 +4876,7 @@ private fun ArrangementClipBox(
                         val active = abs(clip.lengthBeats - beats) < 0.1
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(StudioRoundedShape(6.dp))
                                 .background(if (active) p.accentPrimary else p.bgSurface)
                                 .clickable { onDismissMenu(); onResizeLength(beats) }
                                 .padding(horizontal = 7.dp, vertical = 3.dp)
@@ -4089,7 +4920,6 @@ private fun ArrangementClipBox(
                 onClick = { onDismissMenu(); onDelete() }
             )
         }
-    }
 }
 
 @Composable

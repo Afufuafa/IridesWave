@@ -27,7 +27,12 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.Charset
 import java.nio.charset.CodingErrorAction
+import java.text.Normalizer
 import java.util.zip.ZipInputStream
+import org.apache.commons.compress.archivers.sevenz.SevenZFile
+import org.apache.commons.compress.archivers.zip.UnicodePathExtraField
+import org.apache.commons.compress.archivers.zip.ZipArchiveInputStream
+import org.apache.commons.compress.archivers.zip.ZipFile as CommonsZipFile
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.ceil
@@ -37,6 +42,7 @@ import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 data class RenderedVocalPhraseResult(
     val startBeat: Double,
@@ -392,7 +398,7 @@ class OpenUtauVoicebankManager(context: Context) {
         val localOther = mutableListOf<OpenUtauVoicebank>()
 
         voicebanksRoot.listFiles()?.sortedBy { it.name.lowercase() }?.forEach { dir ->
-            if (!dir.isDirectory || dir.name.startsWith("_")) return@forEach
+            if (!dir.isDirectory || dir.name.startsWith("_") || dir.name.startsWith(".")) return@forEach
             val vb = inspectVoicebankDirectory(dir) ?: return@forEach
             if (vb.backend == VocalBackendKind.OPENUTAU_DIFFSINGER) {
                 localDiffSinger.add(vb)
@@ -417,17 +423,20 @@ class OpenUtauVoicebankManager(context: Context) {
     suspend fun listAllVoicebanks(): List<OpenUtauVoicebank> = scanVoicebanks()
 
     private fun inspectVoicebankDirectory(dir: File): OpenUtauVoicebank? {
-        // Unwrap single nested folder if zip had a wrapper directory
+        // Unwrap nested wrapper folders (even when install.txt / readme.txt sit at archive root)
         val actualRoot = resolveEffectiveRoot(dir)
         val charYaml = loadCharacterYaml(actualRoot)
-        val charFile = File(actualRoot, "character.txt")
-        val charMeta = if (charFile.exists()) {
+        val charFile = File(actualRoot, "character.txt").takeIf { it.isFile }
+            ?: findFileRecursive(actualRoot, "character.txt", maxDepth = 3)
+        val charMeta = if (charFile != null && charFile.isFile) {
             OpenUtauOtoParser.parseCharacterTxt(readTextSmartEncoding(charFile, charYaml.textFileEncoding))
         } else emptyMap()
 
-        val dsConfig = findFileRecursive(actualRoot, "dsconfig.yaml", maxDepth = 3)
-        val hasOnnx = actualRoot.walkTopDown().maxDepth(4).any { it.isFile && it.extension.equals("onnx", ignoreCase = true) }
-        val otoFiles = actualRoot.walkTopDown().maxDepth(4).filter { it.isFile && it.name.equals("oto.ini", ignoreCase = true) }.toList()
+        val dsConfig = findFileRecursive(actualRoot, "dsconfig.yaml", maxDepth = 8)
+        val hasOnnx = actualRoot.walkTopDown().maxDepth(8).any { it.isFile && it.extension.equals("onnx", ignoreCase = true) }
+        val otoFiles = actualRoot.walkTopDown().maxDepth(8)
+            .filter { it.isFile && it.name.equals("oto.ini", ignoreCase = true) && !it.path.contains("__MACOSX") }
+            .toList()
 
         val backend = when {
             dsConfig != null || hasOnnx -> VocalBackendKind.OPENUTAU_DIFFSINGER
@@ -436,14 +445,18 @@ class OpenUtauVoicebankManager(context: Context) {
         }
 
         var totalOto = 0
+        var hasKanaAlias = false
         if (backend == VocalBackendKind.OPENUTAU_UTAU) {
             val entries = loadOtoEntries(actualRoot)
             totalOto = entries.size
+            hasKanaAlias = entries.asSequence().take(64).any { e ->
+                e.alias.any { ch -> ch in '\u3040'..'\u30FF' }
+            }
         }
 
         val name = charMeta["name"] ?: charYaml.name ?: actualRoot.name
         val author = charMeta["author"] ?: if (backend == VocalBackendKind.OPENUTAU_DIFFSINGER) "OpenUtau DiffSinger" else "OpenUtau UTAU"
-        val lang = detectLanguageHint(charMeta, dsConfig, totalOto)
+        val lang = detectLanguageHint(charMeta, charYaml, dsConfig, totalOto, hasKanaAlias)
 
         return OpenUtauVoicebank(
             id = "vb_${dir.name}",
@@ -460,15 +473,58 @@ class OpenUtauVoicebankManager(context: Context) {
     }
 
     private fun resolveEffectiveRoot(dir: File): File {
+        fun depthOf(target: File): Int {
+            val rel = runCatching { target.relativeTo(dir).path }.getOrDefault("")
+            if (rel.isEmpty()) return 0
+            return rel.count { it == '/' || it == '\\' } + 1
+        }
+
+        // 1. Prefer shallowest directory containing dsconfig.yaml (DiffSinger)
+        val dsDir = dir.walkTopDown().maxDepth(8)
+            .filter { it.isFile && it.name.equals("dsconfig.yaml", ignoreCase = true) && !it.path.contains("__MACOSX") }
+            .mapNotNull { it.parentFile }
+            .minByOrNull { depthOf(it) }
+        if (dsDir != null) {
+            // If dsconfig.yaml is inside a sub-folder next to character.yaml/character.txt in parent, prefer the voicebank root
+            val parent = dsDir.parentFile
+            if (parent != null && parent.canonicalPath.startsWith(dir.canonicalPath) &&
+                (File(parent, "character.yaml").isFile || File(parent, "character.txt").isFile)
+            ) {
+                return parent
+            }
+            return dsDir
+        }
+
+        // 2. Prefer shallowest directory containing character.txt or character.yaml
+        val charRootCandidates = dir.walkTopDown().maxDepth(8)
+            .filter {
+                it.isFile &&
+                    (it.name.equals("character.txt", ignoreCase = true) || it.name.equals("character.yaml", ignoreCase = true)) &&
+                    !it.path.contains("__MACOSX")
+            }
+            .mapNotNull { it.parentFile }
+            .distinctBy { it.absolutePath }
+            .sortedBy { depthOf(it) }
+        val charWithBank = charRootCandidates.firstOrNull { cand ->
+            cand.walkTopDown().maxDepth(8).any {
+                it.isFile && (it.name.equals("oto.ini", ignoreCase = true) || it.extension.equals("onnx", ignoreCase = true))
+            }
+        }
+        if (charWithBank != null) return charWithBank
+        charRootCandidates.firstOrNull()?.let { return it }
+
+        // 3. Fallback: unwrap single wrapper directories (ignoring install.txt / readme.txt / __MACOSX)
         var cur = dir
-        repeat(2) {
-            val hasMarker = File(cur, "character.txt").exists() ||
-                File(cur, "oto.ini").exists() ||
-                File(cur, "dsconfig.yaml").exists()
-            if (hasMarker) return cur
-            val subDirs = cur.listFiles()?.filter { it.isDirectory && !it.name.startsWith("__MACOSX") }.orEmpty()
-            val files = cur.listFiles()?.filter { it.isFile }.orEmpty()
-            if (subDirs.size == 1 && files.isEmpty()) {
+        repeat(4) {
+            if (File(cur, "oto.ini").isFile) return cur
+            val subDirs = cur.listFiles()?.filter { it.isDirectory && !it.name.startsWith("__MACOSX") && !it.name.startsWith(".") }.orEmpty()
+            val significantFiles = cur.listFiles()?.filter {
+                it.isFile &&
+                    !it.name.equals("install.txt", ignoreCase = true) &&
+                    !it.name.startsWith("readme", ignoreCase = true) &&
+                    !it.name.startsWith(".")
+            }.orEmpty()
+            if (subDirs.size == 1 && significantFiles.isEmpty()) {
                 cur = subDirs.first()
             } else {
                 return cur
@@ -477,18 +533,25 @@ class OpenUtauVoicebankManager(context: Context) {
         return cur
     }
 
-    private fun detectLanguageHint(charMeta: Map<String, String>, dsConfig: File?, otoCount: Int): String {
-        val desc = (charMeta["description"].orEmpty() + " " + charMeta["name"].orEmpty()).lowercase()
+    private fun detectLanguageHint(
+        charMeta: Map<String, String>,
+        charYaml: OpenUtauCharacterYaml,
+        dsConfig: File?,
+        otoCount: Int,
+        hasKanaAlias: Boolean
+    ): String {
+        val desc = (charMeta["description"].orEmpty() + " " + charMeta["name"].orEmpty() + " " + charYaml.defaultPhonemizer.orEmpty()).lowercase()
         if (dsConfig != null) {
             val txt = runCatching { dsConfig.readText(Charsets.UTF_8).lowercase() }.getOrDefault("")
             if (txt.contains("zh") || txt.contains("mandarin") || txt.contains("pinyin")) return "DiffSinger · ZH"
-            if (txt.contains("ja") || txt.contains("jp")) return "DiffSinger · JA"
+            if (txt.contains("ja") || txt.contains("jp") || desc.contains("japanese")) return "DiffSinger · JA"
             if (txt.contains("en")) return "DiffSinger · EN"
             return "DiffSinger · ONNX"
         }
         return when {
             desc.contains("zh") || desc.contains("中文") || desc.contains("cvvc") -> "UTAU · ZH ($otoCount)"
-            desc.contains("jp") || desc.contains("vcv") || desc.contains("連続音") -> "UTAU · JA ($otoCount)"
+            hasKanaAlias || desc.contains("jp") || desc.contains("ja") || desc.contains("japanese") ||
+                desc.contains("vcv") || desc.contains("連続音") || desc.contains("単独音") -> "UTAU · JA ($otoCount)"
             else -> "UTAU ($otoCount oto)"
         }
     }
@@ -619,36 +682,43 @@ class OpenUtauVoicebankManager(context: Context) {
 
     private fun installArchiveFile(zipFile: File, originalFileName: String, forceVocoder: Boolean): OpenUtauVoicebank? {
         val base = originalFileName.substringBeforeLast('.')
-            .replace(Regex("[^A-Za-z0-9_\\-\\u4E00-\\u9FFF]"), "_")
+            .replace(Regex("[^A-Za-z0-9_\\-\\u3040-\\u30FF\\u4E00-\\u9FFF]"), "_")
             .take(48)
             .ifBlank { "pkg_${System.currentTimeMillis()}" }
 
-        val stageDir = File(appCacheDir, "stage_${System.nanoTime()}").apply { mkdirs() }
+        val stageDir = File(voicebanksRoot, "_stage_${System.nanoTime()}").apply { mkdirs() }
         try {
-            val extracted = extractZipFileSafe(zipFile, stageDir, Charsets.UTF_8) ||
-                extractZipFileSafe(zipFile, stageDir, Charset.forName("Shift_JIS")) ||
-                runCatching { extractZipFileSafe(zipFile, stageDir, Charset.forName("GBK")) }.getOrDefault(false)
+            val extracted = extractArchiveSmart(zipFile, stageDir, originalFileName)
             if (!extracted) return null
 
-            val hasVocoderYaml = findFileRecursive(stageDir, "vocoder.yaml", maxDepth = 4) != null
-            val hasDsConfig = findFileRecursive(stageDir, "dsconfig.yaml", maxDepth = 4) != null
-            val hasOto = findFileRecursive(stageDir, "oto.ini", maxDepth = 4) != null
+            val hasVocoderYaml = findFileRecursive(stageDir, "vocoder.yaml", maxDepth = 8) != null
+            val hasDsConfig = findFileRecursive(stageDir, "dsconfig.yaml", maxDepth = 8) != null
+            val hasOto = findFileRecursive(stageDir, "oto.ini", maxDepth = 8) != null
 
             if (forceVocoder || (hasVocoderYaml && !hasDsConfig && !hasOto)) {
                 val targetVocDir = File(sharedVocodersDir, base)
                 if (targetVocDir.exists()) targetVocDir.deleteRecursively()
-                stageDir.copyRecursively(targetVocDir, overwrite = true)
+                if (!stageDir.renameTo(targetVocDir)) {
+                    stageDir.copyRecursively(targetVocDir, overwrite = true)
+                }
                 diffSingerEngine.closeAllSessions()
                 return null
             }
 
             val targetDir = File(voicebanksRoot, base)
             if (targetDir.exists()) targetDir.deleteRecursively()
-            stageDir.copyRecursively(targetDir, overwrite = true)
+            if (!stageDir.renameTo(targetDir)) {
+                stageDir.copyRecursively(targetDir, overwrite = true)
+            }
+            // Clear any stale cached oto/prefix/yaml metadata for this path
+            val targetPrefix = targetDir.absolutePath
+            otoCache.keys.removeAll { it.startsWith(targetPrefix) }
+            prefixMapCache.keys.removeAll { it.startsWith(targetPrefix) }
+            charYamlCache.keys.removeAll { it.startsWith(targetPrefix) }
             val vb = inspectVoicebankDirectory(targetDir)
             if (vb == null) {
-                // Check if it was actually a bare vocoder onnx inside a zip
-                val bareOnnx = targetDir.walkTopDown().maxDepth(3).firstOrNull {
+                // Check if it was actually a bare vocoder onnx inside an archive
+                val bareOnnx = targetDir.walkTopDown().maxDepth(4).firstOrNull {
                     it.isFile && it.extension.equals("onnx", true) &&
                         (it.name.contains("hifigan", true) || it.name.contains("vocoder", true) || it.name.contains("nsf", true))
                 }
@@ -665,29 +735,323 @@ class OpenUtauVoicebankManager(context: Context) {
         }
     }
 
-    private fun extractZipFileSafe(zipFile: File, targetDir: File, charset: Charset): Boolean {
+    private fun isSevenZipMagic(file: File): Boolean {
+        if (!file.isFile || file.length() < 6L) return false
+        val hdr = ByteArray(6)
+        val n = runCatching { FileInputStream(file).use { it.read(hdr) } }.getOrDefault(0)
+        return n == 6 &&
+            hdr[0] == 0x37.toByte() && hdr[1] == 0x7A.toByte() &&
+            hdr[2] == 0xBC.toByte() && hdr[3] == 0xAF.toByte() &&
+            hdr[4] == 0x27.toByte() && hdr[5] == 0x1C.toByte()
+    }
+
+    private fun isStrictUtf8(bytes: ByteArray): Boolean = runCatching {
+        val dec = Charsets.UTF_8.newDecoder()
+            .onMalformedInput(CodingErrorAction.REPORT)
+            .onUnmappableCharacter(CodingErrorAction.REPORT)
+        dec.decode(ByteBuffer.wrap(bytes))
+        true
+    }.getOrDefault(false)
+
+    private fun scoreZipEntryDecodedName(s: String, preferKanaBonus: Boolean): Int {
+        var score = 0
+        for (ch in s) {
+            when {
+                ch == '\uFFFD' -> score -= 60
+                ch in '\u3040'..'\u30FF' -> score += if (preferKanaBonus) 12 else 8 // Hiragana / Katakana
+                ch in '\u4E00'..'\u9FFF' -> score += 4 // CJK Unified
+                ch in '\uAC00'..'\uD7A3' -> score += 4 // Hangul
+                ch.code in 0x20..0x7E -> score += 1
+                ch.code < 0x20 || ch.code in 0x7F..0x9F -> score -= 25
+            }
+        }
+        return score
+    }
+
+    private fun detectBestZipCharset(rawNonAsciiNames: List<ByteArray>): Charset {
+        if (rawNonAsciiNames.isEmpty()) return Charsets.UTF_8
+        if (rawNonAsciiNames.all { isStrictUtf8(it) }) return Charsets.UTF_8
+
+        val candidates = listOfNotNull(
+            runCatching { Charset.forName("MS932") }.getOrNull(),
+            runCatching { Charset.forName("Shift_JIS") }.getOrNull(),
+            runCatching { Charset.forName("GBK") }.getOrNull(),
+            runCatching { Charset.forName("GB18030") }.getOrNull(),
+            runCatching { Charset.forName("EUC-KR") }.getOrNull()
+        ).distinctBy { it.name() }
+
+        var bestCharset = candidates.firstOrNull() ?: Charsets.UTF_8
+        var bestScore = Int.MIN_VALUE
+        for (cs in candidates) {
+            val isJp = cs.name().contains("932", true) || cs.name().contains("SJIS", true) || cs.name().contains("Shift", true)
+            var total = 0
+            for (raw in rawNonAsciiNames) {
+                val decoded = runCatching { String(raw, cs) }.getOrDefault("\uFFFD")
+                total += scoreZipEntryDecodedName(decoded, preferKanaBonus = isJp)
+            }
+            if (total > bestScore) {
+                bestScore = total
+                bestCharset = cs
+            }
+        }
+        Log.i(TAG, "Detected OpenUtau ZIP filename charset: ${bestCharset.name()} (score=$bestScore, samples=${rawNonAsciiNames.size})")
+        return bestCharset
+    }
+
+    private fun normalizeArchiveEntryPath(rawPath: String): String {
+        val nfc = Normalizer.normalize(rawPath, Normalizer.Form.NFC)
+        return nfc.replace('\\', '/').trimStart('/')
+    }
+
+    private fun clearDirectoryContents(dir: File) {
+        dir.listFiles()?.forEach { child ->
+            runCatching { child.deleteRecursively() }
+        }
+    }
+
+    private fun extractArchiveSmart(archiveFile: File, targetDir: File, originalFileName: String): Boolean {
+        // 1. 7-Zip (.7z) archives (common for Kasane Teto & OpenUtau Japanese voicebanks)
+        if (isSevenZipMagic(archiveFile) || originalFileName.endsWith(".7z", ignoreCase = true)) {
+            clearDirectoryContents(targetDir)
+            if (extractSevenZipSafe(archiveFile, targetDir)) return true
+        }
+
+        // 2. Smart ZIP / UAR / OUDEP extraction with Shift_JIS/MS932/GBK/UTF-8 raw-name & Unicode extra field detection
+        clearDirectoryContents(targetDir)
+        if (extractZipCommonsSmart(archiveFile, targetDir)) return true
+
+        // 3. Commons ZipArchiveInputStream fallback (supports Deflate64, BZip2, LZMA, Zip64 & data-descriptor ZIPs)
+        val fallbackCharsets = listOfNotNull(
+            runCatching { Charset.forName("MS932") }.getOrNull(),
+            runCatching { Charset.forName("Shift_JIS") }.getOrNull(),
+            Charsets.UTF_8,
+            runCatching { Charset.forName("GBK") }.getOrNull()
+        ).distinctBy { it.name() }
+        for (cs in fallbackCharsets) {
+            clearDirectoryContents(targetDir)
+            if (extractZipCommonsStreamFallback(archiveFile, targetDir, cs)) return true
+        }
+
+        // 4. JDK ZipInputStream streaming fallback
+        for (cs in fallbackCharsets) {
+            clearDirectoryContents(targetDir)
+            if (extractZipFileSafe(archiveFile, targetDir, cs, rejectReplacementChars = true)) return true
+        }
+        clearDirectoryContents(targetDir)
+        return extractZipFileSafe(archiveFile, targetDir, Charsets.UTF_8, rejectReplacementChars = false)
+    }
+
+    private fun extractSevenZipSafe(archiveFile: File, targetDir: File): Boolean {
+        return runCatching {
+            val canonicalRoot = targetDir.canonicalPath
+            var count = 0
+            SevenZFile.Builder()
+                .setFile(archiveFile)
+                .setTryToRecoverBrokenArchives(true)
+                .get().use { sz ->
+                    val buf = ByteArray(32768)
+                    while (true) {
+                        val entry = sz.nextEntry ?: break
+                        val rawName = entry.name ?: continue
+                        val name = normalizeArchiveEntryPath(rawName)
+                        if (name.isEmpty() || name.contains("..") || name.startsWith("__MACOSX/")) continue
+                        val isDir = entry.isDirectory || name.endsWith("/")
+                        val cleanRel = name.trimEnd('/')
+                        if (cleanRel.isEmpty()) continue
+                        val outFile = File(targetDir, cleanRel)
+                        if (!outFile.canonicalPath.startsWith(canonicalRoot)) continue
+                        runCatching {
+                            if (isDir) {
+                                if (outFile.isFile) outFile.delete()
+                                outFile.mkdirs()
+                            } else {
+                                val parent = outFile.parentFile
+                                if (parent != null) {
+                                    if (parent.isFile) parent.delete()
+                                    parent.mkdirs()
+                                }
+                                if (outFile.isDirectory) return@runCatching
+                                outFile.outputStream().use { fos ->
+                                    while (true) {
+                                        val read = sz.read(buf)
+                                        if (read <= 0) break
+                                        fos.write(buf, 0, read)
+                                    }
+                                }
+                                count++
+                            }
+                        }.onFailure {
+                            Log.w(TAG, "Skipped 7z entry '$cleanRel': ${it.message}")
+                        }
+                    }
+                }
+            count > 0
+        }.onFailure {
+            Log.w(TAG, "7z extraction failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun extractZipCommonsSmart(zipFile: File, targetDir: File): Boolean {
+        return runCatching {
+            val canonicalRoot = targetDir.canonicalPath
+            var count = 0
+            CommonsZipFile.builder()
+                .setFile(zipFile)
+                .setCharset(Charsets.ISO_8859_1)
+                .setUseUnicodeExtraFields(true)
+                .get().use { zf ->
+                    val allEntries = zf.entries.toList()
+                    val nonAsciiNonUtf8Raw = ArrayList<ByteArray>()
+                    for (entry in allEntries) {
+                        if (entry.generalPurposeBit.usesUTF8ForNames()) continue
+                        if (entry.getExtraField(UnicodePathExtraField.UPATH_ID) != null) continue
+                        val raw = entry.rawName ?: continue
+                        val hasNonAscii = raw.any { (it.toInt() and 0x80) != 0 }
+                        if (hasNonAscii) {
+                            nonAsciiNonUtf8Raw.add(raw)
+                            if (nonAsciiNonUtf8Raw.size >= 256) break
+                        }
+                    }
+                    val detectedCharset = detectBestZipCharset(nonAsciiNonUtf8Raw)
+
+                    for (entry in allEntries) {
+                        val raw = entry.rawName
+                        val hasUnicodeExtra = entry.getExtraField(UnicodePathExtraField.UPATH_ID) != null
+                        val decodedName = when {
+                            hasUnicodeExtra -> entry.name
+                            raw == null -> entry.name
+                            entry.generalPurposeBit.usesUTF8ForNames() -> String(raw, Charsets.UTF_8)
+                            else -> String(raw, detectedCharset)
+                        }
+                        val name = normalizeArchiveEntryPath(decodedName)
+                        if (name.isEmpty() || name.contains("..") || name.startsWith("__MACOSX/")) continue
+                        val isDir = entry.isDirectory || name.endsWith("/")
+                        val cleanRel = name.trimEnd('/')
+                        if (cleanRel.isEmpty()) continue
+                        val outFile = File(targetDir, cleanRel)
+                        if (!outFile.canonicalPath.startsWith(canonicalRoot)) continue
+                        runCatching {
+                            if (isDir) {
+                                if (outFile.isFile) outFile.delete()
+                                outFile.mkdirs()
+                            } else {
+                                if (!zf.canReadEntryData(entry)) return@runCatching
+                                val parent = outFile.parentFile
+                                if (parent != null) {
+                                    if (parent.isFile) parent.delete()
+                                    parent.mkdirs()
+                                }
+                                if (outFile.isDirectory) return@runCatching
+                                zf.getInputStream(entry).use { inp ->
+                                    outFile.outputStream().use { fos -> inp.copyTo(fos, bufferSize = 32768) }
+                                }
+                                count++
+                            }
+                        }.onFailure {
+                            Log.w(TAG, "Skipped ZIP entry '$cleanRel': ${it.message}")
+                        }
+                    }
+                }
+            count > 0
+        }.onFailure {
+            Log.w(TAG, "Smart ZIP extraction failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun extractZipCommonsStreamFallback(zipFile: File, targetDir: File, charset: Charset): Boolean {
+        return runCatching {
+            val canonicalRoot = targetDir.canonicalPath
+            var count = 0
+            ZipArchiveInputStream(
+                BufferedInputStream(FileInputStream(zipFile), 65536),
+                charset.name(),
+                true,
+                true
+            ).use { zis ->
+                while (true) {
+                    val entry = zis.nextEntry ?: break
+                    val rawName = entry.name ?: continue
+                    val name = normalizeArchiveEntryPath(rawName)
+                    if (name.isEmpty() || name.contains("..") || name.startsWith("__MACOSX/")) continue
+                    val isDir = entry.isDirectory || name.endsWith("/")
+                    val cleanRel = name.trimEnd('/')
+                    if (cleanRel.isEmpty()) continue
+                    val outFile = File(targetDir, cleanRel)
+                    if (!outFile.canonicalPath.startsWith(canonicalRoot)) continue
+                    runCatching {
+                        if (isDir) {
+                            if (outFile.isFile) outFile.delete()
+                            outFile.mkdirs()
+                        } else {
+                            if (!zis.canReadEntryData(entry)) return@runCatching
+                            val parent = outFile.parentFile
+                            if (parent != null) {
+                                if (parent.isFile) parent.delete()
+                                parent.mkdirs()
+                            }
+                            if (outFile.isDirectory) return@runCatching
+                            outFile.outputStream().use { fos -> zis.copyTo(fos, bufferSize = 32768) }
+                            count++
+                        }
+                    }.onFailure {
+                        Log.w(TAG, "Skipped stream ZIP entry '$cleanRel': ${it.message}")
+                    }
+                }
+            }
+            count > 0
+        }.onFailure {
+            Log.w(TAG, "Commons ZipArchiveInputStream fallback (${charset.name()}) failed: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun extractZipFileSafe(
+        zipFile: File,
+        targetDir: File,
+        charset: Charset,
+        rejectReplacementChars: Boolean = false
+    ): Boolean {
         return runCatching {
             val canonicalRoot = targetDir.canonicalPath
             var count = 0
             ZipInputStream(BufferedInputStream(FileInputStream(zipFile), 65536), charset).use { zis ->
                 while (true) {
                     val entry = zis.nextEntry ?: break
-                    val name = entry.name.replace('\\', '/').trimStart('/')
+                    if (rejectReplacementChars && entry.name.contains('\uFFFD')) {
+                        return false
+                    }
+                    val name = normalizeArchiveEntryPath(entry.name)
                     if (name.isEmpty() || name.contains("..") || name.startsWith("__MACOSX/")) {
                         zis.closeEntry()
                         continue
                     }
-                    val outFile = File(targetDir, name)
+                    val isDir = entry.isDirectory || name.endsWith("/")
+                    val cleanRel = name.trimEnd('/')
+                    if (cleanRel.isEmpty()) {
+                        zis.closeEntry()
+                        continue
+                    }
+                    val outFile = File(targetDir, cleanRel)
                     if (!outFile.canonicalPath.startsWith(canonicalRoot)) {
                         zis.closeEntry()
                         continue
                     }
-                    if (entry.isDirectory) {
-                        outFile.mkdirs()
-                    } else {
-                        outFile.parentFile?.mkdirs()
-                        outFile.outputStream().use { fos -> zis.copyTo(fos, bufferSize = 32768) }
-                        count++
+                    runCatching {
+                        if (isDir) {
+                            if (outFile.isFile) outFile.delete()
+                            outFile.mkdirs()
+                        } else {
+                            val parent = outFile.parentFile
+                            if (parent != null) {
+                                if (parent.isFile) parent.delete()
+                                parent.mkdirs()
+                            }
+                            if (!outFile.isDirectory) {
+                                outFile.outputStream().use { fos -> zis.copyTo(fos, bufferSize = 32768) }
+                                count++
+                            }
+                        }
+                    }.onFailure {
+                        Log.w(TAG, "Skipped JDK ZIP entry '$cleanRel': ${it.message}")
                     }
                     zis.closeEntry()
                 }
@@ -752,8 +1116,8 @@ class OpenUtauVoicebankManager(context: Context) {
         otoCache[key]?.let { return it }
         val charYaml = loadCharacterYaml(rootDir)
         val all = mutableListOf<OpenUtauOtoEntry>()
-        rootDir.walkTopDown().maxDepth(4)
-            .filter { it.isFile && it.name.equals("oto.ini", ignoreCase = true) }
+        rootDir.walkTopDown().maxDepth(8)
+            .filter { it.isFile && it.name.equals("oto.ini", ignoreCase = true) && !it.path.contains("__MACOSX") }
             .forEach { otoFile ->
                 val relDir = otoFile.parentFile?.relativeTo(rootDir)?.path?.replace('\\', '/').orEmpty()
                 val text = readTextSmartEncoding(otoFile, charYaml.textFileEncoding)
@@ -763,22 +1127,27 @@ class OpenUtauVoicebankManager(context: Context) {
         return all
     }
 
+    private fun resolvePreferredJpCharset(): Charset? =
+        runCatching { Charset.forName("MS932") }.getOrNull()
+            ?: runCatching { Charset.forName("Windows-31J") }.getOrNull()
+            ?: runCatching { Charset.forName("Shift_JIS") }.getOrNull()
+
     /**
      * T17: Auto-detects UTF-8 (with/without BOM), UTF-16, `character.yaml` `text_file_encoding`,
-     * Shift-JIS (Japanese UTAU banks), and GBK/GB18030 (Chinese UTAU banks).
+     * MS932/Shift-JIS (Japanese UTAU banks), and GBK/GB18030 (Chinese UTAU banks).
      */
     private fun readTextSmartEncoding(file: File, preferredEncoding: String? = null): String {
         val bytes = file.readBytes()
         if (bytes.isEmpty()) return ""
         // 1. Explicit BOM checks
         if (bytes.size >= 3 && bytes[0] == 0xEF.toByte() && bytes[1] == 0xBB.toByte() && bytes[2] == 0xBF.toByte()) {
-            return String(bytes, 3, bytes.size - 3, Charsets.UTF_8)
+            return Normalizer.normalize(String(bytes, 3, bytes.size - 3, Charsets.UTF_8), Normalizer.Form.NFC)
         }
         if (bytes.size >= 2 && bytes[0] == 0xFF.toByte() && bytes[1] == 0xFE.toByte()) {
-            return String(bytes, Charsets.UTF_16LE)
+            return Normalizer.normalize(String(bytes, Charsets.UTF_16LE), Normalizer.Form.NFC)
         }
         if (bytes.size >= 2 && bytes[0] == 0xFE.toByte() && bytes[1] == 0xFF.toByte()) {
-            return String(bytes, Charsets.UTF_16BE)
+            return Normalizer.normalize(String(bytes, Charsets.UTF_16BE), Normalizer.Form.NFC)
         }
         // 2. Strict UTF-8 validation (zero malformed sequences)
         val strictUtf8 = runCatching {
@@ -787,28 +1156,28 @@ class OpenUtauVoicebankManager(context: Context) {
                 .onUnmappableCharacter(CodingErrorAction.REPORT)
             dec.decode(ByteBuffer.wrap(bytes)).toString()
         }.getOrNull()
-        if (strictUtf8 != null) return strictUtf8
+        if (strictUtf8 != null) return Normalizer.normalize(strictUtf8, Normalizer.Form.NFC)
 
         // 3. Explicit encoding hint from character.yaml (e.g. shift_jis, gbk, cp932)
         if (!preferredEncoding.isNullOrBlank()) {
-            val mappedName = when (preferredEncoding.trim().lowercase()) {
-                "shift_jis", "shift-jis", "sjis", "cp932", "ms932" -> "Shift_JIS"
-                "gbk", "gb2312", "cp936" -> "GBK"
-                "gb18030" -> "GB18030"
-                "euc-kr", "cp949" -> "EUC-KR"
-                else -> preferredEncoding.trim()
+            val mappedCharset = when (preferredEncoding.trim().lowercase()) {
+                "shift_jis", "shift-jis", "sjis", "cp932", "ms932", "windows-31j" -> resolvePreferredJpCharset()
+                "gbk", "gb2312", "cp936" -> runCatching { Charset.forName("GBK") }.getOrNull()
+                "gb18030" -> runCatching { Charset.forName("GB18030") }.getOrNull()
+                "euc-kr", "cp949" -> runCatching { Charset.forName("EUC-KR") }.getOrNull()
+                else -> runCatching { Charset.forName(preferredEncoding.trim()) }.getOrNull()
             }
-            val hinted = runCatching { String(bytes, Charset.forName(mappedName)) }.getOrNull()
-            if (hinted != null && !hinted.contains('\uFFFD')) return hinted
+            val hinted = mappedCharset?.let { cs -> runCatching { String(bytes, cs) }.getOrNull() }
+            if (hinted != null && !hinted.contains('\uFFFD')) return Normalizer.normalize(hinted, Normalizer.Form.NFC)
         }
 
-        // 4. Heuristic scoring between Shift_JIS (Japanese Kana+Kanji) and GBK (Chinese Hanzi)
+        // 4. Heuristic scoring between MS932/Shift_JIS (Japanese Kana+Kanji) and GBK (Chinese Hanzi)
         fun scoreDecoded(s: String, preferKanaBonus: Boolean): Int {
             var score = 0
             for (ch in s) {
                 when {
-                    ch == '\uFFFD' -> score -= 40
-                    ch in '\u3040'..'\u30FF' -> score += if (preferKanaBonus) 8 else 6 // Hiragana/Katakana
+                    ch == '\uFFFD' -> score -= 45
+                    ch in '\u3040'..'\u30FF' -> score += if (preferKanaBonus) 12 else 6 // Hiragana/Katakana
                     ch in '\u4E00'..'\u9FFF' -> score += 3 // CJK Unified
                     ch.code in 0x20..0x7E || ch == '\n' || ch == '\r' || ch == '\t' -> score += 1
                     ch.code < 0x20 -> score -= 12
@@ -817,12 +1186,14 @@ class OpenUtauVoicebankManager(context: Context) {
             return score
         }
 
-        val sjis = runCatching { String(bytes, Charset.forName("Shift_JIS")) }.getOrNull()
-        val gbk = runCatching { String(bytes, Charset.forName("GBK")) }.getOrNull()
-        if (sjis != null && gbk != null) {
-            return if (scoreDecoded(sjis, true) >= scoreDecoded(gbk, false)) sjis else gbk
+        val sjis = resolvePreferredJpCharset()?.let { cs -> runCatching { String(bytes, cs) }.getOrNull() }
+        val gbk = runCatching { Charset.forName("GBK") }.getOrNull()?.let { cs -> runCatching { String(bytes, cs) }.getOrNull() }
+        val chosen = if (sjis != null && gbk != null) {
+            if (scoreDecoded(sjis, true) >= scoreDecoded(gbk, false)) sjis else gbk
+        } else {
+            sjis ?: gbk ?: String(bytes, Charsets.UTF_8)
         }
-        return sjis ?: gbk ?: String(bytes, Charsets.UTF_8)
+        return Normalizer.normalize(chosen, Normalizer.Form.NFC)
     }
 
     private fun findFileRecursive(root: File, fileName: String, maxDepth: Int = 3): File? =
@@ -1044,6 +1415,74 @@ class OpenUtauVoicebankManager(context: Context) {
         val frameAmp: DoubleArray
     )
 
+    private class WavDiskIndex(rootDir: File) {
+        val byNormalizedRelPath = HashMap<String, File>()
+        val byBaseNameLower = HashMap<String, File>()
+        val allWavFiles = ArrayList<File>()
+        private val jpCharset: Charset? =
+            runCatching { Charset.forName("MS932") }.getOrNull()
+                ?: runCatching { Charset.forName("Shift_JIS") }.getOrNull()
+        private val gbkCharset: Charset? = runCatching { Charset.forName("GBK") }.getOrNull()
+
+        init {
+            rootDir.walkTopDown().maxDepth(8)
+                .filter { it.isFile && it.extension.equals("wav", ignoreCase = true) && !it.path.contains("__MACOSX") }
+                .forEach { f ->
+                    allWavFiles.add(f)
+                    val rel = runCatching { f.relativeTo(rootDir).path.replace('\\', '/') }.getOrDefault(f.name)
+                    val relNorm = Normalizer.normalize(rel, Normalizer.Form.NFC).lowercase()
+                    byNormalizedRelPath.putIfAbsent(relNorm, f)
+                    val baseNorm = Normalizer.normalize(f.name, Normalizer.Form.NFC).lowercase()
+                    byBaseNameLower.putIfAbsent(baseNorm, f)
+                    // Also index mojibake recovery keys in case an existing voicebank was extracted with wrong charset
+                    val relNfd = Normalizer.normalize(rel, Normalizer.Form.NFD).lowercase()
+                    byNormalizedRelPath.putIfAbsent(relNfd, f)
+                }
+        }
+
+        fun resolve(rootDir: File, wavRelativePath: String): File? {
+            val clean = wavRelativePath.replace('\\', '/').trimStart('/')
+            val direct = File(rootDir, clean)
+            if (direct.isFile) return direct
+
+            val normRel = Normalizer.normalize(clean, Normalizer.Form.NFC).lowercase()
+            byNormalizedRelPath[normRel]?.let { return it }
+            val nfdRel = Normalizer.normalize(clean, Normalizer.Form.NFD).lowercase()
+            byNormalizedRelPath[nfdRel]?.let { return it }
+
+            val base = clean.substringAfterLast('/')
+            val normBase = Normalizer.normalize(base, Normalizer.Form.NFC).lowercase()
+            byBaseNameLower[normBase]?.let { return it }
+
+            // Cross-encoding recovery for legacy already-imported Shift-JIS/GBK ZIPs
+            val jp = jpCharset
+            if (jp != null) {
+                val sjisBytes = runCatching { clean.toByteArray(jp) }.getOrNull()
+                if (sjisBytes != null) {
+                    val asUtf8 = runCatching { Normalizer.normalize(String(sjisBytes, Charsets.UTF_8), Normalizer.Form.NFC).lowercase() }.getOrNull()
+                    if (asUtf8 != null) {
+                        byNormalizedRelPath[asUtf8]?.let { return it }
+                        byBaseNameLower[asUtf8.substringAfterLast('/')]?.let { return it }
+                    }
+                    val asLatin1 = runCatching { String(sjisBytes, Charsets.ISO_8859_1).lowercase() }.getOrNull()
+                    if (asLatin1 != null) {
+                        byNormalizedRelPath[asLatin1]?.let { return it }
+                        byBaseNameLower[asLatin1.substringAfterLast('/')]?.let { return it }
+                    }
+                    val gbk = gbkCharset
+                    if (gbk != null) {
+                        val asGbk = runCatching { Normalizer.normalize(String(sjisBytes, gbk), Normalizer.Form.NFC).lowercase() }.getOrNull()
+                        if (asGbk != null) {
+                            byNormalizedRelPath[asGbk]?.let { return it }
+                            byBaseNameLower[asGbk.substringAfterLast('/')]?.let { return it }
+                        }
+                    }
+                }
+            }
+            return null
+        }
+    }
+
     private fun renderUtauPhrase(
         rootDir: File,
         clips: List<MidiClipModel>,
@@ -1054,12 +1493,28 @@ class OpenUtauVoicebankManager(context: Context) {
     ): RenderedVocalPhraseResult? {
         val otoEntries = loadOtoEntries(rootDir)
         if (otoEntries.isEmpty()) return null
+        val wavIndex = WavDiskIndex(rootDir)
         val prefixMap = loadPrefixMap(rootDir)
         val byAlias = LinkedHashMap<String, OpenUtauOtoEntry>(otoEntries.size * 2)
+        val byNormalizedPrefix = LinkedHashMap<String, OpenUtauOtoEntry>(otoEntries.size * 2)
+        var firstExistingEntry: OpenUtauOtoEntry? = null
         for (entry in otoEntries) {
-            val k = entry.alias.lowercase()
-            if (k.isNotEmpty() && !byAlias.containsKey(k)) {
-                byAlias[k] = entry
+            val k = Normalizer.normalize(entry.alias.trim(), Normalizer.Form.NFC).lowercase()
+            val resolvedFile = wavIndex.resolve(rootDir, entry.wavRelativePath)
+            if (resolvedFile != null && firstExistingEntry == null) {
+                firstExistingEntry = entry
+            }
+            if (k.isNotEmpty()) {
+                // Prefer entries whose wav file actually exists on disk over broken references
+                val existing = byAlias[k]
+                if (existing == null || (resolvedFile != null && wavIndex.resolve(rootDir, existing.wavRelativePath) == null)) {
+                    byAlias[k] = entry
+                }
+                // Also index stripped pitch/color suffix base (e.g. "a あA3" -> "a あ", "あ_C4" -> "あ")
+                val stripped = k.replace(Regex("[_\\-\\s]?([a-g][#b]?[0-9]|↑|↓|强|弱|soft|power|whisper|falsetto|edge)+$", RegexOption.IGNORE_CASE), "").trim()
+                if (stripped.isNotEmpty() && stripped != k && !byNormalizedPrefix.containsKey(stripped) && resolvedFile != null) {
+                    byNormalizedPrefix[stripped] = entry
+                }
             }
         }
 
@@ -1081,53 +1536,167 @@ class OpenUtauVoicebankManager(context: Context) {
         val wavCache = HashMap<String, Pair<Int, FloatArray>?>()
         val frqCache = HashMap<String, UtauFrqData?>()
 
+        // Monophonic vocal note sanitization: prevent overlapping notes from double-triggering
+        // or shifting timing out of bounds, while keeping all distinct non-simultaneous notes.
+        val sortedNotes = notes.sortedWith(compareBy<AbsVocalNote> { it.startBeat }.thenByDescending { it.pitch })
+        val cleanNotes = ArrayList<AbsVocalNote>(sortedNotes.size)
+        for (i in sortedNotes.indices) {
+            val cur = sortedNotes[i]
+            val next = sortedNotes.getOrNull(i + 1)
+            if (next != null && abs(next.startBeat - cur.startBeat) < 1e-4) {
+                // Keep the highest-pitch melody note when two notes share the exact same onset
+                continue
+            }
+            val effectiveEnd = if (next != null && next.startBeat < cur.startBeat + cur.durationBeats) {
+                max(cur.startBeat + 0.0625, next.startBeat)
+            } else {
+                cur.startBeat + cur.durationBeats
+            }
+            cleanNotes.add(cur.copy(durationBeats = (effectiveEnd - cur.startBeat).coerceAtLeast(0.0625)))
+        }
+        if (cleanNotes.isEmpty()) return null
+
+        data class PreparedUtauNote(
+            val note: AbsVocalNote,
+            val ph: com.irideswave.model.VocalPhonemeAnalysis,
+            val matched: OpenUtauOtoEntry,
+            val wavFile: File,
+            val srcSr: Int,
+            val rawSamples: FloatArray,
+            val offsetSrc: Int,
+            val endSrc: Int,
+            val consonantSrc: Int,
+            val preuttSec: Double,
+            val overlapSec: Double,
+            val gapFromPrevBeats: Double
+        )
+
+        fun tryPrepareCandidate(entry: OpenUtauOtoEntry): Triple<File, Pair<Int, FloatArray>, Triple<Int, Int, Int>>? {
+            val wf = wavIndex.resolve(rootDir, entry.wavRelativePath) ?: return null
+            val pcm = wavCache.getOrPut(wf.absolutePath) { readWavMonoNormalized(wf) } ?: return null
+            val srcSr = pcm.first
+            val rawSamples = pcm.second
+            if (rawSamples.size < 64) return null
+            val maxOffsetSrc = (rawSamples.size - 48).coerceAtLeast(0)
+            val offsetSrc = ((entry.offsetMs / 1000.0) * srcSr).toInt().coerceIn(0, maxOffsetSrc)
+            val endMin = min(rawSamples.size, offsetSrc + 48)
+            val endSrc = if (entry.cutoffMs < 0.0) {
+                (offsetSrc + ((-entry.cutoffMs) / 1000.0) * srcSr).toInt().coerceIn(endMin, rawSamples.size)
+            } else {
+                (rawSamples.size - (entry.cutoffMs / 1000.0) * srcSr).toInt().coerceIn(endMin, rawSamples.size)
+            }
+            if (endSrc - offsetSrc < 48) return null
+            // Verify the oto slice actually contains audible audio so a corrupt/silent VCV entry
+            // never silences a note when a clean fallback alias (e.g. "- か" or "か") exists!
+            var slicePeak = 0f
+            val step = max(1, (endSrc - offsetSrc) / 256)
+            var idx = offsetSrc
+            while (idx < endSrc) {
+                val a = abs(rawSamples[idx])
+                if (a > slicePeak) slicePeak = a
+                idx += step
+            }
+            if (slicePeak < 4e-4f) return null
+            val consonantSrc = ((entry.consonantMs / 1000.0) * srcSr).toInt().coerceIn(0, max(0, (endSrc - offsetSrc) * 3 / 4))
+            return Triple(wf, pcm, Triple(offsetSrc, endSrc, consonantSrc))
+        }
+
+        val preparedNotes = ArrayList<PreparedUtauNote>(cleanNotes.size)
         var prevVowelChar = "-"
         var prevEndBeat = Double.NEGATIVE_INFINITY
-        var renderedCount = 0
 
-        for (noteIdx in notes.indices) {
-            val note = notes[noteIdx]
+        for (note in cleanNotes) {
             val gapFromPrevBeats = if (prevEndBeat.isFinite()) note.startBeat - prevEndBeat else Double.POSITIVE_INFINITY
             val effectivePrevVowel = if (gapFromPrevBeats > 0.25) "-" else prevVowelChar
 
-            val rawTrim = note.lyric.trim()
+            val rawTrim = Normalizer.normalize(note.lyric.trim(), Normalizer.Form.NFC)
             val isContinuation = rawTrim.isEmpty() || rawTrim == "-" || rawTrim == "+" || rawTrim == "ー"
             val ph = OpenUtauPhonemizer.analyze(
                 if (isContinuation) effectivePrevVowel.takeIf { it != "-" } ?: "a" else rawTrim
             )
             val candidates = OpenUtauPhonemizer.resolveUtauAliasCandidates(
-                lyric = note.lyric,
+                lyric = rawTrim,
                 prevVowelChar = effectivePrevVowel,
                 midiPitch = note.pitch,
                 prefixMap = prefixMap
-            )
-            val matched = candidates.firstNotNullOfOrNull { byAlias[it] }
-                ?: otoEntries.firstOrNull()
-                ?: continue
+            ).map { Normalizer.normalize(it, Normalizer.Form.NFC).lowercase() }
 
+            var matched: OpenUtauOtoEntry? = null
+            var prepared: Triple<File, Pair<Int, FloatArray>, Triple<Int, Int, Int>>? = null
+
+            // Search candidates in priority order, requiring BOTH existing wav AND a valid audible slice
+            for (cand in candidates) {
+                val entry = byAlias[cand] ?: byNormalizedPrefix[cand] ?: continue
+                val prep = tryPrepareCandidate(entry)
+                if (prep != null) {
+                    matched = entry
+                    prepared = prep
+                    break
+                }
+            }
+            if (matched == null || prepared == null) {
+                val fallbackEntry = firstExistingEntry ?: otoEntries.firstOrNull()
+                if (fallbackEntry != null) {
+                    val prep = tryPrepareCandidate(fallbackEntry)
+                    if (prep != null) {
+                        matched = fallbackEntry
+                        prepared = prep
+                    }
+                }
+            }
+            if (matched == null || prepared == null) {
+                // Ultimate fallback: first audible wav on disk
+                val anyWav = wavIndex.allWavFiles.firstOrNull()
+                if (anyWav != null) {
+                    val pcm = wavCache.getOrPut(anyWav.absolutePath) { readWavMonoNormalized(anyWav) }
+                    if (pcm != null && pcm.second.size >= 64) {
+                        val synthEntry = OpenUtauOtoEntry(wavRelativePath = anyWav.name, alias = rawTrim)
+                        matched = synthEntry
+                        prepared = Triple(anyWav, pcm, Triple(0, pcm.second.size, min(pcm.second.size / 4, (pcm.first * 0.05).toInt())))
+                    }
+                }
+            }
             prevVowelChar = vowelIdToChar(ph.vowelEndId)
             prevEndBeat = note.startBeat + note.durationBeats
+            if (matched == null || prepared == null) continue
 
-            val wavFile = File(rootDir, matched.wavRelativePath)
-            val wavKey = wavFile.absolutePath
-            val pcm = wavCache.getOrPut(wavKey) { readWavMonoNormalized(wavFile) } ?: continue
-            val srcSr = pcm.first
-            val rawSamples = pcm.second
-            if (rawSamples.size < 64) continue
-
-            // Parse UTAU oto.ini regions in source sample rate
-            val offsetSrc = ((matched.offsetMs / 1000.0) * srcSr).toInt().coerceIn(0, rawSamples.lastIndex)
-            val endSrc = if (matched.cutoffMs < 0.0) {
-                (offsetSrc + ((-matched.cutoffMs) / 1000.0) * srcSr).toInt().coerceIn(offsetSrc + 32, rawSamples.size)
-            } else {
-                (rawSamples.size - (matched.cutoffMs / 1000.0) * srcSr).toInt().coerceIn(offsetSrc + 32, rawSamples.size)
-            }
-            val consonantSrc = ((matched.consonantMs / 1000.0) * srcSr).toInt().coerceIn(0, max(0, (endSrc - offsetSrc) * 3 / 4))
+            val (wavFile, pcm, bounds) = prepared
             val preuttSec = (matched.preutteranceMs / 1000.0).coerceIn(0.0, 0.25)
             val overlapSec = (matched.overlapMs / 1000.0).coerceIn(0.0, 0.16)
+            preparedNotes.add(
+                PreparedUtauNote(
+                    note = note,
+                    ph = ph,
+                    matched = matched,
+                    wavFile = wavFile,
+                    srcSr = pcm.first,
+                    rawSamples = pcm.second,
+                    offsetSrc = bounds.first,
+                    endSrc = bounds.second,
+                    consonantSrc = bounds.third,
+                    preuttSec = preuttSec,
+                    overlapSec = overlapSec,
+                    gapFromPrevBeats = gapFromPrevBeats
+                )
+            )
+        }
 
-            // Determine source fundamental frequency: prefer UTAU .frq file, fall back to YIN estimator
-            val frqData = frqCache.getOrPut(wavKey) { readUtauFrqFile(wavFile) }
+        var renderedCount = 0
+        for (noteIdx in preparedNotes.indices) {
+            val item = preparedNotes[noteIdx]
+            val note = item.note
+            val srcSr = item.srcSr
+            val rawSamples = item.rawSamples
+            val offsetSrc = item.offsetSrc
+            val endSrc = item.endSrc
+            val consonantSrc = item.consonantSrc
+            val preuttSec = item.preuttSec
+            val overlapSec = item.overlapSec
+            val gapFromPrevBeats = item.gapFromPrevBeats
+
+            // Determine source fundamental frequency: prefer UTAU .frq file, fall back to octave-safe YIN estimator
+            val wavKey = item.wavFile.absolutePath
+            val frqData = frqCache.getOrPut(wavKey) { readUtauFrqFile(item.wavFile) }
             val srcF0 = resolveFrqPitchHz(frqData, offsetSrc + consonantSrc, endSrc)
                 ?: estimateSamplePitchYinHz(rawSamples, offsetSrc + consonantSrc, endSrc, srcSr)
 
@@ -1138,16 +1707,39 @@ class OpenUtauVoicebankManager(context: Context) {
             val consonantLen = ((consonantSrc.toDouble() / srcSr) * sampleRate).roundToInt()
                 .coerceIn(0, max(0, clipBuf.size - 32))
 
-            // Compute note timing in output buffer honoring preutterance and next-note overlap
-            val nextNote = notes.getOrNull(noteIdx + 1)
-            val nextGapSec = if (nextNote != null) ((nextNote.startBeat - (note.startBeat + note.durationBeats)) * secPerBeat) else 1.0
-            val tailExtendSec = if (nextGapSec < 0.05) 0.035 else 0.045
-
-            val noteStartSec = ((note.startBeat - firstBeat) * secPerBeat - preuttSec).coerceAtLeast(0.0)
-            val noteDurSec = (note.durationBeats * secPerBeat + preuttSec + tailExtendSec).coerceIn(0.045, 20.0)
+            // Compute note timing honoring preutterance and clean VCV crossfade with the next note
+            val nextItem = preparedNotes.getOrNull(noteIdx + 1)
+            val nextGapSec = if (nextItem != null) {
+                (nextItem.note.startBeat - (note.startBeat + note.durationBeats)) * secPerBeat
+            } else 1.0
+            val nextIsLegato = nextItem != null && nextGapSec < 0.08
+            val effectivePreuttSec = if (noteIdx == 0) {
+                min(preuttSec, ((note.startBeat - firstBeat) * secPerBeat).coerceAtLeast(0.0))
+            } else {
+                // Clamp VCV preutterance so it never eats more than 65% of the previous note
+                val prevDurSec = preparedNotes.getOrNull(noteIdx - 1)?.let { it.note.durationBeats * secPerBeat } ?: 0.5
+                preuttSec.coerceAtMost(max(0.035, prevDurSec * 0.65))
+            }
+            val noteStartSec = ((note.startBeat - firstBeat) * secPerBeat - effectivePreuttSec).coerceAtLeast(0.0)
+            // For VCV legato transitions, end this note cleanly across the next note's overlap window
+            // instead of double-layering full-volume Note N-1 underneath Note N's entire preutterance!
+            val rawEndSec = (note.startBeat + note.durationBeats - firstBeat) * secPerBeat
+            val noteEndSec = if (nextIsLegato && nextItem != null) {
+                val nextStartSec = ((nextItem.note.startBeat - firstBeat) * secPerBeat -
+                    nextItem.preuttSec.coerceAtMost(max(0.035, note.durationBeats * secPerBeat * 0.65))).coerceAtLeast(0.0)
+                val xfadeSec = max(0.020, nextItem.overlapSec.coerceIn(0.015, 0.085))
+                max(noteStartSec + 0.045, min(rawEndSec + 0.030, nextStartSec + xfadeSec))
+            } else {
+                rawEndSec + 0.045
+            }
+            val noteDurSec = (noteEndSec - noteStartSec).coerceIn(0.045, 20.0)
             val outStart = (noteStartSec * sampleRate).roundToInt().coerceIn(0, totalFrames - 1)
             val outLen = (noteDurSec * sampleRate).roundToInt().coerceAtMost(totalFrames - outStart)
             if (outLen <= 24) continue
+
+            // Pure vowel / VCV vowel-only entries have no unvoiced consonant transient to preserve,
+            // so TD-PSOLA should pitch-shift 100% of their onset to eliminate raw-pitch/G5 buzz leakage.
+            val isPureVowelOnset = (item.ph.consonantKind == 0 || item.ph.consonantKind == 3 || item.ph.consonantKind == 4)
 
             val noteMono = renderUtauNoteTdPsola(
                 clipBuf = clipBuf,
@@ -1163,14 +1755,19 @@ class OpenUtauVoicebankManager(context: Context) {
                 envPitchBend = envPitchBend,
                 envVibrato = envVibrato,
                 envVibRate = envVibRate,
-                envGender = envGender
+                envGender = envGender,
+                forceVoicedOnset = isPureVowelOnset
             )
 
             // Crossfade / overlap envelope honoring oto.ini overlapMs
             val isLegatoEntry = gapFromPrevBeats <= 0.12 && noteIdx > 0
-            val fadeInSec = if (isLegatoEntry && overlapSec > 0.004) overlapSec else max(0.010, overlapSec * 0.5)
-            val fadeInLen = min(outLen / 3, (fadeInSec * sampleRate).roundToInt()).coerceAtLeast(12)
-            val fadeOutSec = if (nextGapSec < 0.05) 0.032 else 0.042
+            val fadeInSec = if (isLegatoEntry && overlapSec > 0.006) overlapSec.coerceIn(0.012, 0.085) else max(0.012, overlapSec * 0.5)
+            val fadeInLen = min(outLen / 3, (fadeInSec * sampleRate).roundToInt()).coerceAtLeast(16)
+            val fadeOutSec = if (nextIsLegato && nextItem != null) {
+                max(0.020, nextItem.overlapSec.coerceIn(0.015, 0.085))
+            } else {
+                0.042
+            }
             val fadeOutLen = min(outLen / 3, (fadeOutSec * sampleRate).roundToInt()).coerceAtLeast(16)
             val gainBase = (note.velocity.coerceIn(0.15f, 1.0f) * params.gain.coerceIn(0.25f, 2.0f) * 0.85f)
 
@@ -1224,7 +1821,8 @@ class OpenUtauVoicebankManager(context: Context) {
         envPitchBend: List<Pair<Double, Float>>,
         envVibrato: List<Pair<Double, Float>>,
         envVibRate: List<Pair<Double, Float>>,
-        envGender: List<Pair<Double, Float>>
+        envGender: List<Pair<Double, Float>>,
+        forceVoicedOnset: Boolean = false
     ): FloatArray {
         val out = FloatArray(outLen)
         val safeSrcF0 = srcF0Hz.coerceIn(70.0, 900.0)
@@ -1232,31 +1830,124 @@ class OpenUtauVoicebankManager(context: Context) {
         val vowelStart = consonantLen.coerceIn(0, max(0, clipBuf.size - 32))
         val vowelLen = clipBuf.size - vowelStart
 
-        // 1. Copy natural consonant onset up to vowelStart (with short blend tail into vowel)
-        val blendLen = min(min(consonantLen, outLen - consonantLen), (0.012 * sampleRate).roundToInt()).coerceAtLeast(0)
-        val consCopyEnd = min(consonantLen + blendLen, min(clipBuf.size, outLen))
-        for (i in 0 until consCopyEnd) {
-            val w = if (i >= consonantLen && blendLen > 0) {
-                0.5f + 0.5f * cos(PI * (i - consonantLen) / blendLen).toFloat()
-            } else 1f
-            out[i] = clipBuf[i] * w
+        if (clipBuf.size < 32 || vowelLen < 32) {
+            val n = min(clipBuf.size, outLen)
+            for (i in 0 until n) out[i] = clipBuf[i]
+            return out
         }
-        if (consonantLen >= outLen - 4 || vowelLen < 32) return out
 
-        // 2. Locate pitch-synchronous analysis marks across the voiced vowel region
-        val marks = findPitchMarks(clipBuf, vowelStart, clipBuf.size, srcPeriod)
-        if (marks.isEmpty()) return out
+        // 1. Locate phase-locked pitch marks anchored inside the steady vowel [vowelStart, end)
+        //    and tracked BOTH forward to end AND backward across [0, vowelStart).
+        //    Anchoring in the steady vowel prevents leading silence/breath in VCV samples from
+        //    desynchronizing onset pitch marks (which otherwise causes metallic G5-like onset buzz!).
+        val marks = findPitchMarksAnchored(clipBuf, vowelStart, clipBuf.size, srcPeriod)
+        if (marks.isEmpty()) {
+            val n = min(clipBuf.size, outLen)
+            for (i in 0 until n) out[i] = clipBuf[i]
+            return out
+        }
 
-        // Compute interior loop bounds for sustained vowels (skip edges to avoid boundary clicks)
-        val loopStartIdx = min(marks.size - 1, max(0, (marks.size * 0.15).toInt()))
-        val loopEndIdx = max(loopStartIdx, min(marks.size - 1, (marks.size * 0.85).toInt()))
+        // Compute sustain loop bounds strictly inside the stretchable vowel region [vowelStart, end)
+        val vowelFirstMarkIdx = marks.indexOfFirst { it >= vowelStart }.let { idx ->
+            if (idx >= 0) idx else marks.lastIndex
+        }
+        val vowelMarkCount = (marks.size - vowelFirstMarkIdx).coerceAtLeast(1)
+        val loopStartIdx = (vowelFirstMarkIdx + (vowelMarkCount * 0.15).toInt()).coerceIn(vowelFirstMarkIdx, marks.lastIndex)
+        val loopEndIdx = (vowelFirstMarkIdx + (vowelMarkCount * 0.85).toInt()).coerceIn(loopStartIdx, marks.lastIndex)
         val loopSpan = max(1, loopEndIdx - loopStartIdx)
 
-        val vowelOut = FloatArray(outLen)
+        // Precompute smooth voicing confidence across [0, onsetEnd):
+        //  - Pure vowel / nasal / liquid onsets (VCV "- あ", "a あ", "a ま") stay fully TD-PSOLA pitch-shifted (1.0f)
+        //    so raw recording pitch never leaks or comb-filters at the onset!
+        //  - Unvoiced consonant onsets (k/t/p/s/sh/f/h) search autocorrelation across a ±16% lag tolerance
+        //    (handling natural VCV onset pitch scoop) so preceding VCV vowels stay voiced (~1.0) while
+        //    high-ZCR fricatives/plosives stay crisp (~0.0).
+        val onsetEnd = min(vowelStart, min(clipBuf.size, outLen))
+        val voicedMask = if (onsetEnd > 0) FloatArray(onsetEnd) else FloatArray(0)
+        if (onsetEnd > 0) {
+            if (forceVoicedOnset) {
+                voicedMask.fill(1f)
+            } else {
+                val baseLag = srcPeriod.roundToInt().coerceIn(16, max(16, (sampleRate / 65)))
+                val lagMin = max(16, (baseLag * 0.84).roundToInt())
+                val lagMax = min(max(lagMin + 1, sampleRate / 65), (baseLag * 1.18).roundToInt())
+                val lagStep = max(1, (lagMax - lagMin) / 8)
+                val step = max(16, (0.004 * sampleRate).roundToInt())
+                val blockCount = (onsetEnd + step - 1) / step
+                val blockVoiced = FloatArray(blockCount)
+                for (b in 0 until blockCount) {
+                    val center = min(onsetEnd - 1, b * step + step / 2)
+                    val winStart = (center - baseLag).coerceAtLeast(0)
+                    val winEnd = (center + baseLag).coerceAtMost(clipBuf.size - lagMax - 1)
+                    if (winEnd - winStart < 16) {
+                        blockVoiced[b] = 1f
+                        continue
+                    }
+                    var bestCorr = -1f
+                    var zcCount = 0
+                    var prevSign = clipBuf[winStart] >= 0f
+                    var rmsSum = 0.0
+                    for (j in winStart until winEnd) {
+                        val s = clipBuf[j]
+                        rmsSum += s * s
+                        val curSign = s >= 0f
+                        if (curSign != prevSign) {
+                            zcCount++
+                            prevSign = curSign
+                        }
+                    }
+                    val rms = sqrt(rmsSum / (winEnd - winStart))
+                    val zcrHz = (zcCount * 0.5 * sampleRate) / (winEnd - winStart).toDouble()
+                    if (rms < 1e-3) {
+                        blockVoiced[b] = 1f
+                        continue
+                    }
+                    var lag = lagMin
+                    while (lag <= lagMax) {
+                        var dot = 0.0
+                        var e0 = 0.0
+                        var e1 = 0.0
+                        var j = winStart
+                        while (j < winEnd) {
+                            val a = clipBuf[j].toDouble()
+                            val c = clipBuf[j + lag].toDouble()
+                            dot += a * c
+                            e0 += a * a
+                            e1 += c * c
+                            j += 2
+                        }
+                        val corr = (dot / (sqrt(e0 * e1) + 1e-12)).toFloat()
+                        if (corr > bestCorr) bestCorr = corr
+                        lag += lagStep
+                    }
+                    val corrVoiced = ((bestCorr - 0.25f) / 0.25f).coerceIn(0f, 1f)
+                    // Strong high-frequency fricative noise (ZCR > 3200 Hz) stays unvoiced
+                    val zcrPenalty = if (zcrHz > 3200.0) ((zcrHz - 3200.0) / 1800.0).toFloat().coerceIn(0f, 1f) else 0f
+                    blockVoiced[b] = (corrVoiced * (1f - zcrPenalty * 0.85f)).coerceIn(0f, 1f)
+                }
+                val edgeFade = (0.012 * sampleRate).roundToInt().coerceAtLeast(1)
+                for (i in 0 until onsetEnd) {
+                    val pos = i.toFloat() / step.toFloat()
+                    val b0 = pos.toInt().coerceIn(0, blockCount - 1)
+                    val b1 = (b0 + 1).coerceIn(0, blockCount - 1)
+                    val frac = (pos - b0).coerceIn(0f, 1f)
+                    var vm = blockVoiced[b0] * (1f - frac) + blockVoiced[b1] * frac
+                    val distToVowel = onsetEnd - i
+                    if (distToVowel < edgeFade) {
+                        val ramp = 1f - (distToVowel.toFloat() / edgeFade.toFloat())
+                        vm = vm + (1f - vm) * ramp
+                    }
+                    voicedMask[i] = vm.coerceIn(0f, 1f)
+                }
+            }
+        }
+
+        val psolaOut = FloatArray(outLen)
         val weightOut = FloatArray(outLen)
         val halfWin = srcPeriod.roundToInt().coerceIn(20, (sampleRate / 45).coerceAtLeast(32))
 
-        var synPos = vowelStart.toDouble()
+        // 2. Synthesize from sample 0 across the entire note (1:1 timing in [0, vowelStart), looped in [vowelStart, end))
+        var synPos = 0.0
         var analysisMarkPos = 0.0
         var vibPhase = 0.0
         var prevSynPos = synPos
@@ -1295,7 +1986,7 @@ class OpenUtauVoicebankManager(context: Context) {
             // Gender controls formant scaling independently of pitch (+gender -> deeper formants, -gender -> brighter)
             val formantStep = 2.0.pow(-genderVal.coerceIn(-1f, 1f) * 0.22)
 
-            // Map continuous analysisMarkPos to pitch mark index with smooth ping-pong sustain
+            // Map continuous analysisMarkPos to pitch mark index: 1:1 through onset + vowel, then ping-pong vowel loop
             val markIdx = if (analysisMarkPos < marks.size) {
                 analysisMarkPos.toInt().coerceIn(0, marks.lastIndex)
             } else if (loopSpan <= 1) {
@@ -1308,7 +1999,7 @@ class OpenUtauVoicebankManager(context: Context) {
             val srcCenter = marks[markIdx].toDouble()
 
             // Overlap-add Hann-windowed grain centered at centerOut
-            val kMin = max(-halfWin, consonantLen - centerOut)
+            val kMin = max(-halfWin, -centerOut)
             val kMax = min(halfWin, outLen - 1 - centerOut)
             val invHalfWin = PI / halfWin.toDouble()
             for (k in kMin..kMax) {
@@ -1320,65 +2011,118 @@ class OpenUtauVoicebankManager(context: Context) {
                 val frac = (srcPos - sIdx).toFloat()
                 val sample = clipBuf[sIdx] * (1f - frac) + clipBuf[sIdx + 1] * frac
                 val outIdx = centerOut + k
-                vowelOut[outIdx] += sample * win
+                psolaOut[outIdx] += sample * win
                 weightOut[outIdx] += win
             }
 
-            // Advance synthesis by 1 target pitch period, and analysis proportionally to real time
+            // Advance synthesis by 1 target pitch period, and analysis proportionally to real time (1:1 timing!)
             synPos += synPeriod
             analysisMarkPos += synPeriod / srcPeriod
         }
 
-        // Normalize overlap-add vowel region and crossfade seamlessly from consonant tail
-        for (i in consonantLen until outLen) {
+        // 3. Normalize overlap-add output; blend natural unvoiced consonants in [0, onsetEnd) via voicedMask
+        for (i in 0 until outLen) {
             val w = weightOut[i]
-            val vSample = if (w > 1e-4f) vowelOut[i] / max(w, 0.55f) else 0f
-            val blendIn = if (blendLen > 0 && i < consonantLen + blendLen) {
-                0.5f - 0.5f * cos(PI * (i - consonantLen) / blendLen).toFloat()
-            } else 1f
-            out[i] += vSample * blendIn
+            val pSample = if (w > 1e-4f) psolaOut[i] / max(w, 0.55f) else 0f
+            out[i] = if (i < onsetEnd) {
+                val vm = voicedMask[i]
+                clipBuf[i] * (1f - vm) + pSample * vm
+            } else {
+                pSample
+            }
         }
         return out
     }
 
     /**
-     * Locates phase-consistent pitch marks across `[start, end)` spaced approximately by `period`.
+     * Locates phase-consistent pitch marks anchored inside the steady vowel `[anchorStart, end)`
+     * and marched BOTH forward to `end` and backward to `0` so leading silence/breath in VCV samples
+     * never desynchronizes glottal epochs across the vowel onset.
      */
-    private fun findPitchMarks(samples: FloatArray, start: Int, end: Int, period: Double): IntArray {
-        val len = end - start
-        if (len < 16 || period < 8.0) return intArrayOf(start)
-        val marks = ArrayList<Int>((len / period).toInt() + 4)
-        val searchRadius = max(4, (period * 0.28).roundToInt())
-
-        // Anchor first mark to strongest positive peak inside first period
-        val firstEnd = min(end - 1, start + period.roundToInt())
-        var bestPos = start
+    private fun findPitchMarksAnchored(samples: FloatArray, anchorStart: Int, end: Int, period: Double): IntArray {
+        val safeEnd = min(samples.size, end)
+        if (safeEnd < 16 || period < 8.0) return intArrayOf(0)
+        val anchorLo = anchorStart.coerceIn(0, max(0, safeEnd - 16))
+        val anchorHi = min(safeEnd - 1, anchorLo + max(8, (period * 1.15).roundToInt()))
+        var anchorPos = anchorLo
         var bestVal = Float.NEGATIVE_INFINITY
-        for (i in start..firstEnd) {
+        for (i in anchorLo..anchorHi) {
             if (samples[i] > bestVal) {
                 bestVal = samples[i]
-                bestPos = i
+                anchorPos = i
             }
         }
-        marks.add(bestPos)
 
-        var cursor = bestPos.toDouble() + period
-        while (cursor < end - 4) {
-            val lo = max(marks.last() + max(4, (period * 0.55).roundToInt()), (cursor - searchRadius).roundToInt())
-            val hi = min(end - 1, (cursor + searchRadius).roundToInt())
-            if (lo > hi) break
-            var peakPos = cursor.roundToInt().coerceIn(lo, hi)
+        val searchRadius = max(4, (period * 0.24).roundToInt())
+        val minStep = max(4, (period * 0.65).roundToInt())
+
+        // Backward march from anchorPos to 0
+        val backward = ArrayList<Int>((anchorPos / period).toInt() + 4)
+        var backCursor = anchorPos.toDouble() - period
+        var lastBack = anchorPos
+        while (backCursor >= 0.0) {
+            val lo = max(0, (backCursor - searchRadius).roundToInt())
+            val hi = min(lastBack - minStep, (backCursor + searchRadius).roundToInt())
+            if (lo > hi) {
+                val fixed = (lastBack - period.roundToInt()).coerceAtLeast(0)
+                if (fixed >= lastBack) break
+                backward.add(fixed)
+                lastBack = fixed
+                backCursor = fixed.toDouble() - period
+                continue
+            }
+            var peakPos = backCursor.roundToInt().coerceIn(lo, hi)
             var peakVal = Float.NEGATIVE_INFINITY
+            var maxAbs = 0f
             for (i in lo..hi) {
-                if (samples[i] > peakVal) {
-                    peakVal = samples[i]
+                val v = samples[i]
+                val av = abs(v)
+                if (av > maxAbs) maxAbs = av
+                if (v > peakVal) {
+                    peakVal = v
                     peakPos = i
                 }
             }
-            marks.add(peakPos)
-            cursor = peakPos.toDouble() + period
+            // In near-silent regions, keep rigid period spacing so phase stays locked across pauses/stops
+            val chosen = if (maxAbs < 0.008f) backCursor.roundToInt().coerceIn(lo, hi) else peakPos
+            backward.add(chosen)
+            lastBack = chosen
+            backCursor = chosen.toDouble() - period
         }
-        return marks.toIntArray()
+
+        // Forward march from anchorPos to safeEnd
+        val forward = ArrayList<Int>(((safeEnd - anchorPos) / period).toInt() + 4)
+        forward.add(anchorPos)
+        var fwdCursor = anchorPos.toDouble() + period
+        while (fwdCursor < safeEnd - 4) {
+            val lo = max(forward.last() + minStep, (fwdCursor - searchRadius).roundToInt())
+            val hi = min(safeEnd - 1, (fwdCursor + searchRadius).roundToInt())
+            if (lo > hi) break
+            var peakPos = fwdCursor.roundToInt().coerceIn(lo, hi)
+            var peakVal = Float.NEGATIVE_INFINITY
+            var maxAbs = 0f
+            for (i in lo..hi) {
+                val v = samples[i]
+                val av = abs(v)
+                if (av > maxAbs) maxAbs = av
+                if (v > peakVal) {
+                    peakVal = v
+                    peakPos = i
+                }
+            }
+            val chosen = if (maxAbs < 0.008f) fwdCursor.roundToInt().coerceIn(lo, hi) else peakPos
+            forward.add(chosen)
+            fwdCursor = chosen.toDouble() + period
+        }
+
+        val combined = IntArray(backward.size + forward.size)
+        for (i in backward.indices) {
+            combined[i] = backward[backward.size - 1 - i]
+        }
+        for (i in forward.indices) {
+            combined[backward.size + i] = forward[i]
+        }
+        return combined
     }
 
     /**
@@ -1427,10 +2171,17 @@ class OpenUtauVoicebankManager(context: Context) {
         if (frq.frameF0Hz.isNotEmpty()) {
             val fStart = (startSample / frq.samplesPerFrq).coerceIn(0, frq.frameF0Hz.lastIndex)
             val fEnd = (endSample / frq.samplesPerFrq).coerceIn(fStart, frq.frameF0Hz.lastIndex)
+            var maxAmp = 0.0
+            for (i in fStart..fEnd) {
+                val amp = frq.frameAmp.getOrElse(i) { 0.0 }
+                if (amp.isFinite() && amp > maxAmp) maxAmp = amp
+            }
+            val ampFloor = maxAmp * 0.18
             val voiced = ArrayList<Double>(fEnd - fStart + 1)
             for (i in fStart..fEnd) {
                 val f0 = frq.frameF0Hz[i]
-                if (f0.isFinite() && f0 in 70.0..1050.0) {
+                val amp = frq.frameAmp.getOrElse(i) { maxAmp }
+                if (f0.isFinite() && f0 in 70.0..700.0 && (maxAmp <= 0.0 || amp >= ampFloor)) {
                     voiced.add(f0)
                 }
             }
@@ -1439,22 +2190,21 @@ class OpenUtauVoicebankManager(context: Context) {
                 return voiced[voiced.size / 2]
             }
         }
-        return frq.avgFrqHz.takeIf { it in 70.0..1050.0 }
+        return frq.avgFrqHz.takeIf { it in 70.0..700.0 }
     }
 
     /**
      * YIN fundamental frequency estimator (de Cheveigné & Kawahara 2002) with cumulative mean
-     * normalized difference function + parabolic interpolation — eliminates octave errors when
-     * `.frq` files are absent.
+     * normalized difference function + subharmonic/formant octave guard + parabolic interpolation.
+     * Prevents F1 formants (~750-800 Hz ≈ G5 on vowel "あ") from fooling YIN into 2x/3x pitch!
      */
     private fun estimateSamplePitchYinHz(samples: FloatArray, start: Int, end: Int, sr: Int): Double {
         val avail = min(samples.size, end) - start.coerceAtLeast(0)
         if (avail < 256) return 261.63
-        // Analyze from the steady middle of the vowel slice
         val winLen = min(2048, avail)
         val winStart = (start + max(0, (avail - winLen) / 3)).coerceIn(0, samples.size - winLen)
         val halfWin = winLen / 2
-        val minLag = (sr / 880).coerceAtLeast(16)
+        val minLag = (sr / 660).coerceAtLeast(20)
         val maxLag = (sr / 75).coerceAtMost(halfWin - 2)
         if (maxLag <= minLag + 2) return 261.63
 
@@ -1497,6 +2247,29 @@ class OpenUtauVoicebankManager(context: Context) {
         }
         if (bestTau <= 0) return 261.63
 
+        // Guard against F1 formant / upper-harmonic false lock (e.g. ~784 Hz G5 on "a"):
+        // if an integer multiple lag (2x or 3x period) has an equally strong or deeper YIN dip, prefer the true fundamental.
+        val candFreq = sr.toDouble() / bestTau.toDouble()
+        if (candFreq > 390.0) {
+            for (mult in listOf(2, 3)) {
+                val center = bestTau * mult
+                if (center < maxLag - 2) {
+                    var bestSub = -1
+                    var bestSubVal = cmndf[bestTau] + 0.06
+                    for (t in max(minLag, center - 4)..min(maxLag, center + 4)) {
+                        if (cmndf[t] < bestSubVal) {
+                            bestSubVal = cmndf[t]
+                            bestSub = t
+                        }
+                    }
+                    if (bestSub > 0 && bestSubVal < 0.25) {
+                        bestTau = bestSub
+                        break
+                    }
+                }
+            }
+        }
+
         // Parabolic interpolation around bestTau for sub-sample precision
         val refinedTau = if (bestTau in (minLag + 1) until maxLag) {
             val s0 = cmndf[bestTau - 1]
@@ -1506,7 +2279,7 @@ class OpenUtauVoicebankManager(context: Context) {
             if (abs(denom) > 1e-9) bestTau + ((s0 - s2) / denom).coerceIn(-0.5, 0.5) else bestTau.toDouble()
         } else bestTau.toDouble()
 
-        return (sr.toDouble() / refinedTau).coerceIn(75.0, 880.0)
+        return (sr.toDouble() / refinedTau).coerceIn(75.0, 660.0)
     }
 
     private fun collectUnrolledEnvelope(clips: List<MidiClipModel>, param: EnvelopeParamType): List<Pair<Double, Float>> {
@@ -1576,10 +2349,10 @@ class OpenUtauVoicebankManager(context: Context) {
     }
 
     /**
-     * Lightweight RIFF PCM WAV reader (16-bit/24-bit/32-bit float mono or stereo -> mono float32).
+     * Lightweight RIFF PCM WAV reader (8/16/24/32-bit PCM & 32-bit float, including WAVE_FORMAT_EXTENSIBLE).
      */
     private fun readWavMonoNormalized(file: File): Pair<Int, FloatArray>? {
-        if (!file.exists() || file.length() < 44L || file.length() > 25_000_000L) return null
+        if (!file.exists() || file.length() < 44L || file.length() > 35_000_000L) return null
         val bytes = file.readBytes()
         val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         if (bytes.size < 44) return null
@@ -1587,6 +2360,7 @@ class OpenUtauVoicebankManager(context: Context) {
 
         var pos = 12
         var audioFmt = 1
+        var isFloatFmt = false
         var channels = 1
         var sr = 44100
         var bitsPerSample = 16
@@ -1596,18 +2370,26 @@ class OpenUtauVoicebankManager(context: Context) {
         while (pos + 8 <= bytes.size) {
             val id = String(bytes, pos, 4)
             val sz = bb.getInt(pos + 4)
+            if (sz < 0) break
             val body = pos + 8
             if (id == "fmt " && body + 16 <= bytes.size) {
                 audioFmt = bb.getShort(body).toInt() and 0xFFFF
                 channels = (bb.getShort(body + 2).toInt() and 0xFFFF).coerceAtLeast(1)
                 sr = bb.getInt(body + 4).coerceIn(8000, 192000)
                 bitsPerSample = bb.getShort(body + 14).toInt() and 0xFFFF
+                isFloatFmt = (audioFmt == 3)
+                if (audioFmt == 0xFFFE && body + 26 <= bytes.size) {
+                    val subFmt = bb.getShort(body + 24).toInt() and 0xFFFF
+                    isFloatFmt = (subFmt == 3)
+                }
             } else if (id == "data") {
                 dataOffset = body
                 dataSize = min(sz, bytes.size - body)
                 break
             }
-            pos = body + sz + (sz and 1)
+            val step = sz.toLong() + (sz and 1).toLong()
+            if (body + step > bytes.size) break
+            pos = (body + step).toInt()
         }
         if (dataOffset < 0 || dataSize <= 0) return null
 
@@ -1623,7 +2405,8 @@ class OpenUtauVoicebankManager(context: Context) {
             for (ch in 0 until channels) {
                 val p = base + ch * bytesPerSample
                 val v = when {
-                    audioFmt == 3 && bitsPerSample == 32 && p + 4 <= bytes.size -> bb.getFloat(p)
+                    isFloatFmt && bitsPerSample == 32 && p + 4 <= bytes.size -> bb.getFloat(p)
+                    !isFloatFmt && bitsPerSample == 32 && p + 4 <= bytes.size -> bb.getInt(p) / 2147483648f
                     bitsPerSample == 16 && p + 2 <= bytes.size -> bb.getShort(p) / 32768f
                     bitsPerSample == 24 && p + 3 <= bytes.size -> {
                         val b0 = bytes[p].toInt() and 0xFF
@@ -1631,9 +2414,10 @@ class OpenUtauVoicebankManager(context: Context) {
                         val b2 = bytes[p + 2].toInt()
                         ((b2 shl 16) or (b1 shl 8) or b0) / 8388608f
                     }
+                    bitsPerSample == 8 && p < bytes.size -> ((bytes[p].toInt() and 0xFF) - 128) / 128f
                     else -> 0f
                 }
-                acc += v
+                acc += if (v.isFinite()) v else 0f
             }
             mono[f] = (acc / channels).coerceIn(-1f, 1f)
         }

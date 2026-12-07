@@ -1610,6 +1610,15 @@ TSFDEF int tsf_note_on(tsf* f, int preset_index, int key, float vel)
 					}
 				}
 				if (!voice)
+				{
+					// No voice is in release; steal the oldest active voice so dense chords or sustain pedal cannot lock up note playback
+					for (v = f->voices; v != vEnd; v++)
+					{
+						if (v->playingPreset != -1 && (!voice || v->playIndex < voice->playIndex))
+							voice = v;
+					}
+				}
+				if (!voice)
 					continue;
 				tsf_voice_kill(voice);
 			}

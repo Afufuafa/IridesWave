@@ -30,6 +30,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -135,8 +136,8 @@ fun StudioInfoBar(
         else -> p.accentPlay
     }
 
-    val barShape = RoundedCornerShape(14.dp)
-    val chipShape = RoundedCornerShape(10.dp)
+    val barShape = StudioRoundedShape(14.dp)
+    val chipShape = StudioRoundedShape(10.dp)
     val glassFill = Brush.verticalGradient(
         colors = listOf(
             p.bgElevated.copy(alpha = if (p.isLight) 0.90f else 0.78f),

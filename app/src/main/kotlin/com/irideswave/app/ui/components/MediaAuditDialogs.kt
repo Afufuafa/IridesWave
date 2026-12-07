@@ -26,6 +26,7 @@ import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.storage.PublicAudioReference
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import java.io.File
 
 /**
@@ -69,7 +70,7 @@ fun PublicAudioDeleteAuditDialog(
         onDismissRequest = { if (!busy) onCancel() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(20.dp)
+        val shape = StudioRoundedShape(20.dp)
         Column(
             modifier = Modifier
                 .widthIn(max = 360.dp)
@@ -113,9 +114,9 @@ fun PublicAudioDeleteAuditDialog(
                 modifier = Modifier
                     .fillMaxWidth()
                     .heightIn(max = 140.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.bgPanel)
-                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(12.dp))
+                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(12.dp))
                     .verticalScroll(rememberScrollState())
                     .padding(10.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
@@ -169,7 +170,7 @@ fun PublicAudioDeleteAuditDialog(
                     onClick = onPackThenDelete,
                     enabled = !busy,
                     colors = ButtonDefaults.buttonColors(containerColor = p.accentPrimary, contentColor = Color.White),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
@@ -185,7 +186,7 @@ fun PublicAudioDeleteAuditDialog(
                     OutlinedButton(
                         onClick = onCancel,
                         enabled = !busy,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = StudioRoundedShape(12.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(s.cancel, color = p.textSecondary, fontSize = 12.sp)
@@ -193,7 +194,7 @@ fun PublicAudioDeleteAuditDialog(
                     OutlinedButton(
                         onClick = onForceDelete,
                         enabled = !busy,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = StudioRoundedShape(12.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
@@ -226,7 +227,7 @@ fun PrivateSampleDeleteAuditDialog(
         onDismissRequest = { if (!searching) onCancel() },
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(20.dp)
+        val shape = StudioRoundedShape(20.dp)
         Column(
             modifier = Modifier
                 .widthIn(max = 370.dp)
@@ -297,7 +298,7 @@ fun PrivateSampleDeleteAuditDialog(
                         onClick = onSearchPublicAndRelink,
                         enabled = !searching,
                         colors = ButtonDefaults.buttonColors(containerColor = p.accentPrimary, contentColor = Color.White),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = StudioRoundedShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
@@ -309,7 +310,7 @@ fun PrivateSampleDeleteAuditDialog(
                     OutlinedButton(
                         onClick = onCancel,
                         enabled = !searching,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = StudioRoundedShape(12.dp),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(s.cancel, color = p.textSecondary, fontSize = 12.sp)
@@ -320,7 +321,7 @@ fun PrivateSampleDeleteAuditDialog(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.bgPanel)
                         .clickable { deleteClipsChecked = !deleteClipsChecked }
                         .padding(horizontal = 10.dp, vertical = 6.dp),
@@ -350,7 +351,7 @@ fun PrivateSampleDeleteAuditDialog(
                 ) {
                     OutlinedButton(
                         onClick = onCancel,
-                        shape = RoundedCornerShape(12.dp),
+                        shape = StudioRoundedShape(12.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(s.cancel, color = p.textSecondary, fontSize = 12.sp)
@@ -358,7 +359,7 @@ fun PrivateSampleDeleteAuditDialog(
                     Button(
                         onClick = { onForceDelete(deleteClipsChecked) },
                         colors = ButtonDefaults.buttonColors(containerColor = p.accentArm, contentColor = Color.White),
-                        shape = RoundedCornerShape(12.dp),
+                        shape = StudioRoundedShape(12.dp),
                         modifier = Modifier.weight(1f)
                     ) {
                         Text(
@@ -382,7 +383,7 @@ fun RecoveryLoadingOverlay(
 ) {
     val p = LocalStudioPalette.current
     val s = LocalStrings.current
-    val shape = RoundedCornerShape(18.dp)
+    val shape = StudioRoundedShape(18.dp)
     Box(
         modifier = modifier
             .fillMaxSize()
@@ -430,7 +431,7 @@ fun RecoveryLoadingOverlay(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(6.dp)
-                    .clip(RoundedCornerShape(4.dp)),
+                    .clip(StudioRoundedShape(4.dp)),
                 color = p.accentPrimary,
                 trackColor = p.bgSurface
             )
@@ -465,7 +466,7 @@ fun ProjectDeleteConfirmDialog(
         onDismissRequest = onCancel,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val shape = RoundedCornerShape(20.dp)
+        val shape = StudioRoundedShape(20.dp)
         Column(
             modifier = Modifier
                 .widthIn(max = 350.dp)
@@ -516,7 +517,7 @@ fun ProjectDeleteConfirmDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.bgSurface.copy(alpha = 0.72f))
                         .padding(horizontal = 10.dp, vertical = 7.dp),
                     verticalArrangement = Arrangement.spacedBy(3.dp)
@@ -546,14 +547,14 @@ fun ProjectDeleteConfirmDialog(
             ) {
                 OutlinedButton(
                     onClick = onCancel,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     modifier = Modifier.weight(1f)
                 ) {
                     Text(s.cancel, color = p.textSecondary, fontSize = 12.sp)
                 }
                 Button(
                     onClick = onConfirmDelete,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = ButtonDefaults.buttonColors(containerColor = p.accentArm, contentColor = Color.White),
                     modifier = Modifier.weight(1f)
                 ) {

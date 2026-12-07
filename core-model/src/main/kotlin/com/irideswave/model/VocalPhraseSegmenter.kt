@@ -345,7 +345,7 @@ object VocalPhraseSegmenter {
         relEnvs: List<ClipEnvelopeLane>
     ): String {
         val sb = StringBuilder(256)
-        sb.append("v1|")
+        sb.append("v2|")
             .append(params.voicebankId).append('|')
             .append(params.voicebankRootDir).append('|')
             .append((params.bpm * 100.0).roundToLong()).append('|')

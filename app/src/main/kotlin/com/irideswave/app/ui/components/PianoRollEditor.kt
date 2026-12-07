@@ -71,6 +71,7 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.AnimationSpeed
 import com.irideswave.model.ClipArrangementOps
@@ -156,6 +157,7 @@ fun PianoRollEditor(
     onOpenChordGenerator: () -> Unit = {},
     isPlaying: Boolean = false,
     playheadFollowMode: PlayheadFollowMode = PlayheadFollowMode.PAGE_TURN,
+    smoothReturnAndLoopScrollAnimation: Boolean = true,
     defaultGridSnap: GridSnap,
     noteSnapEnabled: Boolean,
     snapSensitivity: Float,
@@ -168,6 +170,8 @@ fun PianoRollEditor(
     onEditGestureStart: () -> Unit,
     onNotesChanged: (List<MidiNoteModel>) -> Unit,
     onAuditionNote: (pitch: Int, velocity: Float) -> Unit,
+    onKeyAxisNoteOn: ((pitch: Int, velocity: Float) -> Unit)? = null,
+    onKeyAxisNoteOff: ((pitch: Int) -> Unit)? = null,
     onInfoHint: (String) -> Unit = {},
     noteClipboard: List<MidiNoteModel> = emptyList(),
     onUpdateNoteClipboard: ((List<MidiNoteModel>) -> Unit)? = null,
@@ -449,11 +453,25 @@ fun PianoRollEditor(
     }
 
     val latestPlayheadProvider by rememberUpdatedState(playheadBeatProvider)
+    val latestSmoothLoopAnim by rememberUpdatedState(smoothReturnAndLoopScrollAnimation)
+    val latestAnimSpeedPiano by rememberUpdatedState(animSpeed)
+    var isSmoothAnimatingPianoScroll by remember { mutableStateOf(false) }
+    var smoothPianoScrollJob by remember { mutableStateOf<Job?>(null) }
+    LaunchedEffect(isUserPianoScrolling) {
+        if (isUserPianoScrolling) smoothPianoScrollJob?.cancel()
+    }
     LaunchedEffect(isPlaying, playheadFollowMode, beatPx, gridViewportWidthPx) {
         if (!isPlaying || playheadFollowMode == PlayheadFollowMode.OFF) return@LaunchedEffect
+        var prevBeat = Double.NaN
         while (true) {
             withFrameNanos {
                 val beatNow = latestPlayheadProvider()
+                if (isSmoothAnimatingPianoScroll) {
+                    prevBeat = beatNow
+                    return@withFrameNanos
+                }
+                val wrappedBack = !prevBeat.isNaN() && beatNow < prevBeat - 0.25
+                prevBeat = beatNow
                 val target = playheadFollowGuard.computeTargetScrollPx(
                     isPlaying = true,
                     mode = playheadFollowMode,
@@ -464,11 +482,29 @@ fun PianoRollEditor(
                     nowMs = SystemClock.uptimeMillis()
                 )
                 if (target != null && target != horizontalScroll.value) {
-                    isProgrammaticPianoScroll = true
-                    try {
-                        horizontalScroll.dispatchRawDelta((target - horizontalScroll.value).toFloat())
-                    } finally {
-                        isProgrammaticPianoScroll = false
+                    if (wrappedBack && latestSmoothLoopAnim && latestAnimSpeedPiano != AnimationSpeed.OFF && abs(target - horizontalScroll.value) > 20) {
+                        smoothPianoScrollJob?.cancel()
+                        smoothPianoScrollJob = scope.launch {
+                            isProgrammaticPianoScroll = true
+                            isSmoothAnimatingPianoScroll = true
+                            try {
+                                val durMs = StudioMotion.durationMs(340, latestAnimSpeedPiano).coerceIn(110, 650)
+                                horizontalScroll.animateScrollTo(
+                                    value = target.coerceIn(0, horizontalScroll.maxValue),
+                                    animationSpec = tween(durationMillis = durMs, easing = FastOutSlowInEasing)
+                                )
+                            } finally {
+                                isSmoothAnimatingPianoScroll = false
+                                isProgrammaticPianoScroll = false
+                            }
+                        }
+                    } else {
+                        isProgrammaticPianoScroll = true
+                        try {
+                            horizontalScroll.dispatchRawDelta((target - horizontalScroll.value).toFloat())
+                        } finally {
+                            isProgrammaticPianoScroll = false
+                        }
                     }
                 }
             }
@@ -708,6 +744,8 @@ fun PianoRollEditor(
     val clipMetaCallback by rememberUpdatedState(onUpdateClipMeta)
     val editStartCb by rememberUpdatedState(onEditGestureStart)
     val auditionCb by rememberUpdatedState(onAuditionNote)
+    val keyAxisNoteOnCb by rememberUpdatedState(onKeyAxisNoteOn)
+    val keyAxisNoteOffCb by rememberUpdatedState(onKeyAxisNoteOff)
     val switchTrackClipCb by rememberUpdatedState(onSwitchToTrackClip)
     val currentGridSnap by rememberUpdatedState(gridSnap)
     val currentSnapEnabled by rememberUpdatedState(noteSnapEnabled)
@@ -887,7 +925,7 @@ fun PianoRollEditor(
             Row(
                 modifier = Modifier
                     .height(26.dp)
-                    .clip(RoundedCornerShape(13.dp))
+                    .clip(StudioRoundedShape(13.dp))
                     .background(p.bgSurface)
                     .padding(2.dp),
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -948,7 +986,7 @@ fun PianoRollEditor(
             Row(
                 modifier = Modifier
                     .height(26.dp)
-                    .clip(RoundedCornerShape(13.dp))
+                    .clip(StudioRoundedShape(13.dp))
                     .background(p.bgSurface)
                     .padding(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -963,7 +1001,7 @@ fun PianoRollEditor(
                     Box(
                         modifier = Modifier
                             .height(22.dp)
-                            .clip(RoundedCornerShape(11.dp))
+                            .clip(StudioRoundedShape(11.dp))
                             .background(if (active) p.accentSecondary else Color.Transparent)
                             .clickable {
                                 foldMode = fm
@@ -990,7 +1028,7 @@ fun PianoRollEditor(
             Row(
                 modifier = Modifier
                     .height(26.dp)
-                    .clip(RoundedCornerShape(13.dp))
+                    .clip(StudioRoundedShape(13.dp))
                     .background(p.bgSurface)
                     .padding(2.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1011,7 +1049,7 @@ fun PianoRollEditor(
                     Box(
                         modifier = Modifier
                             .height(22.dp)
-                            .clip(RoundedCornerShape(11.dp))
+                            .clip(StudioRoundedShape(11.dp))
                             .background(
                                 when {
                                     active && snap == GridSnap.FREE -> p.accentPrimary
@@ -1046,7 +1084,7 @@ fun PianoRollEditor(
             Box(
                 modifier = Modifier
                     .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.accentPrimary.copy(alpha = 0.16f))
                     .clickable { showQuantizeDialog = true }
                     .padding(horizontal = 7.dp),
@@ -1091,7 +1129,7 @@ fun PianoRollEditor(
             Box(
                 modifier = Modifier
                     .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(Color(0xFFD492B4L).copy(alpha = 0.18f))
                     .clickable {
                         val sortedNotes = clip.notes.sortedBy { it.startBeat }
@@ -1125,7 +1163,7 @@ fun PianoRollEditor(
                 Row(
                     modifier = Modifier
                         .height(24.dp)
-                        .clip(RoundedCornerShape(12.dp))
+                        .clip(StudioRoundedShape(12.dp))
                         .background(
                             if (showVocalWaveform) p.accentPlay.copy(alpha = 0.22f)
                             else p.bgSurface
@@ -1133,7 +1171,7 @@ fun PianoRollEditor(
                         .border(
                             width = 0.6.dp,
                             color = if (showVocalWaveform) p.accentPlay.copy(alpha = 0.55f) else p.borderHairline,
-                            shape = RoundedCornerShape(12.dp)
+                            shape = StudioRoundedShape(12.dp)
                         )
                         .clickable {
                             onToggleShowVocalWaveform(!showVocalWaveform)
@@ -1163,12 +1201,12 @@ fun PianoRollEditor(
             Row(
                 modifier = Modifier
                     .height(24.dp)
-                    .clip(RoundedCornerShape(12.dp))
+                    .clip(StudioRoundedShape(12.dp))
                     .background(p.accentPrimary.copy(alpha = 0.16f))
                     .border(
                         width = 0.6.dp,
                         color = p.accentPrimary.copy(alpha = 0.42f),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = StudioRoundedShape(12.dp)
                     )
                     .clickable {
                         onOpenChordGenerator()
@@ -1199,9 +1237,9 @@ fun PianoRollEditor(
             Row(
                 modifier = Modifier
                     .height(26.dp)
-                    .clip(RoundedCornerShape(13.dp))
+                    .clip(StudioRoundedShape(13.dp))
                     .background(p.bgSurface)
-                    .border(0.6.dp, p.borderHairline, RoundedCornerShape(13.dp))
+                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(13.dp))
                     .padding(horizontal = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -1253,7 +1291,7 @@ fun PianoRollEditor(
             Row(
                 modifier = Modifier
                     .height(26.dp)
-                    .clip(RoundedCornerShape(13.dp))
+                    .clip(StudioRoundedShape(13.dp))
                     .background(p.bgSurface)
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -1542,6 +1580,29 @@ fun PianoRollEditor(
 
                                         var activePointerId = down.id
                                         var isTwoFingerPan = false
+                                        var lastViewportX = down.position.x - horizontalScroll.value.toFloat()
+                                        val edgeZonePx = 44.dp.toPx()
+                                        val minSpeedPx = 170.dp.toPx()
+                                        val maxSpeedPx = 920.dp.toPx()
+                                        var scrubAutoScrollJob: Job? = scope.launch {
+                                            runEdgeAutoScrollLoop(
+                                                horizontalScroll = horizontalScroll,
+                                                viewportWidthProvider = { gridViewportWidthPx.toFloat() },
+                                                pointerViewportXProvider = {
+                                                    if (isTwoFingerPan) Float.NaN else lastViewportX
+                                                },
+                                                edgeZonePx = edgeZonePx,
+                                                minSpeedPxPerSec = minSpeedPx,
+                                                maxSpeedPxPerSec = maxSpeedPx,
+                                                onProgrammaticScroll = { isProgrammaticPianoScroll = it },
+                                                onNearRightEnd = { extraBars = visibleBars + 16 },
+                                                onScrolled = { _, _ ->
+                                                    if (!isTwoFingerPan && lastViewportX.isFinite()) {
+                                                        seekAtX(lastViewportX + horizontalScroll.value.toFloat())
+                                                    }
+                                                }
+                                            )
+                                        }
 
                                         try {
                                             while (true) {
@@ -1557,6 +1618,8 @@ fun PianoRollEditor(
                                                         isTwoFingerPan = true
                                                         isScrubbingPlayhead = false
                                                         isPianoTwoFingerPanning = true
+                                                        scrubAutoScrollJob?.cancel()
+                                                        scrubAutoScrollJob = null
                                                     }
                                                     var sumDx = 0f
                                                     for (ch in pressed) {
@@ -1588,9 +1651,11 @@ fun PianoRollEditor(
                                                     activePointerId = it.id
                                                 }
                                                 ch.consume()
+                                                lastViewportX = ch.position.x - horizontalScroll.value.toFloat()
                                                 seekAtX(ch.position.x)
                                             }
                                         } finally {
+                                            scrubAutoScrollJob?.cancel()
                                             isScrubbingPlayhead = false
                                             if (isTwoFingerPan) {
                                                 isPianoTwoFingerPanning = false
@@ -1691,23 +1756,62 @@ fun PianoRollEditor(
                         animPcFloat to animAlpha
                     }
 
+                    DisposableEffect(activeTrackIndex) {
+                        onDispose {
+                            pressedAxisPitch?.let { pHeld ->
+                                keyAxisNoteOffCb?.invoke(pHeld)
+                                pressedAxisPitch = null
+                            }
+                        }
+                    }
+
                     Box(
                         modifier = Modifier
                             .width(keyAxisWidth)
                             .fillMaxHeight()
-                            .verticalScroll(verticalScroll)
+                            .verticalScroll(verticalScroll, enabled = false)
                             .background(p.bgPanel)
                             .pointerInput(visiblePitches, rowPx) {
-                                awaitPointerEventScope {
-                                    while (true) {
-                                        val event = awaitPointerEvent(PointerEventPass.Initial)
-                                        if (event.type == PointerEventType.Press) {
-                                            val y = event.changes.firstOrNull()?.position?.y ?: continue
-                                            val row = floor(y / rowPx).toInt().coerceIn(0, latestVisiblePitches.lastIndex)
-                                            val pitch = latestVisiblePitches[row]
-                                            pressedAxisPitch = pitch
-                                            auditionCb(pitch, 0.85f)
-                                        } else if (event.type == PointerEventType.Release) {
+                                awaitEachGesture {
+                                    val down = awaitFirstDown(requireUnconsumed = false)
+                                    down.consume()
+                                    if (latestVisiblePitches.isEmpty()) return@awaitEachGesture
+                                    fun pitchAtY(y: Float): Int {
+                                        val row = floor(y / rowPx).toInt().coerceIn(0, latestVisiblePitches.lastIndex)
+                                        return latestVisiblePitches[row]
+                                    }
+                                    var activePitch = pitchAtY(down.position.y)
+                                    pressedAxisPitch = activePitch
+                                    if (keyAxisNoteOnCb != null) {
+                                        keyAxisNoteOnCb?.invoke(activePitch, 0.85f)
+                                    } else {
+                                        auditionCb(activePitch, 0.85f)
+                                    }
+                                    try {
+                                        while (true) {
+                                            val event = awaitPointerEvent(PointerEventPass.Initial)
+                                            val change = event.changes.firstOrNull { it.id == down.id }
+                                                ?: event.changes.firstOrNull()
+                                                ?: break
+                                            change.consume()
+                                            if (!change.pressed) {
+                                                break
+                                            }
+                                            val nextPitch = pitchAtY(change.position.y)
+                                            if (nextPitch != activePitch) {
+                                                keyAxisNoteOffCb?.invoke(activePitch)
+                                                activePitch = nextPitch
+                                                pressedAxisPitch = activePitch
+                                                if (keyAxisNoteOnCb != null) {
+                                                    keyAxisNoteOnCb?.invoke(activePitch, 0.85f)
+                                                } else {
+                                                    auditionCb(activePitch, 0.85f)
+                                                }
+                                            }
+                                        }
+                                    } finally {
+                                        keyAxisNoteOffCb?.invoke(activePitch)
+                                        if (pressedAxisPitch == activePitch) {
                                             pressedAxisPitch = null
                                         }
                                     }
@@ -2371,6 +2475,171 @@ fun PianoRollEditor(
                                             var lastResizedDur = 0.0
                                             var accumX = 0f
                                             var accumY = 0f
+                                            var lastNoteViewportX = downPos.x - horizontalScroll.value.toFloat()
+                                            var lastNoteViewportY = downPos.y - verticalScroll.value.toFloat()
+                                            val edgeZonePx = 44.dp.toPx()
+                                            val minSpeedPx = 170.dp.toPx()
+                                            val maxSpeedPx = 920.dp.toPx()
+                                            var noteAutoScrollJob: Job? = null
+
+                                            fun applyActiveNoteDrag(curPos: Offset) {
+                                                when (dragMode) {
+                                                    1 -> {
+                                                        val rect = Rect(
+                                                            left = min(downPos.x, curPos.x),
+                                                            top = min(downPos.y, curPos.y),
+                                                            right = max(downPos.x, curPos.x),
+                                                            bottom = max(downPos.y, curPos.y)
+                                                        )
+                                                        marqueeRect = rect
+                                                        val boxStartRel = (rect.left / beatPx).toDouble() - c0.startBeat
+                                                        val boxEndRel = (rect.right / beatPx).toDouble() - c0.startBeat
+                                                        val topRow = floor(rect.top / rowPx).toInt().coerceIn(0, pitches.lastIndex)
+                                                        val botRow = floor(rect.bottom / rowPx).toInt().coerceIn(0, pitches.lastIndex)
+                                                        selectedNoteIds = latestClip.notes.filter { n ->
+                                                            val r = pToRow[n.pitch]
+                                                            r != null && r in topRow..botRow &&
+                                                                (n.startBeat + n.durationBeats) >= boxStartRel &&
+                                                                n.startBeat <= boxEndRel
+                                                        }.map { it.id }.toSet()
+                                                    }
+                                                    2 -> {
+                                                        val deltaBeats = (accumX / beatPx).toDouble()
+                                                        val deltaRows = round(accumY / rowPx).toInt()
+                                                        val updated = latestClip.notes.map { n ->
+                                                            val orig = origNotesMap[n.id] ?: return@map n
+                                                            val origRow = pToRow[orig.pitch]
+                                                            val newPitch = if (origRow != null) {
+                                                                pitches[(origRow + deltaRows).coerceIn(0, pitches.lastIndex)]
+                                                            } else {
+                                                                (orig.pitch - deltaRows).coerceIn(minPitch, maxPitch)
+                                                            }
+                                                            val newStart = snapRelBeat(
+                                                                orig.startBeat + deltaBeats,
+                                                                (512.0 - orig.durationBeats).coerceAtLeast(0.0)
+                                                            )
+                                                            n.copy(pitch = newPitch, startBeat = newStart)
+                                                        }
+                                                        commitNotesWithAutoExpand(updated.sortedBy { it.startBeat }, latestClip)
+                                                    }
+                                                    3 -> {
+                                                        val orig = origNotesMap.values.firstOrNull()
+                                                        if (orig != null) {
+                                                            val rawDur = orig.durationBeats + (accumX / beatPx).toDouble()
+                                                            val newDur = snapDuration(rawDur, (512.0 - orig.startBeat).coerceAtLeast(0.0625))
+                                                            lastResizedDur = newDur
+                                                            commitNotesWithAutoExpand(
+                                                                latestClip.notes.map { if (it.id == orig.id) it.copy(durationBeats = newDur) else it },
+                                                                latestClip
+                                                            )
+                                                        }
+                                                    }
+                                                    4 -> {
+                                                        val curRow = floor(curPos.y / rowPx).toInt().coerceIn(0, pitches.lastIndex)
+                                                        val curPitch = pitches[curRow]
+                                                        if (curPitch != pencilPitch && currentAudition) auditionCb(curPitch, 0.85f)
+                                                        pencilPitch = curPitch
+                                                        if (abs(accumX) > 6f) {
+                                                            drawDraggedHorizontally = true
+                                                        }
+                                                        if (drawDraggedHorizontally) {
+                                                            val curRel = ((curPos.x / beatPx).toDouble() - c0.startBeat).coerceIn(0.0, 512.0)
+                                                            val minGridDur = if (currentSnapEnabled && currentGridSnap.beats > 0.0) currentGridSnap.beats else 0.0625
+                                                            val startB: Double
+                                                            val durB: Double
+                                                            if (curRel >= pencilAnchorRel) {
+                                                                startB = pencilAnchorRel
+                                                                durB = snapDuration(
+                                                                    curRel - pencilAnchorRel,
+                                                                    (512.0 - pencilAnchorRel).coerceAtLeast(0.0625)
+                                                                )
+                                                            } else {
+                                                                startB = snapRelBeat(curRel, pencilAnchorRel)
+                                                                val endB = (pencilAnchorRel + minGridDur).coerceAtMost(512.0)
+                                                                durB = (endB - startB).coerceIn(minGridDur, (512.0 - startB).coerceAtLeast(0.0625))
+                                                            }
+                                                            lastCreatedNoteDurationBeats = durB.coerceAtLeast(0.0625)
+                                                            drawingNoteRel = drawingNoteRel?.copy(
+                                                                pitch = curPitch,
+                                                                startBeat = startB,
+                                                                durationBeats = durB
+                                                            )
+                                                        } else {
+                                                            drawingNoteRel = drawingNoteRel?.copy(pitch = curPitch)
+                                                        }
+                                                    }
+                                                    5 -> {
+                                                        val deltaVel = (-accumY / 150f)
+                                                        var previewVel = 0.85f
+                                                        val updated = latestClip.notes.map { n ->
+                                                            val orig = origNotesMap[n.id] ?: return@map n
+                                                            val nv = (orig.velocity + deltaVel).coerceIn(0.05f, 1.0f)
+                                                            previewVel = nv
+                                                            n.copy(velocity = nv)
+                                                        }
+                                                        activeVelocityHud = curPos to previewVel
+                                                        notesCallback(updated)
+                                                    }
+                                                    6 -> {
+                                                        val orig = origNotesMap.values.firstOrNull()
+                                                        if (orig != null) {
+                                                            val origEnd = orig.startBeat + orig.durationBeats
+                                                            val minDur = if (currentSnapEnabled && currentGridSnap.beats > 0.0) {
+                                                                min(currentGridSnap.beats, origEnd.coerceAtLeast(0.0625))
+                                                            } else {
+                                                                0.0625
+                                                            }.coerceAtLeast(0.0625)
+                                                            val maxStart = (origEnd - minDur).coerceAtLeast(0.0)
+                                                            val rawStart = (orig.startBeat + (accumX / beatPx).toDouble()).coerceIn(0.0, maxStart)
+                                                            val newStart = snapRelBeat(rawStart, maxStart).coerceIn(0.0, maxStart)
+                                                            val newDur = (origEnd - newStart).coerceAtLeast(0.0625)
+                                                            lastResizedDur = newDur
+                                                            commitNotesWithAutoExpand(
+                                                                latestClip.notes.map {
+                                                                    if (it.id == orig.id) it.copy(startBeat = newStart, durationBeats = newDur) else it
+                                                                }.sortedBy { it.startBeat },
+                                                                latestClip
+                                                            )
+                                                        }
+                                                    }
+                                                }
+                                            }
+
+                                            fun ensureNoteAutoScrollRunning() {
+                                                if (noteAutoScrollJob != null) return
+                                                noteAutoScrollJob = scope.launch {
+                                                    runEdgeAutoScrollLoop(
+                                                        horizontalScroll = horizontalScroll,
+                                                        viewportWidthProvider = { viewportWidthPx },
+                                                        pointerViewportXProvider = {
+                                                            if (moved && !isTwoFingerPan && (dragMode in 1..4 || dragMode == 6)) lastNoteViewportX else Float.NaN
+                                                        },
+                                                        edgeZonePx = edgeZonePx,
+                                                        minSpeedPxPerSec = minSpeedPx,
+                                                        maxSpeedPxPerSec = maxSpeedPx,
+                                                        verticalScroll = verticalScroll,
+                                                        viewportHeightProvider = { viewportHeightPx },
+                                                        pointerViewportYProvider = {
+                                                            if (moved && !isTwoFingerPan && (dragMode == 1 || dragMode == 2 || dragMode == 4)) {
+                                                                lastNoteViewportY
+                                                            } else Float.NaN
+                                                        },
+                                                        onProgrammaticScroll = { isProgrammaticPianoScroll = it },
+                                                        onNearRightEnd = { extraBars = visibleBars + 16 },
+                                                        onScrolled = { dx, dy ->
+                                                            if (moved && !isTwoFingerPan && (dragMode in 1..4 || dragMode == 6)) {
+                                                                accumX += dx
+                                                                accumY += dy
+                                                                val syntheticPos = Offset(
+                                                                    (lastNoteViewportX + horizontalScroll.value.toFloat()).coerceAtLeast(0f),
+                                                                    (lastNoteViewportY + verticalScroll.value.toFloat()).coerceAtLeast(0f)
+                                                                )
+                                                                applyActiveNoteDrag(syntheticPos)
+                                                            }
+                                                        }
+                                                    )
+                                                }
+                                            }
 
                                             val startImmediateNoteDraw = (modeNow == PianoRollMode.PENCIL && canCreateNoteAtDown) || isSelectEmptyDoubleTapDown
                                             if (startImmediateNoteDraw) {
@@ -2419,6 +2688,7 @@ fun PianoRollEditor(
                                                 }
                                             } else null
 
+                                            try {
                                             while (true) {
                                                 val event = awaitPointerEvent()
                                                 val pressed = event.changes.filter { it.pressed }
@@ -2444,7 +2714,7 @@ fun PianoRollEditor(
                                                                 )
                                                             }
                                                             drawingNoteRel = null
-                                                        } else if (dragMode == 3) {
+                                                        } else if (dragMode == 3 || dragMode == 6) {
                                                             if (lastResizedDur > 0.0) {
                                                                 lastCreatedNoteDurationBeats = lastResizedDur.coerceAtLeast(0.0625)
                                                             }
@@ -2532,6 +2802,8 @@ fun PianoRollEditor(
                                                             }
                                                         }
                                                     }
+                                                    noteAutoScrollJob?.cancel()
+                                                    noteAutoScrollJob = null
                                                     if (isTwoFingerPan) {
                                                         isPianoTwoFingerPanning = false
                                                         lastEmptyTapMs = 0L
@@ -2543,6 +2815,8 @@ fun PianoRollEditor(
                                                 }
 
                                                 if (longPressTriggered) {
+                                                    noteAutoScrollJob?.cancel()
+                                                    noteAutoScrollJob = null
                                                     pressed.forEach { it.consume() }
                                                     continue
                                                 }
@@ -2550,6 +2824,8 @@ fun PianoRollEditor(
                                                 if (pressed.size >= 2) {
                                                     longPressJob?.cancel()
                                                     longPressJob = null
+                                                    noteAutoScrollJob?.cancel()
+                                                    noteAutoScrollJob = null
                                                     if (!isTwoFingerPan) {
                                                         isTwoFingerPan = true
                                                         isPianoTwoFingerPanning = true
@@ -2601,10 +2877,14 @@ fun PianoRollEditor(
                                                             targetIds = if (hitNote.id in selectedNoteIds) selectedNoteIds else setOf(hitNote.id)
                                                             selectedNoteIds = targetIds
                                                             origNotesMap = latestClip.notes.filter { it.id in targetIds }.associateBy { it.id }
+                                                            val leftEdgePx = ((c0.startBeat + hitNote.startBeat) * beatPx).toFloat()
                                                             val rightEdgePx = ((c0.startBeat + hitNote.startBeat + hitNote.durationBeats) * beatPx).toFloat()
+                                                            val noteWidthPx = (rightEdgePx - leftEdgePx).coerceAtLeast(1f)
+                                                            val edgeHitPx = min(18.dp.toPx(), noteWidthPx * 0.34f)
                                                             dragMode = when {
                                                                 modeNow == PianoRollMode.VELOCITY -> 5
-                                                                (rightEdgePx - downPos.x) <= 18.dp.toPx() && targetIds.size == 1 -> 3
+                                                                targetIds.size == 1 && (rightEdgePx - downPos.x) <= edgeHitPx -> 3
+                                                                targetIds.size == 1 && (downPos.x - leftEdgePx) <= edgeHitPx -> 6
                                                                 else -> 2
                                                             }
                                                             if (!checkpointPushed) {
@@ -2620,105 +2900,17 @@ fun PianoRollEditor(
                                                 if (moved) {
                                                     ch.consume()
                                                     val curPos = ch.position
-                                                    when (dragMode) {
-                                                        1 -> {
-                                                            val rect = Rect(
-                                                                left = min(downPos.x, curPos.x),
-                                                                top = min(downPos.y, curPos.y),
-                                                                right = max(downPos.x, curPos.x),
-                                                                bottom = max(downPos.y, curPos.y)
-                                                            )
-                                                            marqueeRect = rect
-                                                            val boxStartRel = (rect.left / beatPx).toDouble() - c0.startBeat
-                                                            val boxEndRel = (rect.right / beatPx).toDouble() - c0.startBeat
-                                                            val topRow = floor(rect.top / rowPx).toInt().coerceIn(0, pitches.lastIndex)
-                                                            val botRow = floor(rect.bottom / rowPx).toInt().coerceIn(0, pitches.lastIndex)
-                                                            selectedNoteIds = latestClip.notes.filter { n ->
-                                                                val r = pToRow[n.pitch]
-                                                                r != null && r in topRow..botRow &&
-                                                                    (n.startBeat + n.durationBeats) >= boxStartRel &&
-                                                                    n.startBeat <= boxEndRel
-                                                            }.map { it.id }.toSet()
-                                                        }
-                                                        2 -> {
-                                                            val deltaBeats = (accumX / beatPx).toDouble()
-                                                            val deltaRows = round(accumY / rowPx).toInt()
-                                                            val updated = latestClip.notes.map { n ->
-                                                                val orig = origNotesMap[n.id] ?: return@map n
-                                                                val origRow = pToRow[orig.pitch]
-                                                                val newPitch = if (origRow != null) {
-                                                                    pitches[(origRow + deltaRows).coerceIn(0, pitches.lastIndex)]
-                                                                } else {
-                                                                    (orig.pitch - deltaRows).coerceIn(minPitch, maxPitch)
-                                                                }
-                                                                val newStart = snapRelBeat(
-                                                                    orig.startBeat + deltaBeats,
-                                                                    (512.0 - orig.durationBeats).coerceAtLeast(0.0)
-                                                                )
-                                                                n.copy(pitch = newPitch, startBeat = newStart)
-                                                            }
-                                                            commitNotesWithAutoExpand(updated.sortedBy { it.startBeat }, latestClip)
-                                                        }
-                                                        3 -> {
-                                                            val orig = origNotesMap.values.firstOrNull()
-                                                            if (orig != null) {
-                                                                val rawDur = orig.durationBeats + (accumX / beatPx).toDouble()
-                                                                val newDur = snapDuration(rawDur, (512.0 - orig.startBeat).coerceAtLeast(0.0625))
-                                                                lastResizedDur = newDur
-                                                                commitNotesWithAutoExpand(
-                                                                    latestClip.notes.map { if (it.id == orig.id) it.copy(durationBeats = newDur) else it },
-                                                                    latestClip
-                                                                )
-                                                            }
-                                                        }
-                                                        4 -> {
-                                                            val curRow = floor(curPos.y / rowPx).toInt().coerceIn(0, pitches.lastIndex)
-                                                            val curPitch = pitches[curRow]
-                                                            if (curPitch != pencilPitch && currentAudition) auditionCb(curPitch, 0.85f)
-                                                            pencilPitch = curPitch
-                                                            if (abs(accumX) > 6f) {
-                                                                drawDraggedHorizontally = true
-                                                            }
-                                                            if (drawDraggedHorizontally) {
-                                                                val curRel = ((curPos.x / beatPx).toDouble() - c0.startBeat).coerceIn(0.0, 512.0)
-                                                                val minGridDur = if (currentSnapEnabled && currentGridSnap.beats > 0.0) currentGridSnap.beats else 0.0625
-                                                                val startB: Double
-                                                                val durB: Double
-                                                                if (curRel >= pencilAnchorRel) {
-                                                                    startB = pencilAnchorRel
-                                                                    durB = snapDuration(
-                                                                        curRel - pencilAnchorRel,
-                                                                        (512.0 - pencilAnchorRel).coerceAtLeast(0.0625)
-                                                                    )
-                                                                } else {
-                                                                    startB = snapRelBeat(curRel, pencilAnchorRel)
-                                                                    val endB = (pencilAnchorRel + minGridDur).coerceAtMost(512.0)
-                                                                    durB = (endB - startB).coerceIn(minGridDur, (512.0 - startB).coerceAtLeast(0.0625))
-                                                                }
-                                                                lastCreatedNoteDurationBeats = durB.coerceAtLeast(0.0625)
-                                                                drawingNoteRel = drawingNoteRel?.copy(
-                                                                    pitch = curPitch,
-                                                                    startBeat = startB,
-                                                                    durationBeats = durB
-                                                                )
-                                                            } else {
-                                                                drawingNoteRel = drawingNoteRel?.copy(pitch = curPitch)
-                                                            }
-                                                        }
-                                                        5 -> {
-                                                            val deltaVel = (-accumY / 150f)
-                                                            var previewVel = 0.85f
-                                                            val updated = latestClip.notes.map { n ->
-                                                                val orig = origNotesMap[n.id] ?: return@map n
-                                                                val nv = (orig.velocity + deltaVel).coerceIn(0.05f, 1.0f)
-                                                                previewVel = nv
-                                                                n.copy(velocity = nv)
-                                                            }
-                                                            activeVelocityHud = curPos to previewVel
-                                                            notesCallback(updated)
-                                                        }
+                                                    lastNoteViewportX = curPos.x - horizontalScroll.value.toFloat()
+                                                    lastNoteViewportY = curPos.y - verticalScroll.value.toFloat()
+                                                    if (dragMode in 1..4 || dragMode == 6) {
+                                                        ensureNoteAutoScrollRunning()
                                                     }
+                                                    applyActiveNoteDrag(curPos)
                                                 }
+                                            }
+                                            } finally {
+                                                noteAutoScrollJob?.cancel()
+                                                noteAutoScrollJob = null
                                             }
                                         }
                                     }
@@ -3191,9 +3383,9 @@ fun PianoRollEditor(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .padding(10.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(StudioRoundedShape(10.dp))
                                         .background(p.bgElevated.copy(alpha = 0.94f))
-                                        .glassBorder(RoundedCornerShape(10.dp))
+                                        .glassBorder(StudioRoundedShape(10.dp))
                                         .padding(horizontal = 10.dp, vertical = 4.dp)
                                 ) {
                                     Text(
@@ -3214,9 +3406,9 @@ fun PianoRollEditor(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
                                     .padding(10.dp)
-                                    .clip(RoundedCornerShape(10.dp))
+                                    .clip(StudioRoundedShape(10.dp))
                                     .background(p.bgElevated.copy(alpha = 0.94f))
-                                    .glassBorder(RoundedCornerShape(10.dp))
+                                    .glassBorder(StudioRoundedShape(10.dp))
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
@@ -3407,7 +3599,7 @@ fun PianoRollEditor(
                                 Row(
                                     modifier = Modifier
                                         .height(26.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(StudioRoundedShape(10.dp))
                                         .background(p.bgSurface)
                                         .clickable { envParamMenuOpen = true }
                                         .padding(horizontal = 10.dp),
@@ -3459,7 +3651,7 @@ fun PianoRollEditor(
                             Row(
                                 modifier = Modifier
                                     .height(26.dp)
-                                    .clip(RoundedCornerShape(13.dp))
+                                    .clip(StudioRoundedShape(13.dp))
                                     .background(p.bgSurface)
                                     .padding(2.dp),
                                 horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -3472,7 +3664,7 @@ fun PianoRollEditor(
                                     Box(
                                         modifier = Modifier
                                             .height(22.dp)
-                                            .clip(RoundedCornerShape(11.dp))
+                                            .clip(StudioRoundedShape(11.dp))
                                             .background(if (sel) p.accentPlay else Color.Transparent)
                                             .clickable { envSubMode = sm; onInfoHint("${s.modeEnvelope}: $lbl") }
                                             .padding(horizontal = 10.dp),
@@ -3496,7 +3688,7 @@ fun PianoRollEditor(
                                 Box(
                                     modifier = Modifier
                                         .height(26.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(StudioRoundedShape(10.dp))
                                         .background(p.accentArm.copy(alpha = 0.16f))
                                         .clickable {
                                             editStartCb()
@@ -3966,7 +4158,7 @@ fun PianoRollEditor(
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
                                             .padding(4.dp)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(StudioRoundedShape(8.dp))
                                             .background(p.bgElevated.copy(alpha = 0.92f))
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
                                     ) {
@@ -3993,7 +4185,7 @@ fun PianoRollEditor(
         AlertDialog(
             onDismissRequest = { showQuantizeDialog = false },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = {
                 Text(
                     text = s.quantizeTitle,
@@ -4020,7 +4212,7 @@ fun PianoRollEditor(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(28.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(StudioRoundedShape(8.dp))
                                     .background(if (active) p.accentPrimary else p.bgSurface)
                                     .clickable { quantizeOptions = quantizeOptions.copy(grid = g) },
                                 contentAlignment = Alignment.Center
@@ -4083,7 +4275,7 @@ fun PianoRollEditor(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(p.bgSurface)
                             .clickable {
                                 quantizeOptions = quantizeOptions.copy(quantizeDuration = !quantizeOptions.quantizeDuration)
@@ -4141,7 +4333,7 @@ fun PianoRollEditor(
                 lyricDialogSingleNoteId = null
             },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = {
                 Text(
                     text = when {
@@ -4298,7 +4490,7 @@ private fun ClipInspectorSidebar(
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         // 1. Clip Gain Control (-24 dB .. +12 dB) — First Position, unified with Audio Clip Gain!
-        val gainCardShape = RoundedCornerShape(11.dp)
+        val gainCardShape = StudioRoundedShape(11.dp)
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -4336,7 +4528,7 @@ private fun ClipInspectorSidebar(
                         modifier = Modifier
                             .weight(1f)
                             .height(22.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(StudioRoundedShape(7.dp))
                             .background(if (isActivePreset) accentColor.copy(alpha = 0.20f) else p.bgSurface)
                             .clickable { onUpdateClipMeta(clip.copy(clipGain = lin)) },
                         contentAlignment = Alignment.Center
@@ -4387,7 +4579,7 @@ private fun ClipInspectorSidebar(
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(24.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(StudioRoundedShape(7.dp))
                             .background(p.bgSurface)
                             .clickable { denMenuOpen = true }
                             .padding(horizontal = 6.dp),
@@ -4427,7 +4619,7 @@ private fun ClipInspectorSidebar(
         InspectorSectionCard(title = s.clipScaleLabel, trailing = {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(StudioRoundedShape(7.dp))
                     .background(if (clip.scaleEnabled) p.accentSecondary else p.bgSurface)
                     .clickable { onUpdateClipMeta(clip.copy(scaleEnabled = !clip.scaleEnabled)) }
                     .padding(horizontal = 7.dp, vertical = 2.dp)
@@ -4460,7 +4652,7 @@ private fun ClipInspectorSidebar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(25.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(StudioRoundedShape(8.dp))
                     .background(p.accentSecondary.copy(alpha = if (clip.notes.isNotEmpty()) 0.18f else 0.08f))
                     .clickable(enabled = clip.notes.isNotEmpty()) { onNormalizeToScale() }
                     .padding(horizontal = 8.dp),
@@ -4510,9 +4702,9 @@ private fun ClipInspectorSidebar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(24.dp)
-                    .clip(RoundedCornerShape(7.dp))
+                    .clip(StudioRoundedShape(7.dp))
                     .background(p.accentPrimary.copy(alpha = 0.14f))
-                    .border(0.6.dp, p.accentPrimary.copy(alpha = 0.36f), RoundedCornerShape(7.dp))
+                    .border(0.6.dp, p.accentPrimary.copy(alpha = 0.36f), StudioRoundedShape(7.dp))
                     .clickable(enabled = clip.notes.isNotEmpty()) { showCustomTransposeInput = true }
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -4544,12 +4736,12 @@ private fun ClipInspectorSidebar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(25.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(StudioRoundedShape(8.dp))
                     .background(if (clip.looping) p.accentAmber.copy(alpha = 0.20f) else p.bgSurface)
                     .border(
                         width = 0.6.dp,
                         color = if (clip.looping) p.accentAmber.copy(alpha = 0.48f) else p.borderHairline,
-                        shape = RoundedCornerShape(8.dp)
+                        shape = StudioRoundedShape(8.dp)
                     )
                     .clickable { onUpdateClipMeta(clip.copy(looping = !clip.looping)) }
                     .padding(horizontal = 7.dp),
@@ -4586,7 +4778,7 @@ private fun ClipInspectorSidebar(
                     )
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
+                            .clip(StudioRoundedShape(5.dp))
                             .background(if (clip.looping) p.accentAmber else p.bgElevated)
                             .padding(horizontal = 4.dp, vertical = 1.dp)
                     ) {
@@ -4628,7 +4820,7 @@ private fun ClipInspectorSidebar(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(8.dp))
+                    .clip(StudioRoundedShape(8.dp))
                     .background(
                         when {
                             isDetectedChordPressed -> accentColor.copy(alpha = 0.32f)
@@ -4639,7 +4831,7 @@ private fun ClipInspectorSidebar(
                     .border(
                         width = if (isDetectedChordPressed) 0.9.dp else 0.5.dp,
                         color = if (isDetectedChordPressed) accentColor.copy(alpha = 0.75f) else Color.Transparent,
-                        shape = RoundedCornerShape(8.dp)
+                        shape = StudioRoundedShape(8.dp)
                     )
                     .pointerInput(shownChord?.symbol, shownChordVoicing) {
                         if (shownChordVoicing.isEmpty()) return@pointerInput
@@ -4702,12 +4894,12 @@ private fun ClipInspectorSidebar(
                                         modifier = Modifier
                                             .weight(1f)
                                             .height(26.dp)
-                                            .clip(RoundedCornerShape(8.dp))
+                                            .clip(StudioRoundedShape(8.dp))
                                             .background(if (isPressed) p.accentSecondary.copy(alpha = 0.28f) else p.bgSurface)
                                             .border(
                                                 width = if (isPressed) 0.9.dp else 0.5.dp,
                                                 color = if (isPressed) p.accentSecondary.copy(alpha = 0.72f) else Color.Transparent,
-                                                shape = RoundedCornerShape(8.dp)
+                                                shape = StudioRoundedShape(8.dp)
                                             )
                                             .padding(start = 6.dp, end = 3.dp),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -4811,7 +5003,7 @@ private fun InspectorSectionCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(11.dp)
+    val shape = StudioRoundedShape(11.dp)
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -4839,7 +5031,7 @@ private fun SmallChipBtn(text: String, modifier: Modifier = Modifier, onClick: (
     Box(
         modifier = modifier
             .height(24.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .clip(StudioRoundedShape(7.dp))
             .background(p.bgSurface)
             .clickable { onClick() },
         contentAlignment = Alignment.Center

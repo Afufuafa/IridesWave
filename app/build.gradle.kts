@@ -35,8 +35,8 @@ android {
         applicationId = "com.irideswave.daw"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 28
-        versionName = "0.4.3"
+        versionCode = 34
+        versionName = "0.4.4"
     }
 
     signingConfigs {
@@ -113,7 +113,6 @@ dependencies {
     implementation(libs.compose.material3)
     implementation(libs.compose.material.icons)
 
-    // Official AAP Compose UI integration & NDK 29 libc++_shared.so matching aap-core 0.12.2
-    implementation(libs.aap.ui.compose)
+    // NDK 29 libc++_shared.so matching aap-core 0.12.2 (aap-core itself is exposed via :core-engine api)
     implementation(libs.libcxx.provider)
 }

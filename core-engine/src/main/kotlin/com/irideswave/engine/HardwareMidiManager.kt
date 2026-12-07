@@ -43,7 +43,19 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
     @Volatile
     var filterChannel: Int = 0
 
+    private data class ActiveNoteOwner(
+        val deviceId: Int,
+        val portIndex: Int,
+        val channel: Int,
+        val timestampNs: Long
+    )
+
     private val openedDevices = mutableMapOf<Int, Pair<MidiDevice, List<MidiOutputPort>>>()
+    private val openingDeviceIds = mutableSetOf<Int>()
+
+    private val noteDedupeLock = Any()
+    private val activeNoteOwners = HashMap<Int, ActiveNoteOwner>()
+    private val lastReleasedNsByPitch = HashMap<Int, Long>()
 
     private val _connectedDevices = MutableStateFlow<List<ConnectedMidiDevice>>(emptyList())
     val connectedDevices: StateFlow<List<ConnectedMidiDevice>> = _connectedDevices.asStateFlow()
@@ -81,7 +93,10 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
         try {
             val devices = mm.devices ?: return
             for (info in devices) {
-                if (!openedDevices.containsKey(info.id)) {
+                val shouldOpen = synchronized(openedDevices) {
+                    !openedDevices.containsKey(info.id) && !openingDeviceIds.contains(info.id)
+                }
+                if (shouldOpen) {
                     openIfInputSource(info)
                 }
             }
@@ -95,34 +110,69 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
         // An external MIDI keyboard provides OUTPUT ports from the device's perspective
         if (info.outputPortCount <= 0) return
         val mm = midiManager ?: return
+        synchronized(openedDevices) {
+            if (info.id in openedDevices || info.id in openingDeviceIds) return
+            openingDeviceIds.add(info.id)
+        }
         try {
             mm.openDevice(info, { device ->
-                if (device == null) return@openDevice
+                if (device == null) {
+                    synchronized(openedDevices) { openingDeviceIds.remove(info.id) }
+                    return@openDevice
+                }
                 val ports = mutableListOf<MidiOutputPort>()
-                for (portIdx in 0 until info.outputPortCount) {
-                    val port = device.openOutputPort(portIdx)
-                    if (port != null) {
-                        port.connect(MidiStreamParserReceiver(info.id))
-                        ports.add(port)
+                try {
+                    for (portIdx in 0 until info.outputPortCount) {
+                        val port = device.openOutputPort(portIdx)
+                        if (port != null) {
+                            port.connect(MidiStreamParserReceiver(info.id, portIdx))
+                            ports.add(port)
+                        }
                     }
+                } catch (t: Throwable) {
+                    Log.e(tag, "Failed opening MIDI ports for device ${info.id}", t)
                 }
                 if (ports.isNotEmpty()) {
-                    synchronized(openedDevices) {
-                        openedDevices[info.id] = device to ports
+                    val previous = synchronized(openedDevices) {
+                        openingDeviceIds.remove(info.id)
+                        openedDevices.put(info.id, device to ports)
+                    }
+                    previous?.let { (oldDev, oldPorts) ->
+                        oldPorts.forEach { port -> runCatching { port.close() } }
+                        runCatching { oldDev.close() }
                     }
                     publishDeviceList()
                     Log.i(tag, "Connected MIDI input '${deviceDisplayName(info)}' (${ports.size} port(s))")
                 } else {
+                    synchronized(openedDevices) { openingDeviceIds.remove(info.id) }
                     runCatching { device.close() }
                 }
             }, mainHandler)
         } catch (t: Throwable) {
+            synchronized(openedDevices) { openingDeviceIds.remove(info.id) }
             Log.e(tag, "Failed opening MIDI device ${info.id}", t)
         }
     }
 
     private fun closeDevice(id: Int) {
-        val entry = synchronized(openedDevices) { openedDevices.remove(id) } ?: return
+        val stuckPitches = synchronized(noteDedupeLock) {
+            val pitches = activeNoteOwners.entries
+                .filter { it.value.deviceId == id }
+                .map { it.key }
+            pitches.forEach { pitch ->
+                activeNoteOwners.remove(pitch)
+                lastReleasedNsByPitch.remove(pitch)
+            }
+            pitches
+        }
+        val currentListener = listener
+        if (currentListener != null && stuckPitches.isNotEmpty()) {
+            stuckPitches.forEach { pitch -> currentListener.onMidiNoteOff(pitch) }
+        }
+        val entry = synchronized(openedDevices) {
+            openingDeviceIds.remove(id)
+            openedDevices.remove(id)
+        } ?: return
         entry.second.forEach { port -> runCatching { port.close() } }
         runCatching { entry.first.close() }
     }
@@ -151,8 +201,15 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
 
     override fun close() {
         midiManager?.let { mm -> runCatching { mm.unregisterDeviceCallback(deviceCallback) } }
-        val ids = synchronized(openedDevices) { openedDevices.keys.toList() }
+        val ids = synchronized(openedDevices) {
+            openingDeviceIds.clear()
+            openedDevices.keys.toList()
+        }
         ids.forEach { closeDevice(it) }
+        synchronized(noteDedupeLock) {
+            activeNoteOwners.clear()
+            lastReleasedNsByPitch.clear()
+        }
         _connectedDevices.value = emptyList()
     }
 
@@ -160,7 +217,10 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
      * Stateful MIDI 1.0 byte-stream parser (handles Running Status, multi-message packets,
      * and System Realtime bytes interspersed in channel messages).
      */
-    private inner class MidiStreamParserReceiver(private val sourceDeviceId: Int) : MidiReceiver() {
+    private inner class MidiStreamParserReceiver(
+        private val sourceDeviceId: Int,
+        private val portIndex: Int
+    ) : MidiReceiver() {
         private var runningStatus = 0
         private var inSysEx = false
         private val dataBytes = IntArray(2)
@@ -241,12 +301,12 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
             if (targetCh in 1..16 && msgCh1Based != targetCh) return false
             return when (status and 0xF0) {
                 0x90 -> {
-                    if (d2 > 0) l.onMidiNoteOn(d1, d2 / 127f)
-                    else l.onMidiNoteOff(d1)
+                    if (d2 > 0) handleNoteOn(l, d1, d2 / 127f, msgCh1Based)
+                    else handleNoteOff(l, d1, msgCh1Based)
                     true
                 }
                 0x80 -> {
-                    l.onMidiNoteOff(d1)
+                    handleNoteOff(l, d1, msgCh1Based)
                     true
                 }
                 0xB0 -> {
@@ -261,5 +321,69 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
                 else -> false
             }
         }
+
+        private fun handleNoteOn(l: Listener, pitch: Int, velocity: Float, channel: Int) {
+            val nowNs = System.nanoTime()
+            val shouldForward = synchronized(noteDedupeLock) {
+                val existing = activeNoteOwners[pitch]
+                if (existing != null) {
+                    val sameSource = existing.deviceId == sourceDeviceId &&
+                        existing.portIndex == portIndex &&
+                        existing.channel == channel
+                    if (!sameSource) {
+                        // Mirrored/duplicate NoteOn from another output port or Omni channel
+                        false
+                    } else if ((nowNs - existing.timestampNs) < NOTE_ON_BOUNCE_WINDOW_NS) {
+                        // Contact bounce from the same port & channel within 25ms
+                        false
+                    } else {
+                        activeNoteOwners[pitch] = ActiveNoteOwner(sourceDeviceId, portIndex, channel, nowNs)
+                        true
+                    }
+                } else {
+                    activeNoteOwners[pitch] = ActiveNoteOwner(sourceDeviceId, portIndex, channel, nowNs)
+                    true
+                }
+            }
+            if (shouldForward) {
+                l.onMidiNoteOn(pitch, velocity)
+            }
+        }
+
+        private fun handleNoteOff(l: Listener, pitch: Int, channel: Int) {
+            val nowNs = System.nanoTime()
+            val shouldForward = synchronized(noteDedupeLock) {
+                val existing = activeNoteOwners[pitch]
+                if (existing != null) {
+                    val sameSource = existing.deviceId == sourceDeviceId &&
+                        existing.portIndex == portIndex &&
+                        existing.channel == channel
+                    if (!sameSource) {
+                        // Ignore NoteOff from a non-owning mirror port/channel so it cannot cut the held note
+                        false
+                    } else {
+                        activeNoteOwners.remove(pitch)
+                        lastReleasedNsByPitch[pitch] = nowNs
+                        true
+                    }
+                } else {
+                    val lastReleased = lastReleasedNsByPitch[pitch]
+                    if (lastReleased != null && (nowNs - lastReleased) < NOTE_OFF_DEDUPE_WINDOW_NS) {
+                        false
+                    } else {
+                        lastReleasedNsByPitch[pitch] = nowNs
+                        true
+                    }
+                }
+            }
+            if (shouldForward) {
+                l.onMidiNoteOff(pitch)
+            }
+        }
+    }
+
+    companion object {
+        private const val NOTE_ON_BOUNCE_WINDOW_NS = 25_000_000L
+        private const val NOTE_OFF_DEDUPE_WINDOW_NS = 40_000_000L
     }
 }

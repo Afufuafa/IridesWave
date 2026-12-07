@@ -15,6 +15,8 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
@@ -24,6 +26,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
@@ -35,16 +38,21 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.ClipDoubleTapAction
 import com.irideswave.model.DemoProjectFactory
@@ -171,13 +179,31 @@ fun ResourceBrowserPanel(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val view = LocalView.current
+    val focusManager = LocalFocusManager.current
+    val keyboardController = LocalSoftwareKeyboardController.current
     val isZhUi = s.cancel == "取消"
 
     var activeCategory by remember { mutableStateOf(ResourceCategory.INSTRUMENTS) }
-    var activePluginSubFilter by remember { mutableIntStateOf(0) } // 0=All, 1=CLAP, 2=AAP, 3=PC Bridge
+    var activePluginSubFilter by remember { mutableIntStateOf(0) } // 0=All, 1=Instruments, 2=Effects
+    val context = LocalContext.current
+    val aapAppLabelByPackage = remember(discoveredAapPlugins) {
+        val pm = context.packageManager
+        discoveredAapPlugins.map { it.packageName.trim() }.distinct().associateWith { pkg ->
+            if (pkg.isBlank()) {
+                "AAP"
+            } else {
+                runCatching {
+                    val ai = pm.getApplicationInfo(pkg, 0)
+                    pm.getApplicationLabel(ai)?.toString()?.trim()?.takeIf { it.isNotEmpty() }
+                }.getOrNull() ?: pkg
+            }
+        }
+    }
     var favoritesOnly by remember { mutableStateOf(false) }
     var selectionMode by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
+    var searchFieldFocused by remember { mutableStateOf(false) }
+    var searchBoxBounds by remember { mutableStateOf(Rect.Zero) }
     var showAddMenu by remember { mutableStateOf(false) }
 
     // Dialog states
@@ -349,23 +375,29 @@ fun ResourceBrowserPanel(
 
     // Tab-scoped filtering + Favorites filter
     val filteredItems = remember(
-        allItems, activeCategory, activePluginSubFilter, favoritesOnly, resourceFavorites, searchQuery, pluginNotes
+        allItems, activeCategory, activePluginSubFilter, favoritesOnly, resourceFavorites, searchQuery, pluginNotes, aapAppLabelByPackage
     ) {
         val q = searchQuery.trim().lowercase()
         allItems.filter { item ->
             if (item.category != activeCategory) return@filter false
             if (favoritesOnly && item.id !in resourceFavorites) return@filter false
             val matchPluginSub = if (activeCategory == ResourceCategory.AAP_PLUGINS) {
+                val isInst = (item.clapPlugin?.isInstrument == true) ||
+                    (item.aapPlugin?.isInstrument == true) ||
+                    (item.lanPlugin?.isInstrument == true)
                 when (activePluginSubFilter) {
-                    1 -> item.clapPlugin != null
-                    2 -> item.aapPlugin != null
-                    3 -> item.lanPlugin != null
+                    1 -> isInst
+                    2 -> !isInst
                     else -> true
                 }
             } else true
+            val aapPkg = item.aapPlugin?.packageName?.trim().orEmpty()
+            val aapAppLabel = aapAppLabelByPackage[aapPkg].orEmpty()
             val matchQ = q.isEmpty() ||
                 item.name.lowercase().contains(q) ||
                 item.subtitle.lowercase().contains(q) ||
+                (aapPkg.isNotEmpty() && aapPkg.lowercase().contains(q)) ||
+                (aapAppLabel.isNotEmpty() && aapAppLabel.lowercase().contains(q)) ||
                 (item.resolveUserNote(pluginNotes)?.lowercase()?.contains(q) == true)
             matchPluginSub && matchQ
         }
@@ -581,12 +613,29 @@ fun ResourceBrowserPanel(
         onDragCancel()
     }
 
-    val panelShape = RoundedCornerShape(18.dp)
+    val panelShape = StudioRoundedShape(18.dp)
 
     Box(
         modifier = modifier
             .fillMaxHeight()
             .onGloballyPositioned { coords -> panelRootOrigin = coords.positionInRoot() }
+            .pointerInput(Unit) {
+                awaitPointerEventScope {
+                    while (true) {
+                        val ev = awaitPointerEvent(PointerEventPass.Initial)
+                        if (ev.type == PointerEventType.Press && searchFieldFocused) {
+                            val localPt = ev.changes.firstOrNull()?.position
+                            if (localPt != null) {
+                                val rootPt = panelRootOrigin + localPt
+                                if (searchBoxBounds == Rect.Zero || !searchBoxBounds.contains(rootPt)) {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                }
+                            }
+                        }
+                    }
+                }
+            }
     ) {
     Column(
         modifier = Modifier
@@ -601,7 +650,7 @@ fun ResourceBrowserPanel(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(11.dp))
+                .clip(StudioRoundedShape(11.dp))
                 .background(p.bgSurface)
                 .padding(2.dp),
             horizontalArrangement = Arrangement.spacedBy(2.dp)
@@ -612,9 +661,11 @@ fun ResourceBrowserPanel(
                     modifier = Modifier
                         .weight(1f)
                         .height(26.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(StudioRoundedShape(9.dp))
                         .background(if (active) p.bgSurfaceHover else Color.Transparent)
                         .clickable {
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
                             if (activeCategory != cat) {
                                 activeCategory = cat
                                 checkedItemIds = emptySet()
@@ -646,7 +697,8 @@ fun ResourceBrowserPanel(
                 modifier = Modifier
                     .weight(1f)
                     .height(28.dp)
-                    .clip(RoundedCornerShape(14.dp))
+                    .onGloballyPositioned { searchBoxBounds = it.boundsInRoot() }
+                    .clip(StudioRoundedShape(14.dp))
                     .background(p.bgSurface)
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -661,9 +713,22 @@ fun ResourceBrowserPanel(
                         value = searchQuery,
                         onValueChange = { searchQuery = it },
                         singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                        keyboardActions = KeyboardActions(
+                            onSearch = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            },
+                            onDone = {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                            }
+                        ),
                         textStyle = TextStyle(color = p.textPrimary, fontSize = 10.5.sp),
                         cursorBrush = SolidColor(p.accentPrimary),
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .onFocusChanged { searchFieldFocused = it.isFocused }
                     )
                 }
                 if (searchQuery.isNotEmpty()) {
@@ -671,7 +736,11 @@ fun ResourceBrowserPanel(
                         Icons.Default.Close,
                         contentDescription = null,
                         tint = p.textMuted,
-                        modifier = Modifier.size(12.dp).clickable { searchQuery = "" }
+                        modifier = Modifier.size(12.dp).clickable {
+                            searchQuery = ""
+                            focusManager.clearFocus()
+                            keyboardController?.hide()
+                        }
                     )
                 }
             }
@@ -782,13 +851,17 @@ fun ResourceBrowserPanel(
             }
         }
 
-        // 2b. Unified Plugin Format Sub-Filter Chips (CLAP / AAP / PC Bridge)
+        // 2b. Plugin Role Sub-Filter Chips (All / Instruments / Effects; format folders preserved below!)
         if (activeCategory == ResourceCategory.AAP_PLUGINS && searchQuery.isBlank()) {
+            val totalPluginCount = discoveredClapPlugins.size + discoveredAapPlugins.size + discoveredLanPlugins.size
+            val instPluginCount = discoveredClapPlugins.count { it.isInstrument } +
+                discoveredAapPlugins.count { it.isInstrument } +
+                discoveredLanPlugins.count { it.isInstrument }
+            val fxPluginCount = totalPluginCount - instPluginCount
             val subChips = listOf(
-                0 to "${s.browserPluginFilterAll} (${discoveredClapPlugins.size + discoveredAapPlugins.size + discoveredLanPlugins.size})",
-                1 to "${s.browserPluginFilterClap} (${discoveredClapPlugins.size})",
-                2 to "${s.browserPluginFilterAap} (${discoveredAapPlugins.size})",
-                3 to "${s.browserPluginFilterPc} (${discoveredLanPlugins.size})"
+                0 to "${s.browserPluginFilterAll} ($totalPluginCount)",
+                1 to "${s.aapInstrument} ($instPluginCount)",
+                2 to "${s.aapEffect} ($fxPluginCount)"
             )
             Row(
                 modifier = Modifier
@@ -802,7 +875,7 @@ fun ResourceBrowserPanel(
                     Box(
                         modifier = Modifier
                             .height(21.dp)
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(if (sel) p.accentPrimary.copy(alpha = 0.22f) else p.bgSurface)
                             .clickable { activePluginSubFilter = idx }
                             .padding(horizontal = 8.dp),
@@ -832,7 +905,7 @@ fun ResourceBrowserPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(StudioRoundedShape(10.dp))
                     .background(p.accentPrimary.copy(alpha = 0.14f))
                     .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -871,7 +944,7 @@ fun ResourceBrowserPanel(
                     Box(
                         modifier = Modifier
                             .height(22.dp)
-                            .clip(RoundedCornerShape(7.dp))
+                            .clip(StudioRoundedShape(7.dp))
                             .background(p.accentPlay.copy(alpha = 0.20f))
                             .clickable {
                                 checkedItems.forEach { onCreateTrackWithItem(it) }
@@ -1273,7 +1346,7 @@ fun ResourceBrowserPanel(
                                     modifier = Modifier
                                         .fillMaxWidth()
                                         .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)
-                                        .clip(RoundedCornerShape(10.dp))
+                                        .clip(StudioRoundedShape(10.dp))
                                         .background(Color(0xFFA596C4L).copy(alpha = 0.20f))
                                         .clickable { onOpenDiffSingerHub() }
                                         .padding(horizontal = 10.dp, vertical = 7.dp),
@@ -1337,7 +1410,7 @@ fun ResourceBrowserPanel(
                                         .fillMaxWidth()
                                         .padding(start = 16.dp, top = 2.dp, bottom = 2.dp)
                                         .height(28.dp)
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(StudioRoundedShape(8.dp))
                                         .background(p.bgSurface)
                                         .clickable { onImportVoicebankClick() }
                                         .padding(horizontal = 8.dp),
@@ -1503,65 +1576,118 @@ fun ResourceBrowserPanel(
                     Box(modifier = Modifier.weight(1f).fillMaxWidth(), contentAlignment = Alignment.Center) {
                         Text(s.browserEmptyCategory, color = p.textMuted, fontSize = 11.sp)
                     }
-                } else if (searchQuery.isBlank() && !favoritesOnly && activePluginSubFilter == 0) {
+                } else if (searchQuery.isBlank() && !favoritesOnly) {
                     val clapItems = filteredItems.filter { it.clapPlugin != null }
                     val aapItems = filteredItems.filter { it.aapPlugin != null }
                     val lanItems = filteredItems.filter { it.lanPlugin != null }
+                    val aapGroupedByPkg = remember(aapItems, aapAppLabelByPackage) {
+                        aapItems
+                            .groupBy { it.aapPlugin?.packageName?.trim()?.ifBlank { "unknown" } ?: "unknown" }
+                            .entries
+                            .map { (pkg, items) ->
+                                val label = aapAppLabelByPackage[pkg]?.takeIf { it.isNotBlank() } ?: pkg
+                                Triple(pkg, label, items)
+                            }
+                            .sortedBy { it.second.lowercase() }
+                    }
                     LazyColumn(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        listOf(
-                            Triple("plug_clap", "CLAP v1.2", clapItems) to 0xFF7FA8B4L,
-                            Triple("plug_aap", "AAP v0.12", aapItems) to 0xFF879ED1L,
-                            Triple("plug_lan", if (isZhUi) "PC 桥接插件" else "PC Bridge", lanItems) to 0xFFD4A276L
-                        ).forEach { (triple, accentHex) ->
-                            val (gKey, gTitle, list) = triple
-                            if (list.isNotEmpty()) {
-                                val exp = gKey in expandedGroups
-                                item(key = "hdr_$gKey") {
-                                    InstrumentLayerGroupHeader(gTitle, "${list.size}", Color(accentHex), exp, 0, true) {
-                                        toggleGroupExpanded(gKey)
-                                    }
-                                }
-                                if (exp) {
-                                    items(list, key = { it.id }) { item ->
-                                        IndentedResourceItem(
-                                            item = item,
-                                            indentDp = 10,
-                                            barColor = Color(item.accentHex),
-                                            userNote = item.resolveUserNote(pluginNotes),
-                                            isFavorite = item.id in resourceFavorites,
-                                            showCheckbox = selectionMode || item.id in activeCheckedIds,
-                                            isChecked = item.id in activeCheckedIds,
-                                            isAudioItem = false,
-                                            canPreview = false,
-                                            isPreviewPlaying = false,
-                                            isPreviewLoading = false,
-                                            doubleTapAction = doubleTapAction,
-                                            onToggleChecked = {
-                                                checkedItemIds = if (item.id in checkedItemIds) checkedItemIds - item.id else checkedItemIds + item.id
-                                            },
-                                            onToggleFavorite = { onToggleFavorite(item.id) },
-                                            onChangeColor = { colorPickerTarget = Triple(item.id, item.name, resourceCustomColors[item.id]) },
-                                            onTogglePreview = {},
-                                            onMoveAudioToFolder = {},
-                                            onRenameAudio = {},
-                                            onDeleteAudio = {},
-                                            onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
-                                            onApplyToTrack = { onQuickApplyItem(item) },
-                                            onCreateTrackWith = { onCreateTrackWithItem(item) },
-                                            onDragStart = { rootPos ->
-                                                view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
-                                                onDragStart(item, rootPos)
-                                            },
-                                            onDragMove = onDragMove,
-                                            onDragEnd = onDragEnd,
-                                            onDragCancel = onDragCancel
-                                        )
-                                    }
+                        fun LazyListScope.renderPluginItems(list: List<ResourceItem>, indentDp: Int) {
+                            items(list, key = { it.id }) { item ->
+                                IndentedResourceItem(
+                                    item = item,
+                                    indentDp = indentDp,
+                                    barColor = Color(item.accentHex),
+                                    userNote = item.resolveUserNote(pluginNotes),
+                                    isFavorite = item.id in resourceFavorites,
+                                    showCheckbox = selectionMode || item.id in activeCheckedIds,
+                                    isChecked = item.id in activeCheckedIds,
+                                    isAudioItem = false,
+                                    canPreview = false,
+                                    isPreviewPlaying = false,
+                                    isPreviewLoading = false,
+                                    doubleTapAction = doubleTapAction,
+                                    onToggleChecked = {
+                                        checkedItemIds = if (item.id in checkedItemIds) checkedItemIds - item.id else checkedItemIds + item.id
+                                    },
+                                    onToggleFavorite = { onToggleFavorite(item.id) },
+                                    onChangeColor = { colorPickerTarget = Triple(item.id, item.name, resourceCustomColors[item.id]) },
+                                    onTogglePreview = {},
+                                    onMoveAudioToFolder = {},
+                                    onRenameAudio = {},
+                                    onDeleteAudio = {},
+                                    onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
+                                    onApplyToTrack = { onQuickApplyItem(item) },
+                                    onCreateTrackWith = { onCreateTrackWithItem(item) },
+                                    onDragStart = { rootPos ->
+                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                        onDragStart(item, rootPos)
+                                    },
+                                    onDragMove = onDragMove,
+                                    onDragEnd = onDragEnd,
+                                    onDragCancel = onDragCancel
+                                )
+                            }
+                        }
+
+                        // 1. CLAP v1.2 Folder
+                        if (clapItems.isNotEmpty()) {
+                            val exp = "plug_clap" in expandedGroups
+                            item(key = "hdr_plug_clap") {
+                                InstrumentLayerGroupHeader("CLAP v1.2", "${clapItems.size}", Color(0xFF7FA8B4L), exp, 0, true) {
+                                    toggleGroupExpanded("plug_clap")
                                 }
                             }
+                            if (exp) renderPluginItems(clapItems, indentDp = 10)
+                        }
+
+                        // 2. AAP v0.12 Folder -> Grouped by Source APP / APK Package Name
+                        if (aapItems.isNotEmpty()) {
+                            val aapExp = "plug_aap" in expandedGroups
+                            item(key = "hdr_plug_aap") {
+                                InstrumentLayerGroupHeader("AAP v0.12", "${aapItems.size}", Color(0xFF879ED1L), aapExp, 0, true) {
+                                    toggleGroupExpanded("plug_aap")
+                                }
+                            }
+                            if (aapExp) {
+                                aapGroupedByPkg.forEach { (pkg, appLabel, pkgItems) ->
+                                    val subKey = "plug_aap_pkg_$pkg"
+                                    val subExp = subKey in expandedGroups
+                                    item(key = "hdr_$subKey") {
+                                        InstrumentLayerGroupHeader(
+                                            title = appLabel,
+                                            badge = "${pkgItems.size}",
+                                            accent = Color(0xFF9BB0DFL),
+                                            expanded = subExp,
+                                            indentLevel = 1,
+                                            isRootBank = false
+                                        ) {
+                                            toggleGroupExpanded(subKey)
+                                        }
+                                    }
+                                    if (subExp) renderPluginItems(pkgItems, indentDp = 20)
+                                }
+                            }
+                        }
+
+                        // 3. PC Bridge Folder
+                        if (lanItems.isNotEmpty()) {
+                            val exp = "plug_lan" in expandedGroups
+                            item(key = "hdr_plug_lan") {
+                                InstrumentLayerGroupHeader(
+                                    if (isZhUi) "PC 桥接插件" else "PC Bridge",
+                                    "${lanItems.size}",
+                                    Color(0xFFD4A276L),
+                                    exp,
+                                    0,
+                                    true
+                                ) {
+                                    toggleGroupExpanded("plug_lan")
+                                }
+                            }
+                            if (exp) renderPluginItems(lanItems, indentDp = 10)
                         }
                     }
                 } else {
@@ -1815,7 +1941,7 @@ fun ResourceBrowserPanel(
             x = (draggingProjectRootPos.x - panelRootOrigin.x - 16f).roundToInt(),
             y = (draggingProjectRootPos.y - panelRootOrigin.y - 36f).roundToInt()
         )
-        val chipShape = RoundedCornerShape(10.dp)
+        val chipShape = StudioRoundedShape(10.dp)
         val activeDropTarget = hoveredProjectFolderId != null || hoveringProjectRootDrop
         Row(
             modifier = Modifier
@@ -1855,7 +1981,7 @@ fun ResourceBrowserPanel(
         AlertDialog(
             onDismissRequest = { createFolderDialogTarget = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.libraryNewFolder, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
@@ -1863,7 +1989,7 @@ fun ResourceBrowserPanel(
                     onValueChange = { name = it },
                     placeholder = { Text(s.homeFolderNameHint, color = p.textMuted, fontSize = 12.sp) },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -1896,14 +2022,14 @@ fun ResourceBrowserPanel(
         AlertDialog(
             onDismissRequest = { renameFolderTarget = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.menuRename, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -1933,14 +2059,14 @@ fun ResourceBrowserPanel(
         AlertDialog(
             onDismissRequest = { renamingProject = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.homeRenameProject, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -1968,14 +2094,14 @@ fun ResourceBrowserPanel(
         AlertDialog(
             onDismissRequest = { renamingAudioFile = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = { Text(s.browserRenameAudio, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
             text = {
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
                     singleLine = true,
-                    shape = RoundedCornerShape(12.dp),
+                    shape = StudioRoundedShape(12.dp),
                     colors = OutlinedTextFieldDefaults.colors(
                         focusedTextColor = p.textPrimary,
                         unfocusedTextColor = p.textPrimary,
@@ -2030,7 +2156,7 @@ fun ResourceBrowserPanel(
         AlertDialog(
             onDismissRequest = { colorPickerTarget = null },
             containerColor = p.bgElevated,
-            shape = RoundedCornerShape(20.dp),
+            shape = StudioRoundedShape(20.dp),
             title = {
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(s.libraryChangeColor, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
@@ -2131,14 +2257,14 @@ private fun FolderPickerDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = p.bgElevated,
-        shape = RoundedCornerShape(20.dp),
+        shape = StudioRoundedShape(20.dp),
         title = { Text(title, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(p.bgPanel)
                         .clickable { onSelect(null) }
                         .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -2152,7 +2278,7 @@ private fun FolderPickerDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(10.dp))
+                            .clip(StudioRoundedShape(10.dp))
                             .background(p.bgPanel)
                             .clickable { onSelect(fld.id) }
                             .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -2177,7 +2303,7 @@ private fun LibraryRootDropStrip(
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
     DisposableEffect(Unit) {
         onDispose { onDisposeBounds() }
     }
@@ -2270,7 +2396,7 @@ private fun UserFolderTreeHeader(
     val p = LocalStudioPalette.current
     val accent = Color(folder.colorHex)
     var menuOpen by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
 
     Box {
         Row(
@@ -2399,7 +2525,7 @@ private fun LibraryProjectRow(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (isBeingDragged) 0.45f else 1f)
-                .clip(RoundedCornerShape(11.dp))
+                .clip(StudioRoundedShape(11.dp))
                 .background(
                     when {
                         isPreviewPlaying -> p.accentPlay.copy(alpha = 0.16f)
@@ -2411,7 +2537,7 @@ private fun LibraryProjectRow(
                 .border(
                     width = if (isCurrentProject) 0.8.dp else 0.dp,
                     color = if (isCurrentProject) accent.copy(alpha = 0.55f) else Color.Transparent,
-                    shape = RoundedCornerShape(11.dp)
+                    shape = StudioRoundedShape(11.dp)
                 )
                 .pointerInput(meta.fileName) {
                     awaitPointerEventScope {
@@ -2819,7 +2945,7 @@ internal fun PluginNoteEditorDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = p.bgElevated,
-        shape = RoundedCornerShape(20.dp),
+        shape = StudioRoundedShape(20.dp),
         title = {
             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 Row(
@@ -2861,7 +2987,7 @@ internal fun PluginNoteEditorDialog(
                 },
                 minLines = 3,
                 maxLines = 5,
-                shape = RoundedCornerShape(12.dp),
+                shape = StudioRoundedShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = p.textPrimary,
                     unfocusedTextColor = p.textPrimary,
@@ -2942,7 +3068,7 @@ private fun ResourceDraggableRow(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(11.dp))
+                .clip(StudioRoundedShape(11.dp))
                 .background(
                     when {
                         isPreviewPlaying -> accent.copy(alpha = 0.20f)
@@ -3084,7 +3210,7 @@ private fun ResourceDraggableRow(
                         Row(
                             modifier = Modifier
                                 .padding(top = 2.dp)
-                                .clip(RoundedCornerShape(5.dp))
+                                .clip(StudioRoundedShape(5.dp))
                                 .background(p.accentPrimary.copy(alpha = 0.12f))
                                 .clickable(enabled = canEditNote) { onEditNote() }
                                 .padding(horizontal = 4.dp, vertical = 1.dp),
@@ -3235,7 +3361,7 @@ private fun InstrumentLayerGroupHeader(
 ) {
     val p = LocalStudioPalette.current
     val startPad = if (indentLevel == 0) 0.dp else 10.dp
-    val shape = RoundedCornerShape(if (isRootBank) 11.dp else 9.dp)
+    val shape = StudioRoundedShape(if (isRootBank) 11.dp else 9.dp)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -3278,7 +3404,7 @@ private fun InstrumentLayerGroupHeader(
         )
         Box(
             modifier = Modifier
-                .clip(RoundedCornerShape(6.dp))
+                .clip(StudioRoundedShape(6.dp))
                 .background(accent.copy(alpha = 0.18f))
                 .padding(horizontal = 5.dp, vertical = 1.dp)
         ) {

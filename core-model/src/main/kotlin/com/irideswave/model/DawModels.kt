@@ -122,6 +122,9 @@ enum class PlayheadFollowMode {
     OFF
 }
 
+private val HEPTATONIC_WHITE_KEY_PCS = intArrayOf(0, 2, 4, 5, 7, 9, 11)
+private val HEPTATONIC_WHITE_KEY_INDEX_BY_PC = intArrayOf(0, -1, 1, -1, 2, 3, -1, 4, -1, 5, -1, 6)
+
 enum class ScaleType(val intervals: Set<Int>) {
     // 7-note Diatonic, Church Modes & Harmonic/Melodic scales
     MAJOR(setOf(0, 2, 4, 5, 7, 9, 11)),
@@ -157,6 +160,62 @@ enum class ScaleType(val intervals: Set<Int>) {
     val isMinorFlavor: Boolean
         get() = (3 in intervals && 4 !in intervals) || this == PHRYGIAN_DOMINANT || this == IN_SEN
 
+    /**
+     * Precomputed semitone offsets for the 7 piano white keys (C, D, E, F, G, A, B) for every root (0..11)
+     * on 7-note (heptatonic) scales. Uses the minimum-travel order-preserving bijection so playing all
+     * 7 white keys in any octave always produces all 7 distinct scale degrees in strictly ascending order.
+     */
+    private val heptatonicWhiteKeyOffsetsByRoot: Array<IntArray>? = if (orderedIntervals.size == 7) {
+        Array(12) { root ->
+            val scalePcs = orderedIntervals.map { (root + it) % 12 }.sorted()
+            var bestShift = 0
+            var bestSumAbs = Int.MAX_VALUE
+            var bestMaxAbs = Int.MAX_VALUE
+            var bestSumSq = Int.MAX_VALUE
+            var bestMovedInScale = Int.MAX_VALUE
+            val scaleSet = scalePcs.toHashSet()
+            for (shift in -7..7) {
+                var sumAbs = 0
+                var maxAbs = 0
+                var sumSq = 0
+                var movedInScale = 0
+                for (wi in 0 until 7) {
+                    val m = wi + shift
+                    val idx = Math.floorMod(m, 7)
+                    val oct = Math.floorDiv(m, 7)
+                    val target = scalePcs[idx] + oct * 12
+                    val diff = target - HEPTATONIC_WHITE_KEY_PCS[wi]
+                    val a = kotlin.math.abs(diff)
+                    sumAbs += a
+                    if (a > maxAbs) maxAbs = a
+                    sumSq += diff * diff
+                    if (diff != 0 && HEPTATONIC_WHITE_KEY_PCS[wi] in scaleSet) movedInScale++
+                }
+                val isBetter = when {
+                    sumAbs != bestSumAbs -> sumAbs < bestSumAbs
+                    maxAbs != bestMaxAbs -> maxAbs < bestMaxAbs
+                    sumSq != bestSumSq -> sumSq < bestSumSq
+                    movedInScale != bestMovedInScale -> movedInScale < bestMovedInScale
+                    kotlin.math.abs(shift) != kotlin.math.abs(bestShift) -> kotlin.math.abs(shift) < kotlin.math.abs(bestShift)
+                    else -> shift > bestShift
+                }
+                if (isBetter) {
+                    bestShift = shift
+                    bestSumAbs = sumAbs
+                    bestMaxAbs = maxAbs
+                    bestSumSq = sumSq
+                    bestMovedInScale = movedInScale
+                }
+            }
+            IntArray(7) { wi ->
+                val m = wi + bestShift
+                val idx = Math.floorMod(m, 7)
+                val oct = Math.floorDiv(m, 7)
+                (scalePcs[idx] + oct * 12) - HEPTATONIC_WHITE_KEY_PCS[wi]
+            }
+        }
+    } else null
+
     fun containsPitch(pitch: Int, rootSemitone: Int): Boolean {
         val rel = ((pitch % 12) - (rootSemitone % 12) + 12) % 12
         return rel in intervals
@@ -164,16 +223,35 @@ enum class ScaleType(val intervals: Set<Int>) {
 
     /**
      * Quantizes any MIDI pitch to the nearest pitch belonging to this scale.
-     * Ties prefer the lower neighbor for smooth voice-leading.
+     * For all 7-note (heptatonic) scales, the 7 white keys (C, D, E, F, G, A, B) map monotonically
+     * 1-to-1 onto the 7 scale degrees in ascending order so every scale degree is reachable on the
+     * white keys with no duplicates. Black keys and non-heptatonic scales snap to the nearest in-scale
+     * pitch (preserving Lydian's characteristic natural 4th -> #4 upward snap).
      */
     fun snapToNearestInScale(pitch: Int, rootSemitone: Int): Int {
         val clamped = pitch.coerceIn(0, 127)
-        if (containsPitch(clamped, rootSemitone)) return clamped
+        val normRoot = ((rootSemitone % 12) + 12) % 12
+        val pc = clamped % 12
+
+        val whiteOffsets = heptatonicWhiteKeyOffsetsByRoot
+        if (whiteOffsets != null) {
+            val whiteIdx = HEPTATONIC_WHITE_KEY_INDEX_BY_PC[pc]
+            if (whiteIdx >= 0) {
+                val mapped = clamped + whiteOffsets[normRoot][whiteIdx]
+                if (mapped in 0..127) return mapped
+            }
+        }
+
+        if (containsPitch(clamped, normRoot)) return clamped
+        val rel = (pc - normRoot + 12) % 12
+        if (this == LYDIAN && rel == 5) {
+            return if (clamped + 1 <= 127) clamped + 1 else clamped - 1
+        }
         for (delta in 1..6) {
             val down = clamped - delta
-            if (down >= 0 && containsPitch(down, rootSemitone)) return down
+            if (down >= 0 && containsPitch(down, normRoot)) return down
             val up = clamped + delta
-            if (up <= 127 && containsPitch(up, rootSemitone)) return up
+            if (up <= 127 && containsPitch(up, normRoot)) return up
         }
         return clamped
     }
@@ -249,6 +327,12 @@ enum class TrackType {
     GROUP
 }
 
+enum class AppScreenOrientation {
+    AUTO,
+    LANDSCAPE,
+    PORTRAIT
+}
+
 enum class ClipNotePreviewColorMode {
     FOLLOW_CLIP,
     WHITE
@@ -284,6 +368,8 @@ data class WorkspaceLayoutConfig(
     val trackHeaderCollapsed: Boolean = false, // Collapses track header rail inward for portrait phones
     val resourceBrowserWidthDp: Float = 216f, // Drag-resizable 160..340 dp
     val bottomPanelRatio: Float = 0.38f,      // Drag-resizable 0.15..1.00 of workspace height (1.0 covers tracks!)
+    val deviceRackPanelRatio: Float = 0.36f,  // Independent saved height ratio for Device Rack tab
+    val pianoRollPanelRatio: Float = 0.48f,   // Independent saved height ratio for Piano Roll / Audio Editor tab
     val velocityLaneHeightDp: Float = 56f,    // Drag-resizable 28..180 dp inside Piano Roll
     val pianoHeightDp: Float = 210f,          // Drag-resizable 120..760 dp bottom sheet keyboard
     val pianoWhiteKeyCount: Int = 16,         // Adjustable 10..28 visible white keys
@@ -859,8 +945,71 @@ data class DawSettingsModel(
     val aiSkills: List<AiSkillModel> = DefaultAiSkills.presets,
     val enabledAiSkillIds: Set<String> = emptySet(),
     val aiConfig: AiApiConfig = AiApiConfig(),
-    val layout: WorkspaceLayoutConfig = WorkspaceLayoutConfig()
+    val layout: WorkspaceLayoutConfig = WorkspaceLayoutConfig(),
+    val autoEmbedAapGuiInRack: Boolean = false,
+    val aapFreeWindowAllowOutsideTouch: Boolean = true,
+    val aapMultiWindowEnabled: Boolean = true,
+    val smoothReturnAndLoopScrollAnimation: Boolean = true,
+    val independentDockHeights: Boolean = true,
+    val unlimitedTrackLimit: Boolean = false,
+    val defaultVocalVoicebankId: String = "",
+    val defaultBlankProjectTrackType: TrackType = TrackType.MIDI,
+    val screenOrientation: AppScreenOrientation = AppScreenOrientation.AUTO,
+    val recordAudioMonitorEnabled: Boolean = false
 )
+
+data class HardwareTrackLimitSpec(
+    val recommendedMaxTracks: Int,
+    val cpuCores: Int,
+    val totalRamMb: Long,
+    val tierLabelZh: String,
+    val tierLabelEn: String
+)
+
+/**
+ * Computes a hardware-adaptive recommended track count limit based on device CPU cores and RAM.
+ * Users can override this protection via [DawSettingsModel.unlimitedTrackLimit] (with warning).
+ */
+object TrackLimitAdvisor {
+    fun evaluate(cpuCores: Int, totalRamMb: Long): HardwareTrackLimitSpec {
+        val cores = cpuCores.coerceAtLeast(1)
+        val ramMb = totalRamMb.coerceAtLeast(0L)
+        return when {
+            cores >= 8 && ramMb >= 10_000L -> HardwareTrackLimitSpec(
+                recommendedMaxTracks = 64,
+                cpuCores = cores,
+                totalRamMb = ramMb,
+                tierLabelZh = "旗舰性能",
+                tierLabelEn = "Flagship"
+            )
+            (cores >= 8 && ramMb >= 7_000L) || (cores >= 6 && ramMb >= 10_000L) -> HardwareTrackLimitSpec(
+                recommendedMaxTracks = 48,
+                cpuCores = cores,
+                totalRamMb = ramMb,
+                tierLabelZh = "高性能",
+                tierLabelEn = "High Performance"
+            )
+            (cores >= 6 && ramMb >= 5_000L) || (cores >= 4 && ramMb >= 7_000L) -> HardwareTrackLimitSpec(
+                recommendedMaxTracks = 32,
+                cpuCores = cores,
+                totalRamMb = ramMb,
+                tierLabelZh = "均衡性能",
+                tierLabelEn = "Balanced"
+            )
+            else -> HardwareTrackLimitSpec(
+                recommendedMaxTracks = 24,
+                cpuCores = cores,
+                totalRamMb = ramMb,
+                tierLabelZh = "轻量设备",
+                tierLabelEn = "Compact Device"
+            )
+        }
+    }
+
+    /** Returns null when unlimited mode is enabled, or the active recommended track cap. */
+    fun effectiveMaxTracks(settings: DawSettingsModel, recommendedMaxTracks: Int): Int? =
+        if (settings.unlimitedTrackLimit) null else recommendedMaxTracks.coerceAtLeast(16)
+}
 
 object TrackColorResolver {
     fun resolveNewTrackColor(
@@ -996,7 +1145,10 @@ data class DeviceModel(
     val backend: DeviceBackend,
     val bypassed: Boolean = false,
     val hasNativeGui: Boolean = false,
-    val parameters: List<ParameterModel> = emptyList()
+    val parameters: List<ParameterModel> = emptyList(),
+    val aapStateBase64: String = "",
+    val aapPresetIndex: Int = -1,
+    val aapPresetName: String = ""
 )
 
 /**

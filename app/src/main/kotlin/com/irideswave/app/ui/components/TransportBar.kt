@@ -51,6 +51,7 @@ import androidx.compose.ui.window.PopupProperties
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.engine.CountInSoundPlayer
 import com.irideswave.model.CountInSoundType
@@ -79,6 +80,8 @@ fun TransportBar(
     globalScaleEnabled: Boolean,
     globalScaleRoot: Int,
     globalScaleType: ScaleType,
+    globalScaleSnapEnabled: Boolean = false,
+    onToggleGlobalScaleSnap: () -> Unit = {},
     isRecording: Boolean,
     countInRemaining: Int,
     countInBeats: Int,
@@ -283,7 +286,7 @@ fun TransportBar(
             Box(
                 modifier = Modifier
                     .height(26.dp)
-                    .clip(RoundedCornerShape(13.dp))
+                    .clip(StudioRoundedShape(13.dp))
                     .background(if (tapFlash) p.accentPrimary else p.bgSurface.copy(alpha = 0.85f))
                     .clickable { handleTapTempo() }
                     .padding(horizontal = 8.dp),
@@ -333,7 +336,7 @@ fun TransportBar(
                         textAlign = TextAlign.Center,
                         modifier = Modifier
                             .fillMaxSize()
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(StudioRoundedShape(6.dp))
                             .clickable(enabled = !isEditingBpm) {
                                 onInfoHint("BPM")
                                 showTimeSigPopover = false
@@ -366,10 +369,10 @@ fun TransportBar(
                                 modifier = Modifier
                                     .width(52.dp)
                                     .height(24.dp)
-                                    .clip(RoundedCornerShape(6.dp))
+                                    .clip(StudioRoundedShape(6.dp))
                                     .background(p.bgElevated)
                                     .background(p.accentPrimary.copy(alpha = 0.14f))
-                                    .border(1.dp, p.accentPrimary, RoundedCornerShape(6.dp))
+                                    .border(1.dp, p.accentPrimary, StudioRoundedShape(6.dp))
                                     .padding(horizontal = 3.dp),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -410,7 +413,7 @@ fun TransportBar(
                 Box(
                     modifier = Modifier
                         .height(26.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(StudioRoundedShape(10.dp))
                         .background(if (showTimeSigPopover) p.accentPrimary.copy(alpha = 0.18f) else Color.Transparent)
                         .clickable {
                             onInfoHint("${s.globalTimeSigTitle}: $timeSigNumerator/$timeSigDenominator")
@@ -486,7 +489,7 @@ fun TransportBar(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .clip(RoundedCornerShape(9.dp))
+                                    .clip(StudioRoundedShape(9.dp))
                                     .background(if (sel) p.accentPrimary else p.bgSurface)
                                     .clickable { onGlobalTimeSigChange(n, d) }
                                     .padding(vertical = 6.dp),
@@ -564,7 +567,7 @@ fun TransportBar(
                                 val sel = (timeSigDenominator == d)
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(8.dp))
+                                        .clip(StudioRoundedShape(8.dp))
                                         .background(if (sel) p.accentSecondary else p.bgSurface)
                                         .clickable { onGlobalTimeSigChange(timeSigNumerator, d) }
                                         .padding(horizontal = 10.dp, vertical = 5.dp),
@@ -592,7 +595,7 @@ fun TransportBar(
                 Box(
                     modifier = Modifier
                         .height(28.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(StudioRoundedShape(14.dp))
                         .background(
                             when {
                                 globalScaleEnabled -> p.accentSecondary.copy(alpha = 0.22f)
@@ -669,9 +672,31 @@ fun TransportBar(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
+                        val snapVisualActive = globalScaleEnabled && globalScaleSnapEnabled
+                        IconToolButton(
+                            width = 22.dp,
+                            height = 22.dp,
+                            cornerRadius = 7.dp,
+                            active = snapVisualActive,
+                            activeColor = p.accentPlay,
+                            activeContentColor = Color(0xFF101218),
+                            onClick = {
+                                if (!globalScaleEnabled && !globalScaleSnapEnabled) {
+                                    onGlobalScaleChange(true, globalScaleRoot, globalScaleType)
+                                }
+                                onToggleGlobalScaleSnap()
+                            }
+                        ) { fg ->
+                            Icon(
+                                imageVector = Icons.Default.AutoFixHigh,
+                                contentDescription = s.pianoScaleSnap,
+                                tint = fg,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
+                                .clip(StudioRoundedShape(8.dp))
                                 .background(if (globalScaleEnabled) p.accentSecondary else p.bgSurface)
                                 .clickable {
                                     onGlobalScaleChange(!globalScaleEnabled, globalScaleRoot, globalScaleType)
@@ -706,6 +731,7 @@ fun TransportBar(
                     enabled = globalScaleEnabled,
                     root = globalScaleRoot,
                     scaleType = globalScaleType,
+                    snapToScale = globalScaleSnapEnabled,
                     compact = false,
                     onSelectRoot = { r -> onGlobalScaleChange(true, r, globalScaleType) },
                     onSelectScaleType = { st -> onGlobalScaleChange(true, globalScaleRoot, st) },
@@ -726,7 +752,7 @@ fun TransportBar(
                 Box(
                     modifier = Modifier
                         .height(28.dp)
-                        .clip(RoundedCornerShape(14.dp))
+                        .clip(StudioRoundedShape(14.dp))
                         .background(if (metroActive) p.accentAmber else Color.Transparent)
                         .contextMenuPointer(
                             key = "metronome_btn",
@@ -819,7 +845,7 @@ fun TransportBar(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(26.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(StudioRoundedShape(8.dp))
                                     .background(if (sel) p.accentAmber else p.bgSurface)
                                     .clickable {
                                         onCountInSoundTypeChange(st)
@@ -850,7 +876,7 @@ fun TransportBar(
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(26.dp)
-                                    .clip(RoundedCornerShape(8.dp))
+                                    .clip(StudioRoundedShape(8.dp))
                                     .background(if (sel) p.accentPrimary else p.bgSurface)
                                     .clickable { onCountInBeatsChange(beats) },
                                 contentAlignment = Alignment.Center
@@ -1124,7 +1150,7 @@ private fun StudioAnchoredPopover(
 
     if (visibleState.currentState || visibleState.targetState) {
         val yOffsetPx = with(density) { anchorYOffsetDp.roundToPx() }
-        val cardShape = RoundedCornerShape(18.dp)
+        val cardShape = StudioRoundedShape(18.dp)
         Popup(
             alignment = Alignment.TopStart,
             offset = IntOffset(0, yOffsetPx),

@@ -104,6 +104,7 @@ bool OboeAudioDriver::openAndStartLocked() {
     bufferSizeFrames_.store(bufRes ? bufRes.value() : (burst * mult), std::memory_order_relaxed);
 
     engine_.prepare(static_cast<double>(sr), std::max(burst * 4, 512));
+    engine_.setParallelProcessingEnabled(true);
 
     res = stream_->requestStart();
     if (res != oboe::Result::OK) {

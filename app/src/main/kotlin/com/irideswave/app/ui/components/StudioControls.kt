@@ -54,6 +54,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -163,7 +164,7 @@ fun NumericInputDialog(
     AlertDialog(
         onDismissRequest = onDismiss,
         containerColor = p.bgElevated,
-        shape = RoundedCornerShape(20.dp),
+        shape = StudioRoundedShape(20.dp),
         title = {
             Text(title, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
         },
@@ -178,7 +179,7 @@ fun NumericInputDialog(
                     imeAction = ImeAction.Done
                 ),
                 keyboardActions = KeyboardActions(onDone = { submit() }),
-                shape = RoundedCornerShape(12.dp),
+                shape = StudioRoundedShape(12.dp),
                 colors = OutlinedTextFieldDefaults.colors(
                     focusedTextColor = p.textPrimary,
                     unfocusedTextColor = p.textPrimary,
@@ -210,7 +211,7 @@ fun StudioPillGroup(
     content: @Composable RowScope.() -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(18.dp)
+    val shape = StudioRoundedShape(18.dp)
     Row(
         modifier = modifier
             .height(height)
@@ -244,7 +245,7 @@ fun IconToolButton(
     val p = LocalStudioPalette.current
     val fillActive = activeColor ?: p.accentPrimary
     val onAct = activeContentColor ?: p.onAccent
-    val shape = RoundedCornerShape(cornerRadius)
+    val shape = StudioRoundedShape(cornerRadius)
     val bg = when {
         !enabled -> Color.Transparent
         active -> fillActive
@@ -283,7 +284,7 @@ fun ElevatedIconToolButton(
 ) {
     val p = LocalStudioPalette.current
     val fillActive = activeColor ?: p.accentPrimary
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
     val bg = when {
         !enabled -> p.bgSurface.copy(alpha = 0.4f)
         active -> fillActive
@@ -519,7 +520,7 @@ fun StudioKnob(
             fontSize = 9.sp,
             maxLines = 1,
             modifier = Modifier
-                .clip(RoundedCornerShape(4.dp))
+                .clip(StudioRoundedShape(4.dp))
                 .clickable { showNumericDialog = true }
                 .padding(horizontal = 3.dp, vertical = 1.dp)
         )
@@ -555,7 +556,7 @@ fun StudioToggle(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(7.dp)
+    val shape = StudioRoundedShape(7.dp)
     Box(
         modifier = modifier
             .size(width = width, height = height)
@@ -592,7 +593,7 @@ fun StudioLevelSlider(
     val currentCb by rememberUpdatedState(onVolumeChange)
     val startCb by rememberUpdatedState(onDragStart)
     var showNumericDialog by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(9.dp)
+    val shape = StudioRoundedShape(9.dp)
 
     Box(
         modifier = modifier
@@ -656,7 +657,7 @@ fun StudioLevelSlider(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(4.dp))
+                .clip(StudioRoundedShape(4.dp))
                 .clickable { showNumericDialog = true }
                 .padding(horizontal = 5.dp),
             contentAlignment = Alignment.Center
@@ -711,7 +712,7 @@ fun StudioPanSlider(
     val currentCb by rememberUpdatedState(onPanChange)
     val startCb by rememberUpdatedState(onDragStart)
     var showNumericDialog by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(7.dp)
+    val shape = StudioRoundedShape(7.dp)
 
     Box(
         modifier = modifier
@@ -779,7 +780,7 @@ fun StudioPanSlider(
             modifier = Modifier
                 .align(Alignment.CenterEnd)
                 .fillMaxHeight()
-                .clip(RoundedCornerShape(4.dp))
+                .clip(StudioRoundedShape(4.dp))
                 .clickable { showNumericDialog = true }
                 .padding(horizontal = 5.dp),
             contentAlignment = Alignment.Center
@@ -1010,7 +1011,7 @@ fun StudioDropdownMenu(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(16.dp)
+    val shape = StudioRoundedShape(16.dp)
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,

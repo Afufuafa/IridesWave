@@ -1,11 +1,15 @@
 package com.irideswave.app.ui
 
 import android.Manifest
+import android.app.Activity
+import android.app.ActivityManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -48,8 +52,10 @@ import androidx.compose.ui.input.pointer.PointerId
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Density
@@ -68,6 +74,7 @@ import com.irideswave.app.ui.i18n.stringsFor
 import com.irideswave.app.ui.theme.IridesStudioTheme
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.engine.AapHostManager
 import com.irideswave.engine.AudioDeviceCatalog
@@ -158,6 +165,19 @@ fun DawWorkspaceScreen(
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
+    val hardwareTrackLimit = remember(context) {
+        val am = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+        val mi = ActivityManager.MemoryInfo()
+        val totalRamMb = if (am != null) {
+            runCatching { am.getMemoryInfo(mi); mi.totalMem / (1024L * 1024L) }.getOrDefault(8192L)
+        } else {
+            8192L
+        }
+        TrackLimitAdvisor.evaluate(
+            cpuCores = Runtime.getRuntime().availableProcessors(),
+            totalRamMb = totalRamMb
+        )
+    }
     // T11: Decouple high-frequency 60Hz audio telemetry from root Studio recomposition!
     var isPlaying by remember { mutableStateOf(engine.telemetry.value.playing) }
     val trackMetersState = remember { mutableStateOf<List<TrackPeakStereo>>(emptyList()) }
@@ -214,14 +234,6 @@ fun DawWorkspaceScreen(
     var project by projectState
     var lastSavedProject by remember { mutableStateOf(initialProject) }
     var historyRev by remember { mutableIntStateOf(0) }
-
-    val smoothPlayheadState = rememberSmoothPlayheadState(
-        telemetryFlow = engine.telemetry,
-        isPlaying = isPlaying,
-        loopEnabled = project.loopEnabled,
-        loopStartBeat = project.loopStartBeat,
-        loopEndBeat = project.loopEndBeat
-    )
 
     // Work Time Creative Log counter (ticks while in Studio without falsely flagging unsaved edits)
     var sessionWorkSeconds by remember { mutableLongStateOf(0L) }
@@ -338,11 +350,39 @@ fun DawWorkspaceScreen(
     var aiSpeechRecognizer by remember { mutableStateOf<SpeechRecognizer?>(null) }
     var aiBalanceByProvider by remember { mutableStateOf<Map<String, ProviderBalanceInfo>>(emptyMap()) }
     var aiBalanceLoading by remember { mutableStateOf(false) }
-    var aiSelectedVocalVoicebankId by remember { mutableStateOf<String?>(null) }
+    var aiSelectedVocalVoicebankId by remember {
+        mutableStateOf<String?>(initialSettings.defaultVocalVoicebankId.takeIf { it.isNotBlank() })
+    }
+    LaunchedEffect(settings.defaultVocalVoicebankId) {
+        aiSelectedVocalVoicebankId = settings.defaultVocalVoicebankId.takeIf { it.isNotBlank() }
+    }
     var clipClipboard by remember { mutableStateOf<List<Pair<Int, MidiClipModel>>>(emptyList()) }
     var noteClipboard by remember { mutableStateOf<List<MidiNoteModel>>(emptyList()) }
     var showSettingsDialog by remember { mutableStateOf(false) }
-    var activeAapGuiTarget by remember { mutableStateOf<AapHostManager.AapGuiTarget?>(null) }
+    var activeAapGuiTargets by remember { mutableStateOf<List<AapHostManager.AapGuiTarget>>(emptyList()) }
+    LaunchedEffect(settings.aapMultiWindowEnabled) {
+        if (!settings.aapMultiWindowEnabled && activeAapGuiTargets.size > 1) {
+            activeAapGuiTargets = listOf(activeAapGuiTargets.last())
+        }
+    }
+    val aapPresetsCache = remember { mutableStateMapOf<String, List<AapHostManager.AapPresetInfo>>() }
+    val aapWindowFocusEpochs = remember { mutableStateMapOf<String, Int>() }
+    var aapWindowFocusCounter by remember { mutableIntStateOf(0) }
+    var aapGuiRefreshKey by remember { mutableIntStateOf(0) }
+    var lastAapNativeEditStamp by remember { mutableStateOf<Triple<Int, Int, Long>?>(null) }
+    var lastRackParamEditStamp by remember { mutableStateOf<Triple<Int, Int, Long>?>(null) }
+    var suppressAapLiveSyncUntilMs by remember { mutableLongStateOf(0L) }
+    val aapReconcilePendingSlots = remember { mutableSetOf<Pair<Int, Int>>() }
+    val lastObservedAapFeedbackSeq = remember { mutableMapOf<Pair<Int, Int>, Long>() }
+    var auditioningAapPresetKey by remember { mutableStateOf<String?>(null) }
+    var pianoPresetDialogOpen by remember { mutableStateOf(false) }
+    var globalScaleSnapEnabled by remember { mutableStateOf(false) }
+    var aapPresetAuditionJob by remember { mutableStateOf<Job?>(null) }
+    var aapPresetAuditionNotes by remember { mutableStateOf<Pair<Int, List<Int>>?>(null) }
+    var arrangeScrollToBeatEvent by remember { mutableStateOf<Pair<Long, Double>?>(null) }
+    var chordPreviewJob by remember { mutableStateOf<Job?>(null) }
+    var chordPreviewBusy by remember { mutableStateOf(false) }
+    var activeChordAuditionNotes by remember { mutableStateOf<Pair<Int, List<Int>>?>(null) }
     var studioMultiTouchActive by remember { mutableStateOf(false) }
     var lastStudioMultiTouchUptimeMs by remember { mutableLongStateOf(0L) }
     var settingsInitialCategory by remember { mutableStateOf(SettingsCategory.GENERAL) }
@@ -382,6 +422,7 @@ fun DawWorkspaceScreen(
     var homePreviewRequestSeq by remember { mutableLongStateOf(0L) }
     var statusBanner by remember { mutableStateOf<String?>(null) }
     var infoBarHint by remember { mutableStateOf<String?>(null) }
+    var temporaryInfoHintJob by remember { mutableStateOf<Job?>(null) }
 
     // Resource Browser Drag-and-Drop onto Track / Header / Bottom Device Rack state
     var draggingResource by remember { mutableStateOf<ResourceItem?>(null) }
@@ -415,6 +456,14 @@ fun DawWorkspaceScreen(
     var recordingMidiTrackIndex by remember { mutableStateOf<Int?>(null) }
     var recordingPreviews by remember { mutableStateOf<List<ActiveRecordingPreview>>(emptyList()) }
     var externalPressedNotes by remember { mutableStateOf<Set<Int>>(emptySet()) }
+
+    val smoothPlayheadState = rememberSmoothPlayheadState(
+        telemetryFlow = engine.telemetry,
+        isPlaying = isPlaying,
+        loopEnabled = project.loopEnabled && !isRecording,
+        loopStartBeat = project.loopStartBeat,
+        loopEndBeat = project.loopEndBeat
+    )
 
     LaunchedEffect(settings.countInSoundType) {
         engine.setMetronomeSoundType(settings.countInSoundType)
@@ -540,6 +589,18 @@ fun DawWorkspaceScreen(
         storage.saveSettings(next)
     }
 
+    fun effectiveMaxTrackCount(): Int? =
+        TrackLimitAdvisor.effectiveMaxTracks(settings, hardwareTrackLimit.recommendedMaxTracks)
+
+    fun canAddMoreTracks(currentCount: Int = latestProject.tracks.size, showToast: Boolean = true): Boolean {
+        val cap = effectiveMaxTrackCount() ?: return true
+        if (currentCount < cap) return true
+        if (showToast) {
+            statusBanner = strings.settingsTrackLimitReachedToast(cap)
+        }
+        return false
+    }
+
     fun commitProject(next: DawProjectModel, fullEngineReload: Boolean = false, label: String = "Edit") {
         val bumped = next.copy(editCount = next.editCount + 1)
         project = history.commit(bumped, label)
@@ -556,6 +617,525 @@ fun DawWorkspaceScreen(
     fun pushDragCheckpoint(label: String = "Adjust") {
         history.pushCheckpoint(label)
         historyRev++
+    }
+
+    fun resolveDefaultVocalVoicebank(): OpenUtauVoicebank {
+        val prefId = settings.defaultVocalVoicebankId.trim()
+        if (prefId.isNotEmpty()) {
+            vocalVoicebanks.firstOrNull { it.id == prefId }?.let { return it }
+            OpenUtauBuiltinVoicebanks.bundled.firstOrNull { it.id == prefId }?.let { return it }
+        }
+        return vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
+            ?: vocalVoicebanks.firstOrNull()
+            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+    }
+
+    fun aapPresetCacheKey(trackIndex: Int, slotIndex: Int, pluginId: String): String =
+        "${trackIndex}_${slotIndex}_${pluginId}"
+
+    fun loadAapPresetsForSlot(
+        trackIndex: Int,
+        slotIndex: Int,
+        pluginId: String,
+        forceRefresh: Boolean = false
+    ) {
+        val key = aapPresetCacheKey(trackIndex, slotIndex, pluginId)
+        if (!forceRefresh && aapPresetsCache.containsKey(key)) return
+        scope.launch {
+            val list = engine.listRemoteAapPresets(trackIndex, slotIndex)
+            aapPresetsCache[key] = list
+        }
+    }
+
+    fun applyRefreshedAapParamsToProject(
+        trackIndex: Int,
+        slotIndex: Int,
+        refreshed: List<ParameterModel>,
+        capturedStateBase64: String? = null,
+        recordGestureUndo: Boolean = false,
+        detectedPreset: AapHostManager.AapPresetInfo? = null
+    ) {
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (nowMs < suppressAapLiveSyncUntilMs) return
+        val cur = latestProject
+        val existingDev = cur.tracks.getOrNull(trackIndex)?.devices?.firstOrNull { it.slotIndex == slotIndex }
+            ?: return
+        val paramsChanged = refreshed.isNotEmpty() && (
+            refreshed.size != existingDev.parameters.size ||
+                refreshed.zip(existingDev.parameters).any { (a, b) ->
+                    a.id != b.id || kotlin.math.abs(a.value - b.value) > 1e-4f || a.name != b.name
+                }
+            )
+        val stateChanged = !capturedStateBase64.isNullOrBlank() && capturedStateBase64 != existingDev.aapStateBase64
+        val nextPresetIdx = detectedPreset?.index?.takeIf { it >= 0 } ?: existingDev.aapPresetIndex
+        val nextPresetName = detectedPreset?.name?.takeIf { it.isNotBlank() } ?: existingDev.aapPresetName
+        val presetChanged = detectedPreset != null &&
+            (nextPresetIdx != existingDev.aapPresetIndex || nextPresetName != existingDev.aapPresetName)
+        if (!paramsChanged && !stateChanged && !presetChanged) return
+        val next = cur.copy(
+            tracks = cur.tracks.map { t ->
+                if (t.index != trackIndex) t else t.copy(
+                    devices = t.devices.map { d ->
+                        if (d.slotIndex != slotIndex) d else d.copy(
+                            parameters = if (refreshed.isNotEmpty()) refreshed else d.parameters,
+                            aapStateBase64 = capturedStateBase64?.takeIf { it.isNotBlank() } ?: d.aapStateBase64,
+                            aapPresetIndex = nextPresetIdx,
+                            aapPresetName = nextPresetName
+                        )
+                    }
+                )
+            }
+        )
+        if (recordGestureUndo && (paramsChanged || presetChanged)) {
+            val prevStamp = lastAapNativeEditStamp
+            val sameGesture = prevStamp != null &&
+                prevStamp.first == trackIndex &&
+                prevStamp.second == slotIndex &&
+                (nowMs - prevStamp.third) < 1800L
+            lastAapNativeEditStamp = Triple(trackIndex, slotIndex, nowMs)
+            if (sameGesture && !presetChanged) {
+                previewProject(next)
+            } else {
+                val editLabel = if (presetChanged && nextPresetName.isNotBlank()) {
+                    nextPresetName
+                } else {
+                    "${existingDev.displayName} Param"
+                }
+                commitProject(next, fullEngineReload = false, label = editLabel)
+            }
+        } else {
+            previewProject(next)
+        }
+    }
+
+    fun syncLiveAapPresetFromPlugin(
+        trackIndex: Int,
+        slotIndex: Int,
+        refreshPresetList: Boolean = false
+    ) {
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (nowMs < suppressAapLiveSyncUntilMs) return
+        val dev = latestProject.tracks.getOrNull(trackIndex)?.devices?.firstOrNull { it.slotIndex == slotIndex }
+            ?: return
+        if (dev.backend != DeviceBackend.REMOTE_AAP_PLUGIN) return
+        val cacheKey = aapPresetCacheKey(trackIndex, slotIndex, dev.pluginId)
+        scope.launch {
+            val presets = if (refreshPresetList || !aapPresetsCache.containsKey(cacheKey)) {
+                engine.listRemoteAapPresets(trackIndex, slotIndex).also { aapPresetsCache[cacheKey] = it }
+            } else {
+                aapPresetsCache[cacheKey].orEmpty()
+            }
+            val (detected, stateB64) = engine.detectRemoteAapActivePreset(trackIndex, slotIndex, presets)
+            val refreshedParams = engine.readLiveRemoteAapParameters(
+                trackIndex,
+                slotIndex,
+                forceHostRead = detected != null || refreshPresetList
+            )
+            applyRefreshedAapParamsToProject(
+                trackIndex = trackIndex,
+                slotIndex = slotIndex,
+                refreshed = refreshedParams,
+                capturedStateBase64 = stateB64.takeIf { it.isNotBlank() },
+                recordGestureUndo = false,
+                detectedPreset = detected
+            )
+        }
+    }
+
+    fun syncLiveAapParameters(trackIndex: Int, slotIndex: Int, captureState: Boolean = false) {
+        val key = trackIndex to slotIndex
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (nowMs < suppressAapLiveSyncUntilMs) {
+            lastObservedAapFeedbackSeq[key] = engine.getRemoteAapParamFeedbackSeq(trackIndex, slotIndex)
+            return
+        }
+        val curSeq = engine.getRemoteAapParamFeedbackSeq(trackIndex, slotIndex)
+        lastObservedAapFeedbackSeq[key] = curSeq
+        if (!captureState) {
+            val isPostRestoreReconcile = aapReconcilePendingSlots.remove(key)
+            val refreshed = engine.readLiveRemoteAapParameters(trackIndex, slotIndex)
+            if (refreshed.isNotEmpty()) {
+                // On the first poll after Undo/Redo/Preset/Reload settles, silently reconcile any minor
+                // plugin float quantization into the current snapshot WITHOUT committing (never wipe Redo!).
+                applyRefreshedAapParamsToProject(
+                    trackIndex = trackIndex,
+                    slotIndex = slotIndex,
+                    refreshed = refreshed,
+                    recordGestureUndo = !isPostRestoreReconcile
+                )
+            }
+        } else {
+            scope.launch {
+                val dev = latestProject.tracks.getOrNull(trackIndex)?.devices?.firstOrNull { it.slotIndex == slotIndex }
+                val presets = if (dev != null) {
+                    val ck = aapPresetCacheKey(trackIndex, slotIndex, dev.pluginId)
+                    aapPresetsCache[ck] ?: engine.listRemoteAapPresets(trackIndex, slotIndex).also { aapPresetsCache[ck] = it }
+                } else emptyList()
+                val refreshed = engine.readLiveRemoteAapParameters(trackIndex, slotIndex, forceHostRead = true)
+                val (detected, stateB64) = engine.detectRemoteAapActivePreset(trackIndex, slotIndex, presets)
+                applyRefreshedAapParamsToProject(
+                    trackIndex = trackIndex,
+                    slotIndex = slotIndex,
+                    refreshed = refreshed,
+                    capturedStateBase64 = stateB64.takeIf { it.isNotBlank() },
+                    recordGestureUndo = false,
+                    detectedPreset = detected
+                )
+            }
+        }
+    }
+
+    fun selectAapPresetOnSlot(trackIndex: Int, slotIndex: Int, presetIndex: Int) {
+        val isZhAap = settings.language == AppLanguage.ZH_CN
+        scope.launch {
+            suppressAapLiveSyncUntilMs = android.os.SystemClock.uptimeMillis() + 900L
+            aapReconcilePendingSlots.add(trackIndex to slotIndex)
+            val (presetName, refreshedParams) = engine.selectRemoteAapPreset(trackIndex, slotIndex, presetIndex)
+            val stateB64 = engine.captureRemoteAapStateBase64(trackIndex, slotIndex)
+            val cur = latestProject
+            val dev = cur.tracks.getOrNull(trackIndex)?.devices?.firstOrNull { it.slotIndex == slotIndex }
+                ?: return@launch
+            val resolvedName = presetName?.takeIf { it.isNotBlank() }
+                ?: aapPresetsCache[aapPresetCacheKey(trackIndex, slotIndex, dev.pluginId)]
+                    ?.firstOrNull { it.index == presetIndex }?.name
+                ?: "Preset ${presetIndex + 1}"
+            val next = cur.copy(
+                tracks = cur.tracks.map { t ->
+                    if (t.index != trackIndex) t else t.copy(
+                        devices = t.devices.map { d ->
+                            if (d.slotIndex != slotIndex) d else d.copy(
+                                aapPresetIndex = presetIndex,
+                                aapPresetName = resolvedName,
+                                aapStateBase64 = stateB64.ifBlank { d.aapStateBase64 },
+                                parameters = if (refreshedParams.isNotEmpty()) refreshedParams else d.parameters
+                            )
+                        }
+                    )
+                }
+            )
+            commitProject(next, fullEngineReload = false, label = resolvedName)
+            suppressAapLiveSyncUntilMs = android.os.SystemClock.uptimeMillis() + 900L
+            aapReconcilePendingSlots.add(trackIndex to slotIndex)
+            lastAapNativeEditStamp = null
+            statusBanner = if (isZhAap) "已切换预设：$resolvedName" else "Preset: $resolvedName"
+        }
+    }
+
+    fun reloadAapSlotKeepingParams(trackIndex: Int, slotIndex: Int) {
+        val isZhAap = settings.language == AppLanguage.ZH_CN
+        val targetDev = latestProject.tracks.getOrNull(trackIndex)?.devices?.firstOrNull { it.slotIndex == slotIndex }
+            ?: return
+        if (targetDev.backend != DeviceBackend.REMOTE_AAP_PLUGIN) return
+        val wasGuiOpenForSlot = activeAapGuiTargets.any { it.trackIndex == trackIndex && it.slotIndex == slotIndex }
+        if (wasGuiOpenForSlot) {
+            activeAapGuiTargets = activeAapGuiTargets.filterNot { it.trackIndex == trackIndex && it.slotIndex == slotIndex }
+        }
+        statusBanner = if (isZhAap) "正在保参重载 ${targetDev.displayName}…" else "Reloading ${targetDev.displayName} keeping params…"
+        scope.launch {
+            suppressAapLiveSyncUntilMs = android.os.SystemClock.uptimeMillis() + 1400L
+            aapReconcilePendingSlots.add(trackIndex to slotIndex)
+            val res = engine.reloadRemoteAapPluginKeepingParams(trackIndex, slotIndex, targetDev)
+            if (res != null) {
+                val (updatedParams, stateB64) = res
+                suppressAapLiveSyncUntilMs = 0L
+                applyRefreshedAapParamsToProject(trackIndex, slotIndex, updatedParams, stateB64, recordGestureUndo = false)
+                suppressAapLiveSyncUntilMs = android.os.SystemClock.uptimeMillis() + 1100L
+                aapReconcilePendingSlots.add(trackIndex to slotIndex)
+                lastAapNativeEditStamp = null
+                loadAapPresetsForSlot(trackIndex, slotIndex, targetDev.pluginId, forceRefresh = true)
+                aapGuiRefreshKey += 1
+                if (wasGuiOpenForSlot) {
+                    engine.getRemoteAapGuiTarget(trackIndex, slotIndex)?.let { freshTarget ->
+                        activeAapGuiTargets = if (settings.aapMultiWindowEnabled) {
+                            activeAapGuiTargets.filterNot { it.trackIndex == trackIndex && it.slotIndex == slotIndex } + freshTarget
+                        } else {
+                            listOf(freshTarget)
+                        }
+                    }
+                }
+                statusBanner = if (isZhAap) "已保参重载：${targetDev.displayName}" else "Reloaded keeping params: ${targetDev.displayName}"
+            } else {
+                statusBanner = if (isZhAap) "重载失败：${targetDev.displayName}" else "Reload failed: ${targetDev.displayName}"
+            }
+        }
+    }
+
+    fun stopAapPresetAudition() {
+        aapPresetAuditionJob?.cancel()
+        aapPresetAuditionJob = null
+        aapPresetAuditionNotes?.let { (trkIdx, pitches) ->
+            pitches.forEach { pVal -> engine.noteOff(trkIdx, pVal) }
+        }
+        aapPresetAuditionNotes = null
+        auditioningAapPresetKey = null
+    }
+
+    fun previewAapPresetOnSlot(trackIndex: Int, slotIndex: Int, presetIndex: Int) {
+        val key = "aap_${trackIndex}_${slotIndex}_${presetIndex}"
+        if (auditioningAapPresetKey == key) {
+            stopAapPresetAudition()
+            return
+        }
+        stopAapPresetAudition()
+        auditioningAapPresetKey = key
+        aapPresetAuditionJob = scope.launch {
+            val chordPitches = listOf(60, 64, 67, 71)
+            try {
+                val (presetName, refreshedParams) = engine.selectRemoteAapPreset(trackIndex, slotIndex, presetIndex)
+                val stateB64 = engine.captureRemoteAapStateBase64(trackIndex, slotIndex)
+                val cur = latestProject
+                val dev = cur.tracks.getOrNull(trackIndex)?.devices?.firstOrNull { it.slotIndex == slotIndex }
+                if (dev != null) {
+                    val resolvedName = presetName?.takeIf { it.isNotBlank() }
+                        ?: aapPresetsCache[aapPresetCacheKey(trackIndex, slotIndex, dev.pluginId)]
+                            ?.firstOrNull { it.index == presetIndex }?.name
+                        ?: "Preset ${presetIndex + 1}"
+                    val next = cur.copy(
+                        tracks = cur.tracks.map { t ->
+                            if (t.index != trackIndex) t else t.copy(
+                                devices = t.devices.map { d ->
+                                    if (d.slotIndex != slotIndex) d else d.copy(
+                                        aapPresetIndex = presetIndex,
+                                        aapPresetName = resolvedName,
+                                        aapStateBase64 = stateB64.ifBlank { d.aapStateBase64 },
+                                        parameters = if (refreshedParams.isNotEmpty()) refreshedParams else d.parameters
+                                    )
+                                }
+                            )
+                        }
+                    )
+                    previewProject(next)
+                }
+                delay(90L)
+                val sounding = mutableListOf<Int>()
+                aapPresetAuditionNotes = trackIndex to sounding
+                chordPitches.forEachIndexed { idx, pVal ->
+                    engine.noteOn(trackIndex, pVal, if (idx == 0) 0.86f else 0.76f)
+                    sounding.add(pVal)
+                    delay(85L)
+                }
+                delay(850L)
+            } finally {
+                aapPresetAuditionNotes?.let { (trkIdx, pitches) ->
+                    pitches.forEach { pVal -> engine.noteOff(trkIdx, pVal) }
+                }
+                aapPresetAuditionNotes = null
+                if (auditioningAapPresetKey == key) {
+                    auditioningAapPresetKey = null
+                }
+            }
+        }
+    }
+
+    fun addOrFocusAapGuiWindow(target: AapHostManager.AapGuiTarget) {
+        val withoutSame = activeAapGuiTargets.filterNot {
+            it.trackIndex == target.trackIndex && it.slotIndex == target.slotIndex
+        }
+        activeAapGuiTargets = if (settings.aapMultiWindowEnabled && settings.aapFreeWindowAllowOutsideTouch) {
+            (withoutSame + target).takeLast(4)
+        } else {
+            listOf(target)
+        }
+    }
+
+    fun openAapGuiForSlot(trackIndex: Int, slotIndex: Int) {
+        val isZhGui = settings.language == AppLanguage.ZH_CN
+        val target = engine.getRemoteAapGuiTarget(trackIndex, slotIndex)
+        if (target != null) {
+            val preferEmbedded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                (target.hasEmbeddedView || target.uiActivity.isNullOrBlank())
+            if (preferEmbedded) {
+                addOrFocusAapGuiWindow(target)
+                statusBanner = if (isZhGui) "正在打开 AAP 原生界面：${target.displayName}" else "Opening AAP native GUI: ${target.displayName}"
+            } else {
+                val launchedAct = engine.launchRemoteAapActivityGui(
+                    context, trackIndex, slotIndex, allowFallbackMainActivity = false
+                )
+                if (launchedAct) {
+                    statusBanner = if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
+                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    addOrFocusAapGuiWindow(target)
+                } else {
+                    val ok = engine.openRemoteAapGui(trackIndex, slotIndex)
+                    statusBanner = if (ok) {
+                        if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
+                    } else {
+                        if (isZhGui) "该 AAP 插件暂未提供独立界面" else "This AAP plugin has no standalone GUI"
+                    }
+                }
+            }
+        } else {
+            val ok = engine.openRemoteAapGui(trackIndex, slotIndex)
+            statusBanner = if (ok) {
+                if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
+            } else {
+                if (isZhGui) "AAP 插件尚未就绪或未提供独立界面" else "AAP plugin not ready or has no GUI"
+            }
+        }
+    }
+
+    fun buildChordGeneratorPreviewDevice(instrumentKey: String): DeviceModel = when (instrumentKey) {
+        "real-piano" -> DemoProjectFactory.createSoundFontDevice(0, 0, 0, "Grand Piano")
+        "real-bass" -> DemoProjectFactory.createSoundFontDevice(0, 0, 33, "Finger Bass")
+        "drum-kit" -> DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, 0)
+        else -> DemoProjectFactory.createBuiltinInstrumentDevice(0, DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, 0)
+    }
+
+    fun releaseChordAuditionHeldNotes() {
+        activeChordAuditionNotes?.let { (trkIdx, pitches) ->
+            pitches.forEach { pVal -> engine.noteOff(trkIdx, pVal) }
+        }
+        activeChordAuditionNotes = null
+    }
+
+    fun stopChordGeneratorPreview() {
+        releaseChordAuditionHeldNotes()
+        chordPreviewJob?.cancel()
+        chordPreviewJob = null
+        chordPreviewBusy = false
+        if (previewPlayingSamplePath?.contains("chord_gen_preview_") == true ||
+            previewPlayingSamplePath?.contains("chord_chip_audition_") == true
+        ) {
+            samplePreviewPlayer.stop()
+        }
+    }
+
+    fun toggleChordGeneratorPreview(notes: List<MidiNoteModel>, totalLengthBeats: Double, instrumentKey: String) {
+        val isPlayingNow = chordPreviewBusy || (previewPlayingSamplePath?.contains("chord_gen_preview_") == true)
+        if (isPlayingNow) {
+            stopChordGeneratorPreview()
+            return
+        }
+        val safeNotes = MidiNoteIdGenerator.ensureUnique(notes)
+        if (safeNotes.isEmpty()) return
+        stopChordGeneratorPreview()
+        chordPreviewBusy = true
+        val bpmSnap = project.bpm.coerceIn(40.0, 240.0)
+        val numSnap = project.timeSigNumerator
+        val denSnap = project.timeSigDenominator
+        val lenBeats = totalLengthBeats.coerceIn(1.0, 32.0)
+        chordPreviewJob = scope.launch {
+            try {
+                val outFile = File(context.cacheDir, "chord_gen_preview_${System.nanoTime()}.wav")
+                val dev = buildChordGeneratorPreviewDevice(instrumentKey)
+                val clip = MidiClipModel(
+                    id = "preview_clip",
+                    name = "Preview",
+                    colorHex = 0xFF5FA8FF,
+                    startBeat = 0.0,
+                    lengthBeats = lenBeats,
+                    loopLengthBeats = lenBeats,
+                    looping = false,
+                    timeSigNumerator = numSnap,
+                    timeSigDenominator = denSnap,
+                    notes = safeNotes
+                )
+                val trk = TrackModel(
+                    index = 0,
+                    name = "Preview",
+                    colorHex = 0xFF5FA8FF,
+                    trackType = TrackType.MIDI,
+                    devices = listOf(dev),
+                    clips = listOf(clip)
+                )
+                val previewProj = DawProjectModel(
+                    name = "ChordPreview",
+                    bpm = bpmSnap,
+                    timeSigNumerator = numSnap,
+                    timeSigDenominator = denSnap,
+                    tracks = listOf(trk)
+                )
+                val ok = withContext(Dispatchers.IO) {
+                    engine.renderProjectToWav(previewProj, outFile, maxBeatsCap = lenBeats + 2.0)
+                }
+                if (ok && outFile.exists() && outFile.length() > 44L) {
+                    activePreviewInstrumentId = null
+                    samplePreviewPlayer.playFile(outFile.absolutePath, outFile)
+                }
+            } finally {
+                chordPreviewBusy = false
+            }
+        }
+    }
+
+    fun auditionChordGeneratorChip(pitches: List<Int>, instrumentKey: String) {
+        val cleanPitches = pitches.distinct().map { it.coerceIn(24, 108) }
+        if (cleanPitches.isEmpty()) return
+        chordPreviewJob?.cancel()
+        chordPreviewBusy = false
+        val bpmSnap = project.bpm.coerceIn(60.0, 180.0)
+        chordPreviewJob = scope.launch {
+            val outFile = File(context.cacheDir, "chord_chip_audition_${System.nanoTime()}.wav")
+            val dev = buildChordGeneratorPreviewDevice(instrumentKey)
+            val notes = cleanPitches.mapIndexed { idx, pVal ->
+                MidiNoteModel(
+                    id = idx.toLong() + 1L,
+                    pitch = pVal,
+                    startBeat = idx * 0.03,
+                    durationBeats = 1.6,
+                    velocity = if (idx == 0) 0.86f else 0.78f
+                )
+            }
+            val clip = MidiClipModel(
+                id = "audition_clip",
+                name = "Audition",
+                colorHex = 0xFF5FA8FF,
+                startBeat = 0.0,
+                lengthBeats = 2.4,
+                loopLengthBeats = 2.4,
+                looping = false,
+                notes = notes
+            )
+            val trk = TrackModel(
+                index = 0,
+                name = "Audition",
+                colorHex = 0xFF5FA8FF,
+                trackType = TrackType.MIDI,
+                devices = listOf(dev),
+                clips = listOf(clip)
+            )
+            val auditionProj = DawProjectModel(
+                name = "ChordAudition",
+                bpm = bpmSnap,
+                tracks = listOf(trk)
+            )
+            val ok = withContext(Dispatchers.IO) {
+                engine.renderProjectToWav(auditionProj, outFile, maxBeatsCap = 4.0)
+            }
+            if (ok && outFile.exists() && outFile.length() > 44L) {
+                activePreviewInstrumentId = null
+                samplePreviewPlayer.playFile(outFile.absolutePath, outFile)
+            }
+        }
+    }
+
+    fun startChordAuditionSustain(pitches: List<Int>, instrumentKey: String) {
+        val cleanPitches = pitches.distinct().map { it.coerceIn(24, 108) }
+        if (cleanPitches.isEmpty()) return
+        releaseChordAuditionHeldNotes()
+        val curProj = latestProject
+        val targetTrkIdx = curProj.tracks.getOrNull(selectedTrackIndex)
+            ?.takeIf { it.isMidiTrack || it.isVocalTrack }?.index
+            ?: curProj.tracks.firstOrNull { it.isMidiTrack || it.isVocalTrack }?.index
+        if (targetTrkIdx != null) {
+            activeChordAuditionNotes = targetTrkIdx to cleanPitches
+            cleanPitches.forEachIndexed { idx, pVal ->
+                engine.noteOn(targetTrkIdx, pVal, if (idx == 0) 0.86f else 0.78f)
+            }
+        } else {
+            // Fallback for audio-only projects with no MIDI/vocal track
+            auditionChordGeneratorChip(cleanPitches, instrumentKey)
+        }
+    }
+
+    fun stopChordAuditionSustain(pitches: List<Int>) {
+        val held = activeChordAuditionNotes
+        if (held != null) {
+            val (trkIdx, heldPitches) = held
+            val toRelease = if (pitches.isNotEmpty()) (heldPitches + pitches.map { it.coerceIn(24, 108) }).distinct() else heldPitches
+            toRelease.forEach { pVal -> engine.noteOff(trkIdx, pVal) }
+            activeChordAuditionNotes = null
+        }
     }
 
     fun addBuiltinFxToTrack(targetTrackIdx: Int, pluginId: String) {
@@ -661,42 +1241,47 @@ fun DawWorkspaceScreen(
 
     fun insertNewAudioTrackWithSample(item: ResourceItem, insertAfterTrackIdx: Int) {
         val path = item.audioFilePath ?: return
-        val curProj = latestProject
-        if (curProj.tracks.size >= 16) return
-        val insertPos = (insertAfterTrackIdx + 1).coerceIn(0, curProj.tracks.size)
-        val color = TrackColorResolver.resolveNewTrackColor(
-            settings = settings,
-            existingTrackColors = curProj.tracks.map { it.colorHex }
-        )
-        val clipId = "audio_${insertPos}_${System.currentTimeMillis()}"
-        val placeholderClip = MidiClipModel(
-            id = clipId,
-            name = item.name.take(24),
-            colorHex = color,
-            startBeat = 0.0,
-            lengthBeats = 8.0,
-            loopLengthBeats = 8.0,
-            looping = false,
-            muted = false,
-            audioFilePath = path,
-            audioOffsetSec = 0.0,
-            audioDurationSec = 0.0,
-            waveformPeaks = emptyList(),
-            notes = emptyList()
-        )
-        val newTrack = DemoProjectFactory.createNewAudioTrack(
-            index = insertPos,
-            name = item.name.take(20),
-            colorHex = color
-        ).copy(clips = listOf(placeholderClip))
-        val nextList = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
-            .mapIndexed { idx, t -> t.copy(index = idx) }
-        commitProject(curProj.copy(tracks = nextList), fullEngineReload = false, label = "+ ${newTrack.name}")
-        selectedTrackIndex = insertPos
-        selectedClipId = clipId
-        clipLoadingProgress[insertPos to clipId] = 0.06f
-
+        if (!canAddMoreTracks(latestProject.tracks.size)) return
         scope.launch {
+            val probedSec = withContext(Dispatchers.IO) {
+                engine.probeAudioDurationSec(File(path))
+            }
+            val curProj = latestProject
+            if (!canAddMoreTracks(curProj.tracks.size)) return@launch
+            val insertPos = (insertAfterTrackIdx + 1).coerceIn(0, curProj.tracks.size)
+            val color = TrackColorResolver.resolveNewTrackColor(
+                settings = settings,
+                existingTrackColors = curProj.tracks.map { it.colorHex }
+            )
+            val initLenBeats = probedSec?.let { (it * curProj.bpm / 60.0).coerceAtLeast(1.0) } ?: 8.0
+            val clipId = "audio_${insertPos}_${System.currentTimeMillis()}"
+            val placeholderClip = MidiClipModel(
+                id = clipId,
+                name = item.name.take(24),
+                colorHex = color,
+                startBeat = 0.0,
+                lengthBeats = initLenBeats,
+                loopLengthBeats = initLenBeats,
+                looping = false,
+                muted = false,
+                audioFilePath = path,
+                audioOffsetSec = 0.0,
+                audioDurationSec = probedSec ?: 0.0,
+                waveformPeaks = emptyList(),
+                notes = emptyList()
+            )
+            val newTrack = DemoProjectFactory.createNewAudioTrack(
+                index = insertPos,
+                name = item.name.take(20),
+                colorHex = color
+            ).copy(clips = listOf(placeholderClip))
+            val nextList = curProj.tracks.toMutableList().apply { add(insertPos, newTrack) }
+                .mapIndexed { idx, t -> t.copy(index = idx) }
+            commitProject(curProj.copy(tracks = nextList), fullEngineReload = false, label = "+ ${newTrack.name}")
+            selectedTrackIndex = insertPos
+            selectedClipId = clipId
+            clipLoadingProgress[insertPos to clipId] = 0.06f
+
             try {
                 val decoded = withContext(Dispatchers.IO) {
                     engine.getOrDecodeAudio(path) { frac ->
@@ -741,7 +1326,7 @@ fun DawWorkspaceScreen(
         algorithm: AudioToMidiAlgorithm = AudioToMidiAlgorithm.BUILTIN_YIN_VITERBI
     ) {
         val curProj = latestProject
-        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        if (convertingLabel != null || !canAddMoreTracks(curProj.tracks.size)) return
         val audioEntries = keys.mapNotNull { (ti, cid) ->
             curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid && it.isAudioClip }?.let { ti to it }
         }.sortedBy { it.second.startBeat }
@@ -847,7 +1432,7 @@ fun DawWorkspaceScreen(
 
     fun convertMidiClipsToVocalTrack(keys: Set<Pair<Int, String>>) {
         val curProj = latestProject
-        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        if (convertingLabel != null || !canAddMoreTracks(curProj.tracks.size)) return
         val midiEntries = keys.mapNotNull { (ti, cid) ->
             val trk = curProj.tracks.getOrNull(ti) ?: return@mapNotNull null
             val clip = trk.clips.firstOrNull { it.id == cid && !it.isAudioClip } ?: return@mapNotNull null
@@ -867,9 +1452,7 @@ fun DawWorkspaceScreen(
             )
         }
         val insertPos = (midiEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
-        val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
-            ?: vocalVoicebanks.firstOrNull()
-            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+        val defaultVb = resolveDefaultVocalVoicebank()
         val baseName = if (midiEntries.size == 1) "${midiEntries.first().second.name.take(12)} 歌声" else "Vocal ${curProj.tracks.count { it.isVocalTrack } + 1}"
         val newTrack = DemoProjectFactory.createNewVocalTrack(
             index = insertPos,
@@ -888,7 +1471,7 @@ fun DawWorkspaceScreen(
 
     fun exportVocalClipsToMidiTrack(keys: Set<Pair<Int, String>>) {
         val curProj = latestProject
-        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        if (convertingLabel != null || !canAddMoreTracks(curProj.tracks.size)) return
         val vocalEntries = keys.mapNotNull { (ti, cid) ->
             val trk = curProj.tracks.getOrNull(ti) ?: return@mapNotNull null
             val clip = trk.clips.firstOrNull { it.id == cid && !it.isAudioClip } ?: return@mapNotNull null
@@ -944,7 +1527,7 @@ fun DawWorkspaceScreen(
         }
     ) {
         val curProj = latestProject
-        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        if (convertingLabel != null || !canAddMoreTracks(curProj.tracks.size)) return
         val audioEntries = keys.mapNotNull { (ti, cid) ->
             curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid && it.isAudioClip }?.let { ti to it }
         }.sortedBy { it.second.startBeat }
@@ -952,9 +1535,7 @@ fun DawWorkspaceScreen(
 
         val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
         val insertPos = (audioEntries.maxOf { it.first } + 1).coerceIn(0, curProj.tracks.size)
-        val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
-            ?: vocalVoicebanks.firstOrNull()
-            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+        val defaultVb = resolveDefaultVocalVoicebank()
         val baseName = if (audioEntries.size == 1) "${audioEntries.first().second.name.take(12)} 歌声" else "Audio→歌声"
         val nowTs = System.currentTimeMillis()
         val placeholderPairs = audioEntries.mapIndexed { idx, (_, srcClip) ->
@@ -1275,7 +1856,7 @@ fun DawWorkspaceScreen(
 
     fun renderMidiClipsToAudioTrack(keys: Set<Pair<Int, String>>) {
         val curProj = latestProject
-        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        if (convertingLabel != null || !canAddMoreTracks(curProj.tracks.size)) return
         val midiEntries = keys.mapNotNull { (ti, cid) ->
             val trk = curProj.tracks.getOrNull(ti) ?: return@mapNotNull null
             val clip = trk.clips.firstOrNull { it.id == cid && !it.isAudioClip } ?: return@mapNotNull null
@@ -1348,7 +1929,7 @@ fun DawWorkspaceScreen(
         algorithm: AudioProcessAlgorithm
     ) {
         val curProj = latestProject
-        if (convertingLabel != null || curProj.tracks.size >= 16) return
+        if (convertingLabel != null || !canAddMoreTracks(curProj.tracks.size)) return
         val audioEntries = keys.mapNotNull { (ti, cid) ->
             curProj.tracks.getOrNull(ti)?.clips?.firstOrNull { it.id == cid && it.isAudioClip }?.let { ti to it }
         }.sortedBy { it.second.startBeat }
@@ -1804,7 +2385,25 @@ fun DawWorkspaceScreen(
 
     suspend fun saveCurrentProjectAsync(customName: String? = null, silentAutoSave: Boolean = false): SavedProjectMeta {
         val oldKey = currentProjectSessionKey
+        // Snapshot live AAP plugin states & parameters before writing the bundle so reload restores exact tweaks.
+        val syncedTracks = project.tracks.map { t ->
+            if (t.devices.none { it.backend == DeviceBackend.REMOTE_AAP_PLUGIN }) t else {
+                t.copy(
+                    devices = t.devices.map { d ->
+                        if (d.backend != DeviceBackend.REMOTE_AAP_PLUGIN) d else {
+                            val liveParams = engine.readLiveRemoteAapParameters(t.index, d.slotIndex)
+                            val stateB64 = engine.captureRemoteAapStateBase64(t.index, d.slotIndex)
+                            d.copy(
+                                parameters = if (liveParams.isNotEmpty()) liveParams else d.parameters,
+                                aapStateBase64 = stateB64.ifBlank { d.aapStateBase64 }
+                            )
+                        }
+                    }
+                )
+            }
+        }
         val stamped = project.copy(
+            tracks = syncedTracks,
             workTimeSeconds = project.workTimeSeconds + sessionWorkSeconds
         )
         sessionWorkSeconds = 0L
@@ -1855,15 +2454,15 @@ fun DawWorkspaceScreen(
 
     // Direct-to-Studio startup hydration & crash recovery check
     LaunchedEffect(Unit) {
+        val rec = withContext(Dispatchers.IO) { storage.checkPendingRecovery() }
+        if (rec != null) {
+            pendingRecoveryInfo = rec
+        }
         if (initialSettings.launchDirectlyToStudio) {
             engine.loadProject(initialProject, resetTransport = true)
             withContext(Dispatchers.IO) {
                 storage.markSessionActive(initialProject.name)
             }
-        }
-        val rec = withContext(Dispatchers.IO) { storage.checkPendingRecovery() }
-        if (rec != null) {
-            pendingRecoveryInfo = rec
         }
     }
 
@@ -1936,7 +2535,7 @@ fun DawWorkspaceScreen(
         isVocal: Boolean = false
     ): Int? {
         val curProj = latestProject
-        if (curProj.tracks.size >= 16) return null
+        if (!canAddMoreTracks(curProj.tracks.size)) return null
         val nextIdx = curProj.tracks.size
         val color = TrackColorResolver.resolveNewTrackColor(
             settings = settings,
@@ -1952,7 +2551,8 @@ fun DawWorkspaceScreen(
                 val base = DemoProjectFactory.createNewVocalTrack(
                     index = nextIdx,
                     name = name.take(20),
-                    colorHex = color
+                    colorHex = color,
+                    voicebank = resolveDefaultVocalVoicebank()
                 )
                 if (initialInstrument != null) {
                     base.copy(devices = listOf(initialInstrument.copy(slotIndex = 0)))
@@ -2125,6 +2725,7 @@ fun DawWorkspaceScreen(
                                 ),
                                 label = "+ ${plugin.displayName}"
                             )
+                            loadAapPresetsForSlot(newIdx, 0, plugin.pluginId, forceRefresh = true)
                             statusBanner = strings.resourceAppliedToast(plugin.displayName, plugin.displayName)
                         }
                     }
@@ -2165,6 +2766,7 @@ fun DawWorkspaceScreen(
                             ),
                             label = "+ ${plugin.displayName}"
                         )
+                        loadAapPresetsForSlot(targetTrackIdx, targetSlot, plugin.pluginId, forceRefresh = true)
                         statusBanner = strings.resourceAppliedToast(plugin.displayName, track.name)
                     }
                 }
@@ -2315,31 +2917,36 @@ fun DawWorkspaceScreen(
                     appendNewTrackForItem(isAudio = true, name = item.name) ?: return
                 }
                 val path = item.audioFilePath!!
-                val tNow = latestProject.tracks.getOrNull(resolvedTrackIdx) ?: return
-                val startBeat = tNow.clips.maxOfOrNull { it.endBeat } ?: 0.0
-                val clipId = "audio_${resolvedTrackIdx}_${System.currentTimeMillis()}"
-                val placeholderClip = MidiClipModel(
-                    id = clipId,
-                    name = item.name.take(24),
-                    colorHex = tNow.colorHex,
-                    startBeat = startBeat,
-                    lengthBeats = 8.0,
-                    loopLengthBeats = 8.0,
-                    looping = false,
-                    muted = false,
-                    audioFilePath = path,
-                    audioOffsetSec = 0.0,
-                    audioDurationSec = 0.0,
-                    waveformPeaks = emptyList(),
-                    notes = emptyList()
-                )
-                val resolvedInit = ClipArrangementOps.resolveNonOverlapping(tNow.clips, listOf(placeholderClip))
-                updateTrackClips(resolvedTrackIdx, resolvedInit, recordHistory = true)
-                selectedTrackIndex = resolvedTrackIdx
-                selectedClipId = clipId
-                clipLoadingProgress[resolvedTrackIdx to clipId] = 0.06f
-
                 scope.launch {
+                    val probedSec = withContext(Dispatchers.IO) {
+                        engine.probeAudioDurationSec(File(path))
+                    }
+                    val projNow = latestProject
+                    val tNow = projNow.tracks.getOrNull(resolvedTrackIdx) ?: return@launch
+                    val startBeat = tNow.clips.maxOfOrNull { it.endBeat } ?: 0.0
+                    val initLenBeats = probedSec?.let { (it * projNow.bpm / 60.0).coerceAtLeast(1.0) } ?: 8.0
+                    val clipId = "audio_${resolvedTrackIdx}_${System.currentTimeMillis()}"
+                    val placeholderClip = MidiClipModel(
+                        id = clipId,
+                        name = item.name.take(24),
+                        colorHex = tNow.colorHex,
+                        startBeat = startBeat,
+                        lengthBeats = initLenBeats,
+                        loopLengthBeats = initLenBeats,
+                        looping = false,
+                        muted = false,
+                        audioFilePath = path,
+                        audioOffsetSec = 0.0,
+                        audioDurationSec = probedSec ?: 0.0,
+                        waveformPeaks = emptyList(),
+                        notes = emptyList()
+                    )
+                    val resolvedInit = ClipArrangementOps.resolveNonOverlapping(tNow.clips, listOf(placeholderClip))
+                    updateTrackClips(resolvedTrackIdx, resolvedInit, recordHistory = true)
+                    selectedTrackIndex = resolvedTrackIdx
+                    selectedClipId = clipId
+                    clipLoadingProgress[resolvedTrackIdx to clipId] = 0.06f
+
                     try {
                         val decoded = withContext(Dispatchers.IO) {
                             engine.getOrDecodeAudio(path) { frac ->
@@ -2503,6 +3110,8 @@ fun DawWorkspaceScreen(
     fun stopRecordingAndCommit() {
         cancelCountIn()
         if (!isRecording) return
+        engine.setRecordingActive(false)
+        val stopBeat = engine.getLiveBeatPosition()
 
         val wasAudio = isAudioRecording
         val wasMidi = isMidiRecording
@@ -2520,9 +3129,9 @@ fun DawWorkspaceScreen(
         var savedMidiNotes = -1
         if (wasMidi && midiIdx != null) {
             val midiTrack = latestProject.tracks.getOrNull(midiIdx)
-            val rawClip = if (midiTrack != null && midiTrack.isMidiTrack) {
+            val rawClip = if (midiTrack != null && midiTrack.acceptsNoteClips) {
                 recorder.stopAndFinalize(
-                    endBeat = engine.telemetry.value.beatPosition,
+                    endBeat = stopBeat,
                     clipId = "rec_${midiIdx}_${System.currentTimeMillis()}",
                     clipName = "Rec #${midiTrack.clips.size + 1}",
                     colorHex = midiTrack.colorHex
@@ -2615,7 +3224,7 @@ fun DawWorkspaceScreen(
     fun beginActualRecording() {
         val (audioTarget, midiTarget) = resolveSimultaneousRecordTargets()
         if (audioTarget == null && midiTarget == null) return
-        val startB = engine.telemetry.value.beatPosition
+        val startB = engine.getLiveBeatPosition()
 
         var audioStarted = false
         var midiStarted = false
@@ -2623,12 +3232,15 @@ fun DawWorkspaceScreen(
         if (audioTarget != null) {
             val destFile = File(File(context.filesDir, "audio").apply { mkdirs() }, "mic_${System.currentTimeMillis()}.wav")
             val prefDev = AudioDeviceCatalog.findInputDeviceInfo(context, settings.audioInputDeviceId)
+            val prefOutDev = AudioDeviceCatalog.findOutputDeviceInfo(context, settings.audioOutputDeviceId)
             audioStarted = micRecorder.start(
                 trackIndex = audioTarget.index,
                 startBeat = startB,
                 destFile = destFile,
                 preferredDevice = prefDev,
-                channelMode = settings.audioInputChannelMode
+                channelMode = settings.audioInputChannelMode,
+                monitorPlayback = settings.recordAudioMonitorEnabled,
+                preferredOutputDevice = prefOutDev
             )
             if (audioStarted) {
                 audioRecStartBeat = startB
@@ -2640,13 +3252,19 @@ fun DawWorkspaceScreen(
         }
 
         if (midiTarget != null) {
-            recorder.start(trackIndex = midiTarget.index, startBeat = startB, quantizeBeats = 0.0)
+            recorder.start(
+                trackIndex = midiTarget.index,
+                startBeat = startB,
+                quantizeBeats = 0.0,
+                beatsPerBar = latestProject.beatsPerBar
+            )
             recordingMidiTrackIndex = midiTarget.index
             isMidiRecording = true
             midiStarted = true
         }
 
         if (!audioStarted && !midiStarted) return
+        engine.setRecordingActive(true)
         isRecording = true
         rebuildLiveRecordingPreviews(startB)
         if (!engine.telemetry.value.playing) engine.play()
@@ -2717,6 +3335,7 @@ fun DawWorkspaceScreen(
         isUnsavedNewProject = isNewUnsaved
         unsavedDraftFileName = null
         if (isRecording) {
+            engine.setRecordingActive(false)
             if (isAudioRecording) {
                 micRecorder.cancel()
                 isAudioRecording = false
@@ -2731,6 +3350,9 @@ fun DawWorkspaceScreen(
             recordingPreviews = emptyList()
         }
         engine.stop()
+        activeAapGuiTargets = emptyList()
+        aapPresetsCache.clear()
+        stopChordGeneratorPreview()
         aiActiveJob?.cancel()
         aiActiveJob = null
         aiStreaming = null
@@ -2789,9 +3411,17 @@ fun DawWorkspaceScreen(
     }
 
     fun createNewBlankProjectInStudio() {
+        val defaultType = settings.defaultBlankProjectTrackType
+        val firstTrackName = when (defaultType) {
+            TrackType.AUDIO -> if (settings.language == AppLanguage.ZH_CN) "音频轨 1" else "Audio 1"
+            TrackType.VOCAL -> if (settings.language == AppLanguage.ZH_CN) "人声轨 1" else "Vocal 1"
+            else -> "${strings.newTrackPrefix} 1"
+        }
         val fresh = DemoProjectFactory.createBlankProject(
             name = "Untitled ${savedProjects.size + 1}",
-            firstTrackName = "${strings.newTrackPrefix} 1"
+            firstTrackName = firstTrackName,
+            defaultTrackType = defaultType,
+            defaultVocalVoicebank = resolveDefaultVocalVoicebank()
         ).let { proj ->
             val c = TrackColorResolver.resolveNewTrackColor(settings)
             proj.copy(tracks = proj.tracks.map { it.copy(colorHex = c) })
@@ -2954,34 +3584,59 @@ fun DawWorkspaceScreen(
         }
     }
 
-    fun performUndo() {
-        if (isRecording) stopRecordingAndCommit()
-        val restored = history.undo() ?: return
+    fun applyRestoredHistoryState(previous: DawProjectModel, restored: DawProjectModel) {
+        suppressAapLiveSyncUntilMs = android.os.SystemClock.uptimeMillis() + 1200L
+        lastAapNativeEditStamp = null
+        lastRackParamEditStamp = null
+        aapReconcilePendingSlots.clear()
+        restored.tracks.forEach { t ->
+            t.devices.forEach { d ->
+                if (d.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                    aapReconcilePendingSlots.add(t.index to d.slotIndex)
+                }
+            }
+        }
         project = restored
         historyRev++
         checkedClipKeys = emptySet()
         selectedTrackIndex = selectedTrackIndex.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0))
-        engine.loadProject(restored)
+        val appliedInPlace = engine.syncProjectForUndoRedo(previous, restored)
+        if (!appliedInPlace) {
+            // Track structure changed: close active AAP GUI surfaces BEFORE engine tears down AAP slots!
+            activeAapGuiTargets = emptyList()
+            engine.loadProject(restored)
+        } else if (activeAapGuiTargets.isNotEmpty()) {
+            // Keep open AAP GUIs alive if their (track, slot, pluginId) still exist; close only removed ones
+            activeAapGuiTargets = activeAapGuiTargets.filter { curTarget ->
+                restored.tracks.getOrNull(curTarget.trackIndex)
+                    ?.devices?.any {
+                        it.slotIndex == curTarget.slotIndex &&
+                            it.backend == DeviceBackend.REMOTE_AAP_PLUGIN &&
+                            it.pluginId == curTarget.pluginId
+                    } == true
+            }
+        }
+    }
+
+    fun performUndo() {
+        if (isRecording) stopRecordingAndCommit()
+        val previous = project
+        val restored = history.undo() ?: return
+        applyRestoredHistoryState(previous, restored)
     }
 
     fun performRedo() {
         if (isRecording) stopRecordingAndCommit()
+        val previous = project
         val restored = history.redo() ?: return
-        project = restored
-        historyRev++
-        checkedClipKeys = emptySet()
-        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0))
-        engine.loadProject(restored)
+        applyRestoredHistoryState(previous, restored)
     }
 
     fun jumpHistoryTo(index: Int) {
         if (isRecording) stopRecordingAndCommit()
+        val previous = project
         val restored = history.jumpTo(index) ?: return
-        project = restored
-        historyRev++
-        checkedClipKeys = emptySet()
-        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (restored.tracks.size - 1).coerceAtLeast(0))
-        engine.loadProject(restored)
+        applyRestoredHistoryState(previous, restored)
     }
 
     fun buildCurrentBundleForSnapshot(): ProjectBundle {
@@ -3336,77 +3991,83 @@ fun DawWorkspaceScreen(
         val isZh = settings.language == AppLanguage.ZH_CN
         val fileName = queryDisplayName(uri, "Audio.wav")
         val cleanName = fileName.substringBeforeLast('.').take(24).ifBlank { "Audio" }
-        val curProj = latestProject
         val explicitAudioTrackIdx = pendingAudioImportTrackIdx
         pendingAudioImportTrackIdx = null
-        val existingAudioTrack = explicitAudioTrackIdx?.let { idx ->
-            curProj.tracks.getOrNull(idx)?.takeIf { it.isAudioTrack }
-        }
-
-        // Immediately render track & placeholder clip on timeline without blocking UI!
-        val placeholderClipId: String
-        val initialTrackIdx: Int
-        if (existingAudioTrack != null) {
-            val resolvedIdx = existingAudioTrack.index
-            val startBeat = existingAudioTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0
-            placeholderClipId = "audio_${resolvedIdx}_${System.currentTimeMillis()}"
-            initialTrackIdx = resolvedIdx
-            val placeholderClip = MidiClipModel(
-                id = placeholderClipId,
-                name = cleanName,
-                colorHex = existingAudioTrack.colorHex,
-                startBeat = startBeat,
-                lengthBeats = 8.0,
-                loopLengthBeats = 8.0,
-                looping = false,
-                muted = false,
-                audioFilePath = "__loading__/$placeholderClipId",
-                audioOffsetSec = 0.0,
-                audioDurationSec = 0.0,
-                waveformPeaks = emptyList(),
-                notes = emptyList()
-            )
-            val resolved = ClipArrangementOps.resolveNonOverlapping(existingAudioTrack.clips, listOf(placeholderClip))
-            updateTrackClips(resolvedIdx, resolved, recordHistory = true)
-        } else {
-            val newIdx = curProj.tracks.size
-            val color = TrackColorResolver.resolveNewTrackColor(
-                settings = settings,
-                existingTrackColors = curProj.tracks.map { it.colorHex }
-            )
-            placeholderClipId = "audio_${newIdx}_${System.currentTimeMillis()}"
-            initialTrackIdx = newIdx
-            val placeholderClip = MidiClipModel(
-                id = placeholderClipId,
-                name = cleanName,
-                colorHex = color,
-                startBeat = 0.0,
-                lengthBeats = 8.0,
-                loopLengthBeats = 8.0,
-                looping = false,
-                muted = false,
-                audioFilePath = "__loading__/$placeholderClipId",
-                audioOffsetSec = 0.0,
-                audioDurationSec = 0.0,
-                waveformPeaks = emptyList(),
-                notes = emptyList()
-            )
-            val newAudioTrack = DemoProjectFactory.createNewAudioTrack(
-                index = newIdx,
-                name = cleanName.take(20),
-                colorHex = color
-            ).copy(clips = listOf(placeholderClip))
-            commitProject(
-                curProj.copy(tracks = curProj.tracks + newAudioTrack),
-                fullEngineReload = false,
-                label = "+ ${newAudioTrack.name}"
-            )
-        }
-        selectedTrackIndex = initialTrackIdx
-        selectedClipId = placeholderClipId
-        clipLoadingProgress[initialTrackIdx to placeholderClipId] = 0.06f
 
         scope.launch {
+            audioImportBusyMessage = if (isZh) "正在读取音频信息：$fileName…" else "Reading audio header: $fileName…"
+            val probedSec = withContext(Dispatchers.IO) {
+                engine.probeAudioUriDurationSec(uri)
+            }
+            val curProj = latestProject
+            val existingAudioTrack = explicitAudioTrackIdx?.let { idx ->
+                curProj.tracks.getOrNull(idx)?.takeIf { it.isAudioTrack }
+            }
+            val initLenBeats = probedSec?.let { (it * curProj.bpm / 60.0).coerceAtLeast(1.0) } ?: 8.0
+
+            // Immediately render track & duration-matched placeholder clip on timeline without blocking UI!
+            val placeholderClipId: String
+            val initialTrackIdx: Int
+            if (existingAudioTrack != null) {
+                val resolvedIdx = existingAudioTrack.index
+                val startBeat = existingAudioTrack.clips.maxOfOrNull { it.endBeat } ?: 0.0
+                placeholderClipId = "audio_${resolvedIdx}_${System.currentTimeMillis()}"
+                initialTrackIdx = resolvedIdx
+                val placeholderClip = MidiClipModel(
+                    id = placeholderClipId,
+                    name = cleanName,
+                    colorHex = existingAudioTrack.colorHex,
+                    startBeat = startBeat,
+                    lengthBeats = initLenBeats,
+                    loopLengthBeats = initLenBeats,
+                    looping = false,
+                    muted = false,
+                    audioFilePath = "__loading__/$placeholderClipId",
+                    audioOffsetSec = 0.0,
+                    audioDurationSec = probedSec ?: 0.0,
+                    waveformPeaks = emptyList(),
+                    notes = emptyList()
+                )
+                val resolved = ClipArrangementOps.resolveNonOverlapping(existingAudioTrack.clips, listOf(placeholderClip))
+                updateTrackClips(resolvedIdx, resolved, recordHistory = true)
+            } else {
+                val newIdx = curProj.tracks.size
+                val color = TrackColorResolver.resolveNewTrackColor(
+                    settings = settings,
+                    existingTrackColors = curProj.tracks.map { it.colorHex }
+                )
+                placeholderClipId = "audio_${newIdx}_${System.currentTimeMillis()}"
+                initialTrackIdx = newIdx
+                val placeholderClip = MidiClipModel(
+                    id = placeholderClipId,
+                    name = cleanName,
+                    colorHex = color,
+                    startBeat = 0.0,
+                    lengthBeats = initLenBeats,
+                    loopLengthBeats = initLenBeats,
+                    looping = false,
+                    muted = false,
+                    audioFilePath = "__loading__/$placeholderClipId",
+                    audioOffsetSec = 0.0,
+                    audioDurationSec = probedSec ?: 0.0,
+                    waveformPeaks = emptyList(),
+                    notes = emptyList()
+                )
+                val newAudioTrack = DemoProjectFactory.createNewAudioTrack(
+                    index = newIdx,
+                    name = cleanName.take(20),
+                    colorHex = color
+                ).copy(clips = listOf(placeholderClip))
+                commitProject(
+                    curProj.copy(tracks = curProj.tracks + newAudioTrack),
+                    fullEngineReload = false,
+                    label = "+ ${newAudioTrack.name}"
+                )
+            }
+            selectedTrackIndex = initialTrackIdx
+            selectedClipId = placeholderClipId
+            clipLoadingProgress[initialTrackIdx to placeholderClipId] = 0.06f
+
             audioImportBusyMessage = if (isZh) "正在导入音频：$fileName…" else "Importing audio: $fileName…"
             try {
                 val copied = withContext(Dispatchers.IO) {
@@ -3424,6 +4085,28 @@ fun DawWorkspaceScreen(
                     return@launch
                 }
                 importedAudioFiles = storage.listImportedAudioFiles()
+                if (probedSec == null) {
+                    val fileProbedSec = withContext(Dispatchers.IO) { engine.probeAudioDurationSec(copied) }
+                    if (fileProbedSec != null) {
+                        val lp = latestProject
+                        val li = lp.tracks.indexOfFirst { tr -> tr.clips.any { it.id == placeholderClipId } }
+                        if (li >= 0) {
+                            val pb = (fileProbedSec * lp.bpm / 60.0).coerceAtLeast(1.0)
+                            val updatedTracks = lp.tracks.map { tr ->
+                                if (tr.index != li) tr else tr.copy(
+                                    clips = tr.clips.map { c ->
+                                        if (c.id == placeholderClipId) c.copy(
+                                            lengthBeats = pb,
+                                            loopLengthBeats = pb,
+                                            audioDurationSec = fileProbedSec
+                                        ) else c
+                                    }
+                                )
+                            }
+                            project = history.replaceCurrentWithoutHistory(lp.copy(tracks = updatedTracks))
+                        }
+                    }
+                }
                 run {
                     val liveIdx = latestProject.tracks.indexOfFirst { tr -> tr.clips.any { it.id == placeholderClipId } }
                     if (liveIdx >= 0) clipLoadingProgress[liveIdx to placeholderClipId] = 0.25f
@@ -3823,7 +4506,7 @@ fun DawWorkspaceScreen(
                 if (latestCurrentScreen != AppScreen.STUDIO) return
                 val trackIdx = latestInputTrackIdx
                 engine.noteOn(trackIdx, pitch, velocity)
-                if (recorder.isRecording) recorder.onNoteOn(pitch, velocity, engine.telemetry.value.beatPosition)
+                if (recorder.isRecording) recorder.onNoteOn(pitch, velocity, engine.getLiveBeatPosition())
                 scope.launch(Dispatchers.Main.immediate) { externalPressedNotes = externalPressedNotes + pitch }
             }
 
@@ -3831,7 +4514,7 @@ fun DawWorkspaceScreen(
                 if (latestCurrentScreen != AppScreen.STUDIO) return
                 val trackIdx = latestInputTrackIdx
                 engine.noteOff(trackIdx, pitch)
-                if (recorder.isRecording) recorder.onNoteOff(pitch, engine.telemetry.value.beatPosition)
+                if (recorder.isRecording) recorder.onNoteOff(pitch, engine.getLiveBeatPosition())
                 scope.launch(Dispatchers.Main.immediate) { externalPressedNotes = externalPressedNotes - pitch }
             }
 
@@ -3846,6 +4529,71 @@ fun DawWorkspaceScreen(
             }
         }
         onDispose { midiManager.listener = null }
+    }
+
+    // Real-time AAP plugin -> Host parameter & preset feedback sync (covers both embedded rack GUI and all open floating windows)
+    LaunchedEffect(
+        currentScreen,
+        safeTrackIdx,
+        activeBottomTab,
+        activeAapGuiTargets,
+        settings.autoEmbedAapGuiInRack,
+        selectedTrack?.devices?.map { it.slotIndex to it.pluginId }
+    ) {
+        if (currentScreen != AppScreen.STUDIO) return@LaunchedEffect
+        val trackedSlots = LinkedHashSet<Pair<Int, Int>>()
+        selectedTrack?.devices
+            ?.filter { it.backend == DeviceBackend.REMOTE_AAP_PLUGIN }
+            ?.forEach { trackedSlots.add(safeTrackIdx to it.slotIndex) }
+        activeAapGuiTargets.forEach { t ->
+            trackedSlots.add(t.trackIndex to t.slotIndex)
+        }
+        if (trackedSlots.isEmpty()) return@LaunchedEffect
+        val lastSeqBySlot = mutableMapOf<Pair<Int, Int>, Long>()
+        val lastPresetSeqBySlot = mutableMapOf<Pair<Int, Int>, Long>()
+        val lastPresetsUpdSeqBySlot = mutableMapOf<Pair<Int, Int>, Long>()
+        trackedSlots.forEach { key ->
+            lastSeqBySlot[key] = engine.getRemoteAapParamFeedbackSeq(key.first, key.second)
+            val pfb = engine.getRemoteAapPresetFeedback(key.first, key.second)
+            lastPresetSeqBySlot[key] = pfb.presetLoadedSeq
+            lastPresetsUpdSeqBySlot[key] = pfb.presetsUpdatedSeq
+        }
+        var tick = 0
+        while (true) {
+            delay(250L)
+            tick++
+            val periodicRefresh = (tick % 4 == 0)
+            val periodicPresetProbe = (tick % 5 == 0)
+            for (key in trackedSlots) {
+                val (trkIdx, slot) = key
+                val isWindowOpen = activeAapGuiTargets.any { it.trackIndex == trkIdx && it.slotIndex == slot }
+                val isRackInlineVisible = trkIdx == safeTrackIdx &&
+                    settings.autoEmbedAapGuiInRack &&
+                    activeBottomTab == BottomDetailTab.DEVICE_CHAIN
+                val slotGuiVisible = isWindowOpen || isRackInlineVisible
+
+                val seq = engine.getRemoteAapParamFeedbackSeq(trkIdx, slot)
+                val prev = lastSeqBySlot[key] ?: 0L
+                val paramBurst = seq != prev
+                if (paramBurst || (slotGuiVisible && periodicRefresh)) {
+                    lastSeqBySlot[key] = seq
+                    syncLiveAapParameters(trkIdx, slot, captureState = false)
+                }
+
+                val pfb = engine.getRemoteAapPresetFeedback(trkIdx, slot)
+                val prevPresetSeq = lastPresetSeqBySlot[key] ?: 0L
+                val prevPresetsUpdSeq = lastPresetsUpdSeqBySlot[key] ?: 0L
+                val presetNotified = (pfb.presetLoadedSeq != prevPresetSeq) ||
+                    (pfb.presetsUpdatedSeq != prevPresetsUpdSeq) ||
+                    (pfb.reportedPresetIndex >= 0)
+                if (presetNotified || (slotGuiVisible && (paramBurst || periodicPresetProbe))) {
+                    val listUpdated = pfb.presetsUpdatedSeq != prevPresetsUpdSeq
+                    lastPresetSeqBySlot[key] = pfb.presetLoadedSeq
+                    lastPresetsUpdSeqBySlot[key] = pfb.presetsUpdatedSeq
+                    syncLiveAapPresetFromPlugin(trkIdx, slot, refreshPresetList = listUpdated)
+                }
+            }
+        }
     }
 
     LaunchedEffect(isRecording, isAudioRecording, isMidiRecording) {
@@ -3907,6 +4655,18 @@ fun DawWorkspaceScreen(
         Density(density = baseDensity.density * sc, fontScale = baseDensity.fontScale * sc)
     }
 
+    LaunchedEffect(settings.screenOrientation) {
+        val act = context as? Activity ?: return@LaunchedEffect
+        val targetOrient = when (settings.screenOrientation) {
+            AppScreenOrientation.AUTO -> ActivityInfo.SCREEN_ORIENTATION_FULL_USER
+            AppScreenOrientation.LANDSCAPE -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+            AppScreenOrientation.PORTRAIT -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+        }
+        if (act.requestedOrientation != targetOrient) {
+            act.requestedOrientation = targetOrient
+        }
+    }
+
     IridesStudioTheme(settings = settings) {
         CompositionLocalProvider(
             LocalStrings provides strings,
@@ -3916,12 +4676,24 @@ fun DawWorkspaceScreen(
             val p = LocalStudioPalette.current
             val animSpeed = LocalAnimationSpeed.current
             val density = LocalDensity.current
+            val configuration = LocalConfiguration.current
+            val isLandscape = configuration.orientation == Configuration.ORIENTATION_LANDSCAPE
+            val cutoutInsets = WindowInsets.displayCutout
+            val cutoutPaddingModifier = if (isLandscape) {
+                // In landscape, extend workspace into the right notch/waterdrop cutout area
+                // while still keeping left/top/bottom safe insets protected.
+                Modifier.windowInsetsPadding(
+                    cutoutInsets.only(WindowInsetsSides.Left + WindowInsetsSides.Top + WindowInsetsSides.Bottom)
+                )
+            } else {
+                Modifier.displayCutoutPadding()
+            }
 
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(p.bgDeepest)
-                    .displayCutoutPadding()
+                    .then(cutoutPaddingModifier)
                     .onPreviewKeyEvent { keyEvent ->
                         if (currentScreen != AppScreen.STUDIO) return@onPreviewKeyEvent false
                         if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
@@ -3979,9 +4751,17 @@ fun DawWorkspaceScreen(
                                     if (loaded != null) openProjectBundleInStudio(loaded, initialTrack = 0)
                                 },
                                 onCreateBlankProject = {
+                                    val defaultType = settings.defaultBlankProjectTrackType
+                                    val firstTrackName = when (defaultType) {
+                                        TrackType.AUDIO -> if (settings.language == AppLanguage.ZH_CN) "音频轨 1" else "Audio 1"
+                                        TrackType.VOCAL -> if (settings.language == AppLanguage.ZH_CN) "人声轨 1" else "Vocal 1"
+                                        else -> "${strings.newTrackPrefix} 1"
+                                    }
                                     val blank = DemoProjectFactory.createBlankProject(
                                         name = "Untitled ${savedProjects.size + 1}",
-                                        firstTrackName = "${strings.newTrackPrefix} 1"
+                                        firstTrackName = firstTrackName,
+                                        defaultTrackType = defaultType,
+                                        defaultVocalVoicebank = resolveDefaultVocalVoicebank()
                                     ).let { proj ->
                                         val c = TrackColorResolver.resolveNewTrackColor(settings)
                                         proj.copy(tracks = proj.tracks.map { it.copy(colorHex = c) })
@@ -4146,6 +4926,10 @@ fun DawWorkspaceScreen(
                                         globalScaleEnabled = project.scaleEnabled,
                                         globalScaleRoot = project.scaleRoot,
                                         globalScaleType = project.scaleType,
+                                        globalScaleSnapEnabled = globalScaleSnapEnabled,
+                                        onToggleGlobalScaleSnap = {
+                                            globalScaleSnapEnabled = !globalScaleSnapEnabled
+                                        },
                                         isRecording = isRecording,
                                         countInRemaining = countInRemaining,
                                         countInBeats = settings.countInBeats,
@@ -4235,6 +5019,7 @@ fun DawWorkspaceScreen(
                                                 0.0
                                             }
                                             engine.seekToBeat(targetBeat)
+                                            arrangeScrollToBeatEvent = System.nanoTime() to targetBeat
                                         },
                                         onToggleLoop = {
                                             val next = !project.loopEnabled
@@ -4315,18 +5100,32 @@ fun DawWorkspaceScreen(
 
     // 2. Main Studio Workspace Row:
                                     //    LEFT/CENTER: [Resource Browser | Arrangement View] + [Bottom Dock (Device Chain / Piano Roll)]
-                                    //    RIGHT:       [Docked Resizable Irides Assistant Sidebar] (side-by-side, zero floating scrim!)
+                                    //    RIGHT:       [Docked Resizable Irides Assistant Sidebar] (landscape) or [Floating Right Drawer] (portrait)
+                                    val usePortraitAiDrawer = isCompactPhoneStudio || !isLandscape
                                     BoxWithConstraints(
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth()
-                                            .padding(horizontal = 12.dp)
                                     ) {
                                         val totalWorkspacePx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
                                         val showBottom = settings.layout.showBottomDock && selectedTrack != null
                                         var draggingBottomRatio by remember { mutableStateOf<Float?>(null) }
                                         var draggingResourceWidthDp by remember { mutableStateOf<Float?>(null) }
-                                        val bottomRatio = (draggingBottomRatio ?: settings.layout.bottomPanelRatio).coerceIn(0.15f, 1.0f)
+                                        val savedRatioForActiveTab = remember(
+                                            settings.independentDockHeights,
+                                            activeBottomTab,
+                                            settings.layout.bottomPanelRatio,
+                                            settings.layout.deviceRackPanelRatio,
+                                            settings.layout.pianoRollPanelRatio
+                                        ) {
+                                            if (!settings.independentDockHeights) {
+                                                settings.layout.bottomPanelRatio
+                                            } else when (activeBottomTab) {
+                                                BottomDetailTab.DEVICE_CHAIN -> settings.layout.deviceRackPanelRatio
+                                                BottomDetailTab.PIANO_ROLL -> settings.layout.pianoRollPanelRatio
+                                            }
+                                        }.coerceIn(0.15f, 1.0f)
+                                        val bottomRatio = (draggingBottomRatio ?: savedRatioForActiveTab).coerceIn(0.15f, 1.0f)
                                         val bottomMaximized = showBottom && bottomRatio >= 0.94f
                                         val dockHeightDp = if (bottomMaximized) maxHeight else (maxHeight * bottomRatio)
                                         val maxAssistDp = (maxWidth * 0.52f).coerceIn(210.dp, 480.dp)
@@ -4347,7 +5146,656 @@ fun DawWorkspaceScreen(
                                             out
                                         }
 
-                                        Row(modifier = Modifier.fillMaxSize()) {
+                                        val renderAiAssistantContent: @Composable (Boolean, Modifier) -> Unit = { showResizeSplitter, panelModifier ->
+                                            val activeAiTrack = project.tracks.getOrNull(selectedTrackIndex)
+                                            val activeAiClip = activeAiTrack?.clips?.firstOrNull { it.id == selectedClipId }
+                                            val curProv = settings.aiConfig.activeProvider
+                                            val curBalance = curProv?.id?.let { aiBalanceByProvider[it] }
+
+                                            fun refreshActiveBalance() {
+                                                val prov = settings.aiConfig.activeProvider ?: return
+                                                if (aiBalanceLoading) return
+                                                aiBalanceLoading = true
+                                                scope.launch {
+                                                    val res = DawAiApiClient.fetchProviderBalance(prov)
+                                                    aiBalanceLoading = false
+                                                    res.onSuccess { info ->
+                                                        aiBalanceByProvider = aiBalanceByProvider + (prov.id to info)
+                                                    }
+                                                }
+                                            }
+
+                                            fun auditionSelectedPatchForAi() {
+                                                val trk = project.tracks.getOrNull(selectedTrackIndex) ?: return
+                                                if (!trk.isMidiTrack || aiAttachmentBusy) return
+                                                aiAttachmentBusy = true
+                                                scope.launch {
+                                                    try {
+                                                        val att = withContext(Dispatchers.IO) {
+                                                            val probeProj = DawAiContextBuilder.buildInstrumentAuditionProject(trk)
+                                                            val tmpWav = File(context.cacheDir, "irides_patch_aud_${System.currentTimeMillis()}.wav")
+                                                            val ok = engine.renderProjectToWav(probeProj, tmpWav, maxBeatsCap = 6.0)
+                                                            val encoded = if (ok) DawAiApiClient.encodeCompactMono16kWavBase64(tmpWav, maxSeconds = 4.0) else null
+                                                            runCatching { tmpWav.delete() }
+                                                            val instName = trk.devices.firstOrNull { it.isInstrument }?.displayName ?: trk.name
+                                                            val paramDump = trk.devices.joinToString(" | ") { dev ->
+                                                                val ps = dev.parameters.joinToString(",") { "${it.id}:${it.name}=${"%.2f".format(it.normalized())}" }
+                                                                "s${dev.slotIndex}(${dev.displayName}):$ps"
+                                                            }
+                                                            AiMediaAttachment(
+                                                                kind = AiAttachmentKind.PATCH_AUDITION,
+                                                                displayName = "${trk.name} (${"%.1f".format(encoded?.second ?: 3.0)}s)",
+                                                                mimeType = "audio/wav",
+                                                                base64Data = encoded?.first,
+                                                                durationSec = encoded?.second,
+                                                                textSummary = "[PATCH_AUDITION Track#${trk.index} '${trk.name}' inst='$instName': 3s audition audio of current synth/instrument + FX chain attached. Params: $paramDump]"
+                                                            )
+                                                        }
+                                                        aiPendingAttachments = (aiPendingAttachments + att).takeLast(4)
+                                                        statusBanner = strings.iridesPatchAuditionAdded(trk.name)
+                                                    } catch (t: Throwable) {
+                                                        DiagnosticLogger.logRuntimeError("PatchAudition", "Audition render failed", t)
+                                                    } finally {
+                                                        aiAttachmentBusy = false
+                                                    }
+                                                }
+                                            }
+
+                                            fun launchIridesTurn(userPromptText: String, regenerateMsgId: Long?) {
+                                                // Allow seamless user interjection while AI is streaming!
+                                                if (aiStreaming != null) {
+                                                    if (regenerateMsgId != null) return
+                                                    aiActiveJob?.cancel()
+                                                    aiActiveJob = null
+                                                    aiStreaming = null
+                                                }
+                                                val targetSessionKey = currentProjectSessionKey
+                                                val sessionSnapshot = aiMessagesByProject[targetSessionKey].orEmpty()
+                                                // DSH-style stable prefix: NEVER slice with takeLast(4); preserve deterministic turns so KV-cache hits!
+                                                val priorTurns = sessionSnapshot
+                                                    .takeWhile { regenerateMsgId == null || it.id != regenerateMsgId }
+                                                    .filter { m -> m.isUser || m.activeVersion?.error == null }
+                                                    .map { m ->
+                                                        val v = m.activeVersion
+                                                        AiChatTurn(
+                                                            role = if (m.isUser) "user" else "assistant",
+                                                            content = if (v?.plan != null) "${v.plan.summary}: ${v.plan.explanation}" else m.text
+                                                        )
+                                                    }
+                                                val attachmentsSnapshot = if (regenerateMsgId == null) aiPendingAttachments else emptyList()
+                                                if (regenerateMsgId == null) aiPendingAttachments = emptyList()
+                                                val effectivePrompt = userPromptText.ifBlank {
+                                                    if (settings.language == AppLanguage.ZH_CN) "请根据我附带的乐谱/音频/音色试听内容进行音乐分析与编曲处理。"
+                                                    else "Analyze the attached sheet music / audio / MIDI / patch audition and arrange accordingly."
+                                                }
+                                                val cfgSnapshot = settings.aiConfig
+                                                val langSnapshot = settings.language
+                                                val provSnapshot = cfgSnapshot.activeProvider
+                                                val provName = provSnapshot?.displayName ?: "-"
+                                                val provProto = provSnapshot?.protocol?.name ?: "UNKNOWN"
+                                                val modelName = cfgSnapshot.resolvedModelId
+                                                val projSnapshot = project
+                                                val selTrkSnapshot = selectedTrackIndex
+                                                val selClipSnapshot = selectedClipId
+                                                val telSnap = engine.telemetry.value
+                                                val liveStateSnapshot = DawAiLiveWorkspaceState(
+                                                    isPlaying = telSnap.playing,
+                                                    cpuLoadPercent = telSnap.cpuLoadPercent,
+                                                    checkedTrackIndices = checkedTrackIndices,
+                                                    checkedClipKeys = checkedClipKeys,
+                                                    activeBottomTab = activeBottomTab.name,
+                                                    showBottomDock = settings.layout.showBottomDock,
+                                                    showKeyboardDock = settings.layout.showKeyboardDock,
+                                                    defaultGridSnap = settings.defaultGridSnap.label,
+                                                    clipGridSnap = settings.clipGridSnap.label,
+                                                    noteSnapEnabled = settings.noteSnapEnabled,
+                                                    clipSnapEnabled = settings.clipSnapEnabled,
+                                                    newClipLoopByDefault = settings.newClipLoopByDefault,
+                                                    autoPauseAfterLastClip = settings.autoPauseAfterLastClip,
+                                                    remoteBridgeHost = connectedLanServer?.let { "${it.hostName}(${it.host})" },
+                                                    remoteVocalEnabled = settings.remoteVocalServerEnabled,
+                                                    remotePluginCount = discoveredLanPlugins.size,
+                                                    preferredVocalVoicebankId = aiSelectedVocalVoicebankId
+                                                )
+                                                val rawCtxSnapshot = DawAiContextBuilder.buildPromptContext(
+                                                    project = projSnapshot,
+                                                    selectedTrackIndex = selTrkSnapshot,
+                                                    selectedClipId = selClipSnapshot,
+                                                    playheadBeat = telSnap.beatPosition,
+                                                    userPrompt = effectivePrompt,
+                                                    liveState = liveStateSnapshot
+                                                )
+                                                // Project Context Delta Elision: avoid re-sending identical project dump on follow-up turns!
+                                                val ctxHash = rawCtxSnapshot.hashCode()
+                                                val ctxSnapshot = if (regenerateMsgId == null && priorTurns.isNotEmpty() && lastSentCtxHashBySession[targetSessionKey] == ctxHash) {
+                                                    "[CTX_UNCHANGED]"
+                                                } else {
+                                                    lastSentCtxHashBySession[targetSessionKey] = ctxHash
+                                                    rawCtxSnapshot
+                                                }
+                                                val userMsgId = System.nanoTime()
+                                                if (regenerateMsgId == null) {
+                                                    setSessionAiMessages(
+                                                        targetSessionKey,
+                                                        sessionSnapshot + AiCopilotMessage(
+                                                            id = userMsgId,
+                                                            isUser = true,
+                                                            timestampMs = System.currentTimeMillis(),
+                                                            text = effectivePrompt,
+                                                            attachmentLabels = attachmentsSnapshot.map { it.displayName }
+                                                        )
+                                                    )
+                                                }
+                                                aiStreaming = IridesStreamingState(
+                                                    targetMessageId = regenerateMsgId,
+                                                    modelId = modelName
+                                                )
+                                                val job = scope.launch {
+                                                    try {
+                                                        // Optional Multimodal Audio Input: attach compact 16kHz mono WAV (up to 12s)
+                                                        var audioB64: String? = null
+                                                        val hasUserAudioAtt = attachmentsSnapshot.any {
+                                                            it.kind in listOf(AiAttachmentKind.AUDIO, AiAttachmentKind.PATCH_AUDITION, AiAttachmentKind.HUM_RECORDING) &&
+                                                                !it.base64Data.isNullOrBlank()
+                                                        }
+                                                        if (cfgSnapshot.enableAudioInput && !hasUserAudioAtt) {
+                                                            val encoded = withContext(Dispatchers.IO) {
+                                                                val selClipObj = projSnapshot.tracks.getOrNull(selTrkSnapshot)
+                                                                    ?.clips?.firstOrNull { it.id == selClipSnapshot }
+                                                                val directFile = selClipObj?.audioFilePath?.let { File(it) }?.takeIf { it.exists() }
+                                                                if (directFile != null) {
+                                                                    DawAiApiClient.encodeCompactMono16kWavBase64(directFile, maxSeconds = 12.0)
+                                                                } else {
+                                                                    val tmpWav = File(context.cacheDir, "irides_listen_tmp.wav")
+                                                                    val ok = engine.renderProjectToWav(projSnapshot, tmpWav, maxBeatsCap = 16.0)
+                                                                    val resEnc = if (ok) DawAiApiClient.encodeCompactMono16kWavBase64(tmpWav, maxSeconds = 12.0) else null
+                                                                    runCatching { tmpWav.delete() }
+                                                                    resEnc
+                                                                }
+                                                            }
+                                                            if (encoded != null) {
+                                                                audioB64 = encoded.first
+                                                                if (regenerateMsgId == null) {
+                                                                    setSessionAiMessages(
+                                                                        targetSessionKey,
+                                                                        aiMessagesByProject[targetSessionKey].orEmpty().map { m ->
+                                                                            if (m.id == userMsgId) m.copy(audioAttachedSec = encoded.second) else m
+                                                                        }
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+
+                                                        val activeSkillsSnap = settings.aiSkills.filter { it.id in settings.enabledAiSkillIds }
+                                                        val result = DawAiApiClient.requestDawPlan(
+                                                            config = cfgSnapshot,
+                                                            language = langSnapshot,
+                                                            projectContext = ctxSnapshot,
+                                                            history = priorTurns,
+                                                            userPrompt = effectivePrompt,
+                                                            audioWavBase64 = audioB64,
+                                                            attachments = attachmentsSnapshot,
+                                                            cacheSessionKey = targetSessionKey,
+                                                            generatorToolsEnabled = settings.aiGeneratorToolsEnabled,
+                                                            activeSkills = activeSkillsSnap,
+                                                            installedVoicebanks = vocalVoicebanks,
+                                                            discoveredClapPlugins = discoveredClap,
+                                                            discoveredAapPlugins = discoveredAap,
+                                                            discoveredLanPlugins = discoveredLanPlugins,
+                                                            pluginNotes = settings.pluginNotes,
+                                                            preferredVocalVoicebankId = aiSelectedVocalVoicebankId,
+                                                            onProgress = { prog ->
+                                                                aiStreaming = IridesStreamingState(
+                                                                    targetMessageId = regenerateMsgId,
+                                                                    modelId = modelName,
+                                                                    thinkingText = prog.thinkingText,
+                                                                    contentText = prog.contentText,
+                                                                    approxOutputTokens = prog.approxOutputTokens,
+                                                                    elapsedMs = prog.elapsedMs,
+                                                                    tokensPerSec = prog.tokensPerSec
+                                                                )
+                                                            }
+                                                        )
+                                                        val newVersion = when (result) {
+                                                            is AiRequestResult.Success -> {
+                                                                if (result.plan.actions.isEmpty() && result.rawText.trimStart().startsWith("{")) {
+                                                                    DiagnosticLogger.logAiParseFallback(provName, modelName, result.rawText)
+                                                                }
+                                                                IridesPlanVersion(
+                                                                    timestampMs = System.currentTimeMillis(),
+                                                                    providerName = provName,
+                                                                    modelId = modelName,
+                                                                    thinkingText = result.thinkingText,
+                                                                    rawText = result.rawText,
+                                                                    plan = result.plan,
+                                                                    usage = result.usage
+                                                                )
+                                                            }
+                                                            is AiRequestResult.Error -> {
+                                                                DiagnosticLogger.logAiError(provName, modelName, provProto, result.message)
+                                                                IridesPlanVersion(
+                                                                    timestampMs = System.currentTimeMillis(),
+                                                                    providerName = provName,
+                                                                    modelId = modelName,
+                                                                    thinkingText = result.thinkingText,
+                                                                    error = result.message,
+                                                                    usage = AiUsageStats(elapsedMs = result.elapsedMs)
+                                                                )
+                                                            }
+                                                        }
+                                                        val latestList = aiMessagesByProject[targetSessionKey].orEmpty()
+                                                        if (regenerateMsgId == null) {
+                                                            setSessionAiMessages(
+                                                                targetSessionKey,
+                                                                latestList + AiCopilotMessage(
+                                                                    isUser = false,
+                                                                    timestampMs = newVersion.timestampMs,
+                                                                    text = newVersion.plan?.explanation ?: newVersion.error.orEmpty(),
+                                                                    versions = listOf(newVersion),
+                                                                    activeVersionIndex = 0
+                                                                )
+                                                            )
+                                                        } else {
+                                                            setSessionAiMessages(
+                                                                targetSessionKey,
+                                                                latestList.map { m ->
+                                                                    if (m.id == regenerateMsgId) {
+                                                                        val nextVers = m.versions + newVersion
+                                                                        m.copy(
+                                                                            versions = nextVers,
+                                                                            activeVersionIndex = nextVers.lastIndex
+                                                                        )
+                                                                    } else m
+                                                                }
+                                                            )
+                                                        }
+                                                        if (result is AiRequestResult.Success && curBalance != null) {
+                                                            refreshActiveBalance()
+                                                        }
+                                                    } catch (_: kotlinx.coroutines.CancellationException) {
+                                                        val partial = aiStreaming
+                                                        if (partial != null && (partial.thinkingText.isNotBlank() || partial.contentText.isNotBlank())) {
+                                                            val stoppedVer = IridesPlanVersion(
+                                                                timestampMs = System.currentTimeMillis(),
+                                                                providerName = provName,
+                                                                modelId = modelName,
+                                                                thinkingText = partial.thinkingText,
+                                                                error = if (langSnapshot == AppLanguage.ZH_CN) "已手动停止生成" else "Generation stopped",
+                                                                usage = AiUsageStats(
+                                                                    completionTokens = partial.approxOutputTokens,
+                                                                    totalTokens = partial.approxOutputTokens,
+                                                                    isEstimated = true,
+                                                                    elapsedMs = partial.elapsedMs,
+                                                                    tokensPerSec = partial.tokensPerSec
+                                                                )
+                                                            )
+                                                            if (regenerateMsgId == null) {
+                                                                setSessionAiMessages(
+                                                                    targetSessionKey,
+                                                                    aiMessagesByProject[targetSessionKey].orEmpty() + AiCopilotMessage(
+                                                                        isUser = false,
+                                                                        timestampMs = stoppedVer.timestampMs,
+                                                                        text = stoppedVer.error.orEmpty(),
+                                                                        versions = listOf(stoppedVer),
+                                                                        activeVersionIndex = 0
+                                                                    )
+                                                                )
+                                                            }
+                                                        }
+                                                    } finally {
+                                                        aiStreaming = null
+                                                        aiActiveJob = null
+                                                    }
+                                                }
+                                                aiActiveJob = job
+                                            }
+
+                                            // Auto-fetch balance once when opening sidebar for a ready provider
+                                            LaunchedEffect(curProv?.id, showAiCopilot) {
+                                                if (showAiCopilot && curProv != null && curProv.isReady && curProv.id !in aiBalanceByProvider) {
+                                                    refreshActiveBalance()
+                                                }
+                                            }
+
+                                            Row(modifier = Modifier.fillMaxHeight()) {
+                                                if (showResizeSplitter) {
+                                                    VerticalResizeSplitter(
+                                                        onDragDeltaPx = { deltaPx ->
+                                                            val deltaDp = -deltaPx / density.density
+                                                            assistantPanelWidthDp = (assistantPanelWidthDp + deltaDp).coerceIn(210f, 480f)
+                                                        }
+                                                    )
+                                                }
+                                                IridesAssistantPanel(
+                                                    language = settings.language,
+                                                    aiConfig = settings.aiConfig,
+                                                    activeTrackName = activeAiTrack?.name ?: "-",
+                                                    activeClipName = activeAiClip?.name,
+                                                    messages = aiMessages,
+                                                    streaming = aiStreaming,
+                                                    balanceInfo = curBalance,
+                                                    balanceLoading = aiBalanceLoading,
+                                                    pendingAttachments = aiPendingAttachments,
+                                                    attachmentBusy = aiAttachmentBusy,
+                                                    isDictating = aiIsDictating,
+                                                    isHumRecording = aiIsHumRecording,
+                                                    humRecordSeconds = aiHumRecordSeconds,
+                                                    dictatedTextEvent = aiDictatedTextEvent,
+                                                    canUndo = canUndo,
+                                                    onSelectModel = { provId, modelId ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiConfig = settings.aiConfig.copy(
+                                                                    activeProviderId = provId,
+                                                                    activeModelId = modelId
+                                                                )
+                                                            )
+                                                        )
+                                                    },
+                                                    onCycleThinkingMode = { nextMode ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiConfig = settings.aiConfig.copy(thinkingMode = nextMode)
+                                                            )
+                                                        )
+                                                    },
+                                                    onToggleAudioInput = { enabled ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiConfig = settings.aiConfig.copy(enableAudioInput = enabled)
+                                                            )
+                                                        )
+                                                    },
+                                                    onRefreshBalance = { refreshActiveBalance() },
+                                                    onPickAttachmentFile = {
+                                                        aiAttachFileLauncher.launch(arrayOf("image/*", "audio/*", "audio/midi", "audio/x-midi", "*/*"))
+                                                    },
+                                                    onAuditionCurrentPatch = { auditionSelectedPatchForAi() },
+                                                    onRemoveAttachment = { attId ->
+                                                        aiPendingAttachments = aiPendingAttachments.filterNot { it.id == attId }
+                                                    },
+                                                    onStartDictation = { requestAiVoiceMode("dictate") },
+                                                    onStopDictation = { stopSpeechDictationInternal() },
+                                                    onStartHumRecording = { requestAiVoiceMode("hum") },
+                                                    onStopHumRecording = { stopHumRecordingInternal() },
+                                                    onSendPrompt = { userText -> launchIridesTurn(userText, null) },
+                                                    onSubmitQuestionAnswers = { ansText -> launchIridesTurn(ansText, null) },
+                                                    aiSkills = settings.aiSkills,
+                                                    enabledSkillIds = settings.enabledAiSkillIds,
+                                                    onToggleSkill = { skillId ->
+                                                        val nextIds = if (skillId in settings.enabledAiSkillIds) {
+                                                            settings.enabledAiSkillIds - skillId
+                                                        } else {
+                                                            settings.enabledAiSkillIds + skillId
+                                                        }
+                                                        updateSettings(settings.copy(enabledAiSkillIds = nextIds))
+                                                    },
+                                                    onSaveCustomSkill = { customSkill ->
+                                                        val clean = customSkill.copy(isBuiltIn = false)
+                                                        val exists = settings.aiSkills.any { it.id == clean.id && !it.isBuiltIn }
+                                                        val nextSkills = if (exists) {
+                                                            settings.aiSkills.map { if (it.id == clean.id && !it.isBuiltIn) clean else it }
+                                                        } else {
+                                                            settings.aiSkills + clean
+                                                        }
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiSkills = nextSkills,
+                                                                enabledAiSkillIds = settings.enabledAiSkillIds + clean.id
+                                                            )
+                                                        )
+                                                    },
+                                                    onDeleteCustomSkill = { skillId ->
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                aiSkills = settings.aiSkills.filterNot { it.id == skillId && !it.isBuiltIn },
+                                                                enabledAiSkillIds = settings.enabledAiSkillIds - skillId
+                                                            )
+                                                        )
+                                                    },
+                                                    onStopGenerating = { aiActiveJob?.cancel() },
+                                                    onRegenerate = { msgId ->
+                                                        val idx = aiMessages.indexOfFirst { it.id == msgId }
+                                                        val prevUser = if (idx > 0) {
+                                                            aiMessages.subList(0, idx).lastOrNull { it.isUser }?.text
+                                                        } else null
+                                                        if (!prevUser.isNullOrBlank()) {
+                                                            launchIridesTurn(prevUser, msgId)
+                                                        }
+                                                    },
+                                                    onSelectVersion = { msgId, verIdx ->
+                                                        updateCurrentAiMessages { list ->
+                                                            list.map { m ->
+                                                                if (m.id == msgId) {
+                                                                    m.copy(activeVersionIndex = verIdx.coerceIn(0, (m.versions.size - 1).coerceAtLeast(0)))
+                                                                } else m
+                                                            }
+                                                        }
+                                                    },
+                                                    onApplyVersion = { msgId, verId ->
+                                                        val msg = aiMessages.firstOrNull { it.id == msgId } ?: return@IridesAssistantPanel
+                                                        val ver = msg.versions.firstOrNull { it.id == verId } ?: return@IridesAssistantPanel
+                                                        val plan = ver.plan ?: return@IridesAssistantPanel
+
+                                                        // Re-applying an already-applied version (e.g. reconstructing a lost project
+                                                        // from persisted AI chat history after a crash) always applies cleanly onto
+                                                        // the current `project`! Switching between sibling versions still checks out
+                                                        // from the sibling's pre-apply snapshot to avoid duplicating tracks.
+                                                        val otherApplied = msg.versions.firstOrNull { it.id != verId && it.isApplied }
+                                                        val baseProject = if (!ver.isApplied && otherApplied?.preApplySnapshot != null) {
+                                                            otherApplied.preApplySnapshot
+                                                        } else {
+                                                            project
+                                                        }
+                                                        val prevBpm = project.bpm
+                                                        val needsFull = (!ver.isApplied && otherApplied?.preApplySnapshot != null)
+                                                        val res = DawAiCommandExecutor.applyPlan(
+                                                            project = baseProject,
+                                                            plan = plan,
+                                                            settings = settings,
+                                                            selectedTrackIndex = selectedTrackIndex.coerceIn(0, (baseProject.tracks.size - 1).coerceAtLeast(0)),
+                                                            selectedClipId = selectedClipId,
+                                                            installedVoicebanks = vocalVoicebanks,
+                                                            discoveredClapPlugins = discoveredClap,
+                                                            discoveredAapPlugins = discoveredAap,
+                                                            discoveredLanPlugins = discoveredLanPlugins,
+                                                            preferredVocalVoicebankId = aiSelectedVocalVoicebankId,
+                                                            maxTrackLimit = effectiveMaxTrackCount()
+                                                        )
+                                                        val forceFullReload = needsFull || res.requiresFullReload
+                                                        commitProject(
+                                                            res.updatedProject,
+                                                            fullEngineReload = forceFullReload,
+                                                            label = "Irides: ${plan.summary.take(18)}"
+                                                        )
+                                                        if (!forceFullReload) {
+                                                            if (res.updatedProject.bpm != prevBpm) {
+                                                                engine.setBpm(res.updatedProject.bpm)
+                                                            }
+                                                            if (res.updatedProject.metronomeEnabled != baseProject.metronomeEnabled) {
+                                                                engine.setMetronome(res.updatedProject.metronomeEnabled)
+                                                            }
+                                                            if (res.updatedProject.loopEnabled != baseProject.loopEnabled ||
+                                                                res.updatedProject.loopStartBeat != baseProject.loopStartBeat ||
+                                                                res.updatedProject.loopEndBeat != baseProject.loopEndBeat
+                                                            ) {
+                                                                engine.setLoop(
+                                                                    res.updatedProject.loopEnabled,
+                                                                    res.updatedProject.loopStartBeat,
+                                                                    res.updatedProject.loopEndBeat
+                                                                )
+                                                            }
+                                                            engine.syncAllTrackMixers(res.updatedProject)
+                                                            res.modifiedTrackIndices.forEach { tIdx ->
+                                                                val updatedTrack = res.updatedProject.tracks.getOrNull(tIdx)
+                                                                val prevTrack = baseProject.tracks.getOrNull(tIdx)
+                                                                if (updatedTrack != null) {
+                                                                    engine.syncTrackDevicesInPlace(res.updatedProject, tIdx)
+                                                                    updatedTrack.devices.forEach { dev ->
+                                                                        val prevDev = prevTrack?.devices?.firstOrNull {
+                                                                            it.slotIndex == dev.slotIndex && it.pluginId == dev.pluginId
+                                                                        }
+                                                                        val prevById = prevDev?.parameters?.associateBy { it.id }.orEmpty()
+                                                                        dev.parameters.forEach { pm ->
+                                                                            val oldVal = prevById[pm.id]?.value
+                                                                            if (oldVal == null || kotlin.math.abs(oldVal - pm.value) > 1e-4f) {
+                                                                                engine.setDeviceParameterWithGroups(
+                                                                                    res.updatedProject,
+                                                                                    tIdx,
+                                                                                    dev.slotIndex,
+                                                                                    pm.id,
+                                                                                    pm.value
+                                                                                )
+                                                                            }
+                                                                        }
+                                                                    }
+                                                                    syncTrackClipsAndVocal(res.updatedProject, tIdx, vocalDebounceMs = 0L)
+                                                                }
+                                                            }
+                                                        }
+                                                        res.newPlayheadBeat?.let { engine.seekToBeat(it) }
+                                                        res.newSelectedTrackIndex?.let { selectedTrackIndex = it }
+                                                        res.newSelectedClipId?.let { selectedClipId = it }
+                                                        updateCurrentAiMessages { list ->
+                                                            list.map { m ->
+                                                                if (m.id == msgId) {
+                                                                    m.copy(
+                                                                        versions = m.versions.map { v ->
+                                                                            when (v.id) {
+                                                                                verId -> v.copy(isApplied = true, preApplySnapshot = baseProject)
+                                                                                else -> if (v.isApplied) v.copy(isApplied = false, preApplySnapshot = null) else v
+                                                                            }
+                                                                        }
+                                                                    )
+                                                                } else m
+                                                            }
+                                                        }
+                                                        statusBanner = strings.aiAppliedToast(plan.summary)
+                                                    },
+                                                    onRevertVersion = { msgId, verId ->
+                                                        val msg = aiMessages.firstOrNull { it.id == msgId } ?: return@IridesAssistantPanel
+                                                        val ver = msg.versions.firstOrNull { it.id == verId } ?: return@IridesAssistantPanel
+                                                        val snap = ver.preApplySnapshot ?: return@IridesAssistantPanel
+                                                        commitProject(
+                                                            snap,
+                                                            fullEngineReload = true,
+                                                            label = "Revert: ${(ver.plan?.summary ?: "Irides").take(16)}"
+                                                        )
+                                                        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (snap.tracks.size - 1).coerceAtLeast(0))
+                                                        selectedClipId = snap.tracks.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
+                                                        updateCurrentAiMessages { list ->
+                                                            list.map { m ->
+                                                                if (m.id == msgId) {
+                                                                    m.copy(
+                                                                        versions = m.versions.map { v ->
+                                                                            if (v.id == verId) v.copy(isApplied = false, preApplySnapshot = null) else v
+                                                                        }
+                                                                    )
+                                                                } else m
+                                                            }
+                                                        }
+                                                        statusBanner = strings.iridesRevertedToast(ver.plan?.summary ?: "Irides")
+                                                    },
+                                                    onCopyError = { errText ->
+                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                                        cm?.setPrimaryClip(ClipData.newPlainText("IridesError", errText))
+                                                        statusBanner = strings.aboutDiagCopied
+                                                    },
+                                                    onUndo = { performUndo() },
+                                                    onClearChat = {
+                                                        aiActiveJob?.cancel()
+                                                        aiStreaming = null
+                                                        updateCurrentAiMessages { emptyList() }
+                                                    },
+                                                    onOpenAiSettings = {
+                                                        settingsInitialCategory = SettingsCategory.AI_COPILOT
+                                                        showSettingsDialog = true
+                                                    },
+                                                    onClose = {
+                                                        updateSettings(
+                                                            settings.copy(
+                                                                layout = settings.layout.copy(showAiAssistant = false)
+                                                            )
+                                                        )
+                                                    },
+                                                    availableVoicebanks = vocalVoicebanks,
+                                                    selectedVocalVoicebankId = aiSelectedVocalVoicebankId,
+                                                    onSelectVocalVoicebank = { aiSelectedVocalVoicebankId = it },
+                                                    pluginNotes = settings.pluginNotes,
+                                                    liveContextBadge = run {
+                                                        val isZhCtx = settings.language == AppLanguage.ZH_CN
+                                                        val bpb = project.beatsPerBar.coerceAtLeast(1.0)
+                                                        val beatSnap = engine.telemetry.value.beatPosition
+                                                        val barNum = kotlin.math.floor(beatSnap / bpb).toInt() + 1
+                                                        val beatInBarNum = kotlin.math.floor(beatSnap % bpb).toInt() + 1
+                                                        val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+                                                        val scaleTag = if (project.scaleEnabled) {
+                                                            "${noteNames[project.scaleRoot.coerceIn(0, 11)]} ${strings.scaleTypeName(project.scaleType)}"
+                                                        } else {
+                                                            if (isZhCtx) "无调式约束" else "Free Scale"
+                                                        }
+                                                        val playPrefix = if (isPlaying) "▶ " else ""
+                                                        "$playPrefix${if (isZhCtx) "第${barNum}.${beatInBarNum}拍" else "Bar $barNum.$beatInBarNum"} · ${"%.0f".format(project.bpm)} BPM · $scaleTag"
+                                                    },
+                                                    liveContextDetails = run {
+                                                        val isZhCtx = settings.language == AppLanguage.ZH_CN
+                                                        val list = mutableListOf<String>()
+                                                        val bpb = project.beatsPerBar.coerceAtLeast(1.0)
+                                                        val beatSnap = engine.telemetry.value.beatPosition
+                                                        val barNum = kotlin.math.floor(beatSnap / bpb).toInt() + 1
+                                                        val beatInBarNum = kotlin.math.floor(beatSnap % bpb).toInt() + 1
+                                                        list.add(
+                                                            if (isZhCtx) {
+                                                                "走带：${if (isPlaying) "播放中" else "已暂停"} · 第 $barNum 小节第 $beatInBarNum 拍 · 循环${if (project.loopEnabled) "开" else "关"} · 节拍器${if (project.metronomeEnabled) "开" else "关"}"
+                                                            } else {
+                                                                "Transport: ${if (isPlaying) "Playing" else "Paused"} · Bar $barNum.$beatInBarNum · Loop ${if (project.loopEnabled) "ON" else "OFF"} · Metro ${if (project.metronomeEnabled) "ON" else "OFF"}"
+                                                            }
+                                                        )
+                                                        val selTrkDesc = activeAiTrack?.let { t ->
+                                                            "#${t.index} ${t.name} (${t.trackType.name})"
+                                                        } ?: "-"
+                                                        val selClipDesc = activeAiClip?.let { c ->
+                                                            if (c.isAudioClip) {
+                                                                "${c.name} [Audio %.1fs]".format(c.audioDurationSec)
+                                                            } else {
+                                                                "${c.name} [${c.notes.size}N]"
+                                                            }
+                                                        } ?: "-"
+                                                        list.add(
+                                                            if (isZhCtx) "当前选中：音轨 $selTrkDesc · 片段 $selClipDesc"
+                                                            else "Selected: Track $selTrkDesc · Clip $selClipDesc"
+                                                        )
+                                                        if (checkedTrackIndices.isNotEmpty() || checkedClipKeys.isNotEmpty()) {
+                                                            list.add(
+                                                                if (isZhCtx) "复选范围：${checkedTrackIndices.size} 条音轨 · ${checkedClipKeys.size} 个片段"
+                                                                else "Checked: ${checkedTrackIndices.size} track(s) · ${checkedClipKeys.size} clip(s)"
+                                                            )
+                                                        }
+                                                        val tabLabel = when (activeBottomTab) {
+                                                            BottomDetailTab.DEVICE_CHAIN -> if (isZhCtx) "效果器/乐器链" else "Device Chain"
+                                                            BottomDetailTab.PIANO_ROLL -> if (isZhCtx) "钢琴窗/音频编辑" else "Piano Roll / Audio"
+                                                        }
+                                                        list.add(
+                                                            if (isZhCtx) "工作区与设置：底栏${if (settings.layout.showBottomDock) tabLabel else "收起"} · 音符网格 ${settings.defaultGridSnap.label} · 片段吸附 ${settings.clipGridSnap.label}"
+                                                            else "Workspace: Dock ${if (settings.layout.showBottomDock) tabLabel else "Hidden"} · Grid ${settings.defaultGridSnap.label} · Clip ${settings.clipGridSnap.label}"
+                                                        )
+                                                        val pcInfo = connectedLanServer?.let { srv ->
+                                                            if (isZhCtx) "电脑桥接：已连 ${srv.hostName}（${discoveredLanPlugins.size} 插件 · 云端歌声${if (settings.remoteVocalServerEnabled) "开" else "关"}）"
+                                                            else "PC Bridge: ${srv.hostName} (${discoveredLanPlugins.size} plugins · Cloud Vocal ${if (settings.remoteVocalServerEnabled) "ON" else "OFF"})"
+                                                        }
+                                                        if (pcInfo != null) list.add(pcInfo)
+                                                        list
+                                                    },
+                                                    modifier = panelModifier
+                                                )
+                                            }
+                                        }
+
+                                        Row(
+                                            modifier = Modifier
+                                                .fillMaxSize()
+                                                .padding(start = 12.dp, end = if (isLandscape) 0.dp else 12.dp)
+                                        ) {
                                         Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
                                             // TOP AREA: Resource Browser side-by-side with Arrangement View
                                             if (!bottomMaximized) {
@@ -4583,6 +6031,8 @@ fun DawWorkspaceScreen(
                                                         playheadBeatProvider = { smoothPlayheadState.value },
                                                         isPlaying = isPlaying,
                                                         playheadFollowMode = settings.playheadFollowMode,
+                                                        smoothReturnAndLoopScrollAnimation = settings.smoothReturnAndLoopScrollAnimation,
+                                                        scrollToBeatEvent = arrangeScrollToBeatEvent,
                                                         trackMetersProvider = { trackMetersState.value },
                                                         recordingPreviews = recordingPreviews,
                                                         vocalClipRenderProgress = vocalClipRenderProgress,
@@ -5215,7 +6665,7 @@ fun DawWorkspaceScreen(
                                                         },
                                                         onAddTrack = { trackType ->
                                                             val nextIdx = project.tracks.size
-                                                            if (nextIdx < 16) {
+                                                            if (canAddMoreTracks(nextIdx)) {
                                                                 val color = TrackColorResolver.resolveNewTrackColor(
                                                                     settings = settings,
                                                                     existingTrackColors = project.tracks.map { it.colorHex }
@@ -5233,9 +6683,7 @@ fun DawWorkspaceScreen(
                                                                         colorHex = color
                                                                     )
                                                                     TrackType.VOCAL -> {
-                                                                        val defaultVb = vocalVoicebanks.firstOrNull { it.backend == VocalBackendKind.OPENUTAU_DIFFSINGER }
-                                                                            ?: vocalVoicebanks.firstOrNull()
-                                                                            ?: OpenUtauBuiltinVoicebanks.bundled.first()
+                                                                        val defaultVb = resolveDefaultVocalVoicebank()
                                                                         DemoProjectFactory.createNewVocalTrack(
                                                                             index = nextIdx,
                                                                             name = "${strings.newVocalTrack} ${project.tracks.count { it.isVocalTrack } + 1}",
@@ -5265,7 +6713,7 @@ fun DawWorkspaceScreen(
                                                             importAudioLauncher.launch(arrayOf("audio/*"))
                                                         },
                                                         onDuplicateTrack = { trackIdx ->
-                                                            if (project.tracks.size < 16) {
+                                                            if (canAddMoreTracks(project.tracks.size)) {
                                                                 val src = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
                                                                 val newIdx = project.tracks.size
                                                                 val dupClips = src.clips.mapIndexed { ci, c ->
@@ -5303,12 +6751,12 @@ fun DawWorkspaceScreen(
                                                         },
                                                         onDeleteTracksBatch = { indicesToDelete ->
                                                             val valid = indicesToDelete.filter { it in project.tracks.indices }.toSet()
-                                                            if (valid.isNotEmpty() && valid.size < project.tracks.size) {
+                                                            if (valid.isNotEmpty()) {
                                                                 val removedGroupUids = project.tracks
                                                                     .filter { it.index in valid && it.isGroupTrack }
                                                                     .map { it.trackUid }
                                                                     .toSet()
-                                                                val remaining = project.tracks
+                                                                val remainingRaw = project.tracks
                                                                     .filterNot { it.index in valid }
                                                                     .mapIndexed { idx, t ->
                                                                         t.copy(
@@ -5316,6 +6764,19 @@ fun DawWorkspaceScreen(
                                                                             groupId = if (t.groupId in removedGroupUids) null else t.groupId
                                                                         )
                                                                     }
+                                                                val remaining = if (remainingRaw.isNotEmpty()) {
+                                                                    remainingRaw
+                                                                } else {
+                                                                    val color = TrackColorResolver.resolveNewTrackColor(settings, emptyList())
+                                                                    listOf(
+                                                                        DemoProjectFactory.createNewWavetableTrack(
+                                                                            index = 0,
+                                                                            name = "${strings.newTrackPrefix} 1",
+                                                                            colorHex = color,
+                                                                            presetIndex = 0
+                                                                        )
+                                                                    )
+                                                                }
                                                                 commitProject(project.copy(tracks = remaining), fullEngineReload = true, label = "Delete ${valid.size} Tracks")
                                                                 checkedTrackIndices = emptySet()
                                                                 checkedClipKeys = emptySet()
@@ -5467,29 +6928,46 @@ fun DawWorkspaceScreen(
                                                         .fillMaxWidth()
                                                         .height(dockHeightDp)
                                                 ) {
+                                                    fun persistBottomDockRatio(newRatioRaw: Float) {
+                                                        val clamped = newRatioRaw.coerceIn(0.15f, 1.0f)
+                                                        val updatedLayout = if (!settings.independentDockHeights) {
+                                                            settings.layout.copy(
+                                                                bottomPanelRatio = clamped,
+                                                                deviceRackPanelRatio = clamped,
+                                                                pianoRollPanelRatio = clamped
+                                                            )
+                                                        } else when (activeBottomTab) {
+                                                            BottomDetailTab.DEVICE_CHAIN -> settings.layout.copy(
+                                                                bottomPanelRatio = clamped,
+                                                                deviceRackPanelRatio = clamped
+                                                            )
+                                                            BottomDetailTab.PIANO_ROLL -> settings.layout.copy(
+                                                                bottomPanelRatio = clamped,
+                                                                pianoRollPanelRatio = clamped
+                                                            )
+                                                        }
+                                                        updateSettings(settings.copy(layout = updatedLayout))
+                                                    }
+
                                                     HorizontalResizeSplitter(
                                                         onDragStart = {
-                                                            draggingBottomRatio = settings.layout.bottomPanelRatio.coerceIn(0.15f, 1.0f)
+                                                            draggingBottomRatio = savedRatioForActiveTab
                                                         },
                                                         onDragDeltaPx = { deltaPx ->
                                                             val deltaRatio = -deltaPx / totalWorkspacePx
-                                                            val base = draggingBottomRatio ?: settings.layout.bottomPanelRatio
+                                                            val base = draggingBottomRatio ?: savedRatioForActiveTab
                                                             draggingBottomRatio = (base + deltaRatio).coerceIn(0.15f, 1.0f)
                                                         },
                                                         onDragEnd = {
                                                             val finalRatio = draggingBottomRatio
                                                             draggingBottomRatio = null
                                                             if (finalRatio != null) {
-                                                                updateSettings(
-                                                                    settings.copy(
-                                                                        layout = settings.layout.copy(bottomPanelRatio = finalRatio.coerceIn(0.15f, 1.0f))
-                                                                    )
-                                                                )
+                                                                persistBottomDockRatio(finalRatio)
                                                             }
                                                         }
                                                     )
 
-                                                    val dockShape = RoundedCornerShape(18.dp)
+                                                    val dockShape = StudioRoundedShape(18.dp)
                                                     Column(
                                                         modifier = Modifier
                                                             .weight(1f)
@@ -5537,12 +7015,10 @@ fun DawWorkspaceScreen(
                                                                 width = 24.dp,
                                                                 height = 24.dp,
                                                                 onClick = {
-                                                                    val nextR = if (bottomMaximized) 0.42f else 1.0f
-                                                                    updateSettings(
-                                                                        settings.copy(
-                                                                            layout = settings.layout.copy(bottomPanelRatio = nextR)
-                                                                        )
-                                                                    )
+                                                                    val nextR = if (bottomMaximized) {
+                                                                        if (activeBottomTab == BottomDetailTab.DEVICE_CHAIN) 0.36f else 0.48f
+                                                                    } else 1.0f
+                                                                    persistBottomDockRatio(nextR)
                                                                 }
                                                             ) { fg ->
                                                                 Icon(
@@ -5611,38 +7087,7 @@ fun DawWorkspaceScreen(
                                                                             val dev = trk.devices.firstOrNull { it.slotIndex == slotIdx }
                                                                             val isZhGui = settings.language == AppLanguage.ZH_CN
                                                                             if (dev?.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
-                                                                                val target = engine.getRemoteAapGuiTarget(safeTrackIdx, slotIdx)
-                                                                                if (target != null) {
-                                                                                    val preferEmbedded = Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
-                                                                                        (target.hasEmbeddedView || target.uiActivity.isNullOrBlank())
-                                                                                    if (preferEmbedded) {
-                                                                                        activeAapGuiTarget = target
-                                                                                        statusBanner = if (isZhGui) "正在打开 AAP 原生界面：${target.displayName}" else "Opening AAP native GUI: ${target.displayName}"
-                                                                                    } else {
-                                                                                        val launchedAct = engine.launchRemoteAapActivityGui(
-                                                                                            context, safeTrackIdx, slotIdx, allowFallbackMainActivity = false
-                                                                                        )
-                                                                                        if (launchedAct) {
-                                                                                            statusBanner = if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
-                                                                                        } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                                                                                            activeAapGuiTarget = target
-                                                                                        } else {
-                                                                                            val ok = engine.openRemoteAapGui(safeTrackIdx, slotIdx)
-                                                                                            statusBanner = if (ok) {
-                                                                                                if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
-                                                                                            } else {
-                                                                                                if (isZhGui) "该 AAP 插件暂未提供独立界面" else "This AAP plugin has no standalone GUI"
-                                                                                            }
-                                                                                        }
-                                                                                    }
-                                                                                } else {
-                                                                                    val ok = engine.openRemoteAapGui(safeTrackIdx, slotIdx)
-                                                                                    statusBanner = if (ok) {
-                                                                                        if (isZhGui) "已打开 AAP 插件界面" else "Opened AAP plugin GUI"
-                                                                                    } else {
-                                                                                        if (isZhGui) "AAP 插件尚未就绪或未提供独立界面" else "AAP plugin not ready or has no GUI"
-                                                                                    }
-                                                                                }
+                                                                                openAapGuiForSlot(safeTrackIdx, slotIdx)
                                                                             } else {
                                                                                 val ok = engine.openRemoteBridgeGui(safeTrackIdx, slotIdx)
                                                                                 statusBanner = if (ok) {
@@ -5682,8 +7127,19 @@ fun DawWorkspaceScreen(
                                                                                 }
                                                                             )
                                                                             if (isWavetablePreset || isBuiltinInstPreset) {
+                                                                                lastRackParamEditStamp = null
                                                                                 commitProject(next, label = "Preset")
                                                                             } else {
+                                                                                val nowMs = android.os.SystemClock.uptimeMillis()
+                                                                                val prevRackStamp = lastRackParamEditStamp
+                                                                                val sameRackGesture = prevRackStamp != null &&
+                                                                                    prevRackStamp.first == safeTrackIdx &&
+                                                                                    prevRackStamp.second == slotIdx &&
+                                                                                    (nowMs - prevRackStamp.third) < 1200L
+                                                                                if (!sameRackGesture) {
+                                                                                    pushDragCheckpoint("${targetDev?.displayName ?: "Device"} Param")
+                                                                                }
+                                                                                lastRackParamEditStamp = Triple(safeTrackIdx, slotIdx, nowMs)
                                                                                 previewProject(next)
                                                                             }
                                                                             // For OpenUtau vocal devices: Gain (paramId == 6) is pure real-time C++ output trim
@@ -5725,6 +7181,61 @@ fun DawWorkspaceScreen(
                                                                                 delay(220L)
                                                                                 engine.noteOff(safeTrackIdx, pitch)
                                                                             }
+                                                                        },
+                                                                        autoEmbedAapGuiInRack = settings.autoEmbedAapGuiInRack,
+                                                                        canShowEmbeddedAapGui = !settings.layout.showKeyboardDock &&
+                                                                            activeAapGuiTargets.isEmpty() &&
+                                                                            !showSettingsDialog &&
+                                                                            !showChordGeneratorDialog &&
+                                                                            !showDiffSingerHub &&
+                                                                            !showRecognitionHub &&
+                                                                            !showFilePopover &&
+                                                                            !showHistoryPopover &&
+                                                                            pendingAudioConvert == null &&
+                                                                            pendingRecoveryInfo == null &&
+                                                                            renameTarget == null &&
+                                                                            exportingTracks.isEmpty() &&
+                                                                            !showExitUnsavedDialog &&
+                                                                            pendingSwitchProjectMeta == null &&
+                                                                            pendingDeleteProjectFiles == null &&
+                                                                            pendingPublicAudioDelete == null &&
+                                                                            pendingPrivateSampleDelete == null,
+                                                                        aapPresetsBySlot = trk.devices
+                                                                            .filter { it.backend == DeviceBackend.REMOTE_AAP_PLUGIN }
+                                                                            .associate { d ->
+                                                                                d.slotIndex to aapPresetsCache[
+                                                                                    aapPresetCacheKey(safeTrackIdx, d.slotIndex, d.pluginId)
+                                                                                ].orEmpty()
+                                                                            },
+                                                                        getAapGuiTarget = { slotIdx ->
+                                                                            engine.getRemoteAapGuiTarget(safeTrackIdx, slotIdx)
+                                                                        },
+                                                                        onRequestLoadAapPresets = { slotIdx ->
+                                                                            trk.devices.firstOrNull { it.slotIndex == slotIdx }?.let { d ->
+                                                                                loadAapPresetsForSlot(safeTrackIdx, slotIdx, d.pluginId)
+                                                                            }
+                                                                        },
+                                                                        onSelectAapPreset = { slotIdx, presetIdx ->
+                                                                            selectAapPresetOnSlot(safeTrackIdx, slotIdx, presetIdx)
+                                                                        },
+                                                                        onReloadAapKeepParams = { slotIdx ->
+                                                                            reloadAapSlotKeepingParams(safeTrackIdx, slotIdx)
+                                                                        },
+                                                                        onLaunchAapExternalActivity = { slotIdx ->
+                                                                            engine.launchRemoteAapActivityGui(
+                                                                                launchContext = context,
+                                                                                trackIndex = safeTrackIdx,
+                                                                                deviceSlot = slotIdx,
+                                                                                allowFallbackMainActivity = true
+                                                                            )
+                                                                        },
+                                                                        aapGuiRefreshKey = aapGuiRefreshKey,
+                                                                        auditioningAapPresetKey = auditioningAapPresetKey,
+                                                                        onPreviewAapPreset = { slotIdx, presetIdx ->
+                                                                            previewAapPresetOnSlot(safeTrackIdx, slotIdx, presetIdx)
+                                                                        },
+                                                                        onStopAapPresetPreview = {
+                                                                            stopAapPresetAudition()
                                                                         },
                                                                         modifier = Modifier.onGloballyPositioned { coords ->
                                                                             deviceRackBounds = coords.boundsInRoot()
@@ -5804,6 +7315,7 @@ fun DawWorkspaceScreen(
                                                                             onOpenChordGenerator = { showChordGeneratorDialog = true },
                                                                             isPlaying = isPlaying,
                                                                             playheadFollowMode = settings.playheadFollowMode,
+                                                                            smoothReturnAndLoopScrollAnimation = settings.smoothReturnAndLoopScrollAnimation,
                                                                             defaultGridSnap = settings.defaultGridSnap,
                                                                             noteSnapEnabled = settings.noteSnapEnabled,
                                                                             snapSensitivity = settings.snapSensitivity,
@@ -5870,6 +7382,12 @@ fun DawWorkspaceScreen(
                                                                                     engine.noteOff(trk.index, pitch)
                                                                                 }
                                                                             },
+                                                                            onKeyAxisNoteOn = { pitch, velocity ->
+                                                                                engine.noteOn(trk.index, pitch, velocity)
+                                                                            },
+                                                                            onKeyAxisNoteOff = { pitch ->
+                                                                                engine.noteOff(trk.index, pitch)
+                                                                            },
                                                                             noteClipboard = noteClipboard,
                                                                             onUpdateNoteClipboard = { noteClipboard = it },
                                                                             onAuditionChordDown = { pitches ->
@@ -5889,633 +7407,39 @@ fun DawWorkspaceScreen(
                                             }
                                         }
 
-                                        // RIGHT DOCKED SIDEBAR: Irides Assistant (side-by-side with tracks, resizable!)
+                                        // RIGHT DOCKED SIDEBAR (Landscape): Irides Assistant side-by-side with tracks, resizable!
                                         AnimatedVisibility(
-                                            visible = showAiCopilot && settings.aiConfig.enabled,
+                                            visible = showAiCopilot && settings.aiConfig.enabled && !usePortraitAiDrawer,
                                             enter = StudioMotion.rightPanelEnter(animSpeed),
                                             exit = StudioMotion.rightPanelExit(animSpeed)
                                         ) {
-                                            val activeAiTrack = project.tracks.getOrNull(selectedTrackIndex)
-                                            val activeAiClip = activeAiTrack?.clips?.firstOrNull { it.id == selectedClipId }
-                                            val curProv = settings.aiConfig.activeProvider
-                                            val curBalance = curProv?.id?.let { aiBalanceByProvider[it] }
-
-                                            fun refreshActiveBalance() {
-                                                val prov = settings.aiConfig.activeProvider ?: return
-                                                if (aiBalanceLoading) return
-                                                aiBalanceLoading = true
-                                                scope.launch {
-                                                    val res = DawAiApiClient.fetchProviderBalance(prov)
-                                                    aiBalanceLoading = false
-                                                    res.onSuccess { info ->
-                                                        aiBalanceByProvider = aiBalanceByProvider + (prov.id to info)
-                                                    }
-                                                }
-                                            }
-
-                                            fun auditionSelectedPatchForAi() {
-                                                val trk = project.tracks.getOrNull(selectedTrackIndex) ?: return
-                                                if (!trk.isMidiTrack || aiAttachmentBusy) return
-                                                aiAttachmentBusy = true
-                                                scope.launch {
-                                                    try {
-                                                        val att = withContext(Dispatchers.IO) {
-                                                            val probeProj = DawAiContextBuilder.buildInstrumentAuditionProject(trk)
-                                                            val tmpWav = File(context.cacheDir, "irides_patch_aud_${System.currentTimeMillis()}.wav")
-                                                            val ok = engine.renderProjectToWav(probeProj, tmpWav, maxBeatsCap = 6.0)
-                                                            val encoded = if (ok) DawAiApiClient.encodeCompactMono16kWavBase64(tmpWav, maxSeconds = 4.0) else null
-                                                            runCatching { tmpWav.delete() }
-                                                            val instName = trk.devices.firstOrNull { it.isInstrument }?.displayName ?: trk.name
-                                                            val paramDump = trk.devices.joinToString(" | ") { dev ->
-                                                                val ps = dev.parameters.joinToString(",") { "${it.id}:${it.name}=${"%.2f".format(it.normalized())}" }
-                                                                "s${dev.slotIndex}(${dev.displayName}):$ps"
-                                                            }
-                                                            AiMediaAttachment(
-                                                                kind = AiAttachmentKind.PATCH_AUDITION,
-                                                                displayName = "${trk.name} (${"%.1f".format(encoded?.second ?: 3.0)}s)",
-                                                                mimeType = "audio/wav",
-                                                                base64Data = encoded?.first,
-                                                                durationSec = encoded?.second,
-                                                                textSummary = "[PATCH_AUDITION Track#${trk.index} '${trk.name}' inst='$instName': 3s audition audio of current synth/instrument + FX chain attached. Params: $paramDump]"
-                                                            )
-                                                        }
-                                                        aiPendingAttachments = (aiPendingAttachments + att).takeLast(4)
-                                                        statusBanner = strings.iridesPatchAuditionAdded(trk.name)
-                                                    } catch (t: Throwable) {
-                                                        DiagnosticLogger.logRuntimeError("PatchAudition", "Audition render failed", t)
-                                                    } finally {
-                                                        aiAttachmentBusy = false
-                                                    }
-                                                }
-                                            }
-
-                                            fun launchIridesTurn(userPromptText: String, regenerateMsgId: Long?) {
-                                                // Allow seamless user interjection while AI is streaming!
-                                                if (aiStreaming != null) {
-                                                    if (regenerateMsgId != null) return
-                                                    aiActiveJob?.cancel()
-                                                    aiActiveJob = null
-                                                    aiStreaming = null
-                                                }
-                                                val targetSessionKey = currentProjectSessionKey
-                                                val sessionSnapshot = aiMessagesByProject[targetSessionKey].orEmpty()
-                                                // DSH-style stable prefix: NEVER slice with takeLast(4); preserve deterministic turns so KV-cache hits!
-                                                val priorTurns = sessionSnapshot
-                                                    .takeWhile { regenerateMsgId == null || it.id != regenerateMsgId }
-                                                    .filter { m -> m.isUser || m.activeVersion?.error == null }
-                                                    .map { m ->
-                                                        val v = m.activeVersion
-                                                        AiChatTurn(
-                                                            role = if (m.isUser) "user" else "assistant",
-                                                            content = if (v?.plan != null) "${v.plan.summary}: ${v.plan.explanation}" else m.text
-                                                        )
-                                                    }
-                                                val attachmentsSnapshot = if (regenerateMsgId == null) aiPendingAttachments else emptyList()
-                                                if (regenerateMsgId == null) aiPendingAttachments = emptyList()
-                                                val effectivePrompt = userPromptText.ifBlank {
-                                                    if (settings.language == AppLanguage.ZH_CN) "请根据我附带的乐谱/音频/音色试听内容进行音乐分析与编曲处理。"
-                                                    else "Analyze the attached sheet music / audio / MIDI / patch audition and arrange accordingly."
-                                                }
-                                                val cfgSnapshot = settings.aiConfig
-                                                val langSnapshot = settings.language
-                                                val provSnapshot = cfgSnapshot.activeProvider
-                                                val provName = provSnapshot?.displayName ?: "-"
-                                                val provProto = provSnapshot?.protocol?.name ?: "UNKNOWN"
-                                                val modelName = cfgSnapshot.resolvedModelId
-                                                val projSnapshot = project
-                                                val selTrkSnapshot = selectedTrackIndex
-                                                val selClipSnapshot = selectedClipId
-                                                val telSnap = engine.telemetry.value
-                                                val liveStateSnapshot = DawAiLiveWorkspaceState(
-                                                    isPlaying = telSnap.playing,
-                                                    cpuLoadPercent = telSnap.cpuLoadPercent,
-                                                    checkedTrackIndices = checkedTrackIndices,
-                                                    checkedClipKeys = checkedClipKeys,
-                                                    activeBottomTab = activeBottomTab.name,
-                                                    showBottomDock = settings.layout.showBottomDock,
-                                                    showKeyboardDock = settings.layout.showKeyboardDock,
-                                                    defaultGridSnap = settings.defaultGridSnap.label,
-                                                    clipGridSnap = settings.clipGridSnap.label,
-                                                    noteSnapEnabled = settings.noteSnapEnabled,
-                                                    clipSnapEnabled = settings.clipSnapEnabled,
-                                                    newClipLoopByDefault = settings.newClipLoopByDefault,
-                                                    autoPauseAfterLastClip = settings.autoPauseAfterLastClip,
-                                                    remoteBridgeHost = connectedLanServer?.let { "${it.hostName}(${it.host})" },
-                                                    remoteVocalEnabled = settings.remoteVocalServerEnabled,
-                                                    remotePluginCount = discoveredLanPlugins.size,
-                                                    preferredVocalVoicebankId = aiSelectedVocalVoicebankId
-                                                )
-                                                val rawCtxSnapshot = DawAiContextBuilder.buildPromptContext(
-                                                    project = projSnapshot,
-                                                    selectedTrackIndex = selTrkSnapshot,
-                                                    selectedClipId = selClipSnapshot,
-                                                    playheadBeat = telSnap.beatPosition,
-                                                    userPrompt = effectivePrompt,
-                                                    liveState = liveStateSnapshot
-                                                )
-                                                // Project Context Delta Elision: avoid re-sending identical project dump on follow-up turns!
-                                                val ctxHash = rawCtxSnapshot.hashCode()
-                                                val ctxSnapshot = if (regenerateMsgId == null && priorTurns.isNotEmpty() && lastSentCtxHashBySession[targetSessionKey] == ctxHash) {
-                                                    "[CTX_UNCHANGED]"
-                                                } else {
-                                                    lastSentCtxHashBySession[targetSessionKey] = ctxHash
-                                                    rawCtxSnapshot
-                                                }
-                                                val userMsgId = System.nanoTime()
-                                                if (regenerateMsgId == null) {
-                                                    setSessionAiMessages(
-                                                        targetSessionKey,
-                                                        sessionSnapshot + AiCopilotMessage(
-                                                            id = userMsgId,
-                                                            isUser = true,
-                                                            timestampMs = System.currentTimeMillis(),
-                                                            text = effectivePrompt,
-                                                            attachmentLabels = attachmentsSnapshot.map { it.displayName }
-                                                        )
-                                                    )
-                                                }
-                                                aiStreaming = IridesStreamingState(
-                                                    targetMessageId = regenerateMsgId,
-                                                    modelId = modelName
-                                                )
-                                                val job = scope.launch {
-                                                    try {
-                                                        // Optional Multimodal Audio Input: attach compact 16kHz mono WAV (up to 12s)
-                                                        var audioB64: String? = null
-                                                        val hasUserAudioAtt = attachmentsSnapshot.any {
-                                                            it.kind in listOf(AiAttachmentKind.AUDIO, AiAttachmentKind.PATCH_AUDITION, AiAttachmentKind.HUM_RECORDING) &&
-                                                                !it.base64Data.isNullOrBlank()
-                                                        }
-                                                        if (cfgSnapshot.enableAudioInput && !hasUserAudioAtt) {
-                                                            val encoded = withContext(Dispatchers.IO) {
-                                                                val selClipObj = projSnapshot.tracks.getOrNull(selTrkSnapshot)
-                                                                    ?.clips?.firstOrNull { it.id == selClipSnapshot }
-                                                                val directFile = selClipObj?.audioFilePath?.let { File(it) }?.takeIf { it.exists() }
-                                                                if (directFile != null) {
-                                                                    DawAiApiClient.encodeCompactMono16kWavBase64(directFile, maxSeconds = 12.0)
-                                                                } else {
-                                                                    val tmpWav = File(context.cacheDir, "irides_listen_tmp.wav")
-                                                                    val ok = engine.renderProjectToWav(projSnapshot, tmpWav, maxBeatsCap = 16.0)
-                                                                    val resEnc = if (ok) DawAiApiClient.encodeCompactMono16kWavBase64(tmpWav, maxSeconds = 12.0) else null
-                                                                    runCatching { tmpWav.delete() }
-                                                                    resEnc
-                                                                }
-                                                            }
-                                                            if (encoded != null) {
-                                                                audioB64 = encoded.first
-                                                                if (regenerateMsgId == null) {
-                                                                    setSessionAiMessages(
-                                                                        targetSessionKey,
-                                                                        aiMessagesByProject[targetSessionKey].orEmpty().map { m ->
-                                                                            if (m.id == userMsgId) m.copy(audioAttachedSec = encoded.second) else m
-                                                                        }
-                                                                    )
-                                                                }
-                                                            }
-                                                        }
-
-                                                        val activeSkillsSnap = settings.aiSkills.filter { it.id in settings.enabledAiSkillIds }
-                                                        val result = DawAiApiClient.requestDawPlan(
-                                                            config = cfgSnapshot,
-                                                            language = langSnapshot,
-                                                            projectContext = ctxSnapshot,
-                                                            history = priorTurns,
-                                                            userPrompt = effectivePrompt,
-                                                            audioWavBase64 = audioB64,
-                                                            attachments = attachmentsSnapshot,
-                                                            cacheSessionKey = targetSessionKey,
-                                                            generatorToolsEnabled = settings.aiGeneratorToolsEnabled,
-                                                            activeSkills = activeSkillsSnap,
-                                                            installedVoicebanks = vocalVoicebanks,
-                                                            discoveredClapPlugins = discoveredClap,
-                                                            discoveredAapPlugins = discoveredAap,
-                                                            discoveredLanPlugins = discoveredLanPlugins,
-                                                            pluginNotes = settings.pluginNotes,
-                                                            preferredVocalVoicebankId = aiSelectedVocalVoicebankId,
-                                                            onProgress = { prog ->
-                                                                aiStreaming = IridesStreamingState(
-                                                                    targetMessageId = regenerateMsgId,
-                                                                    modelId = modelName,
-                                                                    thinkingText = prog.thinkingText,
-                                                                    contentText = prog.contentText,
-                                                                    approxOutputTokens = prog.approxOutputTokens,
-                                                                    elapsedMs = prog.elapsedMs,
-                                                                    tokensPerSec = prog.tokensPerSec
-                                                                )
-                                                            }
-                                                        )
-                                                        val newVersion = when (result) {
-                                                            is AiRequestResult.Success -> {
-                                                                if (result.plan.actions.isEmpty() && result.rawText.trimStart().startsWith("{")) {
-                                                                    DiagnosticLogger.logAiParseFallback(provName, modelName, result.rawText)
-                                                                }
-                                                                IridesPlanVersion(
-                                                                    timestampMs = System.currentTimeMillis(),
-                                                                    providerName = provName,
-                                                                    modelId = modelName,
-                                                                    thinkingText = result.thinkingText,
-                                                                    rawText = result.rawText,
-                                                                    plan = result.plan,
-                                                                    usage = result.usage
-                                                                )
-                                                            }
-                                                            is AiRequestResult.Error -> {
-                                                                DiagnosticLogger.logAiError(provName, modelName, provProto, result.message)
-                                                                IridesPlanVersion(
-                                                                    timestampMs = System.currentTimeMillis(),
-                                                                    providerName = provName,
-                                                                    modelId = modelName,
-                                                                    thinkingText = result.thinkingText,
-                                                                    error = result.message,
-                                                                    usage = AiUsageStats(elapsedMs = result.elapsedMs)
-                                                                )
-                                                            }
-                                                        }
-                                                        val latestList = aiMessagesByProject[targetSessionKey].orEmpty()
-                                                        if (regenerateMsgId == null) {
-                                                            setSessionAiMessages(
-                                                                targetSessionKey,
-                                                                latestList + AiCopilotMessage(
-                                                                    isUser = false,
-                                                                    timestampMs = newVersion.timestampMs,
-                                                                    text = newVersion.plan?.explanation ?: newVersion.error.orEmpty(),
-                                                                    versions = listOf(newVersion),
-                                                                    activeVersionIndex = 0
-                                                                )
-                                                            )
-                                                        } else {
-                                                            setSessionAiMessages(
-                                                                targetSessionKey,
-                                                                latestList.map { m ->
-                                                                    if (m.id == regenerateMsgId) {
-                                                                        val nextVers = m.versions + newVersion
-                                                                        m.copy(
-                                                                            versions = nextVers,
-                                                                            activeVersionIndex = nextVers.lastIndex
-                                                                        )
-                                                                    } else m
-                                                                }
-                                                            )
-                                                        }
-                                                        if (result is AiRequestResult.Success && curBalance != null) {
-                                                            refreshActiveBalance()
-                                                        }
-                                                    } catch (_: kotlinx.coroutines.CancellationException) {
-                                                        val partial = aiStreaming
-                                                        if (partial != null && (partial.thinkingText.isNotBlank() || partial.contentText.isNotBlank())) {
-                                                            val stoppedVer = IridesPlanVersion(
-                                                                timestampMs = System.currentTimeMillis(),
-                                                                providerName = provName,
-                                                                modelId = modelName,
-                                                                thinkingText = partial.thinkingText,
-                                                                error = if (langSnapshot == AppLanguage.ZH_CN) "已手动停止生成" else "Generation stopped",
-                                                                usage = AiUsageStats(
-                                                                    completionTokens = partial.approxOutputTokens,
-                                                                    totalTokens = partial.approxOutputTokens,
-                                                                    isEstimated = true,
-                                                                    elapsedMs = partial.elapsedMs,
-                                                                    tokensPerSec = partial.tokensPerSec
-                                                                )
-                                                            )
-                                                            if (regenerateMsgId == null) {
-                                                                setSessionAiMessages(
-                                                                    targetSessionKey,
-                                                                    aiMessagesByProject[targetSessionKey].orEmpty() + AiCopilotMessage(
-                                                                        isUser = false,
-                                                                        timestampMs = stoppedVer.timestampMs,
-                                                                        text = stoppedVer.error.orEmpty(),
-                                                                        versions = listOf(stoppedVer),
-                                                                        activeVersionIndex = 0
-                                                                    )
-                                                                )
-                                                            }
-                                                        }
-                                                    } finally {
-                                                        aiStreaming = null
-                                                        aiActiveJob = null
-                                                    }
-                                                }
-                                                aiActiveJob = job
-                                            }
-
-                                            // Auto-fetch balance once when opening sidebar for a ready provider
-                                            LaunchedEffect(curProv?.id, showAiCopilot) {
-                                                if (showAiCopilot && curProv != null && curProv.isReady && curProv.id !in aiBalanceByProvider) {
-                                                    refreshActiveBalance()
-                                                }
-                                            }
-
-                                            Row(modifier = Modifier.fillMaxHeight()) {
-                                                VerticalResizeSplitter(
-                                                    onDragDeltaPx = { deltaPx ->
-                                                        val deltaDp = -deltaPx / density.density
-                                                        assistantPanelWidthDp = (assistantPanelWidthDp + deltaDp).coerceIn(210f, 480f)
-                                                    }
-                                                )
-                                                IridesAssistantPanel(
-                                                    language = settings.language,
-                                                    aiConfig = settings.aiConfig,
-                                                    activeTrackName = activeAiTrack?.name ?: "-",
-                                                    activeClipName = activeAiClip?.name,
-                                                    messages = aiMessages,
-                                                    streaming = aiStreaming,
-                                                    balanceInfo = curBalance,
-                                                    balanceLoading = aiBalanceLoading,
-                                                    pendingAttachments = aiPendingAttachments,
-                                                    attachmentBusy = aiAttachmentBusy,
-                                                    isDictating = aiIsDictating,
-                                                    isHumRecording = aiIsHumRecording,
-                                                    humRecordSeconds = aiHumRecordSeconds,
-                                                    dictatedTextEvent = aiDictatedTextEvent,
-                                                    canUndo = canUndo,
-                                                    onSelectModel = { provId, modelId ->
-                                                        updateSettings(
-                                                            settings.copy(
-                                                                aiConfig = settings.aiConfig.copy(
-                                                                    activeProviderId = provId,
-                                                                    activeModelId = modelId
-                                                                )
-                                                            )
-                                                        )
-                                                    },
-                                                    onCycleThinkingMode = { nextMode ->
-                                                        updateSettings(
-                                                            settings.copy(
-                                                                aiConfig = settings.aiConfig.copy(thinkingMode = nextMode)
-                                                            )
-                                                        )
-                                                    },
-                                                    onToggleAudioInput = { enabled ->
-                                                        updateSettings(
-                                                            settings.copy(
-                                                                aiConfig = settings.aiConfig.copy(enableAudioInput = enabled)
-                                                            )
-                                                        )
-                                                    },
-                                                    onRefreshBalance = { refreshActiveBalance() },
-                                                    onPickAttachmentFile = {
-                                                        aiAttachFileLauncher.launch(arrayOf("image/*", "audio/*", "audio/midi", "audio/x-midi", "*/*"))
-                                                    },
-                                                    onAuditionCurrentPatch = { auditionSelectedPatchForAi() },
-                                                    onRemoveAttachment = { attId ->
-                                                        aiPendingAttachments = aiPendingAttachments.filterNot { it.id == attId }
-                                                    },
-                                                    onStartDictation = { requestAiVoiceMode("dictate") },
-                                                    onStopDictation = { stopSpeechDictationInternal() },
-                                                    onStartHumRecording = { requestAiVoiceMode("hum") },
-                                                    onStopHumRecording = { stopHumRecordingInternal() },
-                                                    onSendPrompt = { userText -> launchIridesTurn(userText, null) },
-                                                    onSubmitQuestionAnswers = { ansText -> launchIridesTurn(ansText, null) },
-                                                    aiSkills = settings.aiSkills,
-                                                    enabledSkillIds = settings.enabledAiSkillIds,
-                                                    onToggleSkill = { skillId ->
-                                                        val nextIds = if (skillId in settings.enabledAiSkillIds) {
-                                                            settings.enabledAiSkillIds - skillId
-                                                        } else {
-                                                            settings.enabledAiSkillIds + skillId
-                                                        }
-                                                        updateSettings(settings.copy(enabledAiSkillIds = nextIds))
-                                                    },
-                                                    onSaveCustomSkill = { customSkill ->
-                                                        val clean = customSkill.copy(isBuiltIn = false)
-                                                        val exists = settings.aiSkills.any { it.id == clean.id && !it.isBuiltIn }
-                                                        val nextSkills = if (exists) {
-                                                            settings.aiSkills.map { if (it.id == clean.id && !it.isBuiltIn) clean else it }
-                                                        } else {
-                                                            settings.aiSkills + clean
-                                                        }
-                                                        updateSettings(
-                                                            settings.copy(
-                                                                aiSkills = nextSkills,
-                                                                enabledAiSkillIds = settings.enabledAiSkillIds + clean.id
-                                                            )
-                                                        )
-                                                    },
-                                                    onDeleteCustomSkill = { skillId ->
-                                                        updateSettings(
-                                                            settings.copy(
-                                                                aiSkills = settings.aiSkills.filterNot { it.id == skillId && !it.isBuiltIn },
-                                                                enabledAiSkillIds = settings.enabledAiSkillIds - skillId
-                                                            )
-                                                        )
-                                                    },
-                                                    onStopGenerating = { aiActiveJob?.cancel() },
-                                                    onRegenerate = { msgId ->
-                                                        val idx = aiMessages.indexOfFirst { it.id == msgId }
-                                                        val prevUser = if (idx > 0) {
-                                                            aiMessages.subList(0, idx).lastOrNull { it.isUser }?.text
-                                                        } else null
-                                                        if (!prevUser.isNullOrBlank()) {
-                                                            launchIridesTurn(prevUser, msgId)
-                                                        }
-                                                    },
-                                                    onSelectVersion = { msgId, verIdx ->
-                                                        updateCurrentAiMessages { list ->
-                                                            list.map { m ->
-                                                                if (m.id == msgId) {
-                                                                    m.copy(activeVersionIndex = verIdx.coerceIn(0, (m.versions.size - 1).coerceAtLeast(0)))
-                                                                } else m
-                                                            }
-                                                        }
-                                                    },
-                                                    onApplyVersion = { msgId, verId ->
-                                                        val msg = aiMessages.firstOrNull { it.id == msgId } ?: return@IridesAssistantPanel
-                                                        val ver = msg.versions.firstOrNull { it.id == verId } ?: return@IridesAssistantPanel
-                                                        val plan = ver.plan ?: return@IridesAssistantPanel
-
-                                                        // Re-applying an already-applied version (e.g. reconstructing a lost project
-                                                        // from persisted AI chat history after a crash) always applies cleanly onto
-                                                        // the current `project`! Switching between sibling versions still checks out
-                                                        // from the sibling's pre-apply snapshot to avoid duplicating tracks.
-                                                        val otherApplied = msg.versions.firstOrNull { it.id != verId && it.isApplied }
-                                                        val baseProject = if (!ver.isApplied && otherApplied?.preApplySnapshot != null) {
-                                                            otherApplied.preApplySnapshot
-                                                        } else {
-                                                            project
-                                                        }
-                                                        val prevBpm = project.bpm
-                                                        val needsFull = (!ver.isApplied && otherApplied?.preApplySnapshot != null)
-                                                        val res = DawAiCommandExecutor.applyPlan(
-                                                            project = baseProject,
-                                                            plan = plan,
-                                                            settings = settings,
-                                                            selectedTrackIndex = selectedTrackIndex.coerceIn(0, (baseProject.tracks.size - 1).coerceAtLeast(0)),
-                                                            selectedClipId = selectedClipId,
-                                                            installedVoicebanks = vocalVoicebanks,
-                                                            discoveredClapPlugins = discoveredClap,
-                                                            discoveredAapPlugins = discoveredAap,
-                                                            discoveredLanPlugins = discoveredLanPlugins,
-                                                            preferredVocalVoicebankId = aiSelectedVocalVoicebankId
-                                                        )
-                                                        val forceFullReload = needsFull || res.requiresFullReload
-                                                        commitProject(
-                                                            res.updatedProject,
-                                                            fullEngineReload = forceFullReload,
-                                                            label = "Irides: ${plan.summary.take(18)}"
-                                                        )
-                                                        if (!forceFullReload) {
-                                                            if (res.updatedProject.bpm != prevBpm) {
-                                                                engine.setBpm(res.updatedProject.bpm)
-                                                            }
-                                                            if (res.updatedProject.metronomeEnabled != baseProject.metronomeEnabled) {
-                                                                engine.setMetronome(res.updatedProject.metronomeEnabled)
-                                                            }
-                                                            if (res.updatedProject.loopEnabled != baseProject.loopEnabled ||
-                                                                res.updatedProject.loopStartBeat != baseProject.loopStartBeat ||
-                                                                res.updatedProject.loopEndBeat != baseProject.loopEndBeat
-                                                            ) {
-                                                                engine.setLoop(
-                                                                    res.updatedProject.loopEnabled,
-                                                                    res.updatedProject.loopStartBeat,
-                                                                    res.updatedProject.loopEndBeat
-                                                                )
-                                                            }
-                                                            engine.syncAllTrackMixers(res.updatedProject)
-                                                            res.modifiedTrackIndices.forEach { tIdx ->
-                                                                val updatedTrack = res.updatedProject.tracks.getOrNull(tIdx)
-                                                                if (updatedTrack != null) {
-                                                                    engine.syncTrackDevicesInPlace(res.updatedProject, tIdx)
-                                                                    syncTrackClipsAndVocal(res.updatedProject, tIdx, vocalDebounceMs = 0L)
-                                                                }
-                                                            }
-                                                        }
-                                                        res.newPlayheadBeat?.let { engine.seekToBeat(it) }
-                                                        res.newSelectedTrackIndex?.let { selectedTrackIndex = it }
-                                                        res.newSelectedClipId?.let { selectedClipId = it }
-                                                        updateCurrentAiMessages { list ->
-                                                            list.map { m ->
-                                                                if (m.id == msgId) {
-                                                                    m.copy(
-                                                                        versions = m.versions.map { v ->
-                                                                            when (v.id) {
-                                                                                verId -> v.copy(isApplied = true, preApplySnapshot = baseProject)
-                                                                                else -> if (v.isApplied) v.copy(isApplied = false, preApplySnapshot = null) else v
-                                                                            }
-                                                                        }
-                                                                    )
-                                                                } else m
-                                                            }
-                                                        }
-                                                        statusBanner = strings.aiAppliedToast(plan.summary)
-                                                    },
-                                                    onRevertVersion = { msgId, verId ->
-                                                        val msg = aiMessages.firstOrNull { it.id == msgId } ?: return@IridesAssistantPanel
-                                                        val ver = msg.versions.firstOrNull { it.id == verId } ?: return@IridesAssistantPanel
-                                                        val snap = ver.preApplySnapshot ?: return@IridesAssistantPanel
-                                                        commitProject(
-                                                            snap,
-                                                            fullEngineReload = true,
-                                                            label = "Revert: ${(ver.plan?.summary ?: "Irides").take(16)}"
-                                                        )
-                                                        selectedTrackIndex = selectedTrackIndex.coerceIn(0, (snap.tracks.size - 1).coerceAtLeast(0))
-                                                        selectedClipId = snap.tracks.getOrNull(selectedTrackIndex)?.clips?.firstOrNull()?.id
-                                                        updateCurrentAiMessages { list ->
-                                                            list.map { m ->
-                                                                if (m.id == msgId) {
-                                                                    m.copy(
-                                                                        versions = m.versions.map { v ->
-                                                                            if (v.id == verId) v.copy(isApplied = false, preApplySnapshot = null) else v
-                                                                        }
-                                                                    )
-                                                                } else m
-                                                            }
-                                                        }
-                                                        statusBanner = strings.iridesRevertedToast(ver.plan?.summary ?: "Irides")
-                                                    },
-                                                    onCopyError = { errText ->
-                                                        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                                                        cm?.setPrimaryClip(ClipData.newPlainText("IridesError", errText))
-                                                        statusBanner = strings.aboutDiagCopied
-                                                    },
-                                                    onUndo = { performUndo() },
-                                                    onClearChat = {
-                                                        aiActiveJob?.cancel()
-                                                        aiStreaming = null
-                                                        updateCurrentAiMessages { emptyList() }
-                                                    },
-                                                    onOpenAiSettings = {
-                                                        settingsInitialCategory = SettingsCategory.AI_COPILOT
-                                                        showSettingsDialog = true
-                                                    },
-                                                    onClose = {
-                                                        updateSettings(
-                                                            settings.copy(
-                                                                layout = settings.layout.copy(showAiAssistant = false)
-                                                            )
-                                                        )
-                                                    },
-                                                    availableVoicebanks = vocalVoicebanks,
-                                                    selectedVocalVoicebankId = aiSelectedVocalVoicebankId,
-                                                    onSelectVocalVoicebank = { aiSelectedVocalVoicebankId = it },
-                                                    pluginNotes = settings.pluginNotes,
-                                                    liveContextBadge = run {
-                                                        val isZhCtx = settings.language == AppLanguage.ZH_CN
-                                                        val bpb = project.beatsPerBar.coerceAtLeast(1.0)
-                                                        val beatSnap = engine.telemetry.value.beatPosition
-                                                        val barNum = kotlin.math.floor(beatSnap / bpb).toInt() + 1
-                                                        val beatInBarNum = kotlin.math.floor(beatSnap % bpb).toInt() + 1
-                                                        val noteNames = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
-                                                        val scaleTag = if (project.scaleEnabled) {
-                                                            "${noteNames[project.scaleRoot.coerceIn(0, 11)]} ${strings.scaleTypeName(project.scaleType)}"
-                                                        } else {
-                                                            if (isZhCtx) "无调式约束" else "Free Scale"
-                                                        }
-                                                        val playPrefix = if (isPlaying) "▶ " else ""
-                                                        "$playPrefix${if (isZhCtx) "第${barNum}.${beatInBarNum}拍" else "Bar $barNum.$beatInBarNum"} · ${"%.0f".format(project.bpm)} BPM · $scaleTag"
-                                                    },
-                                                    liveContextDetails = run {
-                                                        val isZhCtx = settings.language == AppLanguage.ZH_CN
-                                                        val list = mutableListOf<String>()
-                                                        val bpb = project.beatsPerBar.coerceAtLeast(1.0)
-                                                        val beatSnap = engine.telemetry.value.beatPosition
-                                                        val barNum = kotlin.math.floor(beatSnap / bpb).toInt() + 1
-                                                        val beatInBarNum = kotlin.math.floor(beatSnap % bpb).toInt() + 1
-                                                        list.add(
-                                                            if (isZhCtx) {
-                                                                "走带：${if (isPlaying) "播放中" else "已暂停"} · 第 $barNum 小节第 $beatInBarNum 拍 · 循环${if (project.loopEnabled) "开" else "关"} · 节拍器${if (project.metronomeEnabled) "开" else "关"}"
-                                                            } else {
-                                                                "Transport: ${if (isPlaying) "Playing" else "Paused"} · Bar $barNum.$beatInBarNum · Loop ${if (project.loopEnabled) "ON" else "OFF"} · Metro ${if (project.metronomeEnabled) "ON" else "OFF"}"
-                                                            }
-                                                        )
-                                                        val selTrkDesc = activeAiTrack?.let { t ->
-                                                            "#${t.index} ${t.name} (${t.trackType.name})"
-                                                        } ?: "-"
-                                                        val selClipDesc = activeAiClip?.let { c ->
-                                                            if (c.isAudioClip) {
-                                                                "${c.name} [Audio %.1fs]".format(c.audioDurationSec)
-                                                            } else {
-                                                                "${c.name} [${c.notes.size}N]"
-                                                            }
-                                                        } ?: "-"
-                                                        list.add(
-                                                            if (isZhCtx) "当前选中：音轨 $selTrkDesc · 片段 $selClipDesc"
-                                                            else "Selected: Track $selTrkDesc · Clip $selClipDesc"
-                                                        )
-                                                        if (checkedTrackIndices.isNotEmpty() || checkedClipKeys.isNotEmpty()) {
-                                                            list.add(
-                                                                if (isZhCtx) "复选范围：${checkedTrackIndices.size} 条音轨 · ${checkedClipKeys.size} 个片段"
-                                                                else "Checked: ${checkedTrackIndices.size} track(s) · ${checkedClipKeys.size} clip(s)"
-                                                            )
-                                                        }
-                                                        val tabLabel = when (activeBottomTab) {
-                                                            BottomDetailTab.DEVICE_CHAIN -> if (isZhCtx) "效果器/乐器链" else "Device Chain"
-                                                            BottomDetailTab.PIANO_ROLL -> if (isZhCtx) "钢琴窗/音频编辑" else "Piano Roll / Audio"
-                                                        }
-                                                        list.add(
-                                                            if (isZhCtx) "工作区与设置：底栏${if (settings.layout.showBottomDock) tabLabel else "收起"} · 音符网格 ${settings.defaultGridSnap.label} · 片段吸附 ${settings.clipGridSnap.label}"
-                                                            else "Workspace: Dock ${if (settings.layout.showBottomDock) tabLabel else "Hidden"} · Grid ${settings.defaultGridSnap.label} · Clip ${settings.clipGridSnap.label}"
-                                                        )
-                                                        val pcInfo = connectedLanServer?.let { srv ->
-                                                            if (isZhCtx) "电脑桥接：已连 ${srv.hostName}（${discoveredLanPlugins.size} 插件 · 云端歌声${if (settings.remoteVocalServerEnabled) "开" else "关"}）"
-                                                            else "PC Bridge: ${srv.hostName} (${discoveredLanPlugins.size} plugins · Cloud Vocal ${if (settings.remoteVocalServerEnabled) "ON" else "OFF"})"
-                                                        }
-                                                        if (pcInfo != null) list.add(pcInfo)
-                                                        list
-                                                    },
-                                                    modifier = Modifier.width(clampedAssistW)
-                                                )
-                                            }
+                                            renderAiAssistantContent(true, Modifier.width(clampedAssistW))
                                         }
+                                        }
+
+                                        // PORTRAIT FLOATING DRAWER OVERLAY: Irides Assistant floats over tracks matching portrait Library
+                                        if (usePortraitAiDrawer && showAiCopilot && settings.aiConfig.enabled) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxSize()
+                                                    .background(Color.Black.copy(alpha = 0.36f))
+                                                    .clickable(
+                                                        indication = null,
+                                                        interactionSource = remember { MutableInteractionSource() }
+                                                    ) {
+                                                        updateSettings(settings.copy(layout = settings.layout.copy(showAiAssistant = false)))
+                                                    }
+                                            )
+                                            val aiDrawerW = minOf(360.dp, (maxWidth * 0.88f).coerceAtLeast(240.dp))
+                                            Box(
+                                                modifier = Modifier
+                                                    .align(Alignment.CenterEnd)
+                                                    .width(aiDrawerW)
+                                                    .fillMaxHeight()
+                                                    .padding(end = 8.dp, top = 4.dp, bottom = 8.dp)
+                                            ) {
+                                                renderAiAssistantContent(false, Modifier.fillMaxSize())
+                                            }
                                         }
                                     }
 
@@ -6557,7 +7481,7 @@ fun DawWorkspaceScreen(
 
                                 // 2c. Centered Count-In Countdown HUD before Recording starts
                                 if (countInRemaining > 0) {
-                                    val hudShape = RoundedCornerShape(24.dp)
+                                    val hudShape = StudioRoundedShape(24.dp)
                                     Box(
                                         modifier = Modifier
                                             .align(Alignment.Center)
@@ -6775,7 +7699,7 @@ fun DawWorkspaceScreen(
                                 // 2e. Audio-to-MIDI / MIDI-to-Audio Conversion Progress Pill (fallback only when Bottom InfoBar is hidden)
                                 if (!settings.layout.showInfoBar) {
                                     convertingLabel?.let { lbl ->
-                                        val convShape = RoundedCornerShape(16.dp)
+                                        val convShape = StudioRoundedShape(16.dp)
                                         Row(
                                             modifier = Modifier
                                                 .align(Alignment.BottomCenter)
@@ -6847,6 +7771,30 @@ fun DawWorkspaceScreen(
                                 ) {
                                     if (pianoTargetTrack != null) {
                                         val pianoInstrumentDevice = pianoTargetTrack.devices.firstOrNull { it.isInstrument }
+                                        LaunchedEffect(
+                                            pianoTargetTrack.index,
+                                            pianoInstrumentDevice?.slotIndex,
+                                            pianoInstrumentDevice?.pluginId
+                                        ) {
+                                            if (pianoInstrumentDevice?.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                                                loadAapPresetsForSlot(
+                                                    pianoTargetTrack.index,
+                                                    pianoInstrumentDevice.slotIndex,
+                                                    pianoInstrumentDevice.pluginId
+                                                )
+                                            }
+                                        }
+                                        val pianoAapPresets = if (pianoInstrumentDevice?.backend == DeviceBackend.REMOTE_AAP_PLUGIN) {
+                                            aapPresetsCache[
+                                                aapPresetCacheKey(
+                                                    pianoTargetTrack.index,
+                                                    pianoInstrumentDevice.slotIndex,
+                                                    pianoInstrumentDevice.pluginId
+                                                )
+                                            ].orEmpty()
+                                        } else {
+                                            emptyList()
+                                        }
                                         BottomPianoSheet(
                                             activeTrackName = pianoActiveClip?.name ?: pianoTargetTrack.name,
                                             activeTrackColor = pianoAccentColor,
@@ -6858,6 +7806,26 @@ fun DawWorkspaceScreen(
                                             onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(pianoTargetTrack.index, spec) },
                                             onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
                                             onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
+                                            aapPresets = pianoAapPresets,
+                                            auditioningAapPresetIndex = pianoInstrumentDevice?.let { dev ->
+                                                val prefix = "aap_${pianoTargetTrack.index}_${dev.slotIndex}_"
+                                                auditioningAapPresetKey?.takeIf { it.startsWith(prefix) }
+                                                    ?.removePrefix(prefix)?.toIntOrNull()
+                                            },
+                                            onPreviewAapPreset = { presetIdx ->
+                                                val slotIdx = pianoInstrumentDevice?.slotIndex ?: 0
+                                                previewAapPresetOnSlot(pianoTargetTrack.index, slotIdx, presetIdx)
+                                            },
+                                            onStopAapPresetPreview = { stopAapPresetAudition() },
+                                            onSelectAapPreset = { presetIdx ->
+                                                val slotIdx = pianoInstrumentDevice?.slotIndex ?: 0
+                                                selectAapPresetOnSlot(pianoTargetTrack.index, slotIdx, presetIdx)
+                                            },
+                                            onOpenAapGui = {
+                                                val slotIdx = pianoInstrumentDevice?.slotIndex ?: 0
+                                                openAapGuiForSlot(pianoTargetTrack.index, slotIdx)
+                                            },
+                                            onPresetDialogOpenChange = { open -> pianoPresetDialogOpen = open },
                                             isRecording = isRecording,
                                             showKeyLabels = settings.showKeyLabelsOnPiano,
                                             sustainMode = settings.pianoSustainMode,
@@ -6867,6 +7835,8 @@ fun DawWorkspaceScreen(
                                             clipScaleEnabled = pianoScaleEnabled,
                                             clipScaleRoot = pianoScaleRoot,
                                             clipScaleType = pianoScaleType,
+                                            scaleAutoSnapExternal = globalScaleSnapEnabled,
+                                            onScaleAutoSnapChange = { enabled -> globalScaleSnapEnabled = enabled },
                                             externalPressedNotes = externalPressedNotes,
                                             activeSongPitches = pianoActiveSongPitches,
                                             maxSheetHeightDp = pianoMaxHeightDp,
@@ -6883,15 +7853,17 @@ fun DawWorkspaceScreen(
                                             onNoteOn = { pitch, vel ->
                                                 engine.noteOn(pianoTargetTrack.index, pitch, vel)
                                                 if (recorder.isRecording) {
-                                                    recorder.onNoteOn(pitch, vel, engine.telemetry.value.beatPosition)
-                                                    rebuildLiveRecordingPreviews(engine.telemetry.value.beatPosition)
+                                                    val liveBeat = engine.getLiveBeatPosition()
+                                                    recorder.onNoteOn(pitch, vel, liveBeat)
+                                                    rebuildLiveRecordingPreviews(liveBeat)
                                                 }
                                             },
                                             onNoteOff = { pitch ->
                                                 engine.noteOff(pianoTargetTrack.index, pitch)
                                                 if (recorder.isRecording) {
-                                                    recorder.onNoteOff(pitch, engine.telemetry.value.beatPosition)
-                                                    rebuildLiveRecordingPreviews(engine.telemetry.value.beatPosition)
+                                                    val liveBeat = engine.getLiveBeatPosition()
+                                                    recorder.onNoteOff(pitch, liveBeat)
+                                                    rebuildLiveRecordingPreviews(liveBeat)
                                                 }
                                             },
                                             onClose = {
@@ -6903,7 +7875,7 @@ fun DawWorkspaceScreen(
 
                                 // 4. Floating Drag Badge when dragging an Instrument/FX/AAP/Sample onto a Track
                                 draggingResource?.let { res ->
-                                    val badgeShape = RoundedCornerShape(14.dp)
+                                    val badgeShape = StudioRoundedShape(14.dp)
                                     val accent = Color(res.accentHex)
                                     Row(
                                         modifier = Modifier
@@ -7071,7 +8043,7 @@ fun DawWorkspaceScreen(
                 val showFloatingBusyPill = (activeAudioImporting != null || activeVocalLoading != null) &&
                     (currentScreen != AppScreen.STUDIO || !settings.layout.showInfoBar)
                 if (showFloatingBusyPill) {
-                    val loadingShape = RoundedCornerShape(16.dp)
+                    val loadingShape = StudioRoundedShape(16.dp)
                     val isAudioImportPill = activeAudioImporting != null
                     val pillAccent = if (isAudioImportPill) p.accentSecondary else Color(0xFFD492B4L)
                     Row(
@@ -7100,7 +8072,7 @@ fun DawWorkspaceScreen(
                         Text(label, color = pillAccent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
                     }
                 } else if (vocalMissingVocoder != null) {
-                    val alertShape = RoundedCornerShape(16.dp)
+                    val alertShape = StudioRoundedShape(16.dp)
                     val isZh = settings.language == AppLanguage.ZH_CN
                     Row(
                         modifier = Modifier
@@ -7125,7 +8097,7 @@ fun DawWorkspaceScreen(
                 } else {
                     // Minimal Floating Status Toast
                     statusBanner?.let { msg ->
-                        val toastShape = RoundedCornerShape(16.dp)
+                        val toastShape = StudioRoundedShape(16.dp)
                         Box(
                             modifier = Modifier
                                 .align(Alignment.TopCenter)
@@ -7167,7 +8139,7 @@ fun DawWorkspaceScreen(
                     AlertDialog(
                         onDismissRequest = { pendingRecoveryInfo = null },
                         containerColor = p.bgElevated,
-                        shape = RoundedCornerShape(22.dp),
+                        shape = StudioRoundedShape(22.dp),
                         title = { Text(strings.recoveryDialogTitle, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
                         text = { Text(strings.recoveryDialogBody(recInfo.projectName), color = p.textSecondary, fontSize = 13.sp) },
                         dismissButton = {
@@ -7254,7 +8226,7 @@ fun DawWorkspaceScreen(
                             pendingSwitchProjectMeta = null
                         },
                         containerColor = p.bgElevated,
-                        shape = RoundedCornerShape(22.dp),
+                        shape = StudioRoundedShape(22.dp),
                         title = { Text(strings.unsavedTitle, color = p.textPrimary, fontSize = 16.sp, fontWeight = FontWeight.SemiBold) },
                         text = {
                             Text(
@@ -7321,7 +8293,7 @@ fun DawWorkspaceScreen(
                     AlertDialog(
                         onDismissRequest = { renameTarget = null },
                         containerColor = p.bgElevated,
-                        shape = RoundedCornerShape(20.dp),
+                        shape = StudioRoundedShape(20.dp),
                         title = {
                             Text(
                                 text = when (target) {
@@ -7338,7 +8310,7 @@ fun DawWorkspaceScreen(
                                 value = textVal,
                                 onValueChange = { textVal = it },
                                 singleLine = true,
-                                shape = RoundedCornerShape(12.dp),
+                                shape = StudioRoundedShape(12.dp),
                                 colors = OutlinedTextFieldDefaults.colors(
                                     focusedTextColor = p.textPrimary,
                                     unfocusedTextColor = p.textPrimary,
@@ -7389,6 +8361,7 @@ fun DawWorkspaceScreen(
                     settings = settings,
                     initialCategory = settingsInitialCategory,
                     audioStats = audioStats,
+                    hardwareTrackLimit = hardwareTrackLimit,
                     audioOutputDevices = audioOutputDevices,
                     audioInputDevices = audioInputDevices,
                     discoveredAapPlugins = discoveredAap,
@@ -7526,23 +8499,40 @@ fun DawWorkspaceScreen(
                             statusBanner = strings.aboutDiagLogsEmpty
                         }
                     },
+                    onShowTemporaryInfoHint = { msg ->
+                        temporaryInfoHintJob?.cancel()
+                        val prevHint = infoBarHint?.takeUnless { it == msg }
+                        infoBarHint = msg
+                        temporaryInfoHintJob = scope.launch {
+                            delay(4500L)
+                            if (infoBarHint == msg) {
+                                infoBarHint = prevHint
+                            }
+                        }
+                    },
                     onDismiss = { showSettingsDialog = false }
                 )
 
                 if (showChordGeneratorDialog) {
                     val curTrk = project.tracks.getOrNull(safeTrackIdx)
                     val curNoteClip = selectedClip?.takeUnless { it.isAudioClip }
+                    val isChordPreviewActive = chordPreviewBusy ||
+                        (previewPlayingSamplePath?.contains("chord_gen_preview_") == true)
                     ChordGrooveGeneratorDialog(
                         language = settings.language,
                         beatsPerBar = project.beatsPerBar,
                         hasSelectedNoteClip = curTrk != null && curTrk.acceptsNoteClips && curNoteClip != null,
-                        onDismiss = { showChordGeneratorDialog = false },
+                        onDismiss = {
+                            stopChordGeneratorPreview()
+                            showChordGeneratorDialog = false
+                        },
                         onApplyNotes = { genNotes, clipName, lenBeats, createNewTrack, trackName, instrumentKey ->
+                            stopChordGeneratorPreview()
                             showChordGeneratorDialog = false
                             val safeNotes = MidiNoteIdGenerator.ensureUnique(genNotes)
                             if (safeNotes.isEmpty()) return@ChordGrooveGeneratorDialog
                             val curProj = latestProject
-                            if (createNewTrack && curProj.tracks.size < 16) {
+                            if (createNewTrack && canAddMoreTracks(curProj.tracks.size)) {
                                 val newIdx = curProj.tracks.size
                                 val color = TrackColorResolver.resolveNewTrackColor(settings, curProj.tracks.map { it.colorHex })
                                 val instDev = when (instrumentKey) {
@@ -7585,6 +8575,20 @@ fun DawWorkspaceScreen(
                                 updateTrackClips(curTrk.index, updatedClips, recordHistory = true)
                                 statusBanner = if (settings.language == AppLanguage.ZH_CN) "已写入「$clipName」（${safeNotes.size} 个音符）" else "Inserted '$clipName' (${safeNotes.size} notes)"
                             }
+                        },
+                        isPreviewPlaying = isChordPreviewActive,
+                        onTogglePreview = { notes, totalLenBeats, instKey ->
+                            toggleChordGeneratorPreview(notes, totalLenBeats, instKey)
+                        },
+                        onStopPreview = { stopChordGeneratorPreview() },
+                        onAuditionChord = { pitches, instKey ->
+                            auditionChordGeneratorChip(pitches, instKey)
+                        },
+                        onAuditionChordDown = { pitches, instKey ->
+                            startChordAuditionSustain(pitches, instKey)
+                        },
+                        onAuditionChordUp = { pitches, _ ->
+                            stopChordAuditionSustain(pitches)
                         }
                     )
                 }
@@ -7647,37 +8651,97 @@ fun DawWorkspaceScreen(
                     )
                 }
 
-                // Embedded AAP v0.12.2 Native Plugin GUI Dialog (SurfaceControlViewHost)
-                activeAapGuiTarget?.let { aapTarget ->
-                    AapPluginGuiDialog(
-                        target = aapTarget,
-                        language = settings.language,
-                        onLaunchExternalActivity = {
-                            engine.launchRemoteAapActivityGui(
-                                launchContext = context,
-                                trackIndex = aapTarget.trackIndex,
-                                deviceSlot = aapTarget.slotIndex,
-                                allowFallbackMainActivity = true
-                            )
-                        },
-                        onSyncParametersAfterClose = {
-                            val refreshed = engine.readRemoteAapParameters(aapTarget.trackIndex, aapTarget.slotIndex)
-                            if (refreshed.isNotEmpty()) {
-                                val cur = latestProject
-                                val next = cur.copy(
-                                    tracks = cur.tracks.map { t ->
-                                        if (t.index != aapTarget.trackIndex) t else t.copy(
-                                            devices = t.devices.map { d ->
-                                                if (d.slotIndex != aapTarget.slotIndex) d else d.copy(parameters = refreshed)
-                                            }
-                                        )
-                                    }
+                // Embedded AAP v0.12.2 Native Plugin GUI Floating Windows (single or multi-window via SurfaceControlViewHost)
+                // NOTE: Opening Piano Overlay (showKeyboardDock) intentionally does NOT suspend floating AAP windows!
+                val suspendAapFreeWindow = showSettingsDialog ||
+                    showChordGeneratorDialog ||
+                    showDiffSingerHub ||
+                    showRecognitionHub ||
+                    showFilePopover ||
+                    showHistoryPopover ||
+                    pianoPresetDialogOpen ||
+                    pendingAudioConvert != null ||
+                    pendingRecoveryInfo != null ||
+                    renameTarget != null ||
+                    exportingTracks.isEmpty().not() ||
+                    showExitUnsavedDialog ||
+                    pendingSwitchProjectMeta != null ||
+                    pendingDeleteProjectFiles != null ||
+                    pendingPublicAudioDelete != null ||
+                    pendingPrivateSampleDelete != null
+                val useMultiAapPopups = settings.aapFreeWindowAllowOutsideTouch &&
+                    settings.aapMultiWindowEnabled &&
+                    activeAapGuiTargets.size > 1
+                activeAapGuiTargets.forEachIndexed { winIdx, aapTarget ->
+                    key(aapTarget.trackIndex, aapTarget.slotIndex, aapTarget.instanceId) {
+                        val winKey = "${aapTarget.trackIndex}_${aapTarget.slotIndex}_${aapTarget.instanceId}"
+                        val aapDev = project.tracks.getOrNull(aapTarget.trackIndex)
+                            ?.devices?.firstOrNull { it.slotIndex == aapTarget.slotIndex }
+                        val dialogPresets = aapPresetsCache[
+                            aapPresetCacheKey(aapTarget.trackIndex, aapTarget.slotIndex, aapTarget.pluginId)
+                        ].orEmpty()
+                        LaunchedEffect(aapTarget.trackIndex, aapTarget.slotIndex, aapTarget.pluginId) {
+                            loadAapPresetsForSlot(aapTarget.trackIndex, aapTarget.slotIndex, aapTarget.pluginId)
+                        }
+                        val isTopWindow = (winIdx == activeAapGuiTargets.lastIndex)
+                        val staggerStepPx = with(density) { 26.dp.toPx() }
+                        val initOffX = if (activeAapGuiTargets.size > 1) (winIdx - (activeAapGuiTargets.size - 1) * 0.5f) * staggerStepPx else 0f
+                        val initOffY = if (activeAapGuiTargets.size > 1) (winIdx - (activeAapGuiTargets.size - 1) * 0.5f) * staggerStepPx * 0.7f else 0f
+                        AapPluginGuiDialog(
+                            target = aapTarget,
+                            language = settings.language,
+                            allowOutsideTouch = settings.aapFreeWindowAllowOutsideTouch,
+                            useIndependentPopup = useMultiAapPopups,
+                            initialOffsetXPx = initOffX,
+                            initialOffsetYPx = initOffY,
+                            isFocusedWindow = isTopWindow,
+                            focusEpoch = aapWindowFocusEpochs[winKey] ?: 0,
+                            onRequestFocus = {
+                                if (!isTopWindow) {
+                                    aapWindowFocusCounter += 1
+                                    aapWindowFocusEpochs[winKey] = aapWindowFocusCounter
+                                    activeAapGuiTargets = activeAapGuiTargets.filterNot {
+                                        it.trackIndex == aapTarget.trackIndex && it.slotIndex == aapTarget.slotIndex
+                                    } + aapTarget
+                                }
+                            },
+                            suspendSurface = suspendAapFreeWindow,
+                            onToggleAllowOutsideTouch = { allow ->
+                                updateSettings(settings.copy(aapFreeWindowAllowOutsideTouch = allow))
+                                if (!allow && activeAapGuiTargets.size > 1) {
+                                    activeAapGuiTargets = listOf(aapTarget)
+                                }
+                            },
+                            presets = dialogPresets,
+                            currentPresetIndex = aapDev?.aapPresetIndex ?: -1,
+                            currentPresetName = aapDev?.aapPresetName ?: "",
+                            onSelectPreset = { presetIdx ->
+                                selectAapPresetOnSlot(aapTarget.trackIndex, aapTarget.slotIndex, presetIdx)
+                            },
+                            onReloadKeepParams = {
+                                reloadAapSlotKeepingParams(aapTarget.trackIndex, aapTarget.slotIndex)
+                            },
+                            onLiveSyncParameters = {
+                                syncLiveAapParameters(aapTarget.trackIndex, aapTarget.slotIndex, captureState = false)
+                            },
+                            onLaunchExternalActivity = {
+                                engine.launchRemoteAapActivityGui(
+                                    launchContext = context,
+                                    trackIndex = aapTarget.trackIndex,
+                                    deviceSlot = aapTarget.slotIndex,
+                                    allowFallbackMainActivity = true
                                 )
-                                previewProject(next)
+                            },
+                            onSyncParametersAfterClose = {
+                                syncLiveAapParameters(aapTarget.trackIndex, aapTarget.slotIndex, captureState = true)
+                            },
+                            onDismiss = {
+                                activeAapGuiTargets = activeAapGuiTargets.filterNot {
+                                    it.trackIndex == aapTarget.trackIndex && it.slotIndex == aapTarget.slotIndex
+                                }
                             }
-                        },
-                        onDismiss = { activeAapGuiTarget = null }
-                    )
+                        )
+                    }
                 }
 
                 // Local ONNX Audio / Vocal / Lyrics / Processing Model Hub
@@ -7874,13 +8938,31 @@ fun DawWorkspaceScreen(
                         onCancel = { pendingDeleteProjectFiles = null },
                         onConfirmDelete = {
                             if (previewPlayingFile in fileNames || previewLoadingFile in fileNames) cancelHomePreview()
+                            val deletedCurrentProject = currentScreen == AppScreen.STUDIO && savedProjects.any { meta ->
+                                meta.fileName in fileNames && (
+                                    meta.projectName == project.name ||
+                                        (settings.lastOpenedProjectFileName.isNotBlank() && meta.fileName == settings.lastOpenedProjectFileName)
+                                    )
+                            }
                             fileNames.forEach { storage.deleteProject(it) }
                             savedProjects = storage.listProjects()
                             pendingDeleteProjectFiles = null
-                            statusBanner = if (settings.language == AppLanguage.ZH_CN) {
-                                "已删除 ${fileNames.size} 个工程"
+                            if (settings.lastOpenedProjectFileName in fileNames) {
+                                updateSettings(settings.copy(lastOpenedProjectFileName = ""))
+                            }
+                            if (deletedCurrentProject) {
+                                createNewBlankProjectInStudio()
+                                statusBanner = if (settings.language == AppLanguage.ZH_CN) {
+                                    "已删除当前工程，已自动新建空白工程"
+                                } else {
+                                    "Deleted active project; created a new blank project"
+                                }
                             } else {
-                                "Deleted ${fileNames.size} project(s)"
+                                statusBanner = if (settings.language == AppLanguage.ZH_CN) {
+                                    "已删除 ${fileNames.size} 个工程"
+                                } else {
+                                    "Deleted ${fileNames.size} project(s)"
+                                }
                             }
                         }
                     )
@@ -7899,7 +8981,7 @@ private fun DockTabButton(
     onClick: () -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(10.dp)
+    val shape = StudioRoundedShape(10.dp)
     val fg = if (active) accent else p.textSecondary
     Row(
         modifier = Modifier

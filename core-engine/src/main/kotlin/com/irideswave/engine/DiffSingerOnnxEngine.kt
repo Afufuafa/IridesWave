@@ -383,32 +383,68 @@ class DiffSingerOnnxEngine {
         noteTimelineEntries.add(NoteEntry(HEAD_FRAMES * frameMs, firstPitch.toFloat(), isRest = true))
         notePhonemeCounts.add(1)
 
+        // Monophonic vocal sanitization: ensure overlapping notes never push subsequent notes
+        // off the timeline or past clip bounds (fixing adjacent notes failing to render!).
+        val cleanAbsNotes = ArrayList<AbsNote>(absNotes.size)
+        val sortedForMono = absNotes.sortedWith(compareBy<AbsNote> { it.startBeat }.thenByDescending { it.pitch })
+        for (i in sortedForMono.indices) {
+            val cur = sortedForMono[i]
+            val next = sortedForMono.getOrNull(i + 1)
+            if (next != null && abs(next.startBeat - cur.startBeat) < 1e-4) {
+                continue
+            }
+            val effectiveEnd = if (next != null && next.startBeat < cur.startBeat + cur.durationBeats) {
+                max(cur.startBeat + 0.0625, next.startBeat)
+            } else {
+                cur.startBeat + cur.durationBeats
+            }
+            cleanAbsNotes.add(cur.copy(durationBeats = (effectiveEnd - cur.startBeat).coerceAtLeast(0.0625)))
+        }
+        if (cleanAbsNotes.isEmpty()) return DiffSingerRenderOutcome.Failed("No notes")
+
         var cursorBeat = firstBeat
-        for ((noteIdx, n) in absNotes.withIndex()) {
+        var lastVowelPhoneme = phonemeTokens.keys.firstOrNull { DiffSingerG2p.isVowel(it, dict.vowels) && it != "SP" && it != "AP" }
+            ?: phonemeTokens.keys.firstOrNull { it != "SP" && it != "AP" }
+            ?: "SP"
+        for ((noteIdx, n) in cleanAbsNotes.withIndex()) {
             val gapBeats = n.startBeat - cursorBeat
-            if (gapBeats > 0.04) {
-                val gapMs = gapBeats * msPerBeat
+            val gapMs = gapBeats * msPerBeat
+            if (gapBeats > 0.005 && gapMs >= frameMs * 1.5) {
                 segments.add(PhonemeSegment("SP", gapMs, -1, n.pitch))
                 noteTimelineEntries.add(NoteEntry(gapMs, n.pitch.toFloat(), isRest = true))
                 notePhonemeCounts.add(1)
+            } else if (gapBeats > 0.0 && segments.isNotEmpty()) {
+                // Absorb sub-frame micro-gap into preceding segment so cumulative phrase timing never drifts!
+                val prevSeg = segments[segments.lastIndex]
+                segments[segments.lastIndex] = prevSeg.copy(durationMs = prevSeg.durationMs + gapMs)
+                val prevNote = noteTimelineEntries[noteTimelineEntries.lastIndex]
+                noteTimelineEntries[noteTimelineEntries.lastIndex] = prevNote.copy(durationMs = prevNote.durationMs + gapMs)
             }
             val noteMs = (n.durationBeats * msPerBeat).coerceAtLeast(frameMs * 2.0)
             noteTimelineEntries.add(NoteEntry(noteMs, n.pitch.toFloat(), isRest = false))
 
-            val phones = DiffSingerG2p.lyricToDiffSingerPhonemes(
-                lyric = n.lyric,
-                phonemeTokens = phonemeTokens,
-                dict = dict,
-                dictsByLang = dictsByLang
-            ).ifEmpty { listOf(phonemeTokens.keys.firstOrNull { it != "SP" && it != "AP" } ?: "SP") }
+            val rawLyric = n.lyric.trim()
+            val isSlurCont = rawLyric.isEmpty() || rawLyric == "-" || rawLyric == "+" || rawLyric == "ー"
+            val phones = if (isSlurCont) {
+                listOf(lastVowelPhoneme)
+            } else {
+                DiffSingerG2p.lyricToDiffSingerPhonemes(
+                    lyric = rawLyric,
+                    phonemeTokens = phonemeTokens,
+                    dict = dict,
+                    dictsByLang = dictsByLang
+                ).ifEmpty { listOf(lastVowelPhoneme) }
+            }
+
+            val vowelIdx = phones.indexOfFirst { DiffSingerG2p.isVowel(it, dict.vowels) }
+                .let { if (it < 0) phones.lastIndex else it }
+            lastVowelPhoneme = phones[vowelIdx]
 
             if (phones.size == 1) {
                 segments.add(PhonemeSegment(phones[0], noteMs, noteIdx, n.pitch))
                 notePhonemeCounts.add(1)
             } else {
                 // Split initial consonant(s) (~60-95ms each, capped to 38% of note) vs sustained vowel nucleus
-                val vowelIdx = phones.indexOfFirst { DiffSingerG2p.isVowel(it, dict.vowels) }
-                    .let { if (it < 0) phones.lastIndex else it }
                 val nonVowelCount = (phones.size - 1).coerceAtLeast(1)
                 val consMs = min(82.0, (noteMs * 0.36) / nonVowelCount).coerceAtLeast(frameMs)
                 val vowelMs = (noteMs - consMs * nonVowelCount).coerceAtLeast(frameMs * 2.0)
@@ -417,10 +453,10 @@ class DiffSingerOnnxEngine {
                 }
                 notePhonemeCounts.add(phones.size)
             }
-            cursorBeat = max(cursorBeat, n.startBeat + n.durationBeats)
+            cursorBeat = n.startBeat + n.durationBeats
         }
-        segments.add(PhonemeSegment("SP", TAIL_FRAMES * frameMs, -1, absNotes.last().pitch))
-        noteTimelineEntries.add(NoteEntry(TAIL_FRAMES * frameMs, absNotes.last().pitch.toFloat(), isRest = true))
+        segments.add(PhonemeSegment("SP", TAIL_FRAMES * frameMs, -1, cleanAbsNotes.last().pitch))
+        noteTimelineEntries.add(NoteEntry(TAIL_FRAMES * frameMs, cleanAbsNotes.last().pitch.toFloat(), isRest = true))
         notePhonemeCounts.add(1)
 
         val spId = (phonemeTokens["SP"] ?: 0).toLong()

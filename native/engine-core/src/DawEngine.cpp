@@ -9,12 +9,161 @@
 namespace irideswave {
 
 DawEngine::DawEngine() {
+    tracks_.resize(static_cast<size_t>(kInitialTrackCapacity));
+    liveMidiPerTrack_.resize(static_cast<size_t>(kInitialTrackCapacity));
     // Default Ableton-style Return A (Stereo Delay) & Return B (Hall Reverb), wet-only
     returnFx_[0] = std::make_unique<StereoDelayNode>(true);
     returnFx_[1] = std::make_unique<SimpleReverbNode>(true);
 }
 
+DawEngine::~DawEngine() {
+    std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex_);
+    parallelWorkersActive_.store(false, std::memory_order_release);
+    workerShutdown_.store(true, std::memory_order_release);
+    {
+        std::lock_guard<std::mutex> cvLock(workerCvMutex_);
+        workerCv_.notify_all();
+    }
+    for (auto& w : workers_) {
+        if (w.joinable()) {
+            w.join();
+        }
+    }
+    workers_.clear();
+}
+
+void DawEngine::setParallelProcessingEnabled(bool enabled) {
+    std::lock_guard<std::mutex> lifecycleLock(workerLifecycleMutex_);
+    if (!enabled) {
+        parallelWorkersActive_.store(false, std::memory_order_release);
+        return;
+    }
+    if (workers_.empty()) {
+        workerShutdown_.store(false, std::memory_order_release);
+        workers_.reserve(kNumParallelWorkers);
+        for (size_t i = 0; i < kNumParallelWorkers; ++i) {
+            workers_.emplace_back([this]() { workerLoop(); });
+        }
+    }
+    parallelWorkersActive_.store(true, std::memory_order_release);
+}
+
+void DawEngine::processJobSlotTracks(ParallelJobSlot& slot) noexcept {
+    const int32_t numTracks = slot.numTracks;
+    for (;;) {
+        const int32_t t = slot.nextTrackIndex.fetch_add(1, std::memory_order_acq_rel);
+        if (t >= numTracks) break;
+        Track* track = tracks_[static_cast<size_t>(t)].get();
+        if (track) {
+            track->processDspOnly(slot.snap, transport_, slot.chunk,
+                                  slot.anySolo, slot.isDisc,
+                                  &liveMidiPerTrack_[static_cast<size_t>(t)]);
+        }
+        slot.remainingTracks.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+void DawEngine::workerLoop() noexcept {
+    ScopedNoDenormals noDenormals;
+    uint64_t lastSeen = 0;
+    bool lastWasPlaying = false;
+
+    while (!workerShutdown_.load(std::memory_order_acquire)) {
+        uint64_t pub = publishedJob_.load(std::memory_order_acquire);
+        if (pub == lastSeen) {
+            if (lastWasPlaying) {
+                const auto spinEnd = std::chrono::steady_clock::now() + std::chrono::microseconds(50);
+                while (pub == lastSeen && !workerShutdown_.load(std::memory_order_acquire)) {
+                    std::this_thread::yield();
+                    pub = publishedJob_.load(std::memory_order_acquire);
+                    if (pub != lastSeen) break;
+                    if (std::chrono::steady_clock::now() >= spinEnd) break;
+                }
+            }
+            if (pub == lastSeen && !workerShutdown_.load(std::memory_order_acquire)) {
+                sleepingWorkers_.fetch_add(1, std::memory_order_seq_cst);
+                {
+                    std::unique_lock<std::mutex> lock(workerCvMutex_);
+                    workerCv_.wait(lock, [&]() {
+                        return workerShutdown_.load(std::memory_order_seq_cst) ||
+                               publishedJob_.load(std::memory_order_seq_cst) != lastSeen;
+                    });
+                }
+                sleepingWorkers_.fetch_sub(1, std::memory_order_seq_cst);
+                if (workerShutdown_.load(std::memory_order_acquire)) break;
+                pub = publishedJob_.load(std::memory_order_acquire);
+                if (sleepingWorkers_.load(std::memory_order_seq_cst) > 0) {
+                    workerCv_.notify_all();
+                }
+            }
+        }
+
+        if (workerShutdown_.load(std::memory_order_acquire)) break;
+        if (pub == lastSeen) continue;
+
+        lastSeen = pub;
+        const uint64_t gen = pub >> 3;
+        const size_t slotIdx = static_cast<size_t>(pub & (kParallelJobSlots - 1));
+        auto& slot = jobSlots_[slotIdx];
+
+        slot.activeReaders.fetch_add(1, std::memory_order_seq_cst);
+        if (slot.generation.load(std::memory_order_seq_cst) == gen) {
+            lastWasPlaying = slot.snap.playing;
+            processJobSlotTracks(slot);
+        }
+        slot.activeReaders.fetch_sub(1, std::memory_order_release);
+    }
+}
+
+bool DawEngine::dispatchParallelTracks(const TransportSnapshot& snap,
+                                       int32_t chunk,
+                                       bool anySolo,
+                                       bool isDisc,
+                                       int32_t numTracks) noexcept {
+    const uint64_t gen = nextJobGeneration_++;
+    const size_t startIdx = static_cast<size_t>(gen & (kParallelJobSlots - 1));
+    size_t chosenSlot = kParallelJobSlots;
+    for (size_t attempt = 0; attempt < kParallelJobSlots; ++attempt) {
+        const size_t idx = (startIdx + attempt) & (kParallelJobSlots - 1);
+        auto& candidate = jobSlots_[idx];
+        candidate.generation.store(0, std::memory_order_seq_cst);
+        if (candidate.activeReaders.load(std::memory_order_seq_cst) == 0) {
+            chosenSlot = idx;
+            break;
+        }
+    }
+    if (chosenSlot >= kParallelJobSlots) {
+        return false;
+    }
+
+    auto& slot = jobSlots_[chosenSlot];
+    slot.snap = snap;
+    slot.chunk = chunk;
+    slot.anySolo = anySolo;
+    slot.isDisc = isDisc;
+    slot.numTracks = numTracks;
+    slot.nextTrackIndex.store(0, std::memory_order_relaxed);
+    slot.remainingTracks.store(numTracks, std::memory_order_relaxed);
+    slot.generation.store(gen, std::memory_order_release);
+
+    publishedJob_.store((gen << 3) | static_cast<uint64_t>(chosenSlot), std::memory_order_seq_cst);
+    if (sleepingWorkers_.load(std::memory_order_seq_cst) > 0) {
+        std::unique_lock<std::mutex> lock(workerCvMutex_, std::try_to_lock);
+        workerCv_.notify_all();
+    }
+
+    // Audio thread participates directly in stealing tracks so it never sits idle
+    processJobSlotTracks(slot);
+
+    while (slot.remainingTracks.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
+    }
+    slot.generation.store(0, std::memory_order_release);
+    return true;
+}
+
 void DawEngine::prepare(double sampleRate, int32_t maxBlockFrames) {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     sampleRate_ = (sampleRate > 8000.0) ? sampleRate : kDefaultSampleRate;
     maxBlockFrames_ = std::clamp(maxBlockFrames, 32, kMaxBlockFrames);
 
@@ -23,6 +172,7 @@ void DawEngine::prepare(double sampleRate, int32_t maxBlockFrames) {
     metronome_.prepare(sampleRate_);
 
     for (int32_t r = 0; r < kMaxReturnBuses; ++r) {
+        returnIdleSamples_[static_cast<size_t>(r)] = 0;
         if (returnFx_[static_cast<size_t>(r)]) {
             returnFx_[static_cast<size_t>(r)]->prepare(sampleRate_, maxBlockFrames_);
         }
@@ -37,17 +187,22 @@ void DawEngine::prepare(double sampleRate, int32_t maxBlockFrames) {
 }
 
 void DawEngine::reset() {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     audioMutedForReconfig_.store(true, std::memory_order_release);
     while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
     }
+    while (commandPushLock_.test_and_set(std::memory_order_acquire)) {}
     commandQueue_.clear();
+    commandPushLock_.clear(std::memory_order_release);
     transport_.setPlaying(false);
     transport_.resetPosition();
     masterLimiter_.reset();
     metronome_.reset();
     transportDiscontinuity_ = true;
     smoothedCpuLoad_ = 0.0f;
+    parallelTailSamples_ = 0;
+    returnIdleSamples_.fill(0);
     telPlaying_.store(false, std::memory_order_relaxed);
     telBeatPos_.store(0.0, std::memory_order_relaxed);
     telBar_.store(1, std::memory_order_relaxed);
@@ -73,19 +228,39 @@ void DawEngine::reset() {
 }
 
 int32_t DawEngine::addTrack(const std::string& name, uint32_t colorArgb) {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     const int32_t idx = trackCount_.load(std::memory_order_acquire);
-    if (idx >= kMaxTracks) return -1;
 
     auto track = std::make_unique<Track>(idx);
     track->setName(name);
     track->setColorArgb(colorArgb);
     track->prepare(sampleRate_, maxBlockFrames_);
+
+    if (static_cast<size_t>(idx) >= tracks_.size()) {
+        // Dynamically grow track & live-MIDI tables while audio callback is guaranteed quiescent
+        const size_t newCap = std::max<size_t>(
+            tracks_.size() * 2,
+            static_cast<size_t>(idx) + 32
+        );
+        audioMutedForReconfig_.store(true, std::memory_order_release);
+        while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
+            std::this_thread::yield();
+        }
+        tracks_.resize(newCap);
+        liveMidiPerTrack_.resize(newCap);
+        tracks_[static_cast<size_t>(idx)] = std::move(track);
+        trackCount_.store(idx + 1, std::memory_order_release);
+        audioMutedForReconfig_.store(false, std::memory_order_release);
+        return idx;
+    }
+
     tracks_[static_cast<size_t>(idx)] = std::move(track);
     trackCount_.store(idx + 1, std::memory_order_release);
     return idx;
 }
 
 bool DawEngine::removeTrack(int32_t trackIndex) {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     const int32_t count = trackCount_.load(std::memory_order_acquire);
     if (trackIndex < 0 || trackIndex >= count) return false;
 
@@ -96,6 +271,9 @@ bool DawEngine::removeTrack(int32_t trackIndex) {
     // Shift remaining tracks left while audio callback is guaranteed quiescent
     for (int32_t i = trackIndex; i < count - 1; ++i) {
         tracks_[static_cast<size_t>(i)] = std::move(tracks_[static_cast<size_t>(i + 1)]);
+        if (tracks_[static_cast<size_t>(i)]) {
+            tracks_[static_cast<size_t>(i)]->setIndex(i);
+        }
     }
     tracks_[static_cast<size_t>(count - 1)].reset();
     trackCount_.store(count - 1, std::memory_order_release);
@@ -105,6 +283,7 @@ bool DawEngine::removeTrack(int32_t trackIndex) {
 }
 
 void DawEngine::clearTracks() {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     audioMutedForReconfig_.store(true, std::memory_order_release);
     while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
         std::this_thread::yield();
@@ -113,19 +292,78 @@ void DawEngine::clearTracks() {
     for (int32_t i = 0; i < count; ++i) {
         tracks_[static_cast<size_t>(i)].reset();
     }
+    while (commandPushLock_.test_and_set(std::memory_order_acquire)) {}
     commandQueue_.clear();
+    commandPushLock_.clear(std::memory_order_release);
     transportDiscontinuity_ = true;
     audioMutedForReconfig_.store(false, std::memory_order_release);
     DeferredReclaimer::instance().collect();
 }
 
+bool DawEngine::removeDeviceQuiesced(
+    int32_t trackIndex,
+    int32_t deviceSlot,
+    const std::function<void(const std::shared_ptr<AudioNode>&)>& beforeRelease) {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
+    const int32_t count = trackCount_.load(std::memory_order_acquire);
+    if (trackIndex < 0 || trackIndex >= count || static_cast<size_t>(trackIndex) >= tracks_.size()) {
+        return false;
+    }
+    Track* track = tracks_[static_cast<size_t>(trackIndex)].get();
+    if (!track) return false;
+    auto existing = track->getDevice(deviceSlot);
+    if (!existing) return false;
+
+    audioMutedForReconfig_.store(true, std::memory_order_release);
+    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
+    }
+    if (beforeRelease) {
+        beforeRelease(existing);
+    }
+    existing.reset();
+    track->removeDevice(deviceSlot);
+    DeferredReclaimer::instance().collect();
+    audioMutedForReconfig_.store(false, std::memory_order_release);
+    return true;
+}
+
+void DawEngine::forEachDeviceQuiesced(
+    const std::function<void(const std::shared_ptr<AudioNode>&)>& fn,
+    int32_t onlyTrackIndex) {
+    if (!fn) return;
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
+    const int32_t count = trackCount_.load(std::memory_order_acquire);
+    audioMutedForReconfig_.store(true, std::memory_order_release);
+    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
+        std::this_thread::yield();
+    }
+    const int32_t startIdx = (onlyTrackIndex >= 0) ? onlyTrackIndex : 0;
+    const int32_t endIdx = (onlyTrackIndex >= 0) ? std::min(onlyTrackIndex + 1, count) : count;
+    for (int32_t t = startIdx; t < endIdx; ++t) {
+        if (static_cast<size_t>(t) >= tracks_.size()) break;
+        Track* track = tracks_[static_cast<size_t>(t)].get();
+        if (!track) continue;
+        for (int32_t s = 0; s < kMaxDevicesPerTrack; ++s) {
+            if (auto dev = track->getDevice(s)) {
+                fn(dev);
+            }
+        }
+    }
+    audioMutedForReconfig_.store(false, std::memory_order_release);
+}
+
 Track* DawEngine::getTrack(int32_t trackIndex) noexcept {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     if (trackIndex < 0 || trackIndex >= trackCount_.load(std::memory_order_acquire)) return nullptr;
+    if (static_cast<size_t>(trackIndex) >= tracks_.size()) return nullptr;
     return tracks_[static_cast<size_t>(trackIndex)].get();
 }
 
 const Track* DawEngine::getTrack(int32_t trackIndex) const noexcept {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     if (trackIndex < 0 || trackIndex >= trackCount_.load(std::memory_order_acquire)) return nullptr;
+    if (static_cast<size_t>(trackIndex) >= tracks_.size()) return nullptr;
     return tracks_[static_cast<size_t>(trackIndex)].get();
 }
 
@@ -137,23 +375,33 @@ AudioNode* DawEngine::getReturnFx(int32_t returnIndex) noexcept {
 // ============================================================================
 // Lock-Free Control API
 // ============================================================================
+bool DawEngine::pushCommand(const EngineCommand& cmd) noexcept {
+    while (commandPushLock_.test_and_set(std::memory_order_acquire)) {
+        // Brief producer-side spinlock so UI & MIDI Binder threads can push safely;
+        // audio thread consumer (drainCommands) remains 100% wait-free.
+    }
+    const bool ok = commandQueue_.push(cmd);
+    commandPushLock_.clear(std::memory_order_release);
+    return ok;
+}
+
 bool DawEngine::play() noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::Play;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::stop() noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::Stop;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setBpm(double bpm) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::SetBpm;
     cmd.doubleValue = bpm;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setGlobalQuantize(LaunchQuantize q) noexcept {
@@ -161,7 +409,7 @@ bool DawEngine::setGlobalQuantize(LaunchQuantize q) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::SetQuantize;
     cmd.paramId = static_cast<int32_t>(q);
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::launchClip(int32_t trackIndex, int32_t sceneIndex) noexcept {
@@ -169,27 +417,27 @@ bool DawEngine::launchClip(int32_t trackIndex, int32_t sceneIndex) noexcept {
     cmd.type = CommandType::LaunchClip;
     cmd.trackIndex = trackIndex;
     cmd.sceneOrSlot = sceneIndex;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::stopTrack(int32_t trackIndex) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::StopTrack;
     cmd.trackIndex = trackIndex;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::launchScene(int32_t sceneIndex) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::LaunchScene;
     cmd.sceneOrSlot = sceneIndex;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::stopAllClips() noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::StopAllClips;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::sendRealtimeMidi(int32_t trackIndex, const MidiEvent& ev) noexcept {
@@ -197,7 +445,7 @@ bool DawEngine::sendRealtimeMidi(int32_t trackIndex, const MidiEvent& ev) noexce
     cmd.type = CommandType::RealtimeMidi;
     cmd.trackIndex = trackIndex;
     cmd.midiEvent = ev;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setDeviceParameter(int32_t trackIndex, int32_t deviceSlot, int32_t paramId, float value) noexcept {
@@ -207,7 +455,7 @@ bool DawEngine::setDeviceParameter(int32_t trackIndex, int32_t deviceSlot, int32
     cmd.sceneOrSlot = deviceSlot;
     cmd.paramId = paramId;
     cmd.floatValue = value;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setMasterVolume(float linearGain) noexcept {
@@ -219,14 +467,14 @@ bool DawEngine::seekToBeat(double beat) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::SeekBeat;
     cmd.doubleValue = beat;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setLoopEnabled(bool enabled) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::SetLoopEnabled;
     cmd.paramId = enabled ? 1 : 0;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setLoopRange(double startBeat, double endBeat) noexcept {
@@ -234,14 +482,14 @@ bool DawEngine::setLoopRange(double startBeat, double endBeat) noexcept {
     cmd.type = CommandType::SetLoopRange;
     cmd.doubleValue = startBeat;
     cmd.doubleValue2 = endBeat;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 bool DawEngine::setMetronomeEnabled(bool enabled) noexcept {
     EngineCommand cmd;
     cmd.type = CommandType::SetMetronome;
     cmd.paramId = enabled ? 1 : 0;
-    return commandQueue_.push(cmd);
+    return pushCommand(cmd);
 }
 
 // ============================================================================
@@ -265,11 +513,16 @@ void DawEngine::drainCommands() noexcept {
                 transport_.setPlaying(false);
                 transportDiscontinuity_ = true;
                 for (int32_t t = 0; t < numTracks; ++t) {
-                    if (tracks_[static_cast<size_t>(t)]) {
-                        tracks_[static_cast<size_t>(t)]->launcher().immediateStopAll(
-                            liveMidiPerTrack_[static_cast<size_t>(t)]);
-                        tracks_[static_cast<size_t>(t)]->arrangement().flushAllActiveNotes(
-                            0, liveMidiPerTrack_[static_cast<size_t>(t)]);
+                    auto* track = tracks_[static_cast<size_t>(t)].get();
+                    if (track) {
+                        auto& midiBuf = liveMidiPerTrack_[static_cast<size_t>(t)];
+                        track->launcher().immediateStopAll(midiBuf);
+                        track->arrangement().flushAllActiveNotes(0, midiBuf);
+                        auto slot0 = track->getDevice(0);
+                        if (slot0 && slot0->getKind() == NodeKind::Instrument) {
+                            midiBuf.push(MidiEvent::cc(0, 0, 64, 0.0f));  // Sustain Off
+                            midiBuf.push(MidiEvent::cc(0, 0, 123, 0.0f)); // All Notes Off
+                        }
                     }
                 }
                 break;
@@ -402,7 +655,8 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
         }
 
         bool wrappedLoop = false;
-        if (transport_.isPlaying() && transport_.isLoopEnabled()) {
+        if (transport_.isPlaying() && transport_.isLoopEnabled() &&
+            !recordingActive_.load(std::memory_order_relaxed)) {
             const double loopStart = transport_.getLoopStartBeat();
             const double loopEnd = transport_.getLoopEndBeat();
             if (loopEnd > loopStart + 1e-6) {
@@ -448,16 +702,45 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
             }
         }
 
-        // Process all active tracks
+        int32_t audibleTrackCount = 0;
+        bool anyLiveMidi = false;
         for (int32_t t = 0; t < numTracks; ++t) {
             Track* track = tracks_[static_cast<size_t>(t)].get();
-            if (!track) continue;
-            track->processBlock(snap, transport_, chunk, anySolo, isDisc,
-                                &liveMidiPerTrack_[static_cast<size_t>(t)],
-                                masterView, returnViews, kMaxReturnBuses);
+            if (track && track->isAudible(anySolo)) {
+                ++audibleTrackCount;
+            }
+            if (liveMidiPerTrack_[static_cast<size_t>(t)].count > 0) {
+                anyLiveMidi = true;
+            }
+        }
+        if (snap.playing || anyLiveMidi) {
+            parallelTailSamples_ = static_cast<int32_t>(std::max(8000.0, snap.sampleRate));
+        } else if (parallelTailSamples_ > 0) {
+            parallelTailSamples_ = std::max(0, parallelTailSamples_ - chunk);
         }
 
-        // Process Return FX buses & sum into Master
+        // Process all active tracks (parallel worker pool when >= 2 audible tracks and active)
+        const bool useParallel = parallelWorkersActive_.load(std::memory_order_acquire) &&
+                                 numTracks >= 2 &&
+                                 audibleTrackCount >= 2 &&
+                                 (snap.playing || anyLiveMidi || parallelTailSamples_ > 0);
+        if (useParallel && dispatchParallelTracks(snap, chunk, anySolo, isDisc, numTracks)) {
+            for (int32_t t = 0; t < numTracks; ++t) {
+                Track* track = tracks_[static_cast<size_t>(t)].get();
+                if (!track) continue;
+                track->mixToBuses(chunk, masterView, returnViews, kMaxReturnBuses);
+            }
+        } else {
+            for (int32_t t = 0; t < numTracks; ++t) {
+                Track* track = tracks_[static_cast<size_t>(t)].get();
+                if (!track) continue;
+                track->processBlock(snap, transport_, chunk, anySolo, isDisc,
+                                    &liveMidiPerTrack_[static_cast<size_t>(t)],
+                                    masterView, returnViews, kMaxReturnBuses);
+            }
+        }
+
+        // Process Return FX buses & sum into Master (with idle auto-skip when stopped & silent > 1.0s)
         ProcessContext returnCtx;
         returnCtx.sampleRate = snap.sampleRate;
         returnCtx.bpm = snap.bpm;
@@ -465,13 +748,45 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
         returnCtx.transportPlaying = snap.playing;
         returnCtx.beatPosition = snap.beatPosition;
 
+        const int32_t returnIdleThreshold = static_cast<int32_t>(std::max(8000.0, snap.sampleRate));
         for (int32_t r = 0; r < kMaxReturnBuses; ++r) {
             auto& fx = returnFx_[static_cast<size_t>(r)];
             if (fx && !fx->isBypassed()) {
+                float inPeak = 0.0f;
+                for (int32_t i = 0; i < chunk; ++i) {
+                    const float aL = std::fabs(returnViews[r].left[i]);
+                    const float aR = std::fabs(returnViews[r].right[i]);
+                    if (aL > inPeak) inPeak = aL;
+                    if (aR > inPeak) inPeak = aR;
+                }
+                if (snap.playing || inPeak >= 1e-5f) {
+                    returnIdleSamples_[static_cast<size_t>(r)] = 0;
+                } else if (returnIdleSamples_[static_cast<size_t>(r)] >= returnIdleThreshold) {
+                    continue;
+                }
+
                 fx->process(returnViews[r], returnCtx);
                 returnViews[r].sanitize();
-                const float g = returnGains_[static_cast<size_t>(r)];
-                masterView.addFrom(returnViews[r], g, g);
+
+                float outPeak = 0.0f;
+                for (int32_t i = 0; i < chunk; ++i) {
+                    const float aL = std::fabs(returnViews[r].left[i]);
+                    const float aR = std::fabs(returnViews[r].right[i]);
+                    if (aL > outPeak) outPeak = aL;
+                    if (aR > outPeak) outPeak = aR;
+                }
+                if (!snap.playing && inPeak < 1e-5f && outPeak < 1e-5f) {
+                    returnIdleSamples_[static_cast<size_t>(r)] = std::min(
+                        returnIdleThreshold,
+                        returnIdleSamples_[static_cast<size_t>(r)] + chunk);
+                } else {
+                    returnIdleSamples_[static_cast<size_t>(r)] = 0;
+                }
+
+                if (outPeak > 0.0f) {
+                    const float g = returnGains_[static_cast<size_t>(r)];
+                    masterView.addFrom(returnViews[r], g, g);
+                }
             }
         }
 
@@ -512,10 +827,11 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
         telMasterRmsR_.store(std::sqrt(sumSqR * invN), std::memory_order_relaxed);
 
         transport_.endBlock(chunk);
-        if (wrappedLoop ||
-            (transport_.isPlaying() && transport_.isLoopEnabled() &&
-             transport_.getLoopEndBeat() > transport_.getLoopStartBeat() + 1e-6 &&
-             transport_.getBeatPosition() >= transport_.getLoopEndBeat() - 1e-9)) {
+        if (!recordingActive_.load(std::memory_order_relaxed) &&
+            (wrappedLoop ||
+             (transport_.isPlaying() && transport_.isLoopEnabled() &&
+              transport_.getLoopEndBeat() > transport_.getLoopStartBeat() + 1e-6 &&
+              transport_.getBeatPosition() >= transport_.getLoopEndBeat() - 1e-9))) {
             transport_.seekToBeat(transport_.getLoopStartBeat());
             transportDiscontinuity_ = true;
         }
@@ -593,6 +909,19 @@ MeterValues DawEngine::getTrackMeter(int32_t trackIndex) const noexcept {
     const Track* track = getTrack(trackIndex);
     if (!track) return {};
     return track->getMeterValues();
+}
+
+void DawEngine::copyTrackMeters(std::vector<MeterValues>& out) const {
+    std::lock_guard<std::mutex> tableLock(trackTableMutex_);
+    const int32_t count = std::min<int32_t>(
+        trackCount_.load(std::memory_order_acquire),
+        static_cast<int32_t>(tracks_.size())
+    );
+    out.resize(static_cast<size_t>(std::max(0, count)));
+    for (int32_t t = 0; t < count; ++t) {
+        const Track* trk = tracks_[static_cast<size_t>(t)].get();
+        out[static_cast<size_t>(t)] = trk ? trk->getMeterValues() : MeterValues{};
+    }
 }
 
 } // namespace irideswave

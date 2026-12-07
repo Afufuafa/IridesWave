@@ -11,7 +11,8 @@ namespace irideswave {
 // Engine compile-time capacity limits (pre-allocated for strict RT-safety)
 // ============================================================================
 constexpr int32_t kMaxBlockFrames      = 2048;
-constexpr int32_t kMaxTracks           = 16;
+constexpr int32_t kInitialTrackCapacity = 64;
+constexpr int32_t kMaxTracks           = 256; // Soft legacy constant; DawEngine grows dynamically without hard cap
 constexpr int32_t kMaxScenes           = 16;
 constexpr int32_t kMaxDevicesPerTrack  = 8;
 constexpr int32_t kMaxReturnBuses      = 2;
