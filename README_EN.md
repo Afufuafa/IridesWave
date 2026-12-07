@@ -26,17 +26,6 @@
 >
 > Found a bug or have a suggestion? Issues and PRs are very welcome — that's the best way to help this project grow.
 
-> [!CAUTION]
-> **Serious Warning (`v0.4.3` Extremely Unstable Plugins & Experimental Subsystems)**
->
-> The following subsystems in `v0.4.3` remain **Beta / Experimental** with severe known defects. **Do NOT rely on them for serious music production or critical projects:**
->
-> - **AAP / CLAP Plugin Hosting (& Desktop Bridge) [EXTREMELY UNSTABLE]**: In `v0.4.3`, **AAP (Android Audio Plugin) and external plugin hosting remain extremely unstable**. You may frequently encounter **audio popping/crackling, unresponsive parameter controls, parameter state loss or unexpected resets, broken/unusable native UIs, out-of-memory (OOM) terminations, and host crashes**.
-> - **Singing Synthesis (OpenUtau / DiffSinger / Traditional UTAU) [Experimental]**: High mobile CPU/RAM overhead with frequent OOM or long stalls, pitch/octave errors, unstable pitch bends, phoneme transition artifacts, incomplete voicebank compatibility, and audio glitches.
-> - **Audio-to-MIDI / Audio-to-Vocal / Lyrics ASR / Neural Audio Processing (Local ONNX Model Hub) [Experimental]**: Pitch and onset detection frequently suffer from octave errors, missed or spurious notes, and timing drift; lyrics recognition and denoise/separation output depend heavily on source quality and reverb. Use for rough draft reference only.
->
-> Always save and export a `.irsp` project archive backup before testing any of these features.
-
 ---
 
 **IridesWave** (`com.irideswave.daw`) is an open-source modular digital audio workstation built for **Android tablets (landscape-first)** (with experimental phone support). It combines a multi-track arrangement & device-chain workflow, a **C++17 real-time audio engine (without JUCE)**, a 5-tab hierarchical Library, single-folder projects with `.irsp` archives, multi-format audio/MIDI export, experimental **CLAP v1.2** and **AAP v0.12.2** plugin hosting, experimental **OpenUtau / DiffSinger / UTAU** singing synthesis and categorized local ONNX audio recognition & processing model hub, an optional Windows desktop companion (**`IridesStudioLink`**), and an optional BYOK AI co-pilot (**Irides Assistant**).
