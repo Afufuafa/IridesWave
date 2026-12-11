@@ -1350,6 +1350,9 @@ fun TrackExportOverlay(
 fun HomeProjectExportDialog(
     projectMeta: SavedProjectMeta?,
     settings: DawSettingsModel,
+    structureProvider: (String) -> ProjectStructureSnapshot? = { null },
+    onCollectAllMedia: (SavedProjectMeta) -> Unit = {},
+    onDeleteProjectSample: (SavedProjectMeta, String) -> Unit = { _, _ -> },
     onExportSave: (SavedProjectMeta, ExportFormat, AudioExportConfig) -> Unit,
     onExportShare: (SavedProjectMeta, ExportFormat, AudioExportConfig) -> Unit,
     onDismiss: () -> Unit
@@ -1363,6 +1366,8 @@ fun HomeProjectExportDialog(
     var bitDepth by remember { mutableIntStateOf(24) }
     var bitrateKbps by remember { mutableIntStateOf(320) }
     var m4aCodec by remember { mutableStateOf(M4aAudioCodec.AAC_LC) }
+    var showStructureTree by remember { mutableStateOf(true) }
+    var showSamplesList by remember { mutableStateOf(false) }
 
     LaunchedEffect(selectedFormat, m4aCodec) {
         val validSrs = allowedSampleRatesFor(selectedFormat, m4aCodec)
@@ -1510,6 +1515,21 @@ fun HomeProjectExportDialog(
                         onBitDepthChange = { bitDepth = it },
                         onBitrateChange = { bitrateKbps = it },
                         onM4aCodecChange = { m4aCodec = it }
+                    )
+                }
+
+                AnimatedVisibility(visible = selectedFormat == ExportFormat.PROJECT_IRSP) {
+                    val homeStructure = remember(activeMeta.projectName, selectedFormat) {
+                        structureProvider(activeMeta.projectName)
+                    }
+                    ProjectFileStructureCard(
+                        structure = homeStructure,
+                        expanded = showStructureTree,
+                        samplesExpanded = showSamplesList,
+                        onToggleExpanded = { showStructureTree = !showStructureTree },
+                        onToggleSamples = { showSamplesList = !showSamplesList },
+                        onCollectAllMedia = { onCollectAllMedia(activeMeta) },
+                        onDeleteProjectSample = { rel -> onDeleteProjectSample(activeMeta, rel) }
                     )
                 }
 

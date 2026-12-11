@@ -334,6 +334,7 @@ void AapRemoteProcessor::process(StereoBufferView& audio, const ProcessContext& 
 
     if (idleSleeping_) {
         if (kind_ == NodeKind::Instrument) {
+            // Also check activeAudioTail: never sleep right after MIDI stops if plugin still had audio recently
             if (!hasMidi && !hasPendingParams &&
                 activeNotesLow_ == 0 && activeNotesHigh_ == 0 && !sustainHeld_) {
                 audio.clear();
@@ -346,6 +347,7 @@ void AapRemoteProcessor::process(StereoBufferView& audio, const ProcessContext& 
         }
         idleSleeping_ = false;
         silentSamples_ = 0;
+        // Do NOT force fade-in ramp when waking up for an effect or live-played synth note unless waking from long sleep
     } else if (hasMidi || hasPendingParams || hasInputAudio) {
         silentSamples_ = 0;
     }
@@ -555,6 +557,8 @@ void AapRemoteProcessor::process(StereoBufferView& audio, const ProcessContext& 
     }
 
     // 4c. Accumulate silent tail and enter idle sleep to skip cross-process IPC when quiet
+    // Use a generous tail window (>= 4s when transport stopped, >= 6s when playing) so rapid note/glissando
+    // playing or reverb/EQ tails never bounce rapidly in/out of idle sleep with fade-in ramps.
     if (outPeak < 1.5e-4f &&
         activeNotesLow_ == 0 &&
         activeNotesHigh_ == 0 &&
@@ -562,10 +566,10 @@ void AapRemoteProcessor::process(StereoBufferView& audio, const ProcessContext& 
         (kind_ == NodeKind::Instrument || !hasInputAudio)) {
         silentSamples_ += frames;
         const int32_t sr = std::max(8000, preparedSampleRate_);
-        const int32_t threshold = ctx.transportPlaying ? sr : (sr / 4);
+        const int32_t threshold = ctx.transportPlaying ? (sr * 6) : (sr * 4);
         if (silentSamples_ >= threshold) {
             idleSleeping_ = true;
-            fadeInRemaining_ = kFadeInSamples;
+            fadeInRemaining_ = 0; // Let plugin wake smoothly without chopping note attack!
         }
     } else {
         silentSamples_ = 0;

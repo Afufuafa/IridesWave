@@ -16,9 +16,11 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -113,6 +115,7 @@ fun DeviceRack(
     auditioningAapPresetKey: String? = null,
     onPreviewAapPreset: (deviceSlot: Int, presetIndex: Int) -> Unit = { _, _ -> },
     onStopAapPresetPreview: () -> Unit = {},
+    rackLayoutOrientation: RackLayoutOrientation = RackLayoutOrientation.AUTO,
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -152,11 +155,23 @@ fun DeviceRack(
     var draggingFxTargetIndex by remember { mutableStateOf<Int?>(null) }
     var draggingFxOffsetX by remember { mutableFloatStateOf(0f) }
     val scrollState = rememberScrollState()
+    val verticalScrollState = rememberScrollState()
     var rackViewportWidthDp by remember { mutableFloatStateOf(720f) }
+    var rackViewportHeightDp by remember { mutableFloatStateOf(240f) }
     var rackViewportClipInWindow by remember { mutableStateOf<android.graphics.Rect?>(null) }
+    val useVerticalRack = remember(rackLayoutOrientation, rackViewportWidthDp, rackViewportHeightDp) {
+        when (rackLayoutOrientation) {
+            RackLayoutOrientation.VERTICAL -> true
+            RackLayoutOrientation.HORIZONTAL -> false
+            RackLayoutOrientation.AUTO ->
+                rackViewportHeightDp > rackViewportWidthDp * 1.05f ||
+                    (rackViewportWidthDp < 440f && rackViewportHeightDp > 280f)
+        }
+    }
     val latestFxCount by rememberUpdatedState(fxDevices.size)
     val latestReorderCb by rememberUpdatedState(onReorderFx)
     val approxFxCardWidthPx = with(density) { 310.dp.toPx() }
+    val approxFxCardHeightPx = with(density) { 210.dp.toPx() }
 
     Box(
         modifier = modifier
@@ -190,7 +205,9 @@ fun DeviceRack(
                     .onGloballyPositioned { coords ->
                         val bw = coords.boundsInWindow()
                         val wDp = with(density) { bw.width.toDp().value }
+                        val hDp = with(density) { bw.height.toDp().value }
                         if (wDp > 40f) rackViewportWidthDp = wDp
+                        if (hDp > 40f) rackViewportHeightDp = hDp
                         val padPx = with(density) { 4.dp.toPx() }.roundToInt()
                         val nextRect = android.graphics.Rect(
                             (bw.left.roundToInt() + padPx),
@@ -203,14 +220,7 @@ fun DeviceRack(
                         }
                     }
             ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(10.dp)
-                    .horizontalScroll(scrollState, enabled = draggingFxIndex == null),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
+            val renderRackChildren: @Composable () -> Unit = {
                 // 1. Single Instrument Device (always locked at front!)
                 instrumentDevice?.let { inst ->
                     val instChecked = inst.slotIndex in activeCheckedSlots
@@ -261,6 +271,22 @@ fun DeviceRack(
                         )
                     }
 
+                    val isExtInst = inst.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                        inst.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                        inst.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+                    val instRowModifier = if (useVerticalRack) {
+                        if (isExtInst) {
+                            Modifier.fillMaxWidth().wrapContentHeight()
+                        } else {
+                            Modifier
+                                .fillMaxWidth()
+                                .height(216.dp)
+                                .horizontalScroll(rememberScrollState())
+                        }
+                    } else {
+                        Modifier.fillMaxHeight()
+                    }
+                    Box(modifier = instRowModifier) {
                     CompositionLocalProvider(LocalDeviceCardMeta provides instMeta) {
                     when {
                         isRealSoundFont -> {
@@ -459,6 +485,7 @@ fun DeviceRack(
                                 autoEmbedAapGuiInRack = autoEmbedAapGuiInRack,
                                 canShowEmbeddedAapGui = effectiveCanShowEmbeddedAapGui,
                                 rackViewportWidthDp = rackViewportWidthDp,
+                                verticalRack = useVerticalRack,
                                 rackViewportClipInWindow = rackViewportClipInWindow,
                                 aapGuiRefreshKey = aapGuiRefreshKey,
                                 aapPresets = aapPresetsBySlot[inst.slotIndex].orEmpty(),
@@ -479,6 +506,7 @@ fun DeviceRack(
                                 onRemove = { onRemoveDevice(inst.slotIndex) }
                             )
                         }
+                    }
                     }
                     }
                 }
@@ -503,7 +531,7 @@ fun DeviceRack(
                         onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                         onRemove = { onRemoveDevice(device.slotIndex) }
                     )
-                    val dragHeaderMod = Modifier.pointerInput(device.slotIndex, fxIdx) {
+                    val dragHeaderMod = Modifier.pointerInput(device.slotIndex, fxIdx, useVerticalRack) {
                         detectDragGesturesAfterLongPress(
                             onDragStart = {
                                 view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
@@ -514,8 +542,9 @@ fun DeviceRack(
                             onDrag = { change, dragAmount ->
                                 change.consume()
                                 val from = draggingFxIndex ?: return@detectDragGesturesAfterLongPress
-                                draggingFxOffsetX += dragAmount.x
-                                val deltaSlots = (draggingFxOffsetX / approxFxCardWidthPx).roundToInt()
+                                draggingFxOffsetX += if (useVerticalRack) dragAmount.y else dragAmount.x
+                                val stepPx = if (useVerticalRack) approxFxCardHeightPx else approxFxCardWidthPx
+                                val deltaSlots = (draggingFxOffsetX / stepPx).roundToInt()
                                 draggingFxTargetIndex = (from + deltaSlots)
                                     .coerceIn(0, (latestFxCount - 1).coerceAtLeast(0))
                             },
@@ -537,12 +566,29 @@ fun DeviceRack(
                         )
                     }
 
+                    val isExtFx = device.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                        device.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                        device.backend == DeviceBackend.REMOTE_AAP_PLUGIN
                     Box(
-                        modifier = Modifier
-                            .fillMaxHeight()
+                        modifier = (if (useVerticalRack) {
+                            if (isExtFx) {
+                                Modifier.fillMaxWidth().wrapContentHeight()
+                            } else {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(216.dp)
+                                    .horizontalScroll(rememberScrollState())
+                            }
+                        } else {
+                            Modifier.fillMaxHeight()
+                        })
                             .zIndex(if (isDragging) 10f else 0f)
                             .graphicsLayer {
-                                translationX = if (isDragging) draggingFxOffsetX else 0f
+                                if (useVerticalRack) {
+                                    translationY = if (isDragging) draggingFxOffsetX else 0f
+                                } else {
+                                    translationX = if (isDragging) draggingFxOffsetX else 0f
+                                }
                                 scaleX = if (isDragging) 1.03f else 1f
                                 scaleY = if (isDragging) 1.03f else 1f
                                 alpha = if (isDragging) 0.92f else 1f
@@ -649,6 +695,7 @@ fun DeviceRack(
                                     autoEmbedAapGuiInRack = autoEmbedAapGuiInRack,
                                     canShowEmbeddedAapGui = effectiveCanShowEmbeddedAapGui,
                                     rackViewportWidthDp = rackViewportWidthDp,
+                                    verticalRack = useVerticalRack,
                                     rackViewportClipInWindow = rackViewportClipInWindow,
                                     aapGuiRefreshKey = aapGuiRefreshKey,
                                     aapPresets = aapPresetsBySlot[device.slotIndex].orEmpty(),
@@ -678,20 +725,38 @@ fun DeviceRack(
                 // + Add FX / AAP Device Tile
                 Box {
                     val addShape = StudioRoundedShape(16.dp)
-                    Column(
-                        modifier = Modifier
-                            .fillMaxHeight()
-                            .width(82.dp)
-                            .clip(addShape)
-                            .background(p.bgPanel)
-                            .glassBorder(addShape)
-                            .clickable { addFxMenuOpen = true },
-                        verticalArrangement = Arrangement.Center,
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(22.dp))
-                        Spacer(Modifier.height(3.dp))
-                        Text("FX / AAP", color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                    if (useVerticalRack) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(54.dp)
+                                .clip(addShape)
+                                .background(p.bgPanel)
+                                .glassBorder(addShape)
+                                .clickable { addFxMenuOpen = true },
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("FX / AAP", color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .width(82.dp)
+                                .clip(addShape)
+                                .background(p.bgPanel)
+                                .glassBorder(addShape)
+                                .clickable { addFxMenuOpen = true },
+                            verticalArrangement = Arrangement.Center,
+                            horizontalAlignment = Alignment.CenterHorizontally
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(22.dp))
+                            Spacer(Modifier.height(3.dp))
+                            Text("FX / AAP", color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                        }
                     }
 
                     StudioDropdownMenu(expanded = addFxMenuOpen, onDismissRequest = { addFxMenuOpen = false }) {
@@ -737,6 +802,29 @@ fun DeviceRack(
                             onClick = { addFxMenuOpen = false; onAddAapClick() }
                         )
                     }
+                }
+            }
+            if (useVerticalRack) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(10.dp)
+                        .verticalScroll(verticalScrollState, enabled = draggingFxIndex == null),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    renderRackChildren()
+                }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(10.dp)
+                        .horizontalScroll(scrollState, enabled = draggingFxIndex == null),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    renderRackChildren()
                 }
             }
             }
@@ -2747,6 +2835,7 @@ private fun DynamicExternalPluginCard(
     autoEmbedAapGuiInRack: Boolean = false,
     canShowEmbeddedAapGui: Boolean = true,
     rackViewportWidthDp: Float = 720f,
+    verticalRack: Boolean = false,
     rackViewportClipInWindow: android.graphics.Rect? = null,
     aapGuiRefreshKey: Int = 0,
     aapPresets: List<AapHostManager.AapPresetInfo> = emptyList(),
@@ -2783,6 +2872,7 @@ private fun DynamicExternalPluginCard(
     var preferredGuiH by remember(trackKey, device.slotIndex, device.pluginId) { mutableIntStateOf(0) }
     var inlinePaneHeightDp by remember(trackKey, device.slotIndex, device.pluginId) { mutableFloatStateOf(210f) }
     var manualInlineWidthDp by remember(trackKey, device.slotIndex, device.pluginId) { mutableStateOf<Float?>(null) }
+    var manualInlineHeightDp by remember(trackKey, device.slotIndex, device.pluginId) { mutableStateOf<Float?>(null) }
     var inlineZoomScale by remember(trackKey, device.slotIndex, device.pluginId, aapGuiRefreshKey, guiTarget?.instanceId) {
         mutableFloatStateOf(1f)
     }
@@ -2838,16 +2928,25 @@ private fun DynamicExternalPluginCard(
 
     val latestInlineWidthDp by rememberUpdatedState(inlineWidthDp.value)
     val latestMaxManualInlineWidthDp by rememberUpdatedState(maxManualInlineWidthDp)
-    Row(
-        modifier = Modifier
+    val effectiveVerticalHeightDp = (manualInlineHeightDp ?: inlinePaneHeightDp).coerceIn(160f, 520f).dp
+    val outerModifier = if (verticalRack) {
+        Modifier
+            .fillMaxWidth()
+            .height(if (isAap && showInlineGui) effectiveVerticalHeightDp else 216.dp)
+    } else {
+        Modifier
             .fillMaxHeight()
             .width(cardWidth)
+    }
+    Column(
+        modifier = outerModifier
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(shape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, shape)
             .glassBorder(shape)
     ) {
+    Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
     Column(
         modifier = Modifier
             .weight(1f)
@@ -2855,8 +2954,8 @@ private fun DynamicExternalPluginCard(
             .padding(
                 start = 10.dp,
                 top = 10.dp,
-                bottom = 10.dp,
-                end = if (isAap && showInlineGui) 2.dp else 10.dp
+                bottom = if (verticalRack && isAap && showInlineGui) 2.dp else 10.dp,
+                end = if (!verticalRack && isAap && showInlineGui) 2.dp else 10.dp
             ),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -3222,7 +3321,7 @@ private fun DynamicExternalPluginCard(
             }
         }
     }
-    if (isAap && showInlineGui) {
+    if (!verticalRack && isAap && showInlineGui) {
         Box(
             modifier = Modifier
                 .width(12.dp)
@@ -3257,6 +3356,46 @@ private fun DynamicExternalPluginCard(
                     .height(34.dp)
                     .clip(CircleShape)
                     .background(if (manualInlineWidthDp != null) accent.copy(alpha = 0.72f) else p.borderSubtle.copy(alpha = 0.75f))
+            )
+        }
+    }
+    }
+    if (verticalRack && isAap && showInlineGui) {
+        val latestHeightDp by rememberUpdatedState(effectiveVerticalHeightDp.value)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(12.dp)
+                .pointerInput(trackKey, device.slotIndex, device.pluginId) {
+                    detectTapGestures(
+                        onDoubleTap = {
+                            manualInlineHeightDp = null
+                        }
+                    )
+                }
+                .pointerInput(trackKey, device.slotIndex, device.pluginId) {
+                    detectVerticalDragGestures(
+                        onDragStart = {
+                            if (manualInlineHeightDp == null) {
+                                manualInlineHeightDp = latestHeightDp
+                            }
+                        },
+                        onVerticalDrag = { change, dragAmount ->
+                            change.consume()
+                            val deltaDp = with(density) { dragAmount.toDp().value }
+                            val cur = manualInlineHeightDp ?: latestHeightDp
+                            manualInlineHeightDp = (cur + deltaDp).coerceIn(160f, 520f)
+                        }
+                    )
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            Box(
+                modifier = Modifier
+                    .height(3.dp)
+                    .width(34.dp)
+                    .clip(CircleShape)
+                    .background(if (manualInlineHeightDp != null) accent.copy(alpha = 0.72f) else p.borderSubtle.copy(alpha = 0.75f))
             )
         }
     }

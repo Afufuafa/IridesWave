@@ -17,7 +17,7 @@ data class ProjectDecodeReport(
 object ProjectSerializer {
 
     const val CURRENT_SCHEMA_VERSION = 5
-    const val APP_VERSION_TAG = "0.4.4"
+    const val APP_VERSION_TAG = "0.4.5"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
@@ -623,6 +623,10 @@ object ProjectSerializer {
         append("\"cornerRadiusScale\":${s.cornerRadiusScale},")
         append("\"surfaceContrast\":${s.surfaceContrast},")
         append("\"uiScale\":${s.uiScale},")
+        append("\"uiButtonScale\":${s.uiButtonScale},")
+        append("\"uiSpacingScale\":${s.uiSpacingScale},")
+        append("\"recordOnlyMetronome\":${s.recordOnlyMetronome},")
+        append("\"skipCountInWhenPlaying\":${s.skipCountInWhenPlaying},")
         append("\"animationSpeed\":${jsonStr(s.animationSpeed.name)},")
         append("\"trackColorMode\":${jsonStr(s.trackColorMode.name)},")
         append("\"fixedTrackColorHex\":${s.fixedTrackColorHex},")
@@ -641,6 +645,11 @@ object ProjectSerializer {
         append("\"auditionNotes\":${s.auditionNotesInPianoRoll},")
         append("\"showKeyLabels\":${s.showKeyLabelsOnPiano},")
         append("\"pianoSustainMode\":${jsonStr(s.pianoSustainMode.name)},")
+        append("\"pianoAftertouchEnabled\":${s.pianoAftertouchEnabled},")
+        append("\"pianoAftertouchYTarget\":${jsonStr(s.pianoAftertouchYTarget.name)},")
+        append("\"pianoAftertouchXTarget\":${jsonStr(s.pianoAftertouchXTarget.name)},")
+        append("\"pianoVibratoRangeSemitones\":${s.pianoVibratoRangeSemitones},")
+        append("\"pianoAftertouchSensitivity\":${s.pianoAftertouchSensitivity},")
         append("\"clipDoubleTapAction\":${jsonStr(s.clipDoubleTapAction.name)},")
         append("\"trackDoubleTapAction\":${jsonStr(s.trackDoubleTapAction.name)},")
         append("\"pluginDoubleTapAction\":${jsonStr(s.pluginDoubleTapAction.name)},")
@@ -735,6 +744,15 @@ object ProjectSerializer {
         append("\"defaultBlankProjectTrackType\":${jsonStr(s.defaultBlankProjectTrackType.name)},")
         append("\"screenOrientation\":${jsonStr(s.screenOrientation.name)},")
         append("\"recordAudioMonitorEnabled\":${s.recordAudioMonitorEnabled},")
+        append("\"enableDockingWorkspace\":${s.enableDockingWorkspace},")
+        append("\"rackLayoutOrientation\":${jsonStr(s.rackLayoutOrientation.name)},")
+        if (s.dockLayoutEncoded.isNotBlank()) append("\"dockLayout\":${jsonStr(s.dockLayoutEncoded)},")
+        append("\"dockPresets\":[")
+        s.dockPresets.forEachIndexed { idx, preset ->
+            if (idx > 0) append(',')
+            append("{\"n\":${jsonStr(preset.name)},\"d\":${jsonStr(preset.encoded)}}")
+        }
+        append("],")
         append("\"aiGeneratorToolsEnabled\":${s.aiGeneratorToolsEnabled},")
         append("\"enabledAiSkillIds\":[")
         s.enabledAiSkillIds.forEachIndexed { si, sid -> if (si > 0) append(','); append(jsonStr(sid)) }
@@ -803,7 +821,11 @@ object ProjectSerializer {
             glassOpacity = m["glassOpacity"].asFloat(0.88f).coerceIn(0.55f, 1.0f),
             cornerRadiusScale = m["cornerRadiusScale"].asFloat(1.0f).coerceIn(0.40f, 1.40f),
             surfaceContrast = m["surfaceContrast"].asFloat(1.0f).coerceIn(0.80f, 1.25f),
-            uiScale = m["uiScale"].asFloat(1.0f).coerceIn(0.75f, 1.25f),
+            uiScale = m["uiScale"].asFloat(1.0f).coerceIn(0.60f, 1.25f),
+            uiButtonScale = m["uiButtonScale"].asFloat(1.0f).coerceIn(0.70f, 1.20f),
+            uiSpacingScale = m["uiSpacingScale"].asFloat(1.0f).coerceIn(0.60f, 1.20f),
+            recordOnlyMetronome = m["recordOnlyMetronome"].asBool(false),
+            skipCountInWhenPlaying = m["skipCountInWhenPlaying"].asBool(false),
             animationSpeed = runCatching { AnimationSpeed.valueOf(m["animationSpeed"] as String) }.getOrDefault(AnimationSpeed.NORMAL),
             trackColorMode = runCatching { TrackColorMode.valueOf(m["trackColorMode"] as String) }.getOrDefault(TrackColorMode.RANDOM_PALETTE),
             fixedTrackColorHex = m["fixedTrackColorHex"].asLong(0xFF879ED1),
@@ -824,6 +846,11 @@ object ProjectSerializer {
             auditionNotesInPianoRoll = m["auditionNotes"].asBool(true),
             showKeyLabelsOnPiano = m["showKeyLabels"].asBool(true),
             pianoSustainMode = runCatching { PianoSustainMode.valueOf(m["pianoSustainMode"] as String) }.getOrDefault(PianoSustainMode.HOLD),
+            pianoAftertouchEnabled = m["pianoAftertouchEnabled"].asBool(false),
+            pianoAftertouchYTarget = runCatching { PianoAftertouchYTarget.valueOf(m["pianoAftertouchYTarget"] as String) }.getOrDefault(PianoAftertouchYTarget.CHANNEL_PRESSURE),
+            pianoAftertouchXTarget = runCatching { PianoAftertouchXTarget.valueOf(m["pianoAftertouchXTarget"] as String) }.getOrDefault(PianoAftertouchXTarget.PITCH_BEND_VIBRATO),
+            pianoVibratoRangeSemitones = m["pianoVibratoRangeSemitones"].asFloat(0.75f).coerceIn(0.25f, 2.0f),
+            pianoAftertouchSensitivity = m["pianoAftertouchSensitivity"].asFloat(1.0f).coerceIn(0.5f, 2.0f),
             clipDoubleTapAction = runCatching { ClipDoubleTapAction.valueOf(m["clipDoubleTapAction"] as String) }.getOrDefault(ClipDoubleTapAction.TOGGLE_SELECT),
             trackDoubleTapAction = runCatching { ClipDoubleTapAction.valueOf(m["trackDoubleTapAction"] as String) }.getOrDefault(ClipDoubleTapAction.TOGGLE_SELECT),
             pluginDoubleTapAction = runCatching { ClipDoubleTapAction.valueOf(m["pluginDoubleTapAction"] as String) }.getOrDefault(ClipDoubleTapAction.TOGGLE_SELECT),
@@ -939,7 +966,20 @@ object ProjectSerializer {
             screenOrientation = runCatching {
                 AppScreenOrientation.valueOf(m["screenOrientation"] as String)
             }.getOrDefault(AppScreenOrientation.AUTO),
-            recordAudioMonitorEnabled = m["recordAudioMonitorEnabled"].asBool(false)
+            recordAudioMonitorEnabled = m["recordAudioMonitorEnabled"].asBool(false),
+            enableDockingWorkspace = m["enableDockingWorkspace"].asBool(true),
+            rackLayoutOrientation = runCatching {
+                RackLayoutOrientation.valueOf(m["rackLayoutOrientation"] as String)
+            }.getOrDefault(RackLayoutOrientation.AUTO),
+            dockLayoutEncoded = (m["dockLayout"] as? String)?.trim().orEmpty(),
+            dockPresets = (m["dockPresets"] as? List<*>)
+                ?.mapNotNull { item ->
+                    val pm = item as? Map<*, *> ?: return@mapNotNull null
+                    val name = (pm["n"] as? String)?.trim().orEmpty()
+                    val data = (pm["d"] as? String)?.trim().orEmpty()
+                    if (name.isEmpty() || data.isEmpty()) null else DockLayoutPreset(name, data)
+                }
+                ?: emptyList()
         )
     }
 

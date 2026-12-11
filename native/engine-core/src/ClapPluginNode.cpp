@@ -446,7 +446,10 @@ void ClapPluginNode::process(StereoBufferView& audio, const ProcessContext& ctx)
                 ev.velocity = static_cast<double>(std::clamp(me.value, 0.0f, 1.0f));
                 rtEventPtrs_[rtEventCount_] = &rtEventStorage_[rtEventCount_].header;
                 ++rtEventCount_;
-            } else if (me.kind == UmpMessageKind::ControlChange || me.kind == UmpMessageKind::PitchBend) {
+            } else if (me.kind == UmpMessageKind::ControlChange ||
+                       me.kind == UmpMessageKind::PitchBend ||
+                       me.kind == UmpMessageKind::PolyAftertouch ||
+                       me.kind == UmpMessageKind::ChannelPressure) {
                 auto& ev = rtEventStorage_[rtEventCount_].midi;
                 std::memset(&ev, 0, sizeof(ev));
                 ev.header.size = sizeof(clap_event_midi_t);
@@ -458,6 +461,14 @@ void ClapPluginNode::process(StereoBufferView& audio, const ProcessContext& ctx)
                     ev.data[0] = static_cast<uint8_t>(0xB0u | (me.channel & 0x0Fu));
                     ev.data[1] = static_cast<uint8_t>(me.noteOrCc & 0x7Fu);
                     ev.data[2] = static_cast<uint8_t>(std::clamp(me.value, 0.0f, 1.0f) * 127.0f);
+                } else if (me.kind == UmpMessageKind::PolyAftertouch) {
+                    ev.data[0] = static_cast<uint8_t>(0xA0u | (me.channel & 0x0Fu));
+                    ev.data[1] = static_cast<uint8_t>(me.noteOrCc & 0x7Fu);
+                    ev.data[2] = static_cast<uint8_t>(std::clamp(me.value, 0.0f, 1.0f) * 127.0f);
+                } else if (me.kind == UmpMessageKind::ChannelPressure) {
+                    ev.data[0] = static_cast<uint8_t>(0xD0u | (me.channel & 0x0Fu));
+                    ev.data[1] = static_cast<uint8_t>(std::clamp(me.value, 0.0f, 1.0f) * 127.0f);
+                    ev.data[2] = 0;
                 } else {
                     const int pb14 = std::clamp(static_cast<int>((me.value + 1.0f) * 8192.0f), 0, 16383);
                     ev.data[0] = static_cast<uint8_t>(0xE0u | (me.channel & 0x0Fu));

@@ -136,6 +136,8 @@ void WavetableSynth::reset() noexcept {
     lfoPhase_ = 0.0f;
     chorusLfoPhase_ = 0.0f;
     pitchBendSemitones_ = 0.0f;
+    channelPressure_ = 0.0f;
+    cc74Brightness_ = 0.0f;
 }
 
 ParameterDescriptor WavetableSynth::getParameterDescriptor(int32_t index) const {
@@ -293,6 +295,7 @@ void WavetableSynth::noteOn(uint8_t channel, uint8_t note, float velocity) noexc
     chosen->note = note;
     chosen->channel = channel;
     chosen->velocity = std::clamp(velocity, 0.05f, 1.0f);
+    chosen->aftertouch = 0.0f;
     chosen->age = ++voiceAgeCounter_;
 
     // Deterministic spread of initial unison phases to avoid massive click on attack
@@ -330,13 +333,30 @@ void WavetableSynth::handleMidiEvent(const MidiEvent& ev) noexcept {
             if (ev.noteOrCc == 1) {
                 // Mod wheel -> Filter Cutoff macro
                 setParameter(kFilterCutoff, 0.2f + ev.value * 0.75f);
+            } else if (ev.noteOrCc == 74) {
+                cc74Brightness_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.noteOrCc == 123 || ev.noteOrCc == 120) {
                 // All Notes Off / All Sound Off
+                channelPressure_ = 0.0f;
+                cc74Brightness_ = 0.0f;
                 for (auto& v : voices_) {
+                    v.aftertouch = 0.0f;
                     v.ampEnv.noteOff();
                     v.modEnv.noteOff();
                 }
             }
+            break;
+        case UmpMessageKind::PolyAftertouch: {
+            const float p = std::clamp(ev.value, 0.0f, 1.0f);
+            for (auto& v : voices_) {
+                if (v.active && v.note == ev.noteOrCc && v.channel == ev.channel) {
+                    v.aftertouch = p;
+                }
+            }
+            break;
+        }
+        case UmpMessageKind::ChannelPressure:
+            channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             break;
         case UmpMessageKind::ParamChange:
             setParameterNormalized(ev.paramId, ev.value);
@@ -412,8 +432,8 @@ void WavetableSynth::renderSlice(StereoBufferView& audio, int32_t startFrame, in
         lfoPhase_ += lfoHz * invSampleRate_;
         if (lfoPhase_ >= 1.0f) lfoPhase_ -= 1.0f;
 
-        const float osc1Morph = std::clamp(osc1Morph0 + lfoVal * lfoMorphAmt * 0.5f, 0.0f, 1.0f);
-        const float osc2Morph = std::clamp(osc2Morph0 + lfoVal * lfoMorphAmt * 0.35f, 0.0f, 1.0f);
+        const float osc1MorphBase = std::clamp(osc1Morph0 + lfoVal * lfoMorphAmt * 0.5f, 0.0f, 1.0f);
+        const float osc2MorphBase = std::clamp(osc2Morph0 + lfoVal * lfoMorphAmt * 0.35f, 0.0f, 1.0f);
 
         float sumL = 0.0f;
         float sumR = 0.0f;
@@ -427,6 +447,9 @@ void WavetableSynth::renderSlice(StereoBufferView& audio, int32_t startFrame, in
                 continue;
             }
             const float mod = v.modEnv.next(modA, modD, modS, modR, invSampleRate_);
+            const float voicePressure = std::max(v.aftertouch, channelPressure_);
+            const float osc1Morph = std::clamp(osc1MorphBase + voicePressure * 0.35f, 0.0f, 1.0f);
+            const float osc2Morph = std::clamp(osc2MorphBase + voicePressure * 0.25f, 0.0f, 1.0f);
 
             const float baseHz = midiNoteToHz(v.note) * pitchBendRatio;
             const float baseInc = baseHz * invSampleRate_;
@@ -465,14 +488,15 @@ void WavetableSynth::renderSlice(StereoBufferView& audio, int32_t startFrame, in
                 if (v.subPhase >= 1.0f) v.subPhase -= 1.0f;
             }
 
-            // Per-voice ZDF SVF filter with Mod Envelope + LFO modulation
+            // Per-voice ZDF SVF filter with Mod Envelope + LFO + Aftertouch/CC74 modulation
+            const float exprMod = std::max(voicePressure, cc74Brightness_);
             const float cutModNorm = std::clamp(
-                fltCutNorm + mod * fltEnvAmt * 0.65f + lfoVal * lfoCutAmt * 0.35f,
+                fltCutNorm + mod * fltEnvAmt * 0.65f + lfoVal * lfoCutAmt * 0.35f + exprMod * 0.35f,
                 0.0f, 1.0f);
             const float cutoffHz = mapCutoffHz(cutModNorm);
             v.filter.processStereo(vL, vR, cutoffHz, fltRes, fltMode, srF);
 
-            const float voiceGain = amp * v.velocity;
+            const float voiceGain = amp * v.velocity * (1.0f + voicePressure * 0.22f);
             sumL += vL * voiceGain;
             sumR += vR * voiceGain;
         }

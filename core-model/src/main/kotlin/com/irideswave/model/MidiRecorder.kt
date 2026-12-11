@@ -2,7 +2,6 @@ package com.irideswave.model
 
 import kotlin.math.abs
 import kotlin.math.ceil
-import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.round
 
@@ -109,9 +108,11 @@ class MidiRecorder {
         if (currentBeat >= recordStartBeat) {
             latestBeat = max(latestBeat, currentBeat)
         }
-        val clipOrigin = floor(recordStartBeat / beatsPerBar) * beatsPerBar
+        // Exact record-start position (NOT the bar line): the preview clip must begin exactly
+        // where recording was armed so the very first played note keeps its true timing offset.
+        val clipOrigin = recordStartBeat
         val previewNotes = ArrayList<MidiNoteModel>(finishedNotes.size + heldNotes.size)
-        var maxEndRel = beatsPerBar
+        var maxEndRel = 0.0
         for (n in finishedNotes) {
             val relStart = (n.startBeat - clipOrigin).coerceAtLeast(0.0)
             val dur = n.durationBeats.coerceAtLeast(0.0625)
@@ -120,7 +121,7 @@ class MidiRecorder {
         }
         for (h in heldNotes.values) {
             val relStart = (h.startBeatAbs - clipOrigin).coerceAtLeast(0.0)
-            val dur = (latestBeat - h.startBeatAbs).coerceAtLeast(0.125)
+            val dur = (latestBeat - h.startBeatAbs).coerceAtLeast(0.0625)
             maxEndRel = max(maxEndRel, relStart + dur)
             previewNotes.add(
                 MidiNoteModel(
@@ -132,7 +133,11 @@ class MidiRecorder {
                 )
             )
         }
-        val endBeat = max(max(clipOrigin + beatsPerBar, latestBeat + 0.25), clipOrigin + maxEndRel)
+        // The preview clip's RIGHT EDGE must never run past the live playhead: clamp the end to
+        // the current transport beat (plus the longest currently-sounding note, if any), instead of
+        // padding it to a whole bar / +0.25 beat which made the clip visibly overshoot.
+        val soundingEnd = clipOrigin + maxEndRel
+        val endBeat = max(max(clipOrigin, latestBeat), soundingEnd)
         return ActiveRecordingPreview(
             trackIndex = trackIndex,
             startBeat = clipOrigin,
@@ -159,14 +164,18 @@ class MidiRecorder {
 
         if (finishedNotes.isEmpty()) return null
 
-        val clipStartBarBeat = floor(recordStartBeat / beatsPerBar) * beatsPerBar
+        // The recorded clip must begin at the EXACT armed record position (not the bar line), so the
+        // first played note keeps its true timing offset and the clip right edge never overshoots.
+        val clipStartBeat = recordStartBeat.coerceAtLeast(0.0)
         val maxNoteEndAbs = finishedNotes.maxOf { it.startBeat + it.durationBeats }
-        val rawLength = max(finalBeat, maxNoteEndAbs) - clipStartBarBeat
+        val rawLength = (max(finalBeat, maxNoteEndAbs) - clipStartBeat).coerceAtLeast(0.0625)
         val alignedBars = ceil(rawLength / beatsPerBar).toInt().coerceAtLeast(1)
-        val clipLengthBeats = alignedBars * beatsPerBar
+        // Loop length stays bar-aligned for convenient looping, but the visible clip length is exact.
+        val clipLoopBeats = alignedBars * beatsPerBar
+        val clipLengthBeats = rawLength
 
         val relativeNotes = finishedNotes.map { n ->
-            val relStart = (n.startBeat - clipStartBarBeat).coerceIn(0.0, (clipLengthBeats - 0.0625).coerceAtLeast(0.0))
+            val relStart = (n.startBeat - clipStartBeat).coerceIn(0.0, (clipLengthBeats - 0.0625).coerceAtLeast(0.0))
             val clampedDur = n.durationBeats.coerceIn(0.0625, (clipLengthBeats - relStart).coerceAtLeast(0.0625))
             n.copy(startBeat = relStart, durationBeats = clampedDur)
         }.sortedBy { it.startBeat }
@@ -191,9 +200,9 @@ class MidiRecorder {
             id = clipId,
             name = clipName,
             colorHex = colorHex,
-            startBeat = clipStartBarBeat,
+            startBeat = clipStartBeat,
             lengthBeats = clipLengthBeats,
-            loopLengthBeats = clipLengthBeats,
+            loopLengthBeats = clipLoopBeats,
             looping = true,
             notes = dedupedNotes
         )

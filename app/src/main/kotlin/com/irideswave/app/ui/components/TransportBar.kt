@@ -34,6 +34,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -53,6 +55,7 @@ import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.uiSpacing
 import com.irideswave.engine.CountInSoundPlayer
 import com.irideswave.model.CountInSoundType
 import com.irideswave.model.ScaleType
@@ -65,11 +68,19 @@ private val GLOBAL_NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G
 
 /**
  * ReveriePaint-inspired Floating Capsule Top Bar:
- *  - Left: Home · Resource Browser · Undo / Redo
- *  - Tempo/Meter Island: TAP button · BPM (tap to type / drag) · Time Signature (4/4) · Global Scale · Metronome
+ *  - Left: Home · Resource Browser · auto-save status (while saving) · History · Undo / Redo
+ *  - Tempo/Meter Island: TAP button · BPM (tap to type / drag) · Time Signature (4/4) · Global Scale
+ *  - Metronome Island: twin-dot icon button (beat-synced brightness) opening one popover
+ *    (click on/off · record-only · count-in)
  *  - Center: RTZ · Play · Stop · REC · Overdub · Loop · Bar.Beat.16th + Real MM:SS.d
  *  - Right: MIDI Input Activity LED (flashes on MIDI input, zero extra text!) · Master Meter + Wide Master Fader
  *           · Bottom Dock · Piano · Info Bar Toggle · File/Export Popover · Settings
+ *
+ * `compactTwoRow` switches the bar to two scrollable rows: a nav + aggregate "music control
+ * centre" row (BPM / meter / scale / master level with live meter, all in a single popover) and
+ * the regular play transport row. In that mode the play row does NOT show the standalone master
+ * island, because master level is already part of the aggregate popover; every other layout
+ * (compactTwoRow == false) keeps the dedicated master island exactly as before.
  */
 @Composable
 fun TransportBar(
@@ -129,8 +140,22 @@ fun TransportBar(
     hasUnsavedChanges: Boolean = false,
     isSaving: Boolean = false,
     onSaveProject: () -> Unit = {},
+    // IDE-style dockable workspace: replaces the AI / bottom-dock toggles with a unified panels menu
+    showAiToggle: Boolean = true,
+    showBottomDockToggle: Boolean = true,
+    showDockPanelsButton: Boolean = false,
+    dockPanelsMenuExpanded: Boolean = false,
+    onDockPanelsMenuExpandedChange: (Boolean) -> Unit = {},
+    dockPanelsMenuContent: @Composable ColumnScope.() -> Unit = {},
     onAuditionScaleKeyDown: ((Int) -> Unit)? = null,
-    onAuditionScaleKeyUp: ((Int) -> Unit)? = null
+    onAuditionScaleKeyUp: ((Int) -> Unit)? = null,
+    // Metronome "record only" mode (arms the metronome only while recording). Defaults keep
+    // every existing call site compiling unchanged; the host screen may hoist these later.
+    metronomeRecordOnly: Boolean = false,
+    onToggleMetronomeRecordOnly: (Boolean) -> Unit = {},
+    // Narrow-screen two-row layout: aggregate tempo/time-sig/scale/master into one popover
+    // on the first row while the play transport keeps its own row below.
+    compactTwoRow: Boolean = false
 ) {
     val liveTelemetry = if (telemetryFlow != null) telemetryFlow.collectAsState().value else telemetry
     val telemetry = liveTelemetry
@@ -147,9 +172,17 @@ fun TransportBar(
     var showTimeSigPopover by remember { mutableStateOf(false) }
     var showGlobalScalePopover by remember { mutableStateOf(false) }
     var scaleMenuInsidePopoverOpen by remember { mutableStateOf(false) }
+    // Compact two-row aggregate popover (time base + tempo + scale + master).
+    var showTempoPopover by remember { mutableStateOf(false) }
 
     LaunchedEffect(showGlobalScalePopover) {
         if (!showGlobalScalePopover) {
+            scaleMenuInsidePopoverOpen = false
+        }
+    }
+
+    LaunchedEffect(showTempoPopover) {
+        if (!showTempoPopover) {
             scaleMenuInsidePopoverOpen = false
         }
     }
@@ -163,6 +196,39 @@ fun TransportBar(
             onBpmChange(parsed.coerceIn(40.0, 240.0))
         }
         isEditingBpm = false
+    }
+
+    // ---------------------------------------------------------------------
+    // Metronome / "record only" single source of truth (mutually consistent):
+    //   * turning "record only" ON while the click is OFF also turns the click ON
+    //   * turning the click OFF also turns "record only" OFF
+    // The metronome icon no longer toggles the click directly, so these two helpers are
+    // the only entry points that can ever produce an inconsistent (OFF + ONLY ON) state.
+    // ---------------------------------------------------------------------
+    fun applyMetronomeEnabled(enabled: Boolean) {
+        if (enabled == telemetry.metronomeEnabled) return
+        if (!enabled && metronomeRecordOnly) {
+            onToggleMetronomeRecordOnly(false)
+        }
+        onToggleMetronome()
+    }
+
+    fun applyMetronomeRecordOnly(enabled: Boolean) {
+        if (enabled == metronomeRecordOnly) return
+        onToggleMetronomeRecordOnly(enabled)
+        if (enabled && !telemetry.metronomeEnabled) {
+            onToggleMetronome()
+        }
+    }
+
+    // Safety net for the same invariant when the host turns the click OFF from elsewhere
+    // (shortcut, project load, engine state): never leave the click OFF with ONLY armed.
+    // Keyed on the metronome flag only, so arming ONLY (which also turns the click on) never
+    // races with its own intermediate recomposition.
+    LaunchedEffect(telemetry.metronomeEnabled) {
+        if (!telemetry.metronomeEnabled && metronomeRecordOnly) {
+            onToggleMetronomeRecordOnly(false)
+        }
     }
 
     // Tap Tempo rolling buffer (resets after >2.2s pause)
@@ -225,7 +291,7 @@ fun TransportBar(
     var metroMenuOpen by remember { mutableStateOf(false) }
 
     val navIsland: @Composable () -> Unit = {
-        StudioPillGroup {
+        StudioPillGroup(height = uiSpacing(36.dp)) {
             IconToolButton(onClick = { onInfoHint(s.backToHome); onNavigateHome() }) { _ ->
                 Icon(Icons.Default.GridView, contentDescription = s.backToHome, tint = p.accentPrimary, modifier = Modifier.size(16.dp))
             }
@@ -236,33 +302,30 @@ fun TransportBar(
             ) { fg ->
                 Icon(Icons.Default.LibraryMusic, contentDescription = s.resourceBrowser, tint = fg, modifier = Modifier.size(16.dp))
             }
-            IconToolButton(
-                enabled = !isSaving,
-                onClick = { onInfoHint(s.fileSave); onSaveProject() }
-            ) { fg ->
-                if (isSaving) {
+            // Auto-save status capsule: informational only (never clickable). The manual Save
+            // action no longer lives in the nav island; `onSaveProject` remains for other hosts.
+            if (isSaving) {
+                Row(
+                    modifier = Modifier
+                        .height(uiSpacing(28.dp))
+                        .clip(StudioRoundedShape(14.dp))
+                        .background(p.accentPrimary.copy(alpha = 0.10f))
+                        .padding(horizontal = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
                     CircularProgressIndicator(
                         color = p.accentPrimary,
                         strokeWidth = 1.8.dp,
                         modifier = Modifier.size(14.dp)
                     )
-                } else {
-                    Icon(
-                        Icons.Default.Save,
-                        contentDescription = s.fileSave,
-                        tint = if (hasUnsavedChanges) p.accentPrimary else fg,
-                        modifier = Modifier.size(16.dp)
+                    Text(
+                        text = if (isZh) "保存中…" else "Saving…",
+                        color = p.textSecondary,
+                        fontSize = 9.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
                     )
-                    if (hasUnsavedChanges) {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopEnd)
-                                .padding(top = 4.dp, end = 4.dp)
-                                .size(5.dp)
-                                .clip(CircleShape)
-                                .background(p.accentAmber)
-                        )
-                    }
                 }
             }
             IconToolButton(
@@ -282,14 +345,15 @@ fun TransportBar(
     }
 
     val tempoIsland: @Composable () -> Unit = {
-        StudioPillGroup {
+        StudioPillGroup(height = uiSpacing(36.dp)) {
             Box(
                 modifier = Modifier
-                    .height(26.dp)
+                    .height(uiSpacing(26.dp))
                     .clip(StudioRoundedShape(13.dp))
                     .background(if (tapFlash) p.accentPrimary else p.bgSurface.copy(alpha = 0.85f))
                     .clickable { handleTapTempo() }
-                    .padding(horizontal = 8.dp),
+                    .padding(horizontal = 8.dp)
+                    .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
                 contentAlignment = Alignment.Center
             ) {
                 Text(
@@ -302,7 +366,7 @@ fun TransportBar(
             }
             Row(
                 modifier = Modifier
-                    .height(28.dp)
+                    .height(uiSpacing(28.dp))
                     .then(
                         if (!isEditingBpm) {
                             Modifier.pointerInput(Unit) {
@@ -324,7 +388,7 @@ fun TransportBar(
                 Box(
                     modifier = Modifier
                         .width(52.dp)
-                        .height(24.dp),
+                        .height(uiSpacing(24.dp)),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -347,7 +411,10 @@ fun TransportBar(
                                 bpmEditCommitted = false
                                 isEditingBpm = true
                             }
-                            .wrapContentHeight(Alignment.CenterVertically)
+                            // Unbounded: the BPM text keeps its natural line height and is centred
+                            // inside the (spacing-scaled) read-out box instead of being clamped by
+                            // it, which is what made the digits look pushed towards one edge.
+                            .wrapContentHeight(Alignment.CenterVertically, unbounded = true)
                     )
 
                     if (isEditingBpm) {
@@ -368,12 +435,13 @@ fun TransportBar(
                             Box(
                                 modifier = Modifier
                                     .width(52.dp)
-                                    .height(24.dp)
+                                    .height(uiSpacing(24.dp))
                                     .clip(StudioRoundedShape(6.dp))
                                     .background(p.bgElevated)
                                     .background(p.accentPrimary.copy(alpha = 0.14f))
                                     .border(1.dp, p.accentPrimary, StudioRoundedShape(6.dp))
-                                    .padding(horizontal = 3.dp),
+                                    .padding(horizontal = 3.dp)
+                                    .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
                                 contentAlignment = Alignment.Center
                             ) {
                                 BasicTextField(
@@ -408,11 +476,11 @@ fun TransportBar(
                     }
                 }
             }
-            Box(modifier = Modifier.width(1.dp).height(14.dp).background(p.borderHairline))
+            Box(modifier = Modifier.width(1.dp).height(uiSpacing(14.dp)).background(p.borderHairline))
             Box {
                 Box(
                     modifier = Modifier
-                        .height(26.dp)
+                        .height(uiSpacing(26.dp))
                         .clip(StudioRoundedShape(10.dp))
                         .background(if (showTimeSigPopover) p.accentPrimary.copy(alpha = 0.18f) else Color.Transparent)
                         .clickable {
@@ -425,7 +493,8 @@ fun TransportBar(
                                 isEditingBpm = false
                             }
                         }
-                        .padding(horizontal = 6.dp),
+                        .padding(horizontal = 6.dp)
+                        .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
@@ -479,111 +548,13 @@ fun TransportBar(
                         }
                     }
 
-                    // Quick common presets (apply immediately!)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        listOf(4 to 4, 3 to 4, 6 to 8, 5 to 4, 7 to 8).forEach { (n, d) ->
-                            val sel = (timeSigNumerator == n && timeSigDenominator == d)
-                            Box(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .clip(StudioRoundedShape(9.dp))
-                                    .background(if (sel) p.accentPrimary else p.bgSurface)
-                                    .clickable { onGlobalTimeSigChange(n, d) }
-                                    .padding(vertical = 6.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Text(
-                                    text = "$n/$d",
-                                    color = if (sel) p.onAccent else p.textPrimary,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.5.sp,
-                                    fontWeight = FontWeight.Bold
-                                )
-                            }
-                        }
-                    }
-
-                    // Numerator 1..16 (apply immediately!)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = if (isZh) "分子" else "Beats",
-                            color = p.textSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            IconToolButton(
-                                width = 26.dp,
-                                height = 26.dp,
-                                onClick = {
-                                    onGlobalTimeSigChange((timeSigNumerator - 1).coerceAtLeast(1), timeSigDenominator)
-                                }
-                            ) { fg ->
-                                Icon(Icons.Default.Remove, null, tint = fg, modifier = Modifier.size(15.dp))
-                            }
-                            Text(
-                                text = "$timeSigNumerator",
-                                color = p.accentPrimary,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                            IconToolButton(
-                                width = 26.dp,
-                                height = 26.dp,
-                                onClick = {
-                                    onGlobalTimeSigChange((timeSigNumerator + 1).coerceAtMost(16), timeSigDenominator)
-                                }
-                            ) { fg ->
-                                Icon(Icons.Default.Add, null, tint = fg, modifier = Modifier.size(15.dp))
-                            }
-                        }
-                    }
-
-                    // Denominator 2 / 4 / 8 / 16 (apply immediately!)
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text(
-                            text = if (isZh) "分母" else "Unit",
-                            color = p.textSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Medium
-                        )
-                        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                            listOf(2, 4, 8, 16).forEach { d ->
-                                val sel = (timeSigDenominator == d)
-                                Box(
-                                    modifier = Modifier
-                                        .clip(StudioRoundedShape(8.dp))
-                                        .background(if (sel) p.accentSecondary else p.bgSurface)
-                                        .clickable { onGlobalTimeSigChange(timeSigNumerator, d) }
-                                        .padding(horizontal = 10.dp, vertical = 5.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(
-                                        text = "$d",
-                                        color = if (sel) p.onAccent else p.textPrimary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                }
-                            }
-                        }
-                    }
+                    // Shared time-signature controls (also reused by the compact aggregate popover).
+                    TransportTimeSigControls(
+                        timeSigNumerator = timeSigNumerator,
+                        timeSigDenominator = timeSigDenominator,
+                        isZh = isZh,
+                        onGlobalTimeSigChange = onGlobalTimeSigChange
+                    )
                 }
             }
         }
@@ -591,10 +562,10 @@ fun TransportBar(
 
     val scaleIsland: @Composable () -> Unit = {
         Box {
-            StudioPillGroup {
+            StudioPillGroup(height = uiSpacing(36.dp)) {
                 Box(
                     modifier = Modifier
-                        .height(28.dp)
+                        .height(uiSpacing(28.dp))
                         .clip(StudioRoundedShape(14.dp))
                         .background(
                             when {
@@ -613,7 +584,8 @@ fun TransportBar(
                                 isEditingBpm = false
                             }
                         }
-                        .padding(horizontal = 9.dp),
+                        .padding(horizontal = 9.dp)
+                        .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
                     contentAlignment = Alignment.Center
                 ) {
                     Row(
@@ -701,7 +673,7 @@ fun TransportBar(
                                 .clickable {
                                     onGlobalScaleChange(!globalScaleEnabled, globalScaleRoot, globalScaleType)
                                 }
-                                .padding(horizontal = 9.dp, vertical = 3.dp),
+                                .padding(horizontal = 9.dp, vertical = uiSpacing(3.dp)),
                             contentAlignment = Alignment.Center
                         ) {
                             Text(
@@ -746,48 +718,75 @@ fun TransportBar(
 
     val metroIsland: @Composable () -> Unit = {
         Box {
-            StudioPillGroup {
+            StudioPillGroup(height = uiSpacing(36.dp)) {
                 val metroActive = telemetry.metronomeEnabled
-                val metroFg = if (metroActive) p.onAccent else p.textSecondary
+                // Beat-synced flash — deliberately NOT a free-running rememberInfiniteTransition:
+                // the real transport position drives the brightness, one beat per cycle.
+                //   phase 0.0 ⇒ beat start (brightest), phase → 1.0 ⇒ beat tail (darkest).
+                // `beatsPerBar` is the same meter-aware value the bar/beat readout uses, so the
+                // first beat of every bar (downbeat) gets an extra brightness kick.
+                val rawPhase = (telemetry.beatPosition / 1.0) % 1.0
+                val metroPhase = if (rawPhase < 0.0) rawPhase + 1.0 else rawPhase
+                val metroDownbeat = (telemetry.beatPosition % beatsPerBar) < 1.0
+                val metroDotAlpha = if (metroActive) {
+                    (1f - metroPhase.toFloat() + if (metroDownbeat) 0.25f else 0f).coerceIn(0f, 1f)
+                } else {
+                    // Click OFF ⇒ two dots stay visible but static and dim (never flash).
+                    0.35f
+                }
+                val metroTint = when {
+                    metroActive -> p.onAccent
+                    metroMenuOpen -> p.accentAmber
+                    else -> p.textSecondary
+                }
                 Box(
                     modifier = Modifier
-                        .height(28.dp)
+                        .height(uiSpacing(28.dp))
                         .clip(StudioRoundedShape(14.dp))
-                        .background(if (metroActive) p.accentAmber else Color.Transparent)
-                        .contextMenuPointer(
-                            key = "metronome_btn",
-                            onTap = {
-                                onInfoHint("${s.metronome} · ${s.metronomeSettingsTitle}")
-                                onToggleMetronome()
-                            },
-                            onContextMenu = {
-                                onInfoHint(s.metronomeSettingsTitle)
-                                showTimeSigPopover = false
-                                showGlobalScalePopover = false
-                                isEditingBpm = false
-                                metroMenuOpen = true
+                        .background(
+                            when {
+                                metroActive -> p.accentAmber
+                                metroMenuOpen -> p.accentAmber.copy(alpha = 0.16f)
+                                else -> Color.Transparent
                             }
                         )
-                        .padding(horizontal = 9.dp),
+                        .clickable {
+                            onInfoHint("${s.metronome} · ${s.metronomeSettingsTitle}")
+                            val nextOpen = !metroMenuOpen
+                            metroMenuOpen = nextOpen
+                            if (nextOpen) {
+                                showTimeSigPopover = false
+                                showGlobalScalePopover = false
+                                showTempoPopover = false
+                                isEditingBpm = false
+                            }
+                        }
+                        .padding(horizontal = 6.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
+                    // Old-style twin-dot metronome glyph, drawn with Canvas so both dots can pulse
+                    // in sync with the real beat. The 17.dp footprint matches the previous icon slot.
+                    Canvas(
+                        modifier = Modifier
+                            .size(17.dp)
+                            .semantics { contentDescription = s.metronome }
                     ) {
-                        Canvas(modifier = Modifier.size(14.dp)) {
-                            drawCircle(color = metroFg, radius = 2.6.dp.toPx(), center = Offset(size.width * 0.28f, size.height * 0.5f))
-                            drawCircle(color = metroFg.copy(alpha = 0.45f), radius = 2.6.dp.toPx(), center = Offset(size.width * 0.72f, size.height * 0.5f))
-                        }
-                        if (countInBeats > 0) {
-                            Text(
-                                text = "${countInBeats}B",
-                                color = metroFg,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 9.sp,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
+                        val dotRadius = 1.75.dp.toPx() // ≈ 3.5 dp diameter
+                        val dotGap = 3.dp.toPx()
+                        val centerX = size.width / 2f
+                        val centerY = size.height / 2f
+                        val dotOffset = dotGap / 2f + dotRadius
+                        val dotColor = metroTint.copy(alpha = metroDotAlpha)
+                        drawCircle(
+                            color = dotColor,
+                            radius = dotRadius,
+                            center = Offset(centerX - dotOffset, centerY)
+                        )
+                        drawCircle(
+                            color = dotColor,
+                            radius = dotRadius,
+                            center = Offset(centerX + dotOffset, centerY)
+                        )
                     }
                 }
             }
@@ -795,7 +794,7 @@ fun TransportBar(
             StudioAnchoredPopover(
                 expanded = metroMenuOpen,
                 onDismissRequest = { metroMenuOpen = false },
-                width = 268.dp,
+                width = 284.dp,
                 anchorYOffsetDp = 40.dp
             ) {
                 Row(
@@ -833,10 +832,102 @@ fun TransportBar(
                         )
                     }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+
+                // Metronome master switch (the only place the click can be disabled).
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Timer,
+                            contentDescription = null,
+                            tint = if (telemetry.metronomeEnabled) p.accentAmber else p.textSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = s.metronome,
+                            color = p.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(StudioRoundedShape(8.dp))
+                            .background(if (telemetry.metronomeEnabled) p.accentAmber else p.bgSurface)
+                            .clickable { applyMetronomeEnabled(!telemetry.metronomeEnabled) }
+                            .padding(horizontal = 10.dp, vertical = uiSpacing(4.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (telemetry.metronomeEnabled) "ON" else "OFF",
+                            color = if (telemetry.metronomeEnabled) p.onAccent else p.textMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                }
+
+                // Record-only arm: MIC + ONLY, highlighted with the record accent when armed.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = if (isZh) "仅录制时开启" else "Record only",
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (isZh) "节拍器仅在录制时发声" else "Click sounds only while recording",
+                            color = p.textMuted,
+                            fontSize = 9.sp,
+                            maxLines = 1
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .clip(StudioRoundedShape(9.dp))
+                            .background(if (metronomeRecordOnly) p.accentArm else p.bgSurface)
+                            .clickable { applyMetronomeRecordOnly(!metronomeRecordOnly) }
+                            .padding(horizontal = 8.dp, vertical = uiSpacing(5.dp)),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Mic,
+                                contentDescription = null,
+                                tint = if (metronomeRecordOnly) p.onAccent else p.textSecondary,
+                                modifier = Modifier.size(12.dp)
+                            )
+                            Text(
+                                text = "ONLY",
+                                color = if (metronomeRecordOnly) p.onAccent else p.textMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))) {
                     Text(s.countInSoundLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         CountInSoundType.entries.forEach { st ->
@@ -844,7 +935,7 @@ fun TransportBar(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(26.dp)
+                                    .height(uiSpacing(26.dp))
                                     .clip(StudioRoundedShape(8.dp))
                                     .background(if (sel) p.accentAmber else p.bgSurface)
                                     .clickable {
@@ -864,10 +955,11 @@ fun TransportBar(
                         }
                     }
                 }
-                Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))) {
                     Text(s.countInLabel, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
                         listOf(0, 1, 2, 4, 8).forEach { beats ->
@@ -875,7 +967,7 @@ fun TransportBar(
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
-                                    .height(26.dp)
+                                    .height(uiSpacing(26.dp))
                                     .clip(StudioRoundedShape(8.dp))
                                     .background(if (sel) p.accentPrimary else p.bgSurface)
                                     .clickable { onCountInBeatsChange(beats) },
@@ -897,7 +989,7 @@ fun TransportBar(
     }
 
     val transportIsland: @Composable () -> Unit = {
-        StudioPillGroup {
+        StudioPillGroup(height = uiSpacing(36.dp)) {
             IconToolButton(onClick = { onInfoHint(s.returnToStart); onReturnToZero() }) { fg ->
                 Icon(Icons.Default.SkipPrevious, contentDescription = s.returnToStart, tint = fg, modifier = Modifier.size(16.dp))
             }
@@ -940,7 +1032,7 @@ fun TransportBar(
             IconToolButton(active = telemetry.loopEnabled, activeColor = p.accentAmber, onClick = { onInfoHint(s.loop); onToggleLoop() }) { fg ->
                 Icon(Icons.Default.Repeat, contentDescription = s.loop, tint = fg, modifier = Modifier.size(15.dp))
             }
-            Box(modifier = Modifier.width(1.dp).height(14.dp).background(p.borderHairline))
+            Box(modifier = Modifier.width(1.dp).height(uiSpacing(14.dp)).background(p.borderHairline))
             val sixteenth = ((telemetry.beatPhase * 4f).toInt() + 1).coerceIn(1, 4)
             val totalSeconds = (telemetry.beatPosition * 60.0 / telemetry.bpm.coerceAtLeast(1.0)).coerceAtLeast(0.0)
             val mins = (totalSeconds / 60.0).toInt()
@@ -958,7 +1050,7 @@ fun TransportBar(
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold
                 )
-                Box(modifier = Modifier.width(1.dp).height(11.dp).background(p.borderHairline))
+                Box(modifier = Modifier.width(1.dp).height(uiSpacing(11.dp)).background(p.borderHairline))
                 Text(
                     text = "%02d:%02d.%d".format(mins, secs, tenths),
                     color = p.textSecondary,
@@ -971,7 +1063,7 @@ fun TransportBar(
     }
 
     val masterIsland: @Composable () -> Unit = {
-        StudioPillGroup {
+        StudioPillGroup(height = uiSpacing(36.dp)) {
             Box(
                 modifier = Modifier
                     .size(24.dp)
@@ -1017,8 +1109,56 @@ fun TransportBar(
     }
 
     val workspaceIsland: @Composable () -> Unit = {
-        StudioPillGroup {
-            if (aiCopilotEnabled) {
+        StudioPillGroup(height = uiSpacing(36.dp)) {
+            if (showDockPanelsButton) {
+                Box {
+                    IconToolButton(
+                        active = dockPanelsMenuExpanded,
+                        activeColor = p.accentPrimary,
+                        onClick = {
+                            onInfoHint(s.dockWorkspacePanelsMenu)
+                            val nextOpen = !dockPanelsMenuExpanded
+                            onDockPanelsMenuExpandedChange(nextOpen)
+                            // Mutual exclusion, identical to the meter / scale / metronome popovers:
+                            // opening the workspace-panels popover closes every sibling overlay.
+                            if (nextOpen) {
+                                showTimeSigPopover = false
+                                showGlobalScalePopover = false
+                                metroMenuOpen = false
+                                showTempoPopover = false
+                                isEditingBpm = false
+                                if (showFilePopover) onToggleFilePopover()
+                                if (showHistoryPopover) onToggleHistoryPopover()
+                            }
+                        }
+                    ) { fg ->
+                        Icon(
+                            Icons.Default.Dashboard,
+                            contentDescription = s.dockWorkspacePanelsMenu,
+                            tint = fg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    // Same top-anchored popover shell as the time signature / scale / metronome /
+                    // aggregate tempo islands, so all top-bar overlays share one frame + animation.
+                    // The content slot is rendered inside a plain Column: no second card
+                    // background / border / shadow is drawn here, the popover frame supplies it.
+                    StudioAnchoredPopover(
+                        expanded = dockPanelsMenuExpanded,
+                        onDismissRequest = { onDockPanelsMenuExpandedChange(false) },
+                        width = 248.dp,
+                        anchorYOffsetDp = 40.dp
+                    ) {
+                        // `dockPanelsMenuContent` is a ColumnScope receiver lambda, so it must be
+                        // emitted from inside a Column; that Column adds no card background,
+                        // border or shadow, so the popover frame stays the only visible card.
+                        Column {
+                            dockPanelsMenuContent()
+                        }
+                    }
+                }
+            }
+            if (showAiToggle && aiCopilotEnabled) {
                 IconToolButton(
                     active = showAiCopilot,
                     activeColor = p.accentPrimary,
@@ -1027,8 +1167,10 @@ fun TransportBar(
                     Icon(Icons.Default.AutoAwesome, contentDescription = s.aiTitle, tint = fg, modifier = Modifier.size(16.dp))
                 }
             }
-            IconToolButton(active = showBottomDock, activeColor = p.accentSecondary, onClick = { onInfoHint(s.toggleBottomDock); onToggleBottomDock() }) { fg ->
-                Icon(Icons.Default.ViewAgenda, contentDescription = s.toggleBottomDock, tint = fg, modifier = Modifier.size(15.dp))
+            if (showBottomDockToggle) {
+                IconToolButton(active = showBottomDock, activeColor = p.accentSecondary, onClick = { onInfoHint(s.toggleBottomDock); onToggleBottomDock() }) { fg ->
+                    Icon(Icons.Default.ViewAgenda, contentDescription = s.toggleBottomDock, tint = fg, modifier = Modifier.size(15.dp))
+                }
             }
             IconToolButton(active = showKeyboard, activeColor = p.accentPrimary, onClick = { onInfoHint(s.keyboard); onToggleKeyboard() }) { fg ->
                 Icon(Icons.Default.Piano, contentDescription = s.keyboard, tint = fg, modifier = Modifier.size(16.dp))
@@ -1045,19 +1187,362 @@ fun TransportBar(
         }
     }
 
+    // Compact (narrow screen) aggregate island: a single music-note trigger that opens ONE
+    // popover acting as the bar's music control centre — BPM, time signature, global scale and
+    // master level (live stereo meter + fader) in that order. All sections reuse the very same
+    // implementations the single-row islands use, so the aggregate can never drift from them.
+    val tempoAggregateIsland: @Composable () -> Unit = {
+        Box {
+            StudioPillGroup(height = uiSpacing(36.dp)) {
+                Box(
+                    modifier = Modifier
+                        .height(uiSpacing(28.dp))
+                        .clip(StudioRoundedShape(14.dp))
+                        .background(if (showTempoPopover) p.accentPrimary.copy(alpha = 0.18f) else Color.Transparent)
+                        .clickable {
+                            onInfoHint(if (isZh) "主控栏" else "Master Bar")
+                            val nextOpen = !showTempoPopover
+                            showTempoPopover = nextOpen
+                            if (nextOpen) {
+                                showTimeSigPopover = false
+                                showGlobalScalePopover = false
+                                metroMenuOpen = false
+                                isEditingBpm = false
+                            }
+                        }
+                        .padding(horizontal = 8.dp)
+                        .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
+                    contentAlignment = Alignment.Center
+                ) {
+                    // Exactly one plain music-note glyph: this island is the bar's master
+                    // control entry (tempo · meter · key · master), not a BPM read-out, so it
+                    // deliberately carries no BPM digits, no meter text and no badge icon.
+                    Icon(
+                        imageVector = Icons.Default.MusicNote,
+                        contentDescription = if (isZh) "主控栏" else "Master Bar",
+                        tint = if (showTempoPopover) p.accentPrimary else p.textSecondary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+
+            StudioAnchoredPopover(
+                expanded = showTempoPopover,
+                onDismissRequest = {
+                    if (!scaleMenuInsidePopoverOpen) {
+                        showTempoPopover = false
+                    }
+                },
+                width = 320.dp,
+                anchorYOffsetDp = 40.dp
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = p.accentPrimary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = if (isZh) "主控栏" else "Master Bar",
+                            color = p.textPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    IconToolButton(
+                        width = 22.dp,
+                        height = 22.dp,
+                        onClick = { showTempoPopover = false }
+                    ) { fg ->
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = s.close,
+                            tint = fg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                }
+
+                // BPM (drag the value, tap it for exact numeric entry). The TAP pad sits at the
+                // far left of this row as its own sibling hit-target, so it shares the existing
+                // tap-tempo logic (`handleTapTempo` / `tapFlash`) without ever competing with the
+                // drag-or-type gestures owned by `TransportBpmControl` on the right.
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .height(uiSpacing(26.dp))
+                            .clip(StudioRoundedShape(13.dp))
+                            .background(if (tapFlash) p.accentPrimary else p.bgSurface.copy(alpha = 0.85f))
+                            .clickable { handleTapTempo() }
+                            .padding(horizontal = 8.dp)
+                            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = s.tapTempo.ifBlank { "TAP" },
+                            color = if (tapFlash) p.onAccent else p.accentPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "BPM",
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                        Text(
+                            text = if (isZh) "拖动或点按输入" else "Drag or tap to type",
+                            color = p.textMuted,
+                            fontSize = 9.sp,
+                            maxLines = 1
+                        )
+                    }
+                    TransportBpmControl(
+                        bpm = telemetry.bpm,
+                        onBpmDragStart = onBpmDragStart,
+                        onBpmChange = onBpmChange
+                    )
+                }
+
+                // Time signature (shared controls)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = s.globalTimeSigTitle,
+                        color = p.textSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                    Text(
+                        text = "$timeSigNumerator/$timeSigDenominator",
+                        color = p.accentPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                TransportTimeSigControls(
+                    timeSigNumerator = timeSigNumerator,
+                    timeSigDenominator = timeSigDenominator,
+                    isZh = isZh,
+                    onGlobalTimeSigChange = onGlobalTimeSigChange
+                )
+
+                // Global scale (header + shared scale piano)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.MusicNote,
+                            contentDescription = null,
+                            tint = if (globalScaleEnabled) p.accentSecondary else p.textSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = s.globalScaleTitle,
+                            color = p.textSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IconToolButton(
+                            width = 22.dp,
+                            height = 22.dp,
+                            cornerRadius = 7.dp,
+                            active = globalScaleEnabled && globalScaleSnapEnabled,
+                            activeColor = p.accentPlay,
+                            activeContentColor = Color(0xFF101218),
+                            onClick = {
+                                if (!globalScaleEnabled && !globalScaleSnapEnabled) {
+                                    onGlobalScaleChange(true, globalScaleRoot, globalScaleType)
+                                }
+                                onToggleGlobalScaleSnap()
+                            }
+                        ) { fg ->
+                            Icon(
+                                imageVector = Icons.Default.AutoFixHigh,
+                                contentDescription = s.pianoScaleSnap,
+                                tint = fg,
+                                modifier = Modifier.size(13.dp)
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .clip(StudioRoundedShape(8.dp))
+                                .background(if (globalScaleEnabled) p.accentSecondary else p.bgSurface)
+                                .clickable {
+                                    onGlobalScaleChange(!globalScaleEnabled, globalScaleRoot, globalScaleType)
+                                }
+                                .padding(horizontal = 9.dp, vertical = uiSpacing(3.dp)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = if (globalScaleEnabled) "ON" else "OFF",
+                                color = if (globalScaleEnabled) p.onAccent else p.textMuted,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+                ScalePianoControl(
+                    enabled = globalScaleEnabled,
+                    root = globalScaleRoot,
+                    scaleType = globalScaleType,
+                    snapToScale = globalScaleSnapEnabled,
+                    compact = true,
+                    onSelectRoot = { r -> onGlobalScaleChange(true, r, globalScaleType) },
+                    onSelectScaleType = { st -> onGlobalScaleChange(true, globalScaleRoot, st) },
+                    onPlayKeyDown = onAuditionScaleKeyDown,
+                    onPlayKeyUp = onAuditionScaleKeyUp,
+                    modifier = Modifier.fillMaxWidth(),
+                    onScaleMenuExpandedChange = { open -> scaleMenuInsidePopoverOpen = open }
+                )
+
+                // Master: the popover's final block, and its "music control centre" section.
+                // It reuses the exact live stereo meter `masterIsland` draws plus the master
+                // fader, grouped as one unit, so the aggregate popover fully owns master level
+                // and the play row no longer needs a second, duplicate master island.
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(6.dp))
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Equalizer,
+                                contentDescription = null,
+                                tint = p.accentPrimary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = if (isZh) "总电平" else "Master",
+                                color = p.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium
+                            )
+                        }
+                        Text(
+                            text = "%.0f%%".format(masterVolume * 100f),
+                            color = p.textMuted,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                    // Same meter composable the dedicated `masterIsland` uses, stretched to the
+                    // popover width, so both master views can never drift apart visually.
+                    SegmentedLedMeter(
+                        peakL = telemetry.masterPeakL,
+                        peakR = telemetry.masterPeakR,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    StudioLevelSlider(
+                        volume = masterVolume,
+                        accentColor = p.accentPrimary,
+                        dialogTitle = s.numericMasterTitle,
+                        onDragStart = { onInfoHint(s.numericMasterTitle) },
+                        onVolumeChange = onMasterVolumeChange,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            }
+        }
+    }
+
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .background(p.bgDeepest)
     ) {
         when {
+            compactTwoRow -> {
+                // Explicit narrow-screen two-row mode requested by the host:
+                // row 1 = navigation + one aggregated music control centre (BPM · meter · key ·
+                //         master, including the live master level meter + fader), + workspace;
+                // row 2 = the untouched play transport (RTZ / Play / Stop / REC / ...) + metronome.
+                // The dedicated `masterIsland` is intentionally NOT repeated on row 2: master is
+                // merged into row 1's aggregate popover, so only one master instance is visible.
+                // It stays in every other layout branch (compactTwoRow == false keeps it as-is).
+                // Vertical spacing scale: the gap between the two rows and the row padding scale
+                // with `uiSpacing(...)`; each row's height is carried by its `StudioPillGroup`
+                // (height = uiSpacing(36.dp)) and by the islands' vertically scaled button boxes,
+                // so both rows shrink together inside the limited landscape height.
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 8.dp, vertical = uiSpacing(5.dp)),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        navIsland()
+                        tempoAggregateIsland()
+                        workspaceIsland()
+                    }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        transportIsland()
+                        metroIsland()
+                    }
+                }
+            }
             maxWidth < 720.dp -> {
                 // Phone Portrait Compact 2-Row Transport Bar (zero clipping, instant access!)
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                        .padding(horizontal = 8.dp, vertical = uiSpacing(5.dp)),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))
                 ) {
                     Row(
                         modifier = Modifier
@@ -1086,12 +1571,15 @@ fun TransportBar(
             }
             maxWidth < 1080.dp -> {
                 // Phone Landscape / Compact Tablet: Horizontally Scrollable Single Row (zero squishing!)
+                // Single row: fixed (spacing-scaled) row height + `CenterVertically`. The row must
+                // not add vertical padding on top of that fixed height — the insets would eat into
+                // the island area and off-centre the buttons once `uiSpacing` shrinks the bar.
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
+                        .height(uiSpacing(50.dp))
                         .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
@@ -1109,8 +1597,8 @@ fun TransportBar(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(50.dp)
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                        .height(uiSpacing(50.dp))
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(7.dp)
                 ) {
@@ -1149,7 +1637,10 @@ private fun StudioAnchoredPopover(
     visibleState.targetState = expanded
 
     if (visibleState.currentState || visibleState.targetState) {
-        val yOffsetPx = with(density) { anchorYOffsetDp.roundToPx() }
+        // The anchor gap is vertical spacing, so it follows the same spacing scale as the bar:
+        // the popover stays proportionally below the (vertically scaled) top bar.
+        val scaledAnchorY = uiSpacing(anchorYOffsetDp)
+        val yOffsetPx = with(density) { scaledAnchorY.roundToPx() }
         val cardShape = StudioRoundedShape(18.dp)
         Popup(
             alignment = Alignment.TopStart,
@@ -1157,6 +1648,8 @@ private fun StudioAnchoredPopover(
             onDismissRequest = onDismissRequest,
             properties = PopupProperties(focusable = true)
         ) {
+            // Global UI-scale aware: popover content scales with the user's interface scale.
+            com.irideswave.app.ui.theme.ScaledUiOverlay {
             AnimatedVisibility(
                 visibleState = visibleState,
                 enter = StudioMotion.topAnchoredPopoverEnter(animSpeed),
@@ -1164,17 +1657,250 @@ private fun StudioAnchoredPopover(
             ) {
                 Column(
                     modifier = Modifier
-                        .padding(top = 4.dp, start = 2.dp, end = 12.dp, bottom = 14.dp)
+                        .padding(
+                            top = uiSpacing(4.dp),
+                            start = 2.dp,
+                            end = 12.dp,
+                            bottom = uiSpacing(14.dp)
+                        )
                         .width(width)
                         .shadow(20.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
                         .clip(cardShape)
                         .background(p.bgElevated.copy(alpha = 0.97f))
                         .glassBorder(cardShape)
-                        .padding(13.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                        .padding(horizontal = 13.dp, vertical = uiSpacing(13.dp)),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(10.dp)),
                     content = content
                 )
             }
+            }
+        }
+    }
+}
+
+/**
+ * Shared time-signature editor body (quick presets + numerator + denominator) reused by the
+ * dedicated meter popover and by the compact aggregate "Master Bar" popover.
+ * Must be called from a ColumnScope so the emitted rows inherit the popover spacing.
+ */
+@Composable
+private fun TransportTimeSigControls(
+    timeSigNumerator: Int,
+    timeSigDenominator: Int,
+    isZh: Boolean,
+    onGlobalTimeSigChange: (Int, Int) -> Unit
+) {
+    val p = LocalStudioPalette.current
+
+    // Quick common presets (apply immediately!)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(5.dp)
+    ) {
+        listOf(4 to 4, 3 to 4, 6 to 8, 5 to 4, 7 to 8).forEach { (n, d) ->
+            val sel = (timeSigNumerator == n && timeSigDenominator == d)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(StudioRoundedShape(9.dp))
+                    .background(if (sel) p.accentPrimary else p.bgSurface)
+                    .clickable { onGlobalTimeSigChange(n, d) }
+                    // Content-driven height (no fixed height): the vertical padding scales but the
+                    // label stays centred, because the box height follows the text + padding.
+                    .padding(vertical = uiSpacing(6.dp)),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = "$n/$d",
+                    color = if (sel) p.onAccent else p.textPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold
+                )
+            }
+        }
+    }
+
+    // Numerator 1..16 (apply immediately!)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = if (isZh) "分子" else "Beats",
+            color = p.textSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            IconToolButton(
+                width = 26.dp,
+                height = 26.dp,
+                onClick = {
+                    onGlobalTimeSigChange((timeSigNumerator - 1).coerceAtLeast(1), timeSigDenominator)
+                }
+            ) { fg ->
+                Icon(Icons.Default.Remove, null, tint = fg, modifier = Modifier.size(15.dp))
+            }
+            Text(
+                text = "$timeSigNumerator",
+                color = p.accentPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 14.sp,
+                fontWeight = FontWeight.Bold
+            )
+            IconToolButton(
+                width = 26.dp,
+                height = 26.dp,
+                onClick = {
+                    onGlobalTimeSigChange((timeSigNumerator + 1).coerceAtMost(16), timeSigDenominator)
+                }
+            ) { fg ->
+                Icon(Icons.Default.Add, null, tint = fg, modifier = Modifier.size(15.dp))
+            }
+        }
+    }
+
+    // Denominator 2 / 4 / 8 / 16 (apply immediately!)
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.SpaceBetween
+    ) {
+        Text(
+            text = if (isZh) "分母" else "Unit",
+            color = p.textSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium
+        )
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(5.dp)
+        ) {
+            listOf(2, 4, 8, 16).forEach { d ->
+                val sel = (timeSigDenominator == d)
+                Box(
+                    modifier = Modifier
+                        .clip(StudioRoundedShape(8.dp))
+                        .background(if (sel) p.accentSecondary else p.bgSurface)
+                        .clickable { onGlobalTimeSigChange(timeSigNumerator, d) }
+                        .padding(horizontal = 10.dp, vertical = uiSpacing(5.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "$d",
+                        color = if (sel) p.onAccent else p.textPrimary,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+/**
+ * Reusable BPM value control used by the compact aggregate popover:
+ * drag horizontally to nudge the tempo, tap to type an exact value.
+ */
+@Composable
+private fun TransportBpmControl(
+    bpm: Double,
+    onBpmDragStart: () -> Unit,
+    onBpmChange: (Double) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    var editing by remember { mutableStateOf(false) }
+    var committed by remember { mutableStateOf(false) }
+    var draft by remember { mutableStateOf(TextFieldValue("")) }
+    val latestBpm by rememberUpdatedState(bpm)
+    val startCb by rememberUpdatedState(onBpmDragStart)
+    val changeCb by rememberUpdatedState(onBpmChange)
+
+    fun commitInlineEdit() {
+        if (!editing || committed) return
+        committed = true
+        val parsed = draft.text.trim().replace(',', '.').toDoubleOrNull()
+        if (parsed != null) {
+            startCb()
+            changeCb(parsed.coerceIn(40.0, 240.0))
+        }
+        editing = false
+    }
+
+    Box(
+        modifier = modifier
+            .width(82.dp)
+            .height(uiSpacing(28.dp))
+            .clip(StudioRoundedShape(8.dp))
+            .background(p.bgSurface)
+            .then(
+                if (!editing) {
+                    Modifier.pointerInput(Unit) {
+                        detectDragGestures(
+                            onDragStart = { startCb() },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                changeCb((latestBpm + dragAmount.x * 0.22).coerceIn(40.0, 240.0))
+                            }
+                        )
+                    }
+                } else Modifier
+            )
+            .clickable(enabled = !editing) {
+                val txt = "%.1f".format(latestBpm)
+                draft = TextFieldValue(txt, TextRange(0, txt.length))
+                committed = false
+                editing = true
+            }
+            // Centre the BPM value/editor at its natural height inside the spacing-scaled box.
+            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
+        contentAlignment = Alignment.Center
+    ) {
+        if (editing) {
+            val focusRequester = remember { FocusRequester() }
+            LaunchedEffect(Unit) { focusRequester.requestFocus() }
+            BasicTextField(
+                value = draft,
+                onValueChange = { next ->
+                    if (next.text.length <= 6) {
+                        draft = next
+                    }
+                },
+                singleLine = true,
+                textStyle = TextStyle(
+                    color = p.textPrimary,
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                    textAlign = TextAlign.Center
+                ),
+                cursorBrush = SolidColor(p.accentPrimary),
+                keyboardOptions = KeyboardOptions(
+                    keyboardType = KeyboardType.Decimal,
+                    imeAction = ImeAction.Done
+                ),
+                keyboardActions = KeyboardActions(onDone = { commitInlineEdit() }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp)
+                    .focusRequester(focusRequester)
+            )
+        } else {
+            Text(
+                text = "%.1f".format(bpm),
+                color = p.textPrimary,
+                fontFamily = FontFamily.Monospace,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

@@ -18,6 +18,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
 import androidx.compose.foundation.horizontalScroll
@@ -75,6 +76,11 @@ import com.irideswave.model.DemoProjectFactory
 import com.irideswave.model.DetectedChord
 import com.irideswave.model.DeviceBackend
 import com.irideswave.model.DeviceModel
+import android.view.MotionEvent
+import android.view.View
+import androidx.compose.ui.viewinterop.AndroidView
+import com.irideswave.model.PianoAftertouchXTarget
+import com.irideswave.model.PianoAftertouchYTarget
 import com.irideswave.model.PianoSustainMode
 import com.irideswave.model.ScaleType
 import com.irideswave.model.SoundFontCatalog
@@ -82,7 +88,9 @@ import com.irideswave.model.SoundFontPresetSpec
 import com.irideswave.model.SynthPresetCatalog
 import com.irideswave.model.SynthPresetSpec
 import kotlin.math.abs
+import kotlin.math.max
 import kotlin.math.roundToInt
+import kotlin.math.sign
 
 private data class PianoKeyGeom(
     val pitch: Int,
@@ -176,6 +184,11 @@ fun BottomPianoSheet(
     isRecording: Boolean,
     showKeyLabels: Boolean,
     sustainMode: PianoSustainMode,
+    aftertouchEnabled: Boolean = false,
+    aftertouchYTarget: PianoAftertouchYTarget = PianoAftertouchYTarget.CHANNEL_PRESSURE,
+    aftertouchXTarget: PianoAftertouchXTarget = PianoAftertouchXTarget.PITCH_BEND_VIBRATO,
+    vibratoRangeSemitones: Float = 0.75f,
+    aftertouchSensitivity: Float = 1.0f,
     pianoHeightDp: Float,
     whiteKeyCount: Int,
     dualRow: Boolean,
@@ -193,6 +206,10 @@ fun BottomPianoSheet(
     onToggleDualRow: () -> Unit,
     onNoteOn: (pitch: Int, velocity: Float) -> Unit,
     onNoteOff: (pitch: Int) -> Unit,
+    onPolyAftertouch: (pitch: Int, pressure01: Float) -> Unit = { _, _ -> },
+    onChannelPressure: (pressure01: Float) -> Unit = {},
+    onExpressionCc: (ccNumber: Int, normValue: Float) -> Unit = { _, _ -> },
+    onExpressionPitchBend: (bipolarValue: Float) -> Unit = {},
     onClose: () -> Unit,
     modifier: Modifier = Modifier
 ) {
@@ -296,6 +313,7 @@ fun BottomPianoSheet(
 
     val touchPressedNotes = remember { mutableStateMapOf<Int, Int>() }
     val sustainedNotes = remember { mutableStateListOf<Int>() }
+    val activeAftertouchLevels = remember { mutableStateMapOf<Int, Float>() }
 
     val currentSustain by rememberUpdatedState(sustainActive)
     val currentSustainMode by rememberUpdatedState(sustainMode)
@@ -305,9 +323,43 @@ fun BottomPianoSheet(
     val currentScaleAutoSnap by rememberUpdatedState(scaleAutoSnap)
     val currentScaleRoot by rememberUpdatedState(clipScaleRoot)
     val currentScaleType by rememberUpdatedState(clipScaleType)
+    val currentAftertouchEnabled by rememberUpdatedState(aftertouchEnabled)
+    val currentAtYTarget by rememberUpdatedState(aftertouchYTarget)
+    val currentAtXTarget by rememberUpdatedState(aftertouchXTarget)
+    val currentVibRangeSemis by rememberUpdatedState(vibratoRangeSemitones)
+    val currentAtSensitivity by rememberUpdatedState(aftertouchSensitivity)
     val resizeCb by rememberUpdatedState(onResizeHeightDp)
     val noteOnCb by rememberUpdatedState(onNoteOn)
     val noteOffCb by rememberUpdatedState(onNoteOff)
+    val polyAtCb by rememberUpdatedState(onPolyAftertouch)
+    val chPressCb by rememberUpdatedState(onChannelPressure)
+    val exprCcCb by rememberUpdatedState(onExpressionCc)
+    val exprPbCb by rememberUpdatedState(onExpressionPitchBend)
+
+    fun resetExpressionOutputs() {
+        if (activeAftertouchLevels.isNotEmpty()) {
+            activeAftertouchLevels.keys.toList().forEach { p ->
+                polyAtCb(p, 0f)
+            }
+            activeAftertouchLevels.clear()
+        }
+        // Only zero the targets this piano actually drives, so an external MIDI controller's
+        // modulation wheel / brightness / pitch-bend state is never stomped by a piano touch.
+        if (currentAftertouchEnabled) {
+            when (currentAtYTarget) {
+                PianoAftertouchYTarget.CHANNEL_PRESSURE -> chPressCb(0f)
+                PianoAftertouchYTarget.POLY_AFTERTOUCH -> Unit
+                PianoAftertouchYTarget.CC1_MODULATION -> exprCcCb(1, 0f)
+                PianoAftertouchYTarget.CC74_BRIGHTNESS -> exprCcCb(74, 0f)
+                PianoAftertouchYTarget.OFF -> Unit
+            }
+            when (currentAtXTarget) {
+                PianoAftertouchXTarget.PITCH_BEND_VIBRATO -> exprPbCb(0f)
+                PianoAftertouchXTarget.CC1_VIBRATO -> exprCcCb(1, 0f)
+                PianoAftertouchXTarget.OFF -> Unit
+            }
+        }
+    }
 
     fun resolvePlayablePitch(rawPitch: Int): Int {
         return if (currentScaleGuideOn && currentScaleAutoSnap) {
@@ -338,7 +390,12 @@ fun BottomPianoSheet(
             touchPressedNotes.keys.toList().forEach { pitch -> noteOffCb(pitch) }
             touchPressedNotes.clear()
             releaseAllSustained()
+            resetExpressionOutputs()
         }
+    }
+
+    LaunchedEffect(aftertouchEnabled, aftertouchYTarget, aftertouchXTarget) {
+        resetExpressionOutputs()
     }
 
     fun pressPitch(pitch: Int) {
@@ -354,13 +411,83 @@ fun BottomPianoSheet(
         val prev = touchPressedNotes[pitch] ?: return
         if (prev <= 1) {
             touchPressedNotes.remove(pitch)
+            if (activeAftertouchLevels.remove(pitch) != null && currentAtYTarget == PianoAftertouchYTarget.POLY_AFTERTOUCH) {
+                polyAtCb(pitch, 0f)
+            }
             if (currentSustain) {
                 if (!sustainedNotes.contains(pitch)) sustainedNotes.add(pitch)
             } else {
                 noteOffCb(pitch)
             }
+            if (touchPressedNotes.isEmpty()) {
+                resetExpressionOutputs()
+            }
         } else {
             touchPressedNotes[pitch] = prev - 1
+        }
+    }
+
+    // Aggregated expression dispatcher shared by upper & lower keybed rows
+    val rowExpressionMap = remember { HashMap<String, Pair<Float, Float>>(4) } // rowId -> (maxYPressure, xVibratoBipolar)
+    val rowPerPitchMap = remember { HashMap<String, Map<Int, Float>>(4) }
+    fun dispatchAggregateExpression(rowId: String, yMax: Float, xVibBipolar: Float, perPitchY: Map<Int, Float>) {
+        if (!currentAftertouchEnabled) return
+        if (yMax <= 0f && xVibBipolar == 0f && perPitchY.isEmpty()) {
+            rowExpressionMap.remove(rowId)
+            rowPerPitchMap.remove(rowId)
+        } else {
+            rowExpressionMap[rowId] = yMax to xVibBipolar
+            rowPerPitchMap[rowId] = perPitchY
+        }
+        var aggY = 0f
+        var aggX = 0f
+        for ((ry, rx) in rowExpressionMap.values) {
+            if (ry > aggY) aggY = ry
+            if (abs(rx) > abs(aggX)) aggX = rx
+        }
+        val mergedPerPitch = HashMap<Int, Float>(8)
+        for (rowMap in rowPerPitchMap.values) {
+            rowMap.forEach { (pitch, pVal) ->
+                val cur = mergedPerPitch[pitch] ?: 0f
+                if (pVal > cur) mergedPerPitch[pitch] = pVal
+            }
+        }
+        // Sync per-key visual levels across both rows
+        val staleKeys = activeAftertouchLevels.keys.filter { it !in mergedPerPitch }
+        staleKeys.forEach { activeAftertouchLevels.remove(it) }
+        mergedPerPitch.forEach { (p, v) ->
+            if (v > 0.01f) activeAftertouchLevels[p] = v else activeAftertouchLevels.remove(p)
+        }
+        when (currentAtYTarget) {
+            PianoAftertouchYTarget.CHANNEL_PRESSURE -> chPressCb(aggY.coerceIn(0f, 1f))
+            PianoAftertouchYTarget.POLY_AFTERTOUCH -> {
+                mergedPerPitch.forEach { (pitch, pVal) ->
+                    polyAtCb(pitch, pVal.coerceIn(0f, 1f))
+                }
+            }
+            PianoAftertouchYTarget.CC1_MODULATION -> {
+                val combinedCc1 = if (currentAtXTarget == PianoAftertouchXTarget.CC1_VIBRATO) {
+                    max(aggY, abs(aggX)).coerceIn(0f, 1f)
+                } else {
+                    aggY.coerceIn(0f, 1f)
+                }
+                exprCcCb(1, combinedCc1)
+            }
+            PianoAftertouchYTarget.CC74_BRIGHTNESS -> exprCcCb(74, aggY.coerceIn(0f, 1f))
+            PianoAftertouchYTarget.OFF -> Unit
+        }
+        when (currentAtXTarget) {
+            PianoAftertouchXTarget.PITCH_BEND_VIBRATO -> {
+                // Native engine pitch bend maps [-1, +1] -> [-12, +12] semitones for Wavetable/Piano/Orchestra
+                val bendNorm = (aggX * (currentVibRangeSemis / 12f)).coerceIn(-1f, 1f)
+                exprPbCb(bendNorm)
+            }
+            PianoAftertouchXTarget.CC1_VIBRATO -> {
+                if (currentAtYTarget != PianoAftertouchYTarget.CC1_MODULATION) {
+                    exprCcCb(1, abs(aggX).coerceIn(0f, 1f))
+                }
+            }
+            PianoAftertouchXTarget.OFF -> Unit
         }
     }
 
@@ -435,13 +562,11 @@ fun BottomPianoSheet(
             .clip(sheetShape)
             .background(p.bgElevated.copy(alpha = 0.98f))
             .glassBorder(sheetShape)
-            // Block background click-through to Arrangement/PianoRoll behind the sheet WITHOUT consuming
-            // PointerEventPass.Main down events (which previously cancelled child clickable/close buttons!).
-            .clickable(
-                interactionSource = remember { MutableInteractionSource() },
-                indication = null,
-                onClick = {}
-            )
+            // Swallow taps on empty sheet background so they don't reach the arrangement behind it.
+            // A plain tap recognizer only claims taps (children are hit first and keep working,
+            // drags/multi-finger gestures are never consumed) — the previous Final-pass consumer
+            // made the sheet's own menu buttons intermittently unresponsive.
+            .pointerInput(Unit) { detectTapGestures(onTap = {}) }
     ) {
         // 1. Top Drag-to-Resize Handle Bar (120dp .. effectiveMaxH!)
         Box(
@@ -1043,9 +1168,16 @@ fun BottomPianoSheet(
                             predictedPitchClasses = predictedPitchClasses,
                             predictedRootPc = predictedRootPc,
                             allActiveNotes = allActiveNotes,
+                            aftertouchEnabled = aftertouchEnabled,
+                            aftertouchYEnabled = aftertouchYTarget != PianoAftertouchYTarget.OFF,
+                            aftertouchSensitivity = aftertouchSensitivity,
+                            activeAftertouchLevels = activeAftertouchLevels,
                             resolvePitch = ::resolvePlayablePitch,
                             onPressPitch = ::pressPitch,
                             onReleasePitch = ::releasePitch,
+                            onExpressionUpdate = { yMax, xVib, perPitch ->
+                                dispatchAggregateExpression("upper", yMax, xVib, perPitch)
+                            },
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .height(upperH)
@@ -1067,9 +1199,16 @@ fun BottomPianoSheet(
                         predictedPitchClasses = predictedPitchClasses,
                         predictedRootPc = predictedRootPc,
                         allActiveNotes = allActiveNotes,
+                        aftertouchEnabled = aftertouchEnabled,
+                        aftertouchYEnabled = aftertouchYTarget != PianoAftertouchYTarget.OFF,
+                        aftertouchSensitivity = aftertouchSensitivity,
+                        activeAftertouchLevels = activeAftertouchLevels,
                         resolvePitch = ::resolvePlayablePitch,
                         onPressPitch = ::pressPitch,
                         onReleasePitch = ::releasePitch,
+                        onExpressionUpdate = { yMax, xVib, perPitch ->
+                            dispatchAggregateExpression("lower", yMax, xVib, perPitch)
+                        },
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(lowerH)
@@ -1503,16 +1642,31 @@ private fun PianoKeybedRow(
     predictedPitchClasses: Set<Int> = emptySet(),
     predictedRootPc: Int? = null,
     allActiveNotes: Set<Int>,
+    aftertouchEnabled: Boolean = false,
+    aftertouchYEnabled: Boolean = true,
+    aftertouchSensitivity: Float = 1.0f,
+    activeAftertouchLevels: Map<Int, Float> = emptyMap(),
     resolvePitch: (Int) -> Int,
     onPressPitch: (Int) -> Unit,
     onReleasePitch: (Int) -> Unit,
+    onExpressionUpdate: (yMax: Float, xVibBipolar: Float, perPitchY: Map<Int, Float>) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val density = LocalDensity.current
     val edgeSlopPx = with(density) { 8.dp.toPx() }
+    val deadzonePx = with(density) { 6.dp.toPx() }
+    val xDeadzonePx = with(density) { 3.5.dp.toPx() }
+    val xFullSpanPx = with(density) { 26.dp.toPx() }
+    val yFullSpanMinPx = with(density) { 44.dp.toPx() }
+    val hysteresisPx = with(density) { 4.dp.toPx() }
+
     val resolveCb by rememberUpdatedState(resolvePitch)
     val pressCb by rememberUpdatedState(onPressPitch)
     val releaseCb by rememberUpdatedState(onReleasePitch)
+    val exprCb by rememberUpdatedState(onExpressionUpdate)
+    val latestAtEnabled by rememberUpdatedState(aftertouchEnabled)
+    val latestAtYEnabled by rememberUpdatedState(aftertouchYEnabled)
+    val latestAtSens by rememberUpdatedState(aftertouchSensitivity)
 
     var rowSizePx by remember { mutableStateOf(IntSize.Zero) }
     val widthPx = rowSizePx.width.toFloat().coerceAtLeast(1f)
@@ -1555,9 +1709,21 @@ private fun PianoKeybedRow(
     val latestRowSize by rememberUpdatedState(rowSizePx)
     val latestEdgeSlopPx by rememberUpdatedState(edgeSlopPx)
 
-    // Independent 10-finger multi-touch pointer table + per-pitch reference counter (never recreated on note press!)
-    val pointerToPitch = remember { HashMap<PointerId, Int>(16) }
+    data class ActiveTouchState(
+        var pitch: Int,
+        var anchorX: Float,
+        var anchorY: Float,
+        var lastYLevel: Float = 0f,
+        var lastXBipolar: Float = 0f
+    )
+
+    // Keyed by raw Android native pointerId (Int) — 100% immune to Compose PointerId churn,
+    // Android system multi-finger Cancel/Abort, or recomposition!
+    val nativePointerStates = remember { HashMap<Int, ActiveTouchState>(16) }
     val pitchRefCount = remember { HashMap<Int, Int>(16) }
+    var lastDispatchUptimeMs by remember { mutableStateOf(0L) }
+    var lastSentYMax by remember { mutableStateOf(-1f) }
+    var lastSentX by remember { mutableStateOf(0f) }
 
     fun pressLocal(pitch: Int) {
         val prev = pitchRefCount[pitch] ?: 0
@@ -1581,11 +1747,14 @@ private fun PianoKeybedRow(
         if (pitchRefCount.isNotEmpty()) {
             val held = pitchRefCount.keys.toList()
             pitchRefCount.clear()
-            pointerToPitch.clear()
+            nativePointerStates.clear()
             held.forEach { releaseCb(it) }
         } else {
-            pointerToPitch.clear()
+            nativePointerStates.clear()
         }
+        lastSentYMax = -1f
+        lastSentX = 0f
+        exprCb(0f, 0f, emptyMap())
     }
 
     // Release any held fingers cleanly when range/key-count changes or when this row unmounts
@@ -1595,88 +1764,234 @@ private fun PianoKeybedRow(
         }
     }
 
+    fun dispatchExpressionFromPointers(force: Boolean = false) {
+        if (!latestAtEnabled) return
+        val nowMs = android.os.SystemClock.uptimeMillis()
+        if (!force && (nowMs - lastDispatchUptimeMs) < 16L) return
+        var yMax = 0f
+        var xBest = 0f
+        val perPitch = HashMap<Int, Float>(nativePointerStates.size.coerceAtLeast(2))
+        for (st in nativePointerStates.values) {
+            if (st.lastYLevel > yMax) yMax = st.lastYLevel
+            if (abs(st.lastXBipolar) > abs(xBest)) xBest = st.lastXBipolar
+            val prevP = perPitch[st.pitch] ?: 0f
+            if (st.lastYLevel > prevP) perPitch[st.pitch] = st.lastYLevel
+        }
+        if (!force &&
+            abs(yMax - lastSentYMax) < 0.015f &&
+            abs(xBest - lastSentX) < 0.02f &&
+            nativePointerStates.isNotEmpty()
+        ) {
+            return
+        }
+        lastDispatchUptimeMs = nowMs
+        lastSentYMax = yMax
+        lastSentX = xBest
+        exprCb(yMax, xBest, perPitch)
+    }
+
+    fun handleMotionEvent(ev: MotionEvent) {
+        val action = ev.actionMasked
+        if (action == MotionEvent.ACTION_CANCEL) {
+            releaseAllLocal()
+            return
+        }
+        val rowW = latestRowSize.width.toFloat()
+        val rowH = latestRowSize.height.toFloat()
+        if (rowW <= 1f || rowH <= 1f) return
+
+        val actionIdx = ev.actionIndex
+        val upPointerId = if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP) {
+            ev.getPointerId(actionIdx)
+        } else {
+            -1
+        }
+        val downPointerId = if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) {
+            ev.getPointerId(actionIdx)
+        } else {
+            -1
+        }
+
+        // Reconcile full active pointer set every frame so no finger ID can ever leak as a ghost pointer
+        val presentNativeIds = HashSet<Int>((ev.pointerCount * 2).coerceAtLeast(8))
+        val atMode = latestAtEnabled
+        val sens = latestAtSens.coerceIn(0.5f, 2.0f)
+        val ySpan = (rowH * 0.55f).coerceAtLeast(yFullSpanMinPx) / sens
+
+        for (i in 0 until ev.pointerCount) {
+            val pid = ev.getPointerId(i)
+            if (pid == upPointerId) {
+                nativePointerStates.remove(pid)?.let { st ->
+                    releaseLocal(st.pitch)
+                }
+                continue
+            }
+            presentNativeIds.add(pid)
+            val px = ev.getX(i)
+            val py = ev.getY(i)
+
+            val existing = if (pid == downPointerId) {
+                // Defensive cleanup if Android ever reuses a pointer ID with a fresh ACTION_DOWN/POINTER_DOWN
+                nativePointerStates.remove(pid)?.let { releaseLocal(it.pitch) }
+                null
+            } else {
+                nativePointerStates[pid]
+            }
+            if (existing == null) {
+                val rawPitch = hitTestPianoKey(
+                    pos = Offset(px, py),
+                    whiteKeys = latestWhiteKeys,
+                    blackKeys = latestBlackKeys,
+                    widthPx = rowW,
+                    heightPx = rowH,
+                    edgeSlopPx = latestEdgeSlopPx
+                )
+                val resolved = rawPitch?.let { resolveCb(it) }
+                if (resolved != null) {
+                    nativePointerStates[pid] = ActiveTouchState(
+                        pitch = resolved,
+                        anchorX = px,
+                        anchorY = py
+                    )
+                    pressLocal(resolved)
+                }
+            } else if (atMode) {
+                // Aftertouch Expression Mode: lock pitch on press.
+                // Y: ONLY upward displacement from the initial touch point creates pressure — sliding
+                //    below the initial touch point must stay at the minimum value (never increase).
+                // X: horizontal wiggle -> bipolar vibrato.
+                val yLevel = if (!latestAtYEnabled) {
+                    0f
+                } else {
+                    val upPx = existing.anchorY - py
+                    if (upPx <= deadzonePx) 0f else ((upPx - deadzonePx) / ySpan).coerceIn(0f, 1f)
+                }
+                val dx = px - existing.anchorX
+                val dxAbs = abs(dx)
+                val xBipolar = if (dxAbs <= xDeadzonePx) {
+                    0f
+                } else {
+                    (dx.sign * ((dxAbs - xDeadzonePx) / (xFullSpanPx / sens))).coerceIn(-1f, 1f)
+                }
+                existing.lastYLevel = yLevel
+                existing.lastXBipolar = xBipolar
+            } else {
+                // Glissando Mode: slide freely across keys with 4dp hysteresis
+                val rawPitch = hitTestPianoKey(
+                    pos = Offset(px, py),
+                    whiteKeys = latestWhiteKeys,
+                    blackKeys = latestBlackKeys,
+                    widthPx = rowW,
+                    heightPx = rowH,
+                    edgeSlopPx = latestEdgeSlopPx
+                )
+                val candidatePitch = rawPitch?.let { resolveCb(it) }
+                val oldPitch = existing.pitch
+                val newPitch = if (candidatePitch != null && candidatePitch != oldPitch) {
+                    val oldGeom = latestBlackKeys.firstOrNull { resolveCb(it.pitch) == oldPitch }
+                        ?: latestWhiteKeys.firstOrNull { resolveCb(it.pitch) == oldPitch }
+                    val stillInsideHysteresis = oldGeom != null &&
+                        px >= oldGeom.rect.left - hysteresisPx &&
+                        px <= oldGeom.rect.right + hysteresisPx &&
+                        (!oldGeom.isBlack || py <= oldGeom.rect.bottom + hysteresisPx)
+                    if (stillInsideHysteresis && (oldGeom?.isBlack == true || latestBlackKeys.none { it.hitRect.contains(Offset(px, py)) })) {
+                        oldPitch
+                    } else {
+                        candidatePitch
+                    }
+                } else {
+                    candidatePitch
+                }
+                if (newPitch != oldPitch) {
+                    releaseLocal(oldPitch)
+                    if (newPitch != null) {
+                        existing.pitch = newPitch
+                        existing.anchorX = px
+                        existing.anchorY = py
+                        pressLocal(newPitch)
+                    } else {
+                        nativePointerStates.remove(pid)
+                    }
+                }
+            }
+        }
+
+        if (nativePointerStates.isNotEmpty()) {
+            var staleIds: MutableList<Int>? = null
+            for (trackedPid in nativePointerStates.keys) {
+                if (trackedPid !in presentNativeIds) {
+                    if (staleIds == null) staleIds = ArrayList(2)
+                    staleIds.add(trackedPid)
+                }
+            }
+            if (staleIds != null) {
+                for (sid in staleIds) {
+                    nativePointerStates.remove(sid)?.let { releaseLocal(it.pitch) }
+                }
+            }
+        }
+
+        // Only if ACTION_UP leaves zero pointers, guarantee clean zero state
+        if (action == MotionEvent.ACTION_UP && nativePointerStates.isNotEmpty()) {
+            releaseAllLocal()
+            return
+        }
+
+        if (atMode) {
+            dispatchExpressionFromPointers(force = (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_POINTER_UP || nativePointerStates.isEmpty()))
+        }
+    }
+
+    val latestHandleMotion by rememberUpdatedState(::handleMotionEvent)
+    val latestReleaseAll by rememberUpdatedState(::releaseAllLocal)
+
     Box(
         modifier = modifier
             .clip(StudioRoundedShape(12.dp))
             .background(Color(0xFF0E0F12))
             .onSizeChanged { newSize -> rowSizePx = newSize }
-            .pointerInput(Unit) {
-                awaitPointerEventScope {
-                    while (true) {
-                        val event = awaitPointerEvent(PointerEventPass.Main)
-                        val changes = event.changes
+    ) {
+        // Transparent native Android View touch surface:
+        // 1) Calls parent.requestDisallowInterceptTouchEvent(true) on ACTION_DOWN / ACTION_POINTER_DOWN
+        //    so ancestor Compose/AndroidView gesture detectors & system edge-swipes cannot hijack chord touches;
+        // 2) Reconciles raw Android MotionEvent pointer IDs directly without Compose pointerInput coroutine suspension;
+        // 3) Clears all stuck notes on ACTION_CANCEL or window focus loss.
+        AndroidView(
+            factory = { ctx ->
+                object : View(ctx) {
+                    init {
+                        isClickable = false
+                        isFocusable = false
+                    }
 
-                        // Ignore pure hover frames (mouse/stylus moving with no pressed or previously pressed pointers)
-                        if (changes.isNotEmpty() && changes.none { it.pressed || it.previousPressed }) {
-                            continue
-                        }
-
-                        val presentIds = HashSet<PointerId>((changes.size * 2).coerceAtLeast(8))
-                        val rowW = latestRowSize.width.toFloat()
-                        val rowH = latestRowSize.height.toFloat()
-
-                        for (i in changes.indices) {
-                            val change = changes[i]
-                            val pid = change.id
-                            presentIds.add(pid)
-
-                            if (change.pressed) {
-                                val rawPitch = hitTestPianoKey(
-                                    pos = change.position,
-                                    whiteKeys = latestWhiteKeys,
-                                    blackKeys = latestBlackKeys,
-                                    widthPx = rowW,
-                                    heightPx = rowH,
-                                    edgeSlopPx = latestEdgeSlopPx
-                                )
-                                val newPitch = rawPitch?.let { resolveCb(it) }
-                                val oldPitch = pointerToPitch[pid]
-                                if (newPitch != oldPitch) {
-                                    if (oldPitch != null) {
-                                        releaseLocal(oldPitch)
-                                    }
-                                    if (newPitch != null) {
-                                        pointerToPitch[pid] = newPitch
-                                        pressLocal(newPitch)
-                                    } else {
-                                        pointerToPitch.remove(pid)
-                                    }
-                                }
-                                change.consume()
-                            } else {
-                                val oldPitch = pointerToPitch.remove(pid)
-                                if (oldPitch != null) {
-                                    releaseLocal(oldPitch)
-                                }
-                                if (change.previousPressed) {
-                                    change.consume()
-                                }
+                    override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                        when (event.actionMasked) {
+                            MotionEvent.ACTION_DOWN, MotionEvent.ACTION_POINTER_DOWN -> {
+                                parent?.requestDisallowInterceptTouchEvent(true)
+                            }
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                parent?.requestDisallowInterceptTouchEvent(false)
                             }
                         }
+                        latestHandleMotion(event)
+                        return true
+                    }
 
-                        // Prune any stale PointerId dropped/cancelled by Android (palm rejection / system cancel)
-                        // without ever interrupting other still-pressed chord fingers!
-                        if (pointerToPitch.isNotEmpty()) {
-                            var staleIds: MutableList<PointerId>? = null
-                            for (trackedId in pointerToPitch.keys) {
-                                if (trackedId !in presentIds) {
-                                    if (staleIds == null) staleIds = ArrayList(2)
-                                    staleIds.add(trackedId)
-                                }
-                            }
-                            if (staleIds != null) {
-                                for (staleId in staleIds) {
-                                    val oldPitch = pointerToPitch.remove(staleId)
-                                    if (oldPitch != null) {
-                                        releaseLocal(oldPitch)
-                                    }
-                                }
-                            }
+                    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+                        super.onWindowFocusChanged(hasWindowFocus)
+                        if (!hasWindowFocus) {
+                            latestReleaseAll()
                         }
                     }
+
+                    override fun onDetachedFromWindow() {
+                        super.onDetachedFromWindow()
+                        latestReleaseAll()
+                    }
                 }
-            }
-    ) {
+            },
+            modifier = Modifier.fillMaxSize()
+        )
         Canvas(modifier = Modifier.fillMaxSize()) {
             if (rowSizePx.width <= 1 || rowSizePx.height <= 1) return@Canvas
             val accent = Color(activeTrackColor)
@@ -1721,6 +2036,24 @@ private fun PianoKeybedRow(
                             topLeft = Offset(topLeft.x, keySize.height - solidBandH),
                             size = Size(keySize.width, solidBandH),
                             cornerRadius = CornerRadius(4.dp.toPx())
+                        )
+                    }
+
+                    val wkAtLevel = if (aftertouchEnabled && aftertouchYEnabled && isPressed) (activeAftertouchLevels[wk.pitch] ?: 0f) else 0f
+                    if (wkAtLevel > 0.02f) {
+                        val barH = (keySize.height * wkAtLevel.coerceIn(0f, 1f)).coerceAtLeast(3.dp.toPx())
+                        drawRoundRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.25f + 0.35f * wkAtLevel),
+                                    accent.copy(alpha = 0.85f)
+                                ),
+                                startY = keySize.height - barH,
+                                endY = keySize.height
+                            ),
+                            topLeft = Offset(topLeft.x, keySize.height - barH),
+                            size = Size(keySize.width, barH),
+                            cornerRadius = corner
                         )
                     }
 
@@ -1797,6 +2130,24 @@ private fun PianoKeybedRow(
                             topLeft = Offset(topLeft.x, keySize.height - solidBandH),
                             size = Size(keySize.width, solidBandH),
                             cornerRadius = CornerRadius(3.5.dp.toPx())
+                        )
+                    }
+
+                    val bkAtLevel = if (aftertouchEnabled && aftertouchYEnabled && isPressed) (activeAftertouchLevels[bk.pitch] ?: 0f) else 0f
+                    if (bkAtLevel > 0.02f) {
+                        val barH = (keySize.height * bkAtLevel.coerceIn(0f, 1f)).coerceAtLeast(3.dp.toPx())
+                        drawRoundRect(
+                            brush = Brush.verticalGradient(
+                                colors = listOf(
+                                    Color.White.copy(alpha = 0.30f + 0.40f * bkAtLevel),
+                                    accent.copy(alpha = 0.90f)
+                                ),
+                                startY = keySize.height - barH,
+                                endY = keySize.height
+                            ),
+                            topLeft = Offset(topLeft.x, keySize.height - barH),
+                            size = Size(keySize.width, barH),
+                            cornerRadius = corner
                         )
                     }
 

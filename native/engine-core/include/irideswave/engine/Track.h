@@ -45,11 +45,13 @@ struct AudioClipData {
 struct PitchAutomationPoint {
     double songBeat{0.0};
     float bipolarBend{0.0f}; // [-1.0 .. +1.0] mapped to +/- 12 semitones
+    bool isEndBoundary{false};
 };
 
 struct TrackAutomationPoint {
     double songBeat{0.0};
     float value{0.5f}; // normalized [0.0 .. 1.0]
+    bool isEndBoundary{false};
 };
 
 /**
@@ -76,7 +78,9 @@ struct TrackAutomationSet {
 
     std::array<std::vector<TrackAutomationPoint>, kLaneCount> lanes{};
 
-    // Control points only affect the curve from the first point onward; prior beats stay untouched.
+    // Clip-scoped automation sampling: active only within [clipStart, clipEnd) segments;
+    // outside any automated clip (before first point, in gaps after clip end, or past last clip end),
+    // returns false so the track cleanly restores its baseline parameter!
     bool sampleLane(size_t laneIdx, double songBeat, float& outVal) const noexcept {
         if (laneIdx >= kLaneCount) return false;
         const auto& pts = lanes[laneIdx];
@@ -84,7 +88,11 @@ struct TrackAutomationSet {
         if (songBeat < pts.front().songBeat - 1e-9) {
             return false;
         }
-        if (songBeat >= pts.back().songBeat) {
+        if (songBeat >= pts.back().songBeat - 1e-9) {
+            // If the last point is a clip-end boundary sentinel (or past clip end), clip automation ended -> restore baseline!
+            if (pts.back().isEndBoundary) {
+                return false;
+            }
             outVal = pts.back().value;
             return true;
         }
@@ -97,6 +105,10 @@ struct TrackAutomationSet {
         }
         const auto& a = pts[lo];
         const auto& b = pts[hi];
+        // A clip end-boundary sentinel followed by a later clip's start point represents an unautomated gap between clips.
+        if (a.isEndBoundary && !b.isEndBoundary) {
+            return false;
+        }
         const double span = b.songBeat - a.songBeat;
         if (span <= 1e-6) {
             outVal = b.value;

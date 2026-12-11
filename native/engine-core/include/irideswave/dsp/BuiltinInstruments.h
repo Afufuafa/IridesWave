@@ -54,6 +54,7 @@ private:
         float env{0.0f};
         float hammerEnv{0.0f};
         float lpState{0.0f};
+        float aftertouch{0.0f};
         uint32_t rng{1234567u};
     };
 
@@ -61,6 +62,9 @@ private:
     std::array<Voice, kMaxVoices> voices_{};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> preset_{0.0f};
@@ -184,6 +188,7 @@ private:
         float env{0.0f};
         float lpL{0.0f}, lpR{0.0f};
         float form1L{0.0f}, form2L{0.0f};
+        float aftertouch{0.0f};
         uint32_t rng{9876543u};
     };
 
@@ -191,6 +196,9 @@ private:
     std::array<Voice, kMaxVoices> voices_{};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> section_{0.0f};
@@ -244,12 +252,16 @@ private:
         float modEnv{0.0f};
         float lastMod{0.0f};
         float lpState{0.0f};
+        float aftertouch{0.0f};
     };
 
     static constexpr int32_t kMaxVoices = 16;
     std::array<Voice, kMaxVoices> voices_{};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> preset_{0.0f};
@@ -300,12 +312,16 @@ private:
         float env{0.0f};
         float f1Ic1{0.0f}, f1Ic2{0.0f};
         float f2Ic1{0.0f}, f2Ic2{0.0f};
+        float aftertouch{0.0f};
     };
 
     static constexpr int32_t kMaxVoices = 12;
     std::array<Voice, kMaxVoices> voices_{};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> preset_{0.0f};
@@ -368,6 +384,9 @@ private:
     std::array<Voice, kMaxVoices> voices_{};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> preset_{0.0f};
@@ -417,6 +436,7 @@ private:
         double ageSec{0.0};
         double p1{0.0}, p2{0.0}, p3{0.0}, p4{0.0};
         float env{0.0f};
+        float aftertouch{0.0f};
     };
 
     static constexpr int32_t kMaxVoices = 16;
@@ -424,6 +444,9 @@ private:
     double sampleRate_{kDefaultSampleRate};
     double tremPhase_{0.0};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> preset_{0.0f};
@@ -479,6 +502,7 @@ private:
         float lpState{0.0f};
         float bodyState{0.0f};
         float env{0.0f};
+        float aftertouch{0.0f};
         uint32_t rng{9876543u};
     };
 
@@ -486,6 +510,9 @@ private:
     std::array<Voice, kMaxVoices> voices_{};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
     bool sustainPedal_{false};
 
     std::atomic<float> preset_{0.0f};
@@ -540,6 +567,9 @@ private:
     float lpIc2_{0.0f};
     double sampleRate_{kDefaultSampleRate};
     float pitchBendSemis_{0.0f};
+    float channelPressure_{0.0f};
+    float modWheel_{0.0f};
+    float brightnessCc_{0.0f};
 
     std::atomic<float> preset_{0.0f};
     std::atomic<float> punch_{0.62f};

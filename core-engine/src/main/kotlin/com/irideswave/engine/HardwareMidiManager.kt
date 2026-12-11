@@ -26,6 +26,8 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
         fun onMidiNoteOff(pitch: Int)
         fun onMidiCc(ccNumber: Int, normalizedValue: Float)
         fun onMidiPitchBend(bipolarValue: Float)
+        fun onMidiPolyAftertouch(pitch: Int, pressure01: Float) {}
+        fun onMidiChannelPressure(pressure01: Float) {}
     }
 
     private val tag = "HardwareMidiManager"
@@ -309,8 +311,16 @@ class HardwareMidiManager(context: Context) : AutoCloseable {
                     handleNoteOff(l, d1, msgCh1Based)
                     true
                 }
+                0xA0 -> {
+                    l.onMidiPolyAftertouch(d1, d2 / 127f)
+                    true
+                }
                 0xB0 -> {
                     l.onMidiCc(d1, d2 / 127f)
+                    true
+                }
+                0xD0 -> {
+                    l.onMidiChannelPressure(d1 / 127f)
                     true
                 }
                 0xE0 -> {

@@ -63,14 +63,16 @@ static void testMidi2UmpRoundtrip() {
     buf.push(MidiEvent::cc(24, 1, 74, 0.6f));
     buf.push(MidiEvent::pitchBend(32, 0, -0.5f));
     buf.push(MidiEvent::param(40, kFilterCutoff, 0.73f));
+    buf.push(MidiEvent::polyAftertouch(44, 0, 60, 0.8f));
+    buf.push(MidiEvent::channelPressure(48, 0, 0.65f));
 
     uint32_t words[32]{};
     const int32_t wordCount = buf.encodeToUmp(words, 32);
-    EXPECT_TRUE(wordCount == 10);
+    EXPECT_TRUE(wordCount == 14);
 
     int32_t idx = 0;
-    MidiEvent decoded[5];
-    for (int i = 0; i < 5; ++i) {
+    MidiEvent decoded[7];
+    for (int i = 0; i < 7; ++i) {
         EXPECT_TRUE(MidiEvent::fromUmp(words, wordCount, idx, 0, decoded[i]));
     }
     EXPECT_TRUE(decoded[0].kind == UmpMessageKind::NoteOn && decoded[0].noteOrCc == 64 && decoded[0].channel == 2);
@@ -82,6 +84,10 @@ static void testMidi2UmpRoundtrip() {
     EXPECT_NEAR(decoded[3].value, -0.5f, 0.001f);
     EXPECT_TRUE(decoded[4].kind == UmpMessageKind::ParamChange && decoded[4].paramId == kFilterCutoff);
     EXPECT_NEAR(decoded[4].value, 0.73f, 0.001f);
+    EXPECT_TRUE(decoded[5].kind == UmpMessageKind::PolyAftertouch && decoded[5].noteOrCc == 60);
+    EXPECT_NEAR(decoded[5].value, 0.8f, 0.001f);
+    EXPECT_TRUE(decoded[6].kind == UmpMessageKind::ChannelPressure);
+    EXPECT_NEAR(decoded[6].value, 0.65f, 0.001f);
 
     std::cout << "[PASS] Midi2UmpRoundtrip\n";
 }

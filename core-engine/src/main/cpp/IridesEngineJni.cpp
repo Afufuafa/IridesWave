@@ -929,8 +929,15 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackPitchEnvelope(
         jfloat* vs = env->GetFloatArrayElements(bipolarBends, nullptr);
         pts->reserve(static_cast<size_t>(count));
         for (jsize i = 0; i < count; ++i) {
-            pts->push_back(PitchAutomationPoint{bs[i], std::clamp(vs[i], -1.0f, 1.0f)});
+            const float rawV = vs[i];
+            const bool isEnd = rawV < -1.5f; // Sentinel <= -2.0f marks clip end boundary
+            const float clamped = isEnd ? 0.0f : std::clamp(rawV, -1.0f, 1.0f);
+            pts->push_back(PitchAutomationPoint{bs[i], clamped, isEnd});
         }
+        std::stable_sort(pts->begin(), pts->end(), [](const PitchAutomationPoint& a, const PitchAutomationPoint& b) {
+            if (a.songBeat != b.songBeat) return a.songBeat < b.songBeat;
+            return a.isEndBoundary && !b.isEndBoundary; // End boundary of preceding clip precedes start of touching next clip
+        });
         env->ReleaseDoubleArrayElements(songBeats, bs, JNI_ABORT);
         env->ReleaseFloatArrayElements(bipolarBends, vs, JNI_ABORT);
     }
@@ -961,10 +968,14 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetTrackAutomation(
             auto& dst = autoSet->lanes[lane];
             dst.reserve(static_cast<size_t>(cnt));
             for (jsize k = 0; k < cnt && cursor < totalPts; ++k, ++cursor) {
-                dst.push_back(TrackAutomationPoint{beats[cursor], std::clamp(vals[cursor], 0.0f, 1.0f)});
+                const float rawV = vals[cursor];
+                const bool isEnd = rawV < -0.5f; // Sentinel -1.0f marks clip end boundary
+                const float clamped = isEnd ? 0.5f : std::clamp(rawV, 0.0f, 1.0f);
+                dst.push_back(TrackAutomationPoint{beats[cursor], clamped, isEnd});
             }
             std::stable_sort(dst.begin(), dst.end(), [](const TrackAutomationPoint& a, const TrackAutomationPoint& b) {
-                return a.songBeat < b.songBeat;
+                if (a.songBeat != b.songBeat) return a.songBeat < b.songBeat;
+                return a.isEndBoundary && !b.isEndBoundary; // End boundary precedes start of touching next clip
             });
         }
 
@@ -1012,6 +1023,24 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSendPitchBend(JNIEnv*, jobjec
                                                              jint trackIndex, jfloat bipolarValue) {
     if (auto h = fromHandle(handle)) {
         h->engine.sendRealtimeMidi(trackIndex, MidiEvent::pitchBend(0, 0, bipolarValue));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSendPolyAftertouch(JNIEnv*, jobject, jlong handle,
+                                                                  jint trackIndex, jint pitch, jfloat pressure) {
+    if (auto h = fromHandle(handle)) {
+        h->engine.sendRealtimeMidi(
+            trackIndex,
+            MidiEvent::polyAftertouch(0, 0, static_cast<uint8_t>(pitch & 0x7F), pressure));
+    }
+}
+
+JNIEXPORT void JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSendChannelPressure(JNIEnv*, jobject, jlong handle,
+                                                                   jint trackIndex, jfloat pressure) {
+    if (auto h = fromHandle(handle)) {
+        h->engine.sendRealtimeMidi(trackIndex, MidiEvent::channelPressure(0, 0, pressure));
     }
 }
 

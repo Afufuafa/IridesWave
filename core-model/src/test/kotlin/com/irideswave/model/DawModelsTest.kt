@@ -3,6 +3,7 @@ package com.irideswave.model
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -76,6 +77,8 @@ class DawModelsTest {
             surfaceSkin = SurfaceSkin.MORANDI_LIGHT,
             accentPreset = AccentPreset.MORANDI_SAGE,
             uiScale = 1.15f,
+            uiButtonScale = 1.10f,
+            uiSpacingScale = 0.85f,
             trackColorMode = TrackColorMode.FIXED,
             fixedTrackColorHex = 0xFFC8929A,
             trackColorPalette = TrackColorPalette.WARM_SUNSET,
@@ -86,11 +89,23 @@ class DawModelsTest {
         assertEquals(settings.surfaceSkin, decodedSettings.surfaceSkin)
         assertEquals(settings.accentPreset, decodedSettings.accentPreset)
         assertEquals(1.15f, decodedSettings.uiScale, 0.01f)
+        assertEquals(1.10f, decodedSettings.uiButtonScale, 0.01f)
+        assertEquals(0.85f, decodedSettings.uiSpacingScale, 0.01f)
         assertEquals(TrackColorMode.FIXED, decodedSettings.trackColorMode)
         assertEquals(0xFFC8929A, decodedSettings.fixedTrackColorHex)
         assertEquals(TrackColorPalette.WARM_SUNSET, decodedSettings.trackColorPalette)
         assertEquals(290f, decodedSettings.layout.trackHeaderWidthDp, 0.1f)
         assertEquals(0.45f, decodedSettings.layout.bottomPanelRatio, 0.01f)
+
+        // UI zoom now reaches 60% and the button/spacing coefficients clamp to their documented ranges.
+        val clampedSettings = ProjectSerializer.decodeSettings(
+            ProjectSerializer.encodeSettings(
+                DawSettingsModel(uiScale = 0.50f, uiButtonScale = 1.50f, uiSpacingScale = 0.30f)
+            )
+        )
+        assertEquals(0.60f, clampedSettings.uiScale, 1e-4f)
+        assertEquals(1.20f, clampedSettings.uiButtonScale, 1e-4f)
+        assertEquals(0.60f, clampedSettings.uiSpacingScale, 1e-4f)
     }
 
     @Test
@@ -128,13 +143,16 @@ class DawModelsTest {
             colorHex = 0xFFEF5350
         )
         assertNotNull(clip)
-        assertEquals(4.0, clip!!.startBeat, 1e-6)
-        assertEquals(4.0, clip.lengthBeats, 1e-6)
+        // Clip now starts at the EXACT armed record position (4.2), not the bar line (4.0), and the
+        // visible length is the exact recorded span while loopLengthBeats stays bar-aligned for looping.
+        assertEquals(4.2, clip!!.startBeat, 1e-6)
+        assertEquals(2.3, clip.lengthBeats, 1e-6)
+        assertEquals(4.0, clip.loopLengthBeats, 1e-6)
         assertEquals(2, clip.notes.size)
         assertEquals(60, clip.notes[0].pitch)
-        assertEquals(0.25, clip.notes[0].startBeat, 1e-6)
+        assertEquals(0.05, clip.notes[0].startBeat, 1e-6)
         assertEquals(64, clip.notes[1].pitch)
-        assertEquals(1.5, clip.notes[1].startBeat, 1e-6)
+        assertEquals(1.3, clip.notes[1].startBeat, 1e-6)
     }
 
     @Test
@@ -212,6 +230,11 @@ class DawModelsTest {
             animationSpeed = AnimationSpeed.OFF,
             uiScale = 1.15f,
             pianoSustainMode = PianoSustainMode.TOGGLE,
+            pianoAftertouchEnabled = true,
+            pianoAftertouchYTarget = PianoAftertouchYTarget.POLY_AFTERTOUCH,
+            pianoAftertouchXTarget = PianoAftertouchXTarget.CC1_VIBRATO,
+            pianoVibratoRangeSemitones = 1.25f,
+            pianoAftertouchSensitivity = 1.4f,
             clipDoubleTapAction = ClipDoubleTapAction.CONTEXT_MENU,
             layout = WorkspaceLayoutConfig(pianoHeightDp = 480f, pianoDualRow = true)
         )
@@ -219,6 +242,11 @@ class DawModelsTest {
         assertEquals(AnimationSpeed.OFF, decodedSettings.animationSpeed)
         assertEquals(1.15f, decodedSettings.uiScale, 1e-4f)
         assertEquals(PianoSustainMode.TOGGLE, decodedSettings.pianoSustainMode)
+        assertTrue(decodedSettings.pianoAftertouchEnabled)
+        assertEquals(PianoAftertouchYTarget.POLY_AFTERTOUCH, decodedSettings.pianoAftertouchYTarget)
+        assertEquals(PianoAftertouchXTarget.CC1_VIBRATO, decodedSettings.pianoAftertouchXTarget)
+        assertEquals(1.25f, decodedSettings.pianoVibratoRangeSemitones, 1e-4f)
+        assertEquals(1.4f, decodedSettings.pianoAftertouchSensitivity, 1e-4f)
         assertEquals(ClipDoubleTapAction.CONTEXT_MENU, decodedSettings.clipDoubleTapAction)
         assertEquals(480f, decodedSettings.layout.pianoHeightDp, 1e-4f)
         assertTrue(decodedSettings.layout.pianoDualRow)
@@ -2655,7 +2683,7 @@ class DawModelsTest {
 
     @Test
     fun aapDeviceAndNewSettingsRoundtripInSerializer() {
-        assertEquals("0.4.4", ProjectSerializer.APP_VERSION_TAG)
+        assertEquals("0.4.5", ProjectSerializer.APP_VERSION_TAG)
 
         val aapDev = DeviceModel(
             slotIndex = 0,
@@ -2855,9 +2883,11 @@ class DawModelsTest {
         recorder.onNoteOn(60, 0.9f, 4.0)
         val preview = recorder.updatePlayhead(5.0)
         assertNotNull(preview)
-        assertEquals(3.0, preview!!.startBeat, 1e-6)
+        // Preview starts at the exact record position (3.2) and its end must not overshoot the playhead.
+        assertEquals(3.2, preview!!.startBeat, 1e-6)
+        assertEquals(5.0, preview.currentEndBeat, 1e-6)
         assertEquals(1, preview.notes.size)
-        assertEquals(1.0, preview.notes[0].startBeat, 1e-6)
+        assertEquals(0.8, preview.notes[0].startBeat, 1e-6)
 
         // Transient pre-wrap glitch (< recordStartBeat 3.2) during onNoteOff must clamp to latestBeat (5.0),
         // NOT collapse backwards to recordStartBeat (3.2) which would be < startBeatAbs (4.0)!
@@ -2874,19 +2904,21 @@ class DawModelsTest {
             colorHex = 0xFF879ED1L
         )
         assertNotNull(clip)
-        // Bar-aligned to 3/4: startBeat = 3.0, spans 3.0..6.5 -> ceil(3.5 / 3.0) = 2 bars = 6.0 beats
-        assertEquals(3.0, clip!!.startBeat, 1e-6)
-        assertEquals(6.0, clip.lengthBeats, 1e-6)
+        // Clip starts at the exact armed record position (3.2) and the visible length is the exact
+        // recorded span 3.2..6.5; loopLengthBeats stays bar-aligned (ceil(3.3/3)=2 bars => 6.0).
+        assertEquals(3.2, clip!!.startBeat, 1e-6)
+        assertEquals(3.3, clip.lengthBeats, 1e-6)
+        assertEquals(6.0, clip.loopLengthBeats, 1e-6)
         assertEquals(2, clip.notes.size)
 
-        // Note 1: abs 4.0..5.0 -> rel start 1.0, duration 1.0
+        // Note 1: abs 4.0..5.0 -> rel start 0.8, duration 1.0
         assertEquals(60, clip.notes[0].pitch)
-        assertEquals(1.0, clip.notes[0].startBeat, 1e-6)
+        assertEquals(0.8, clip.notes[0].startBeat, 1e-6)
         assertEquals(1.0, clip.notes[0].durationBeats, 1e-6)
 
-        // Note 2: abs 5.0..6.5 -> rel start 2.0, duration 1.5
+        // Note 2: abs 5.0..6.5 -> rel start 1.8, duration 1.5
         assertEquals(64, clip.notes[1].pitch)
-        assertEquals(2.0, clip.notes[1].startBeat, 1e-6)
+        assertEquals(1.8, clip.notes[1].startBeat, 1e-6)
         assertEquals(1.5, clip.notes[1].durationBeats, 1e-6)
     }
 
@@ -3036,5 +3068,234 @@ class DawModelsTest {
         assertEquals(TrackType.VOCAL, vocalProj.tracks.single().trackType)
         assertTrue(vocalProj.tracks.single().devices.isNotEmpty())
         assertEquals(customVb.id, vocalProj.tracks.single().devices.first().packageName)
+    }
+
+    @Test
+    fun dockingWorkspaceSnapshotRoundtripsAndTreeOpsBehave() {
+        val default = DockTreeOps.defaultSnapshot()
+        assertEquals(
+            setOf(
+                DockPanelId.LIBRARY,
+                DockPanelId.ARRANGEMENT,
+                DockPanelId.DEVICE_RACK,
+                DockPanelId.PIANO_ROLL,
+                DockPanelId.AI_ASSISTANT
+            ),
+            default.allPanels
+        )
+        assertEquals(4, DockTreeOps.groupPaths(default.root).size)
+
+        val encoded = DockLayoutCodec.encode(default)
+        val decoded = DockLayoutCodec.decode(encoded)
+        assertEquals(default, decoded)
+        assertNull(DockLayoutCodec.decode(""))
+        assertNull(DockLayoutCodec.decode("garbage"))
+
+        // Removing a panel prunes the tree and keeps the remaining panels
+        val withoutLibrary = DockTreeOps.removePanel(default.root, DockPanelId.LIBRARY)
+        assertNotNull(withoutLibrary)
+        assertFalse(withoutLibrary!!.panels.contains(DockPanelId.LIBRARY))
+        assertEquals(4, withoutLibrary.panels.size)
+
+        // Centre-drop merges two panels into one tab group
+        val aiGroupPath = DockTreeOps.groupPaths(default.root).last()
+        val merged = DockTreeOps.movePanel(
+            node = default.root,
+            panel = DockPanelId.DEVICE_RACK,
+            targetPath = aiGroupPath,
+            zone = DockDropZone.CENTER
+        )
+        assertNotNull(merged)
+        val aiGroup = DockTreeOps.groupAt(merged!!, aiGroupPath)
+        assertNotNull(aiGroup)
+        assertTrue(aiGroup!!.tabs.contains(DockPanelId.AI_ASSISTANT))
+        assertTrue(aiGroup.tabs.contains(DockPanelId.DEVICE_RACK))
+        assertEquals(DockPanelId.DEVICE_RACK, aiGroup.active)
+
+        // Edge-drop creates a new split with a single-panel group
+        val arrangementPath = DockTreeOps.groupPaths(default.root)
+            .first { DockTreeOps.groupAt(default.root, it)?.active == DockPanelId.ARRANGEMENT }
+        val split = DockTreeOps.movePanel(
+            node = default.root,
+            panel = DockPanelId.AI_ASSISTANT,
+            targetPath = arrangementPath,
+            zone = DockDropZone.LEFT
+        )
+        assertNotNull(split)
+        val splitGroups = DockTreeOps.groupPaths(split!!).mapNotNull { DockTreeOps.groupAt(split, it) }
+        val aiAfterSplit = splitGroups.firstOrNull { DockPanelId.AI_ASSISTANT in it.tabs }
+        assertNotNull(aiAfterSplit)
+        assertEquals(listOf(DockPanelId.AI_ASSISTANT), aiAfterSplit!!.tabs)
+        assertTrue(splitGroups.any { DockPanelId.ARRANGEMENT in it.tabs })
+        // Every remaining panel is still present exactly once after the structural change
+        assertEquals(5, split.panels.size)
+
+        // Detach to a floating window and dock it back
+        val floating = DockTreeOps.detachToFloating(
+            snapshot = default,
+            panel = DockPanelId.LIBRARY,
+            xDp = 120f,
+            yDp = 80f,
+            widthDp = 420f,
+            heightDp = 320f
+        )
+        assertNotNull(floating)
+        assertFalse(floating!!.root.panels.contains(DockPanelId.LIBRARY))
+        assertEquals(1, floating.floating.size)
+        val floatingEncoded = DockLayoutCodec.encode(floating)
+        assertEquals(floating, DockLayoutCodec.decode(floatingEncoded))
+
+        val redocked = DockTreeOps.dockFloatingBack(
+            snapshot = floating,
+            panel = DockPanelId.LIBRARY,
+            targetPath = DockTreeOps.groupPaths(floating.root).first(),
+            zone = DockDropZone.CENTER
+        )
+        assertNotNull(redocked)
+        assertTrue(redocked!!.root.panels.contains(DockPanelId.LIBRARY))
+        assertTrue(redocked.floating.isEmpty())
+
+        // Floating windows remember their origin slot so "dock back" returns there instead of the top-left
+        val originFloat = DockTreeOps.detachToFloating(
+            snapshot = default,
+            panel = DockPanelId.PIANO_ROLL,
+            xDp = 40f,
+            yDp = 30f,
+            widthDp = 380f,
+            heightDp = 260f,
+            originPath = "011"
+        )
+        assertNotNull(originFloat)
+        val originWindow = originFloat!!.floating.single()
+        assertEquals("011", originWindow.originPath)
+        assertEquals(originFloat, DockLayoutCodec.decode(DockLayoutCodec.encode(originFloat)))
+        assertEquals("011", DockTreeOps.resolveDockBackPath(originFloat, originWindow))
+
+        // AAP plugin GUI windows persist alongside the dock tree
+        val withPlugin = default.copy(
+            pluginWindows = listOf(DockPluginWindow(2, 1, 80f, 60f, 520f, 380f, 3))
+        )
+        val pluginDecoded = DockLayoutCodec.decode(DockLayoutCodec.encode(withPlugin))
+        assertNotNull(pluginDecoded)
+        assertEquals(withPlugin, pluginDecoded)
+        assertEquals(3, pluginDecoded!!.pluginWindows.single().zIndex)
+        assertEquals(2, pluginDecoded.pluginWindows.single().trackIndex)
+
+        // Ratio clamping keeps splits usable
+        val clamped = DockTreeOps.setRatio(default.root, "0", 0.99f)
+        val splitNode = DockTreeOps.nodeAt(clamped, "0") as DockNode.Split
+        assertEquals(DockTreeOps.MAX_RATIO, splitNode.ratio)
+
+        // Re-enabling the workspace restores any missing panels
+        val restored = DockTreeOps.ensurePanels(
+            DockSnapshot(withoutLibrary!!),
+            listOf(DockPanelId.LIBRARY)
+        )
+        assertTrue(restored.root.panels.contains(DockPanelId.LIBRARY))
+    }
+
+    @Test
+    fun dockingWorkspaceSettingsRoundtripAndFallbackDefaults() {
+        val defaults = DawSettingsModel()
+        assertTrue(defaults.enableDockingWorkspace)
+        assertEquals("", defaults.dockLayoutEncoded)
+        assertTrue(defaults.dockPresets.isEmpty())
+
+        val encoded = DockLayoutCodec.encode(DockTreeOps.defaultSnapshot())
+        val custom = defaults.copy(
+            enableDockingWorkspace = false,
+            dockLayoutEncoded = encoded,
+            dockPresets = listOf(DockLayoutPreset("Wide", encoded))
+        )
+        val decoded = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(custom))
+        assertFalse(decoded.enableDockingWorkspace)
+        assertEquals(encoded, decoded.dockLayoutEncoded)
+        assertEquals(1, decoded.dockPresets.size)
+        assertEquals("Wide", decoded.dockPresets.first().name)
+        assertEquals(DockTreeOps.defaultSnapshot(), DockLayoutCodec.decode(decoded.dockLayoutEncoded))
+
+        // Legacy settings JSON without the new keys must default to "docking enabled"
+        val legacy = ProjectSerializer.encodeSettings(custom)
+            .replace(Regex("\"enableDockingWorkspace\"\\s*:\\s*(true|false),?"), "")
+        assertTrue(ProjectSerializer.decodeSettings(legacy).enableDockingWorkspace)
+    }
+
+    @Test
+    fun browserStyleDockReorderGutterSplitMultiTabFloatAndRackOrientationWork() {
+        val default = DockTreeOps.defaultSnapshot()
+        val bottomGroupPath = DockTreeOps.groupPaths(default.root)
+            .first { DockTreeOps.groupAt(default.root, it)?.tabs?.contains(DockPanelId.DEVICE_RACK) == true }
+
+        // 1. Same-group tab reorder: move DEVICE_RACK after PIANO_ROLL
+        val reordered = DockTreeOps.reorderTabInGroup(default.root, bottomGroupPath, DockPanelId.DEVICE_RACK, 2)
+        val groupAfterReorder = DockTreeOps.groupAt(reordered, bottomGroupPath)!!
+        assertEquals(listOf(DockPanelId.PIANO_ROLL, DockPanelId.DEVICE_RACK), groupAfterReorder.tabs)
+        assertEquals(DockPanelId.DEVICE_RACK, groupAfterReorder.active)
+
+        // 2. Cross-group tab insert at index 0
+        val inserted = DockTreeOps.moveAnyPanelToDock(
+            snapshot = default,
+            panel = DockPanelId.LIBRARY,
+            targetPath = bottomGroupPath,
+            zone = DockDropZone.CENTER,
+            insertIndex = 0
+        )!!
+        val targetGroup = inserted.root.let { r ->
+            DockTreeOps.groupPaths(r).mapNotNull { DockTreeOps.groupAt(r, it) }
+                .first { DockPanelId.DEVICE_RACK in it.tabs }
+        }
+        assertEquals(listOf(DockPanelId.LIBRARY, DockPanelId.DEVICE_RACK, DockPanelId.PIANO_ROLL), targetGroup.tabs)
+        assertEquals(DockPanelId.LIBRARY, targetGroup.active)
+
+        // 3. Gutter split at root split path creates a new independent pane
+        val gutterSplit = DockTreeOps.moveAnyPanelToGutter(default, DockPanelId.AI_ASSISTANT, "")
+        assertNotNull(gutterSplit)
+        assertEquals(5, gutterSplit!!.allPanels.size)
+        assertTrue(DockTreeOps.groupPaths(gutterSplit.root).size >= 4)
+
+        // 4. Multi-tab floating window: detach LIBRARY, then merge PIANO_ROLL into that floating window
+        val detached = DockTreeOps.detachToFloating(
+            snapshot = default,
+            panel = DockPanelId.LIBRARY,
+            xDp = 40f,
+            yDp = 50f,
+            widthDp = 420f,
+            heightDp = 320f,
+            originPath = "00"
+        )!!
+        val multiFloat = DockTreeOps.moveAnyPanelToFloatingWindow(
+            snapshot = detached,
+            panel = DockPanelId.PIANO_ROLL,
+            targetWindowIndex = 0,
+            insertIndex = 1
+        )!!
+        assertEquals(1, multiFloat.floating.size)
+        assertEquals(listOf(DockPanelId.LIBRARY, DockPanelId.PIANO_ROLL), multiFloat.floating.single().tabs)
+        assertEquals(DockPanelId.PIANO_ROLL, multiFloat.floating.single().active)
+
+        // Encode/decode preserves multi-tab floating windows cleanly
+        val rt = DockLayoutCodec.decode(DockLayoutCodec.encode(multiFloat))
+        assertEquals(multiFloat, rt)
+
+        // 5. RackLayoutOrientation roundtrip
+        val settings = DawSettingsModel(rackLayoutOrientation = RackLayoutOrientation.VERTICAL)
+        val decodedSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(settings))
+        assertEquals(RackLayoutOrientation.VERTICAL, decodedSettings.rackLayoutOrientation)
+
+        // 6. Toggling Library & AI Assistant off and back on restores them at their natural outer
+        //    edges with default proportions (~0.22 left / ~0.76 split so right is ~0.24), not 50/50!
+        val noLib = DockTreeOps.togglePanel(default, DockPanelId.LIBRARY)!!
+        val libRestored = DockTreeOps.togglePanel(noLib, DockPanelId.LIBRARY)!!
+        assertTrue(libRestored.root.panels.contains(DockPanelId.LIBRARY))
+        val noAi = DockTreeOps.togglePanel(libRestored, DockPanelId.AI_ASSISTANT)!!
+        val aiRestored = DockTreeOps.togglePanel(noAi, DockPanelId.AI_ASSISTANT)!!
+        val outerSplit = aiRestored.root as DockNode.Split
+        assertEquals(DockSplitAxis.HORIZONTAL, outerSplit.axis)
+        assertTrue("AI assistant right split should reserve ~24% width, got ${1f - outerSplit.ratio}", outerSplit.ratio >= 0.70f)
+        assertEquals(setOf(DockPanelId.AI_ASSISTANT), outerSplit.second.panels)
+        val leftInner = outerSplit.first as DockNode.Split
+        assertEquals(DockSplitAxis.HORIZONTAL, leftInner.axis)
+        assertEquals(setOf(DockPanelId.LIBRARY), leftInner.first.panels)
+        assertTrue("Library left split should reserve ~22-30% width, got ${leftInner.ratio}", leftInner.ratio <= 0.35f)
     }
 }

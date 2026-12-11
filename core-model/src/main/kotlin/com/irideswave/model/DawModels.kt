@@ -110,6 +110,20 @@ enum class PianoSustainMode {
     TOGGLE
 }
 
+enum class PianoAftertouchYTarget {
+    CHANNEL_PRESSURE,
+    POLY_AFTERTOUCH,
+    CC1_MODULATION,
+    CC74_BRIGHTNESS,
+    OFF
+}
+
+enum class PianoAftertouchXTarget {
+    PITCH_BEND_VIBRATO,
+    CC1_VIBRATO,
+    OFF
+}
+
 enum class ClipDoubleTapAction {
     TOGGLE_SELECT,
     CONTEXT_MENU,
@@ -331,6 +345,12 @@ enum class AppScreenOrientation {
     AUTO,
     LANDSCAPE,
     PORTRAIT
+}
+
+enum class RackLayoutOrientation {
+    AUTO,
+    HORIZONTAL,
+    VERTICAL
 }
 
 enum class ClipNotePreviewColorMode {
@@ -874,7 +894,9 @@ data class DawSettingsModel(
     val glassOpacity: Float = 0.88f,          // 0.55..1.00 frosted glass surface translucency
     val cornerRadiusScale: Float = 1.0f,      // 0.40..1.40 studio crisp -> liquid pill
     val surfaceContrast: Float = 1.0f,        // 0.80..1.25 hairline border & panel separation
-    val uiScale: Float = 1.0f,
+    val uiScale: Float = 1.0f,                // 0.60..1.25 global UI zoom (density multiplier, popovers & dialogs included)
+    val uiButtonScale: Float = 1.0f,          // 0.70..1.20 button size coefficient
+    val uiSpacingScale: Float = 1.0f,         // 0.60..1.20 spacing / padding coefficient
     val animationSpeed: AnimationSpeed = AnimationSpeed.NORMAL,
     val trackColorMode: TrackColorMode = TrackColorMode.RANDOM_PALETTE,
     val fixedTrackColorHex: Long = 0xFF879ED1,
@@ -893,6 +915,11 @@ data class DawSettingsModel(
     val auditionNotesInPianoRoll: Boolean = true,
     val showKeyLabelsOnPiano: Boolean = true,
     val pianoSustainMode: PianoSustainMode = PianoSustainMode.HOLD,
+    val pianoAftertouchEnabled: Boolean = false,
+    val pianoAftertouchYTarget: PianoAftertouchYTarget = PianoAftertouchYTarget.CHANNEL_PRESSURE,
+    val pianoAftertouchXTarget: PianoAftertouchXTarget = PianoAftertouchXTarget.PITCH_BEND_VIBRATO,
+    val pianoVibratoRangeSemitones: Float = 0.75f,
+    val pianoAftertouchSensitivity: Float = 1.0f,
     val clipDoubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
     val trackDoubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
     val pluginDoubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
@@ -911,6 +938,10 @@ data class DawSettingsModel(
     val countInBeats: Int = 4,
     val countInSoundType: CountInSoundType = CountInSoundType.CLASSIC_CLICK,
     val recordOverdub: Boolean = false,
+    /** Metronome "only while recording" mode (linked to metronomeEnabled by the UI). */
+    val recordOnlyMetronome: Boolean = false,
+    /** When entering record while already playing, skip the count-in and start recording immediately. */
+    val skipCountInWhenPlaying: Boolean = false,
     val maxUndoSteps: Int = 64,
     val maxProjectSnapshots: Int = 20,        // Git-style persistent project snapshots cap (5..100)
     val autoSaveEnabled: Boolean = true,
@@ -955,7 +986,12 @@ data class DawSettingsModel(
     val defaultVocalVoicebankId: String = "",
     val defaultBlankProjectTrackType: TrackType = TrackType.MIDI,
     val screenOrientation: AppScreenOrientation = AppScreenOrientation.AUTO,
-    val recordAudioMonitorEnabled: Boolean = false
+    val recordAudioMonitorEnabled: Boolean = false,
+    // IDE-style dockable workspace (panel drag-out to floating windows, edge docking, tab groups)
+    val enableDockingWorkspace: Boolean = true,
+    val dockLayoutEncoded: String = "",
+    val dockPresets: List<DockLayoutPreset> = emptyList(),
+    val rackLayoutOrientation: RackLayoutOrientation = RackLayoutOrientation.AUTO
 )
 
 data class HardwareTrackLimitSpec(
@@ -1436,7 +1472,9 @@ data class ActiveRecordingPreview(
     val currentEndBeat: Double,
     val notes: List<MidiNoteModel>,
     val isAudioRecording: Boolean = false,
-    val waveformPeaks: List<Float> = emptyList()
+    val waveformPeaks: List<Float> = emptyList(),
+    /** Seconds covered by one waveform peak; keeps the live preview time-accurate while recording. */
+    val waveformPeakBucketSec: Double = 0.0
 )
 
 data class GhostNoteItem(

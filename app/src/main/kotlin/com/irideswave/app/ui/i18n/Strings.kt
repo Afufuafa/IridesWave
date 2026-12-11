@@ -9,11 +9,15 @@ import com.irideswave.model.AudioInputChannelMode
 import com.irideswave.model.ClipDoubleTapAction
 import com.irideswave.model.ClipNotePreviewColorMode
 import com.irideswave.model.CountInSoundType
+import com.irideswave.model.DockPanelId
 import com.irideswave.model.EnvelopeParamType
 import com.irideswave.model.FlexSyncMode
 import com.irideswave.model.GestureAction
+import com.irideswave.model.PianoAftertouchXTarget
+import com.irideswave.model.PianoAftertouchYTarget
 import com.irideswave.model.PianoSustainMode
 import com.irideswave.model.PlayheadFollowMode
+import com.irideswave.model.RackLayoutOrientation
 import com.irideswave.model.ResourceCategory
 import com.irideswave.model.ScaleType
 import com.irideswave.model.SurfaceSkin
@@ -197,6 +201,21 @@ interface AppStrings {
     val settingsScreenOrientation: String
     val settingsScreenOrientationDesc: String
     val screenOrientationName: (AppScreenOrientation) -> String
+    val settingsWorkspaceSection: String
+    val settingsDockingWorkspace: String
+    val settingsDockingWorkspaceDesc: String
+    val settingsDockingWorkspaceFallbackHint: String
+    val settingsRackLayoutOrientation: String
+    val settingsRackLayoutOrientationDesc: String
+    val rackLayoutOrientationName: (RackLayoutOrientation) -> String
+    val settingsDockLayoutPresets: String
+    val settingsDockSavePreset: String
+    val settingsDockResetLayout: String
+    val settingsDockPresetLoad: String
+    val settingsDockPresetDelete: String
+    val dockPanelTitle: (DockPanelId) -> String
+    val dockPanelNoTrackHint: String
+    val dockWorkspacePanelsMenu: String
     val audioSystemDefault: String
     val audioRefreshDevices: String
     val audioChannelModeName: (AudioInputChannelMode) -> String
@@ -312,6 +331,15 @@ interface AppStrings {
     val settingsRecordingSection: String
     val settingsPianoSustainMode: String
     val sustainModeName: (PianoSustainMode) -> String
+    val settingsFloatingPianoSection: String
+    val settingsPianoAftertouchEnabled: String
+    val settingsPianoAftertouchDesc: String
+    val settingsPianoAftertouchYTarget: String
+    val pianoAftertouchYName: (PianoAftertouchYTarget) -> String
+    val settingsPianoAftertouchXTarget: String
+    val pianoAftertouchXName: (PianoAftertouchXTarget) -> String
+    val settingsPianoVibratoRange: String
+    val settingsPianoAftertouchSens: String
     val settingsClipDoubleTap: String
     val clipDoubleTapName: (ClipDoubleTapAction) -> String
     // AAP Browser
@@ -841,6 +869,36 @@ object ZhStrings : AppStrings {
             AppScreenOrientation.PORTRAIT -> "竖屏"
         }
     }
+    override val settingsWorkspaceSection: String = "工作区"
+    override val settingsDockingWorkspace: String = "自由停靠工作区"
+    override val settingsDockingWorkspaceDesc: String = "开启后可拖动面板标签：拖到其他窗口标签栏可归入并调整顺序，拖到窗口间隙处可新开分屏窗口，拖到空白处变为自由浮动窗口；整套布局会自动保存。关闭后回到经典固定布局。"
+    override val settingsDockingWorkspaceFallbackHint: String = "提示：小屏设备与手机竖屏会自动使用经典固定布局以保证可用性。"
+    override val settingsRackLayoutOrientation: String = "机架排列方向"
+    override val settingsRackLayoutOrientationDesc: String = "自动模式下会根据当前机架宽高比自动切换横向或竖向排列"
+    override val rackLayoutOrientationName: (RackLayoutOrientation) -> String = { o ->
+        when (o) {
+            RackLayoutOrientation.AUTO -> "自动"
+            RackLayoutOrientation.HORIZONTAL -> "横向"
+            RackLayoutOrientation.VERTICAL -> "竖向"
+        }
+    }
+    override val settingsDockLayoutPresets: String = "布局预设"
+    override val settingsDockSavePreset: String = "保存当前布局"
+    override val settingsDockResetLayout: String = "恢复默认布局"
+    override val settingsDockPresetLoad: String = "载入"
+    override val settingsDockPresetDelete: String = "删除"
+    override val dockPanelTitle: (DockPanelId) -> String = { id ->
+        when (id) {
+            DockPanelId.LIBRARY -> "资源库"
+            DockPanelId.ARRANGEMENT -> "编曲窗"
+            DockPanelId.DEVICE_RACK -> "设备机架"
+            DockPanelId.PIANO_ROLL -> "钢琴卷帘"
+            DockPanelId.BOTTOM_DOCK -> "设备机架 / 钢琴卷帘"
+            DockPanelId.AI_ASSISTANT -> "Irides 编曲助手"
+        }
+    }
+    override val dockPanelNoTrackHint: String = "请先选择一条音轨以显示底部面板"
+    override val dockWorkspacePanelsMenu: String = "工作区面板"
     override val audioSystemDefault: String = "系统默认"
     override val audioRefreshDevices: String = "刷新设备"
     override val audioChannelModeName: (AudioInputChannelMode) -> String = { m ->
@@ -996,7 +1054,7 @@ object ZhStrings : AppStrings {
     override val recordOverdub: String = "叠加录制"
     override val countInLabel: String = "录制准备拍"
     override val countInBeatsLabel: (Int) -> String = { b -> if (b <= 0) "关闭" else "$b 拍" }
-    override val countInSoundLabel: String = "准备音音色"
+    override val countInSoundLabel: String = "节拍器 / 准备音音色"
     override val countInSoundName: (CountInSoundType) -> String = { t ->
         when (t) {
             CountInSoundType.CLASSIC_CLICK -> "经典节拍"
@@ -1035,6 +1093,29 @@ object ZhStrings : AppStrings {
             PianoSustainMode.TOGGLE -> "切换"
         }
     }
+    override val settingsFloatingPianoSection: String = "浮层钢琴"
+    override val settingsPianoAftertouchEnabled: String = "触后表情模式（锁定落指音高）"
+    override val settingsPianoAftertouchDesc: String = "开启后按住琴键锁定音高，纵向滑动输出触后，横向抖动揉弦触发颤音；关闭则保持横向滑奏切音。"
+    override val settingsPianoAftertouchYTarget: String = "Y 轴纵滑映射"
+    override val pianoAftertouchYName: (PianoAftertouchYTarget) -> String = { t ->
+        when (t) {
+            PianoAftertouchYTarget.CHANNEL_PRESSURE -> "通道触后"
+            PianoAftertouchYTarget.POLY_AFTERTOUCH -> "复音触后"
+            PianoAftertouchYTarget.CC1_MODULATION -> "CC1 调制"
+            PianoAftertouchYTarget.CC74_BRIGHTNESS -> "CC74 亮度"
+            PianoAftertouchYTarget.OFF -> "关闭"
+        }
+    }
+    override val settingsPianoAftertouchXTarget: String = "X 轴揉弦映射"
+    override val pianoAftertouchXName: (PianoAftertouchXTarget) -> String = { t ->
+        when (t) {
+            PianoAftertouchXTarget.PITCH_BEND_VIBRATO -> "弯音揉弦"
+            PianoAftertouchXTarget.CC1_VIBRATO -> "CC1 颤音"
+            PianoAftertouchXTarget.OFF -> "关闭"
+        }
+    }
+    override val settingsPianoVibratoRange: String = "X 轴颤音幅度"
+    override val settingsPianoAftertouchSens: String = "Y 轴滑推灵敏度"
     override val settingsClipDoubleTap: String = "双击行为（片段/音轨/资源）"
     override val clipDoubleTapName: (ClipDoubleTapAction) -> String = { a ->
         when (a) {
@@ -1613,6 +1694,36 @@ object EnStrings : AppStrings {
             AppScreenOrientation.PORTRAIT -> "Portrait"
         }
     }
+    override val settingsWorkspaceSection: String = "Workspace"
+    override val settingsDockingWorkspace: String = "Free Docking Workspace"
+    override val settingsDockingWorkspaceDesc: String = "Drag panel tabs onto another window's tab bar to dock & reorder, drop onto a window gutter to open a split pane, or drop onto empty space to detach into a floating window. The layout is saved automatically. Turn this off to return to the classic fixed layout."
+    override val settingsDockingWorkspaceFallbackHint: String = "Note: small screens and phones automatically fall back to the classic fixed layout for usability."
+    override val settingsRackLayoutOrientation: String = "Device Rack Layout"
+    override val settingsRackLayoutOrientationDesc: String = "Auto mode switches between horizontal and vertical rack layout based on panel aspect ratio"
+    override val rackLayoutOrientationName: (RackLayoutOrientation) -> String = { o ->
+        when (o) {
+            RackLayoutOrientation.AUTO -> "Auto"
+            RackLayoutOrientation.HORIZONTAL -> "Horizontal"
+            RackLayoutOrientation.VERTICAL -> "Vertical"
+        }
+    }
+    override val settingsDockLayoutPresets: String = "Layout Presets"
+    override val settingsDockSavePreset: String = "Save Current Layout"
+    override val settingsDockResetLayout: String = "Reset to Default"
+    override val settingsDockPresetLoad: String = "Load"
+    override val settingsDockPresetDelete: String = "Delete"
+    override val dockPanelTitle: (DockPanelId) -> String = { id ->
+        when (id) {
+            DockPanelId.LIBRARY -> "Library"
+            DockPanelId.ARRANGEMENT -> "Arrangement"
+            DockPanelId.DEVICE_RACK -> "Device Rack"
+            DockPanelId.PIANO_ROLL -> "Piano Roll"
+            DockPanelId.BOTTOM_DOCK -> "Device Rack / Piano Roll"
+            DockPanelId.AI_ASSISTANT -> "Irides Assistant"
+        }
+    }
+    override val dockPanelNoTrackHint: String = "Select a track to show the bottom panel"
+    override val dockWorkspacePanelsMenu: String = "Workspace Panels"
     override val audioSystemDefault: String = "System Default"
     override val audioRefreshDevices: String = "Refresh"
     override val audioChannelModeName: (AudioInputChannelMode) -> String = { m ->
@@ -1768,7 +1879,7 @@ object EnStrings : AppStrings {
     override val recordOverdub: String = "Overdub"
     override val countInLabel: String = "Count-In Beats"
     override val countInBeatsLabel: (Int) -> String = { b -> if (b <= 0) "Off" else "$b Beats" }
-    override val countInSoundLabel: String = "Count-In Sound"
+    override val countInSoundLabel: String = "Metronome / Count-In Sound"
     override val countInSoundName: (CountInSoundType) -> String = { t ->
         when (t) {
             CountInSoundType.CLASSIC_CLICK -> "Classic"
@@ -1807,6 +1918,29 @@ object EnStrings : AppStrings {
             PianoSustainMode.TOGGLE -> "Toggle"
         }
     }
+    override val settingsFloatingPianoSection: String = "Floating Piano"
+    override val settingsPianoAftertouchEnabled: String = "Aftertouch Expression Mode (Pitch Lock)"
+    override val settingsPianoAftertouchDesc: String = "Locks key pitch on press: slide vertically for aftertouch and wiggle horizontally for vibrato; disable for glissando."
+    override val settingsPianoAftertouchYTarget: String = "Y-Axis Slide Target"
+    override val pianoAftertouchYName: (PianoAftertouchYTarget) -> String = { t ->
+        when (t) {
+            PianoAftertouchYTarget.CHANNEL_PRESSURE -> "Ch. Pressure"
+            PianoAftertouchYTarget.POLY_AFTERTOUCH -> "Poly AT"
+            PianoAftertouchYTarget.CC1_MODULATION -> "CC1 Mod"
+            PianoAftertouchYTarget.CC74_BRIGHTNESS -> "CC74 Bright"
+            PianoAftertouchYTarget.OFF -> "Off"
+        }
+    }
+    override val settingsPianoAftertouchXTarget: String = "X-Axis Vibrato Target"
+    override val pianoAftertouchXName: (PianoAftertouchXTarget) -> String = { t ->
+        when (t) {
+            PianoAftertouchXTarget.PITCH_BEND_VIBRATO -> "Pitch Vibrato"
+            PianoAftertouchXTarget.CC1_VIBRATO -> "CC1 Vibrato"
+            PianoAftertouchXTarget.OFF -> "Off"
+        }
+    }
+    override val settingsPianoVibratoRange: String = "X-Axis Vibrato Depth"
+    override val settingsPianoAftertouchSens: String = "Y-Axis Sensitivity"
     override val settingsClipDoubleTap: String = "Clip Double-Tap"
     override val clipDoubleTapName: (ClipDoubleTapAction) -> String = { a ->
         when (a) {

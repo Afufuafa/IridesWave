@@ -284,8 +284,8 @@ void Track::processDspOnly(const TransportSnapshot& transport,
             float bend = 0.0f;
             if (b < pitchPts->front().songBeat - 1e-9) {
                 bend = 0.0f;
-            } else if (b >= pitchPts->back().songBeat) {
-                bend = pitchPts->back().bipolarBend;
+            } else if (b >= pitchPts->back().songBeat - 1e-9) {
+                bend = pitchPts->back().isEndBoundary ? 0.0f : pitchPts->back().bipolarBend;
             } else {
                 size_t lo = 0;
                 size_t hi = pitchPts->size() - 1;
@@ -296,12 +296,16 @@ void Track::processDspOnly(const TransportSnapshot& transport,
                 }
                 const auto& p0 = (*pitchPts)[lo];
                 const auto& p1 = (*pitchPts)[hi];
-                const double span = p1.songBeat - p0.songBeat;
-                if (span <= 1e-6) {
-                    bend = p1.bipolarBend;
+                if (p0.isEndBoundary && !p1.isEndBoundary) {
+                    bend = 0.0f;
                 } else {
-                    const float t = static_cast<float>(std::clamp((b - p0.songBeat) / span, 0.0, 1.0));
-                    bend = p0.bipolarBend + (p1.bipolarBend - p0.bipolarBend) * t;
+                    const double span = p1.songBeat - p0.songBeat;
+                    if (span <= 1e-6) {
+                        bend = p1.bipolarBend;
+                    } else {
+                        const float t = static_cast<float>(std::clamp((b - p0.songBeat) / span, 0.0, 1.0));
+                        bend = p0.bipolarBend + (p1.bipolarBend - p0.bipolarBend) * t;
+                    }
                 }
             }
             if (std::fabs(bend - lastAutoPitchBend_) > 1e-4f || transportDiscontinuity) {

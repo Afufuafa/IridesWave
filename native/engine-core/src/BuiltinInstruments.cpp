@@ -46,6 +46,9 @@ void GrandPianoNode::prepare(double sampleRate, int32_t) {
 void GrandPianoNode::reset() noexcept {
     for (auto& v : voices_) v.active = false;
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
     sustainPedal_ = false;
 }
 
@@ -91,12 +94,20 @@ void GrandPianoNode::process(StereoBufferView& audio, const ProcessContext& ctx)
                 slot->env = 1.0f;
                 slot->hammerEnv = 1.0f;
                 slot->lpState = 0.0f;
+                slot->aftertouch = 0.0f;
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) {
                     if (v.active && v.note == ev.noteOrCc) v.held = false;
                 }
-            } else if (ev.kind == UmpMessageKind::ControlChange && ev.noteOrCc == 64) {
-                sustainPedal_ = (ev.value >= 0.5f);
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 64) sustainPedal_ = (ev.value >= 0.5f);
+                else if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch) {
+                const float p = std::clamp(ev.value, 0.0f, 1.0f);
+                for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.aftertouch = p;
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = std::clamp(ev.value, -1.0f, 1.0f) * 12.0f;
             }
@@ -146,7 +157,8 @@ void GrandPianoNode::process(StereoBufferView& audio, const ProcessContext& ctx)
             v.phase4 += f4 * invSr; if (v.phase4 >= 1.0) v.phase4 -= 1.0;
             v.phase5 += f5 * invSr; if (v.phase5 >= 1.0) v.phase5 -= 1.0;
 
-            const float hBright = std::clamp((0.25f + 0.75f * tone) * (0.4f + 0.6f * v.velocity), 0.1f, 1.0f);
+            const float expr = std::max({v.aftertouch, channelPressure_, brightnessCc_, modWheel_});
+            const float hBright = std::clamp((0.25f + 0.75f * tone) * (0.4f + 0.6f * v.velocity) + expr * 0.25f, 0.1f, 1.0f);
             const float upperDecay = std::exp(static_cast<float>(-v.ageSec * (1.8 + (1.0f - tone) * 3.5)));
 
             float s = 0.0f;
@@ -182,9 +194,9 @@ void GrandPianoNode::process(StereoBufferView& audio, const ProcessContext& ctx)
             }
 
             // Smooth velocity-dependent tonal lowpass
-            const float lpCut = std::clamp(0.08f + hBright * (preset == 1 ? 0.42f : 0.78f), 0.06f, 0.92f);
+            const float lpCut = std::clamp(0.08f + hBright * (preset == 1 ? 0.42f : 0.78f) + expr * 0.18f, 0.06f, 0.94f);
             v.lpState += (s - v.lpState) * lpCut;
-            const float sample = v.lpState * v.env * attackRamp * v.velocity * 0.42f;
+            const float sample = v.lpState * v.env * attackRamp * v.velocity * (1.0f + expr * 0.22f) * 0.42f;
 
             // Natural pianist stereo image: bass left -> treble right
             const float pan = std::clamp((static_cast<float>(v.note) - 60.0f) / 36.0f, -1.0f, 1.0f) * stereo;
@@ -512,6 +524,9 @@ void OrchestraEnsembleNode::prepare(double sampleRate, int32_t) {
 void OrchestraEnsembleNode::reset() noexcept {
     for (auto& v : voices_) v.active = false;
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
     sustainPedal_ = false;
 }
 
@@ -557,10 +572,18 @@ void OrchestraEnsembleNode::process(StereoBufferView& audio, const ProcessContex
                 slot->env = isPizz ? 0.95f : 0.001f;
                 slot->vibPhase = 0.0;
                 slot->lpL = slot->lpR = 0.0f;
+                slot->aftertouch = 0.0f;
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.held = false;
-            } else if (ev.kind == UmpMessageKind::ControlChange && ev.noteOrCc == 64) {
-                sustainPedal_ = (ev.value >= 0.5f);
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 64) sustainPedal_ = (ev.value >= 0.5f);
+                else if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch) {
+                const float p = std::clamp(ev.value, 0.0f, 1.0f);
+                for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.aftertouch = p;
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = std::clamp(ev.value, -1.0f, 1.0f) * 12.0f;
             }
@@ -586,9 +609,13 @@ void OrchestraEnsembleNode::process(StereoBufferView& audio, const ProcessContex
             }
             if (v.env < 1e-4f) { v.active = false; continue; }
 
+            const float expr = std::max(v.aftertouch, channelPressure_);
+            const float brightExpr = std::max(expr, brightnessCc_);
+            const float vibAmt = std::clamp(vib + std::max(expr, modWheel_) * 0.65f, 0.0f, 1.4f);
+
             v.vibPhase += vibHz * invSr;
             if (v.vibPhase >= 1.0) v.vibPhase -= 1.0;
-            const double vibSemi = std::sin(kTwoPi * v.vibPhase) * (vib * 0.28) * v.env;
+            const double vibSemi = std::sin(kTwoPi * v.vibPhase) * (vibAmt * 0.28) * v.env;
             const double freq = midiToHz(static_cast<double>(v.note) + pitchBendSemis_ + vibSemi);
 
             const double dt1 = freq * invSr;
@@ -627,11 +654,11 @@ void OrchestraEnsembleNode::process(StereoBufferView& audio, const ProcessContex
             // Expressive envelope-coupled tonal lowpass (brass swells brighten with env!)
             const float cutBase = isHorn ? 0.10f : (isBrass ? 0.14f : (isFlute ? 0.28f : 0.12f));
             const float envMod = (isBrass || isHorn) ? (0.45f * v.env) : (0.25f * v.env);
-            const float cut = std::clamp(cutBase + bright * 0.48f + envMod * bright, 0.04f, 0.88f);
+            const float cut = std::clamp(cutBase + bright * 0.48f + envMod * bright + brightExpr * 0.32f, 0.04f, 0.92f);
             v.lpL += (sigL - v.lpL) * cut;
             v.lpR += (sigR - v.lpR) * cut;
 
-            const float gain = v.env * v.velocity * 0.34f;
+            const float gain = v.env * v.velocity * (1.0f + expr * 0.30f) * 0.34f;
             outL += v.lpL * gain;
             outR += v.lpR * gain;
         }
@@ -688,6 +715,9 @@ void FmSynthNode::prepare(double sampleRate, int32_t) {
 void FmSynthNode::reset() noexcept {
     for (auto& v : voices_) v.active = false;
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
     sustainPedal_ = false;
 }
 
@@ -733,10 +763,18 @@ void FmSynthNode::process(StereoBufferView& audio, const ProcessContext& ctx) no
                 slot->modEnv = 1.0f;
                 slot->lastMod = 0.0f;
                 slot->lpState = 0.0f;
+                slot->aftertouch = 0.0f;
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.held = false;
-            } else if (ev.kind == UmpMessageKind::ControlChange && ev.noteOrCc == 64) {
-                sustainPedal_ = (ev.value >= 0.5f);
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 64) sustainPedal_ = (ev.value >= 0.5f);
+                else if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch) {
+                const float p = std::clamp(ev.value, 0.0f, 1.0f);
+                for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.aftertouch = p;
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = std::clamp(ev.value, -1.0f, 1.0f) * 12.0f;
             }
@@ -760,17 +798,19 @@ void FmSynthNode::process(StereoBufferView& audio, const ProcessContext& ctx) no
             v.modPhase += (freq * fmRatio) * invSr; if (v.modPhase >= 1.0) v.modPhase -= 1.0;
             v.subPhase += (freq * 0.5) * invSr; if (v.subPhase >= 1.0) v.subPhase -= 1.0;
 
+            const float expr = std::max(v.aftertouch, channelPressure_);
+            const float brightExpr = std::max({expr, brightnessCc_, modWheel_});
             const float fb = (preset == 4) ? 0.55f : 0.18f;
             const float modSig = std::sin(static_cast<float>(kTwoPi * v.modPhase) + v.lastMod * fb);
             v.lastMod = modSig;
-            const float fmDepth = idxP * 5.2f * (0.15f + 0.85f * v.modEnv) * v.velocity;
+            const float fmDepth = (idxP * 5.2f * (0.15f + 0.85f * v.modEnv) + expr * 2.8f) * v.velocity;
             const float carrier = std::sin(static_cast<float>(kTwoPi * v.carPhase) + modSig * fmDepth);
             const float subAmt = (preset == 0) ? 0.55f : (preset == 1 ? 0.28f : 0.0f);
             const float raw = carrier * (1.0f - subAmt * 0.4f) + std::sin(static_cast<float>(kTwoPi * v.subPhase)) * subAmt;
 
-            const float lp = std::clamp(0.06f + cutP * 0.88f, 0.05f, 0.95f);
+            const float lp = std::clamp(0.06f + cutP * 0.88f + brightExpr * 0.25f, 0.05f, 0.96f);
             v.lpState += (raw - v.lpState) * lp;
-            out += v.lpState * v.ampEnv * v.velocity * 0.44f;
+            out += v.lpState * v.ampEnv * v.velocity * (1.0f + expr * 0.20f) * 0.44f;
         }
 
         const float sat = softSat(out);
@@ -826,6 +866,9 @@ void ChoirPadNode::prepare(double sampleRate, int32_t) {
 void ChoirPadNode::reset() noexcept {
     for (auto& v : voices_) v.active = false;
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
     sustainPedal_ = false;
 }
 
@@ -875,10 +918,18 @@ void ChoirPadNode::process(StereoBufferView& audio, const ProcessContext& ctx) n
                 slot->velocity = std::clamp(ev.value, 0.05f, 1.0f);
                 slot->env = 0.001f;
                 slot->f1Ic1 = slot->f1Ic2 = slot->f2Ic1 = slot->f2Ic2 = 0.0f;
+                slot->aftertouch = 0.0f;
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.held = false;
-            } else if (ev.kind == UmpMessageKind::ControlChange && ev.noteOrCc == 64) {
-                sustainPedal_ = (ev.value >= 0.5f);
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 64) sustainPedal_ = (ev.value >= 0.5f);
+                else if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch) {
+                const float p = std::clamp(ev.value, 0.0f, 1.0f);
+                for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.aftertouch = p;
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = std::clamp(ev.value, -1.0f, 1.0f) * 12.0f;
             }
@@ -906,7 +957,9 @@ void ChoirPadNode::process(StereoBufferView& audio, const ProcessContext& ctx) n
 
             const float s1 = polyBlepSaw(v.p1, dt1);
             const float s2 = polyBlepSaw(v.p2, dt2);
-            const float shim = std::sin(static_cast<float>(kTwoPi * v.pShim)) * shimmer * 0.32f;
+            const float expr = std::max(v.aftertouch, channelPressure_);
+            const float shimBoost = std::clamp(shimmer + std::max(expr, brightnessCc_) * 0.45f, 0.0f, 1.35f);
+            const float shim = std::sin(static_cast<float>(kTwoPi * v.pShim)) * shimBoost * 0.32f;
             const float src = (s1 + s2) * 0.42f;
 
             // Parallel Bandpass Formant 1 & Formant 2
@@ -927,7 +980,7 @@ void ChoirPadNode::process(StereoBufferView& audio, const ProcessContext& ctx) n
 
             const float formL = v1_1 * 0.65f + v1_2 * 0.45f + shim;
             const float formR = v1_1 * 0.55f + v1_2 * 0.58f - shim * 0.7f;
-            const float gain = v.env * v.velocity * 0.42f;
+            const float gain = v.env * v.velocity * (1.0f + std::max(expr, modWheel_) * 0.35f) * 0.42f;
             outL += formL * gain;
             outR += formR * gain;
         }
@@ -1165,9 +1218,12 @@ void VintageKeysNode::prepare(double sampleRate, int32_t) {
 }
 
 void VintageKeysNode::reset() noexcept {
-    for (auto& v : voices_) { v.active = false; v.held = false; v.env = 0.0f; }
+    for (auto& v : voices_) { v.active = false; v.held = false; v.env = 0.0f; v.aftertouch = 0.0f; }
     tremPhase_ = 0.0;
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
     sustainPedal_ = false;
 }
 
@@ -1207,10 +1263,18 @@ void VintageKeysNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 slot->ageSec = 0.0;
                 slot->p1 = slot->p2 = slot->p3 = slot->p4 = 0.0;
                 slot->env = 0.01f;
+                slot->aftertouch = 0.0f;
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.held = false;
-            } else if (ev.kind == UmpMessageKind::ControlChange && ev.noteOrCc == 64) {
-                sustainPedal_ = (ev.value >= 0.5f);
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 64) sustainPedal_ = (ev.value >= 0.5f);
+                else if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch) {
+                const float p = std::clamp(ev.value, 0.0f, 1.0f);
+                for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.aftertouch = p;
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = ev.value * 2.0f;
             }
@@ -1282,8 +1346,10 @@ void VintageKeysNode::process(StereoBufferView& audio, const ProcessContext& ctx
                     + std::sin(static_cast<float>(v.p4)) * (0.16f + tine * 0.22f);
             }
 
-            if (bark > 0.02f) sig = fastTanh(sig * (1.0f + bark * 1.9f));
-            const float out = sig * v.env * (isOrgan ? (0.22f + 0.14f * v.velocity) : (0.32f * v.velocity));
+            const float expr = std::max(v.aftertouch, channelPressure_);
+            const float barkExpr = std::clamp(bark + std::max(expr, brightnessCc_) * 0.35f, 0.0f, 1.0f);
+            if (barkExpr > 0.02f) sig = fastTanh(sig * (1.0f + barkExpr * 1.9f));
+            const float out = sig * v.env * (isOrgan ? (0.22f + 0.14f * v.velocity) : (0.32f * v.velocity)) * (1.0f + std::max(expr, modWheel_) * 0.25f);
             sumL += out * gainL;
             sumR += out * gainR;
         }
@@ -1347,6 +1413,9 @@ void WorldEthnicNode::reset() noexcept {
         v.ring.fill(0.0f);
     }
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
     sustainPedal_ = false;
 }
 
@@ -1387,6 +1456,7 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 slot->env = isPluckedWaveguide ? 1.0f : 0.01f;
                 slot->lpState = 0.0f;
                 slot->bodyState = 0.0f;
+                slot->aftertouch = 0.0f;
                 slot->writeIdx = 0;
                 if (isPluckedWaveguide) {
                     const double freq = midiToHz(static_cast<double>(ev.noteOrCc) + pitchBendSemis_);
@@ -1405,8 +1475,15 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 }
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.held = false;
-            } else if (ev.kind == UmpMessageKind::ControlChange && ev.noteOrCc == 64) {
-                sustainPedal_ = (ev.value >= 0.5f);
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 64) sustainPedal_ = (ev.value >= 0.5f);
+                else if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch) {
+                const float p = std::clamp(ev.value, 0.0f, 1.0f);
+                for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.aftertouch = p;
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = ev.value * 2.0f;
             }
@@ -1418,10 +1495,13 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
         float outL = 0.0f, outR = 0.0f;
         for (auto& v : voices_) {
             if (!v.active) continue;
+            const float exprAt = std::max(v.aftertouch, channelPressure_);
+            const float vibAt = std::clamp(vib + std::max(exprAt, modWheel_) * 0.65f, 0.0f, 1.4f);
+            const float toneAt = std::clamp(tone + std::max(exprAt, brightnessCc_) * 0.35f, 0.0f, 1.0f);
             v.ageSec += invSr;
             v.vibPhase += (preset == 3 ? 5.6 : 5.1) * invSr;
             const float vibFade = std::min(1.0f, static_cast<float>(v.ageSec * 2.8));
-            const float vibSemi = std::sin(static_cast<float>(v.vibPhase * 6.283185307179586)) * vib * vibFade * (preset == 3 ? 0.36f : 0.22f);
+            const float vibSemi = std::sin(static_cast<float>(v.vibPhase * 6.283185307179586)) * vibAt * vibFade * (preset == 3 ? 0.36f : 0.22f);
             const double freq = midiToHz(static_cast<double>(v.note) + pitchBendSemis_ + vibSemi);
             float sample = 0.0f;
 
@@ -1434,7 +1514,7 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 const int32_t idx1 = (idx0 + 1) % kMaxDelay;
                 const float frac = readPos - std::floor(readPos);
                 const float delayed = v.ring[idx0] * (1.0f - frac) + v.ring[idx1] * frac;
-                const float alpha = (preset == 0) ? (0.48f + tone * 0.40f) : (0.56f + tone * 0.36f);
+                const float alpha = (preset == 0) ? (0.48f + toneAt * 0.40f) : (0.56f + toneAt * 0.36f);
                 v.lpState += alpha * (delayed - v.lpState);
                 const float fb = (preset == 0) ? (0.992f + relP * 0.0065f) : (0.974f + relP * 0.014f);
                 v.ring[v.writeIdx] = v.lpState * ((v.held || sustainPedal_) ? fb : fb * 0.992f);
@@ -1453,11 +1533,11 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 const double dp = freq * invSr * 6.283185307179586;
                 v.p1 += dp; v.p2 += dp * 2.0; v.p3 += dp * 3.0;
                 const float breathNoise = nextNoise(v.rng) * (0.04f + expr * 0.09f) * (0.35f + 0.65f * std::exp(-static_cast<float>(v.ageSec) * 8.0f));
-                v.lpState += (0.18f + tone * 0.35f) * (breathNoise - v.lpState);
+                v.lpState += (0.18f + toneAt * 0.35f) * (breathNoise - v.lpState);
                 const float body = std::sin(static_cast<float>(v.p1)) * 0.72f
-                    + std::sin(static_cast<float>(v.p2)) * (0.20f + tone * 0.16f)
+                    + std::sin(static_cast<float>(v.p2)) * (0.20f + toneAt * 0.16f)
                     + std::sin(static_cast<float>(v.p3)) * (0.08f + reso * 0.16f); // Dizi dimo membrane shimmer
-                sample = (body + v.lpState) * v.env * v.velocity * 0.34f;
+                sample = (body + v.lpState) * v.env * v.velocity * (1.0f + exprAt * 0.28f) * 0.34f;
             } else if (preset == 3) {
                 // Erhu (bowed singing Chinese fiddle with nasal wood formant & expressive vibrato)
                 if (v.held || sustainPedal_) {
@@ -1469,10 +1549,10 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 v.p1 += dp; if (v.p1 >= 1.0) v.p1 -= 1.0;
                 const float saw = static_cast<float>(2.0 * v.p1 - 1.0);
                 // Bandpass-like nasal resonance around ~1.1kHz-2.2kHz
-                v.lpState += (0.14f + tone * 0.24f) * (saw - v.lpState);
+                v.lpState += (0.14f + toneAt * 0.24f) * (saw - v.lpState);
                 v.bodyState += 0.045f * (v.lpState - v.bodyState);
                 const float nasal = (v.lpState - v.bodyState * (0.45f + reso * 0.35f)) * 1.45f;
-                sample = fastTanh(nasal * (1.1f + expr * 0.6f)) * v.env * v.velocity * 0.32f;
+                sample = fastTanh(nasal * (1.1f + (expr + exprAt * 0.45f) * 0.6f)) * v.env * v.velocity * (1.0f + exprAt * 0.25f) * 0.32f;
             } else {
                 // Marimba & Kalimba (wood bar / thumb-piano resonant modal strike)
                 const float mallet = std::exp(-static_cast<float>(v.ageSec) * 42.0f) * expr * 0.35f;
@@ -1481,7 +1561,7 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 const double dp = freq * invSr * 6.283185307179586;
                 v.p1 += dp; v.p2 += dp * 3.98; v.p3 += dp * 9.2; // Modal bar overtones (1 : 4 : 9.2)
                 sample = (std::sin(static_cast<float>(v.p1)) * 0.78f
-                    + std::sin(static_cast<float>(v.p2)) * (0.20f + tone * 0.18f) * std::exp(-static_cast<float>(v.ageSec) * 9.0f)
+                    + std::sin(static_cast<float>(v.p2)) * (0.20f + toneAt * 0.18f) * std::exp(-static_cast<float>(v.ageSec) * 9.0f)
                     + std::sin(static_cast<float>(v.p3)) * (0.10f * reso + mallet)) * v.env * v.velocity * 0.40f;
             }
 
@@ -1547,6 +1627,9 @@ void Sub808BassNode::reset() noexcept {
     phase1_ = phase2_ = 0.0;
     lpIc1_ = lpIc2_ = 0.0f;
     pitchBendSemis_ = 0.0f;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
 }
 
 void Sub808BassNode::process(StereoBufferView& audio, const ProcessContext& ctx) noexcept {
@@ -1582,6 +1665,13 @@ void Sub808BassNode::process(StereoBufferView& audio, const ProcessContext& ctx)
                 held_ = true;
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 if (ev.noteOrCc == targetNote_) held_ = false;
+            } else if (ev.kind == UmpMessageKind::ControlChange) {
+                if (ev.noteOrCc == 1) modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                else if (ev.noteOrCc == 74) brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::PolyAftertouch && ev.noteOrCc == targetNote_) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
+            } else if (ev.kind == UmpMessageKind::ChannelPressure) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 pitchBendSemis_ = ev.value * 2.0f;
             }
@@ -1646,7 +1736,8 @@ void Sub808BassNode::process(StereoBufferView& audio, const ProcessContext& ctx)
 
         // Dynamic SVF Low-pass filter (extra snappy envelope for Acid 303!)
         const float envMod = (preset == 4) ? (std::exp(-static_cast<float>(ageSec_) * 7.5f) * 0.58f) : (punch * 0.22f * std::exp(-static_cast<float>(ageSec_) * 12.0f));
-        const float fcNorm = std::clamp(cutoffP * 0.85f + envMod, 0.03f, 0.95f);
+        const float exprFilter = std::max({channelPressure_, brightnessCc_, modWheel_}) * 0.35f;
+        const float fcNorm = std::clamp(cutoffP * 0.85f + envMod + exprFilter, 0.03f, 0.96f);
         const float fcHz = 70.0f * std::pow(120.0f, fcNorm);
         const float g = std::tan(static_cast<float>(3.14159265358979323846 * std::clamp<double>(fcHz / sr, 0.002, 0.42)));
         const float kRes = (preset == 4) ? 0.32f : 1.15f;

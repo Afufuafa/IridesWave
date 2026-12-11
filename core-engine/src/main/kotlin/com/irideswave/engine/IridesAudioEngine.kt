@@ -600,6 +600,15 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             onProgress?.invoke(1f)
             return fastCached
         }
+        // Never decode on the UI thread: MediaCodec.dequeueOutputBuffer blocks and previously caused
+        // "Input dispatching timed out" ANRs. Callers must dispatch to Dispatchers.IO.
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            android.util.Log.e(
+                "IridesAudioEngine",
+                "getOrDecodeAudio() must not run on the main thread (would block in MediaCodec): $path"
+            )
+            return null
+        }
         val lock = decodeLocks.computeIfAbsent(path) { Any() }
         synchronized(lock) {
             val cached = audioCache[path]
@@ -1878,7 +1887,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         val ordBeats = mutableListOf<Double>()
         val ordVals = mutableListOf<Float>()
         ordinaryParams.forEachIndexed { laneIdx, pType ->
-            val lanePts = mutableListOf<Pair<Double, Float>>()
+            // Triple: (songBeat, encodedValue, isEndBoundary) — sentinel -1f encodes clip end boundary in JNI
+            val lanePts = mutableListOf<Triple<Double, Float, Boolean>>()
             for (clip in activeClips.sortedBy { it.startBeat }) {
                 val env = clip.envelopes.firstOrNull { it.param == pType } ?: continue
                 if (env.points.isEmpty()) continue
@@ -1887,19 +1897,32 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                     kotlin.math.ceil(clip.lengthBeats / loopLen).toInt().coerceIn(1, 64)
                 } else 1
                 val sortedPts = env.points.sortedBy { it.beat }
+                val clipPts = mutableListOf<Pair<Double, Float>>()
                 for (r in 0 until reps) {
                     val repOff = r * loopLen
                     for (pt in sortedPts) {
                         val localB = repOff + pt.beat
                         if (localB <= clip.lengthBeats + 1e-4) {
-                            lanePts.add((clip.startBeat + localB.coerceIn(0.0, clip.lengthBeats)) to pt.value.coerceIn(0f, 1f))
+                            clipPts.add((clip.startBeat + localB.coerceIn(0.0, clip.lengthBeats)) to pt.value.coerceIn(0f, 1f))
                         }
                     }
                 }
+                if (clipPts.isNotEmpty()) {
+                    // Hold last drawn value up to clip.endBeat (if last point was before clip end), then emit end-boundary sentinel!
+                    val clipEnd = clip.startBeat + clip.lengthBeats
+                    val lastPt = clipPts.last()
+                    for ((b, v) in clipPts) {
+                        lanePts.add(Triple(b, v, false))
+                    }
+                    if (lastPt.first < clipEnd - 1e-4) {
+                        lanePts.add(Triple(clipEnd - 1e-5, lastPt.second, false))
+                    }
+                    lanePts.add(Triple(clipEnd, -1.0f, true))
+                }
             }
-            lanePts.sortBy { it.first }
+            lanePts.sortWith(compareBy<Triple<Double, Float, Boolean>> { it.first }.thenBy { !it.third })
             ordLaneCounts[laneIdx] = lanePts.size
-            lanePts.forEach { (b, v) ->
+            lanePts.forEach { (b, v, _) ->
                 ordBeats.add(b)
                 ordVals.add(v)
             }
@@ -1951,7 +1974,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         )
 
         // 1b. Sync Pitch Bend Automation Envelopes across all active MIDI clips on this track (unrolled across loops)
-        val pitchPoints = mutableListOf<Pair<Double, Float>>()
+        // Triple: (songBeat, encodedBipolarOrSentinel, isEndBoundary) — sentinel -2.0f marks clip end boundary
+        val pitchPoints = mutableListOf<Triple<Double, Float, Boolean>>()
         for (clip in midiClips.sortedBy { it.startBeat }) {
             val env = clip.envelopes.firstOrNull { it.param == EnvelopeParamType.PITCH_BEND } ?: continue
             if (env.points.isEmpty()) continue
@@ -1960,6 +1984,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 kotlin.math.ceil(clip.lengthBeats / loopLen).toInt().coerceIn(1, 64)
             } else 1
             val sortedPts = env.points.sortedBy { it.beat }
+            val clipPitchPts = mutableListOf<Pair<Double, Float>>()
             for (r in 0 until reps) {
                 val repOff = r * loopLen
                 for (pt in sortedPts) {
@@ -1967,15 +1992,26 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                     if (localB <= clip.lengthBeats + 1e-4) {
                         val songBeat = clip.startBeat + localB.coerceIn(0.0, clip.lengthBeats)
                         val bipolar = ((pt.value.coerceIn(0f, 1f) - 0.5f) * 2f).coerceIn(-1f, 1f)
-                        pitchPoints.add(songBeat to bipolar)
+                        clipPitchPts.add(songBeat to bipolar)
                     }
                 }
+            }
+            if (clipPitchPts.isNotEmpty()) {
+                val clipEnd = clip.startBeat + clip.lengthBeats
+                val lastPt = clipPitchPts.last()
+                for ((b, v) in clipPitchPts) {
+                    pitchPoints.add(Triple(b, v, false))
+                }
+                if (lastPt.first < clipEnd - 1e-4) {
+                    pitchPoints.add(Triple(clipEnd - 1e-5, lastPt.second, false))
+                }
+                pitchPoints.add(Triple(clipEnd, -2.0f, true))
             }
         }
         if (pitchPoints.isEmpty()) {
             nativeSetTrackPitchEnvelope(handle, trackIndex, DoubleArray(0), FloatArray(0))
         } else {
-            val sorted = pitchPoints.sortedBy { it.first }
+            val sorted = pitchPoints.sortedWith(compareBy<Triple<Double, Float, Boolean>> { it.first }.thenBy { !it.third })
             nativeSetTrackPitchEnvelope(
                 handle,
                 trackIndex,
@@ -2917,22 +2953,27 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     suspend fun detectRemoteAapActivePreset(
         trackIndex: Int,
         deviceSlot: Int,
-        knownPresets: List<AapHostManager.AapPresetInfo>
+        knownPresets: List<AapHostManager.AapPresetInfo>,
+        captureState: Boolean = true
     ): Pair<AapHostManager.AapPresetInfo?, String> {
         val fb = getRemoteAapPresetFeedback(trackIndex, deviceSlot)
-        val stateBytes = aapHost.captureState(trackIndex, deviceSlot)
-        val stateB64 = if (stateBytes != null && stateBytes.isNotEmpty()) {
-            runCatching { Base64.encodeToString(stateBytes, Base64.NO_WRAP) }.getOrDefault("")
-        } else ""
-
         if (fb.reportedPresetIndex >= 0) {
             clearRemoteAapReportedPresetIndex(trackIndex, deviceSlot)
             val byIdx = knownPresets.firstOrNull { it.index == fb.reportedPresetIndex }
                 ?: knownPresets.getOrNull(fb.reportedPresetIndex)
                 ?: AapHostManager.AapPresetInfo(fb.reportedPresetIndex, "Preset ${fb.reportedPresetIndex + 1}")
+            val stateBytes = if (captureState) aapHost.captureState(trackIndex, deviceSlot) else null
+            val stateB64 = if (stateBytes != null && stateBytes.isNotEmpty()) {
+                runCatching { Base64.encodeToString(stateBytes, Base64.NO_WRAP) }.getOrDefault("")
+            } else ""
             return byIdx to stateB64
         }
 
+        if (!captureState) return null to ""
+        val stateBytes = aapHost.captureState(trackIndex, deviceSlot)
+        val stateB64 = if (stateBytes != null && stateBytes.isNotEmpty()) {
+            runCatching { Base64.encodeToString(stateBytes, Base64.NO_WRAP) }.getOrDefault("")
+        } else ""
         val inferred = AapHostManager.inferPresetFromStateBytes(stateBytes, knownPresets)
         return inferred to stateB64
     }
@@ -3150,6 +3191,12 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     fun sendPitchBend(trackIndex: Int, bipolarValue: Float) =
         nativeSendPitchBend(nativeHandle, trackIndex, bipolarValue)
 
+    fun sendPolyAftertouch(trackIndex: Int, pitch: Int, pressure01: Float) =
+        nativeSendPolyAftertouch(nativeHandle, trackIndex, pitch, pressure01)
+
+    fun sendChannelPressure(trackIndex: Int, pressure01: Float) =
+        nativeSendChannelPressure(nativeHandle, trackIndex, pressure01)
+
     fun setTrackMixer(
         trackIndex: Int,
         volume: Float,
@@ -3334,6 +3381,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeSendNote(handle: Long, trackIndex: Int, pitch: Int, velocity: Float, isNoteOn: Boolean)
     private external fun nativeSendCc(handle: Long, trackIndex: Int, ccNumber: Int, normValue: Float)
     private external fun nativeSendPitchBend(handle: Long, trackIndex: Int, bipolarValue: Float)
+    private external fun nativeSendPolyAftertouch(handle: Long, trackIndex: Int, pitch: Int, pressure: Float)
+    private external fun nativeSendChannelPressure(handle: Long, trackIndex: Int, pressure: Float)
     private external fun nativeSetTrackMixer(
         handle: Long, trackIndex: Int,
         volume: Float, pan: Float, muted: Boolean, solo: Boolean, sendA: Float, sendB: Float

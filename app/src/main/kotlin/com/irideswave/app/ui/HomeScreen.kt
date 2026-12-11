@@ -290,19 +290,6 @@ fun HomeScreen(
                         )
                     }
                     Spacer(Modifier.weight(1f))
-                    Row(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .clip(StudioRoundedShape(17.dp))
-                            .background(p.accentPrimary)
-                            .clickable { onCreateBlankProject() }
-                            .padding(horizontal = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(16.dp))
-                        Text(s.homeNewBlank, color = p.onAccent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-                    }
                     Box {
                         val moreShape = StudioRoundedShape(17.dp)
                         Box(
@@ -321,6 +308,11 @@ fun HomeScreen(
                             onDismissRequest = { showCreateMoreMenu = false }
                         ) {
                             DropdownMenuItem(
+                                text = { Text(s.fileImportProject, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
+                                leadingIcon = { Icon(Icons.Default.FileUpload, null, tint = p.accentSecondary, modifier = Modifier.size(17.dp)) },
+                                onClick = { showCreateMoreMenu = false; onImportProjectFile() }
+                            )
+                            DropdownMenuItem(
                                 text = { Text(s.homeNewFolder, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
                                 leadingIcon = { Icon(Icons.Default.CreateNewFolder, null, tint = p.accentPrimary, modifier = Modifier.size(17.dp)) },
                                 onClick = { showCreateMoreMenu = false; showCreateFolderDialog = true }
@@ -338,13 +330,17 @@ fun HomeScreen(
                             )
                         }
                     }
-                    StudioPillGroup {
-                        IconToolButton(width = 28.dp, height = 28.dp, onClick = onImportProjectFile) { fg ->
-                            Icon(Icons.Default.FileUpload, contentDescription = s.fileImportProject, tint = fg, modifier = Modifier.size(15.dp))
-                        }
-                        IconToolButton(width = 28.dp, height = 28.dp, onClick = onOpenSettings) { fg ->
-                            Icon(Icons.Default.Tune, contentDescription = s.settings, tint = fg, modifier = Modifier.size(15.dp))
-                        }
+                    val settingsShape = StudioRoundedShape(17.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(34.dp)
+                            .clip(settingsShape)
+                            .background(p.bgPanel)
+                            .glassBorder(settingsShape)
+                            .clickable { onOpenSettings() },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.Tune, contentDescription = s.settings, tint = p.textPrimary, modifier = Modifier.size(16.dp))
                     }
                 }
                 Row(
@@ -526,61 +522,6 @@ fun HomeScreen(
                     }
                 }
 
-                // Primary "+ New Project" CTA + compact "…" overflow menu (New Folder & Sample Templates)
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .clip(StudioRoundedShape(18.dp))
-                            .background(p.accentPrimary)
-                            .clickable { onCreateBlankProject() }
-                            .padding(horizontal = 15.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        Icon(Icons.Default.Add, contentDescription = null, tint = p.onAccent, modifier = Modifier.size(17.dp))
-                        Text(s.homeNewBlank, color = p.onAccent, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
-                    }
-                    Box {
-                        val moreShape = StudioRoundedShape(18.dp)
-                        Box(
-                            modifier = Modifier
-                                .size(36.dp)
-                                .clip(moreShape)
-                                .background(p.bgPanel)
-                                .glassBorder(moreShape)
-                                .clickable { showCreateMoreMenu = true },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.MoreHoriz, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(18.dp))
-                        }
-                        StudioDropdownMenu(
-                            expanded = showCreateMoreMenu,
-                            onDismissRequest = { showCreateMoreMenu = false }
-                        ) {
-                            DropdownMenuItem(
-                                text = { Text(s.homeNewFolder, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
-                                leadingIcon = { Icon(Icons.Default.CreateNewFolder, null, tint = p.accentPrimary, modifier = Modifier.size(17.dp)) },
-                                onClick = { showCreateMoreMenu = false; showCreateFolderDialog = true }
-                            )
-                            HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = 2.dp))
-                            DropdownMenuItem(
-                                text = { Text(s.homeTemplateDemo, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
-                                leadingIcon = { Icon(Icons.Default.AutoAwesome, null, tint = p.accentSecondary, modifier = Modifier.size(17.dp)) },
-                                onClick = { showCreateMoreMenu = false; onCreateDemoProject() }
-                            )
-                            DropdownMenuItem(
-                                text = { Text(s.homeTemplateAmbient, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
-                                leadingIcon = { Icon(Icons.Default.Waves, null, tint = p.accentPlay, modifier = Modifier.size(17.dp)) },
-                                onClick = { showCreateMoreMenu = false; onCreateAmbientProject() }
-                            )
-                        }
-                    }
-                }
-
                 // Top-Right "Select / Done" Multi-Select Toggle
                 val selShape = StudioRoundedShape(18.dp)
                 Row(
@@ -611,14 +552,58 @@ fun HomeScreen(
                     )
                 }
 
-                // Import + Settings Island
-                StudioPillGroup {
-                    IconToolButton(width = 30.dp, height = 28.dp, onClick = onImportProjectFile) { fg ->
-                        Icon(Icons.Default.FileUpload, contentDescription = s.fileImportProject, tint = fg, modifier = Modifier.size(16.dp))
+                // "..." overflow menu (Import Project, New Folder, Templates) + Settings
+                Box {
+                    val moreShape = StudioRoundedShape(18.dp)
+                    Box(
+                        modifier = Modifier
+                            .size(36.dp)
+                            .clip(moreShape)
+                            .background(p.bgPanel)
+                            .glassBorder(moreShape)
+                            .clickable { showCreateMoreMenu = true },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Default.MoreHoriz, contentDescription = null, tint = p.textPrimary, modifier = Modifier.size(18.dp))
                     }
-                    IconToolButton(width = 30.dp, height = 28.dp, onClick = onOpenSettings) { fg ->
-                        Icon(Icons.Default.Tune, contentDescription = s.settings, tint = fg, modifier = Modifier.size(16.dp))
+                    StudioDropdownMenu(
+                        expanded = showCreateMoreMenu,
+                        onDismissRequest = { showCreateMoreMenu = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = { Text(s.fileImportProject, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Default.FileUpload, null, tint = p.accentSecondary, modifier = Modifier.size(17.dp)) },
+                            onClick = { showCreateMoreMenu = false; onImportProjectFile() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.homeNewFolder, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Default.CreateNewFolder, null, tint = p.accentPrimary, modifier = Modifier.size(17.dp)) },
+                            onClick = { showCreateMoreMenu = false; showCreateFolderDialog = true }
+                        )
+                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = 2.dp))
+                        DropdownMenuItem(
+                            text = { Text(s.homeTemplateDemo, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Default.AutoAwesome, null, tint = p.accentSecondary, modifier = Modifier.size(17.dp)) },
+                            onClick = { showCreateMoreMenu = false; onCreateDemoProject() }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.homeTemplateAmbient, color = p.textPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.Medium) },
+                            leadingIcon = { Icon(Icons.Default.Waves, null, tint = p.accentPlay, modifier = Modifier.size(17.dp)) },
+                            onClick = { showCreateMoreMenu = false; onCreateAmbientProject() }
+                        )
                     }
+                }
+                val settingsShape = StudioRoundedShape(18.dp)
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(settingsShape)
+                        .background(p.bgPanel)
+                        .glassBorder(settingsShape)
+                        .clickable { onOpenSettings() },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Tune, contentDescription = s.settings, tint = p.textPrimary, modifier = Modifier.size(16.dp))
                 }
             }
             }
@@ -968,6 +953,33 @@ fun HomeScreen(
                         }
                     }
                 }
+            }
+        }
+
+        // Bottom-Right Floating Circular "+" CTA for New Blank Project (hidden while multi-select bar is up)
+        AnimatedVisibility(
+            visible = !selectionMode && openedFolderId == null,
+            enter = StudioMotion.bottomSheetEnter(animSpeed),
+            exit = StudioMotion.bottomSheetExit(animSpeed),
+            modifier = Modifier
+                .align(Alignment.BottomEnd)
+                .padding(end = if (isCompactPortrait) 18.dp else 28.dp, bottom = if (isCompactPortrait) 22.dp else 26.dp)
+        ) {
+            Box(
+                modifier = Modifier
+                    .size(54.dp)
+                    .shadow(16.dp, CircleShape, ambientColor = Color.Black, spotColor = Color.Black)
+                    .clip(CircleShape)
+                    .background(p.accentPrimary)
+                    .clickable { onCreateBlankProject() },
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Default.Add,
+                    contentDescription = s.homeNewBlank,
+                    tint = p.onAccent,
+                    modifier = Modifier.size(26.dp)
+                )
             }
         }
 

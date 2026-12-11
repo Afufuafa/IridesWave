@@ -18,6 +18,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.irideswave.model.AccentPreset
@@ -603,6 +604,9 @@ fun IridesStudioTheme(
         glassOpacity = settings.glassOpacity,
         cornerRadiusScale = settings.cornerRadiusScale,
         surfaceContrast = settings.surfaceContrast,
+        uiScale = settings.uiScale,
+        uiButtonScale = settings.uiButtonScale,
+        uiSpacingScale = settings.uiSpacingScale,
         content = content
     )
 }
@@ -616,8 +620,14 @@ fun IridesStudioTheme(
     glassOpacity: Float = 0.88f,
     cornerRadiusScale: Float = 1.0f,
     surfaceContrast: Float = 1.0f,
+    uiScale: Float = 1.0f,
+    uiButtonScale: Float = 1.0f,
+    uiSpacingScale: Float = 1.0f,
     content: @Composable () -> Unit
 ) {
+    // Capture the platform (unscaled) density at the theme root so floating overlays can rebuild
+    // exactly `base * uiScale` instead of compounding the studio body's already scaled density.
+    val baseUiDensity = LocalDensity.current
     val wantsMonet = useDynamicMonetColor ||
         surfaceSkin == SurfaceSkin.MONET_DARK ||
         surfaceSkin == SurfaceSkin.MONET_LIGHT
@@ -680,7 +690,13 @@ fun IridesStudioTheme(
             extraLarge = palette.roundedShape(24.dp)
         )
     }
-    CompositionLocalProvider(LocalStudioPalette provides palette) {
+    CompositionLocalProvider(
+        LocalStudioPalette provides palette,
+        LocalBaseUiDensity provides baseUiDensity,
+        LocalUiScale provides uiScale.coerceIn(0.60f, 1.25f),
+        LocalUiButtonScale provides uiButtonScale.coerceIn(0.70f, 1.20f),
+        LocalUiSpacingScale provides uiSpacingScale.coerceIn(0.60f, 1.20f)
+    ) {
         MaterialTheme(
             colorScheme = scheme,
             shapes = shapes,

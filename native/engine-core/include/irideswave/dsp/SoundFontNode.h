@@ -76,6 +76,10 @@ private:
     float lpStateR_ = 0.0f;
     float swellEnv_ = 1.0f;
     int32_t heldNotes_ = 0;
+    float channelPressure_ = 0.0f;
+    float modWheel_ = 0.0f;
+    float brightnessCc_ = 0.0f;
+    double vibPhase_ = 0.0;
 };
 
 } // namespace irideswave

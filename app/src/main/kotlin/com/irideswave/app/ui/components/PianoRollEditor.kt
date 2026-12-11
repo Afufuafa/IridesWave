@@ -73,6 +73,7 @@ import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.scaledRadius
 import com.irideswave.model.AnimationSpeed
 import com.irideswave.model.ClipArrangementOps
 import com.irideswave.model.ClipEnvelopeLane
@@ -1080,33 +1081,22 @@ fun PianoRollEditor(
                 }
             }
 
-            // Quantize MIDI Notes Popover Trigger (T8)
-            Box(
-                modifier = Modifier
-                    .height(24.dp)
-                    .clip(StudioRoundedShape(12.dp))
-                    .background(p.accentPrimary.copy(alpha = 0.16f))
-                    .clickable { showQuantizeDialog = true }
-                    .padding(horizontal = 7.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                ) {
-                    Icon(
-                        Icons.Default.Straighten,
-                        contentDescription = s.quantizeButton,
-                        tint = p.accentPrimary,
-                        modifier = Modifier.size(12.dp)
-                    )
-                    Text(
-                        text = s.quantizeButton,
-                        color = p.accentPrimary,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.Bold
-                    )
-                }
+            // Quantize MIDI Notes Popover Trigger (T8) — crisp ruler icon only
+            IconToolButton(
+                active = false,
+                activeColor = p.accentPrimary.copy(alpha = 0.16f),
+                activeContentColor = p.accentPrimary,
+                width = 24.dp,
+                height = 24.dp,
+                cornerRadius = 12.dp,
+                onClick = { showQuantizeDialog = true }
+            ) { _ ->
+                Icon(
+                    Icons.Default.Straighten,
+                    contentDescription = s.quantizeButton,
+                    tint = p.accentPrimary,
+                    modifier = Modifier.size(14.dp)
+                )
             }
 
             // Ghost Notes Toggle
@@ -1122,13 +1112,14 @@ fun PianoRollEditor(
                 Icon(Icons.Default.Layers, contentDescription = s.ghostNotes, tint = fg, modifier = Modifier.size(14.dp))
             }
 
-            // OpenUtau Singing Lyric Editor Button (Single Note or Batch Space-Separated Lyrics!)
+            // OpenUtau Singing Lyric Editor Button — classic "文A" icon
             val singleSelNote = remember(clip.notes, selectedNoteIds) {
                 if (selectedNoteIds.size == 1) clip.notes.firstOrNull { it.id in selectedNoteIds } else null
             }
             Box(
                 modifier = Modifier
                     .height(24.dp)
+                    .widthIn(min = 26.dp)
                     .clip(StudioRoundedShape(12.dp))
                     .background(Color(0xFFD492B4L).copy(alpha = 0.18f))
                     .clickable {
@@ -1144,16 +1135,14 @@ fun PianoRollEditor(
                         }
                         showLyricDialog = true
                     }
-                    .padding(horizontal = 7.dp),
+                    .padding(horizontal = 6.dp),
                 contentAlignment = Alignment.Center
             ) {
-                val baseLbl = if (isZhUi) "歌词" else "Lyric"
-                val compactLbl = if (isZhUi) "词" else "Lyric"
-                val lyrLbl = singleSelNote?.lyric?.takeIf { it.isNotBlank() }?.let { "$compactLbl:$it" } ?: baseLbl
+                val hasNoteLyric = singleSelNote?.lyric?.takeIf { it.isNotBlank() }
                 Text(
-                    text = lyrLbl,
+                    text = hasNoteLyric ?: "文A",
                     color = Color(0xFFD492B4L),
-                    fontSize = 10.sp,
+                    fontSize = 10.5.sp,
                     fontWeight = FontWeight.Bold
                 )
             }
@@ -3359,8 +3348,9 @@ fun PianoRollEditor(
                                 // 7. Marquee Selection Box
                                 if (mode != PianoRollMode.HAND && mode != PianoRollMode.ENVELOPE) {
                                     marqueeRect?.let { r ->
-                                        drawRoundRect(p.accentPrimary.copy(alpha = 0.16f), Offset(r.left, r.top), Size(r.width, r.height), CornerRadius(4.dp.toPx()))
-                                        drawRoundRect(p.accentPrimary.copy(alpha = 0.90f), Offset(r.left, r.top), Size(r.width, r.height), CornerRadius(4.dp.toPx()), Stroke(1.2.dp.toPx()))
+                                        val marqueeCorner = CornerRadius(p.scaledRadius(4.dp).toPx())
+                                        drawRoundRect(p.accentPrimary.copy(alpha = 0.16f), Offset(r.left, r.top), Size(r.width, r.height), marqueeCorner)
+                                        drawRoundRect(p.accentPrimary.copy(alpha = 0.90f), Offset(r.left, r.top), Size(r.width, r.height), marqueeCorner, Stroke(1.2.dp.toPx()))
                                     }
                                 }
                             }

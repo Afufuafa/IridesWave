@@ -16,13 +16,15 @@ namespace irideswave {
  *  - 0x0: Utility (JR Timestamp etc., 32-bit)
  */
 enum class UmpMessageKind : uint8_t {
-    Unknown       = 0,
-    NoteOn        = 1,
-    NoteOff       = 2,
-    ControlChange = 3,
-    PitchBend     = 4,
-    ProgramChange = 5,
-    ParamChange   = 6  // Internal / MIDI 2.0 Assignable Controller (32-bit float param)
+    Unknown         = 0,
+    NoteOn          = 1,
+    NoteOff         = 2,
+    ControlChange   = 3,
+    PitchBend       = 4,
+    ProgramChange   = 5,
+    ParamChange     = 6, // Internal / MIDI 2.0 Assignable Controller (32-bit float param)
+    PolyAftertouch  = 7, // MIDI Polyphonic Key Pressure (0xAn): noteOrCc=note, value=0..1
+    ChannelPressure = 8  // MIDI Channel Pressure / Aftertouch (0xDn): value=0..1
 };
 
 struct MidiEvent {
@@ -55,6 +57,16 @@ struct MidiEvent {
 
     static MidiEvent param(int32_t offset, int32_t id, float value) noexcept {
         return MidiEvent{offset, UmpMessageKind::ParamChange, 0, 0, value, id};
+    }
+
+    static MidiEvent polyAftertouch(int32_t offset, uint8_t ch, uint8_t note, float pressure) noexcept {
+        return MidiEvent{offset, UmpMessageKind::PolyAftertouch, static_cast<uint8_t>(ch & 0x0F),
+                         static_cast<uint8_t>(note & 0x7F), std::clamp(pressure, 0.0f, 1.0f), -1};
+    }
+
+    static MidiEvent channelPressure(int32_t offset, uint8_t ch, float pressure) noexcept {
+        return MidiEvent{offset, UmpMessageKind::ChannelPressure, static_cast<uint8_t>(ch & 0x0F),
+                         0, std::clamp(pressure, 0.0f, 1.0f), -1};
     }
 
     /**
@@ -101,6 +113,18 @@ struct MidiEvent {
                 outWords[1] = val32;
                 return 2;
             }
+            case UmpMessageKind::PolyAftertouch: {
+                const uint32_t val32 = static_cast<uint32_t>(std::clamp(value, 0.0f, 1.0f) * 4294967295.0);
+                outWords[0] = (0x4u << 28) | g | (0xA0u << 16) | ch | (static_cast<uint32_t>(noteOrCc & 0x7F) << 8);
+                outWords[1] = val32;
+                return 2;
+            }
+            case UmpMessageKind::ChannelPressure: {
+                const uint32_t val32 = static_cast<uint32_t>(std::clamp(value, 0.0f, 1.0f) * 4294967295.0);
+                outWords[0] = (0x4u << 28) | g | (0xD0u << 16) | ch;
+                outWords[1] = val32;
+                return 2;
+            }
             default:
                 return 0;
         }
@@ -133,6 +157,14 @@ struct MidiEvent {
             }
             if (status == 0xB0) {
                 outEvent = cc(sampleOffset, ch, d1, static_cast<float>(d2) / 127.0f);
+                return true;
+            }
+            if (status == 0xA0) {
+                outEvent = polyAftertouch(sampleOffset, ch, d1, static_cast<float>(d2) / 127.0f);
+                return true;
+            }
+            if (status == 0xD0) {
+                outEvent = channelPressure(sampleOffset, ch, static_cast<float>(d1) / 127.0f);
                 return true;
             }
             if (status == 0xE0) {
@@ -168,6 +200,16 @@ struct MidiEvent {
             if (status == 0xB0) {
                 const float val = static_cast<float>(static_cast<double>(w1) / 4294967295.0);
                 outEvent = cc(sampleOffset, ch, d1, val);
+                return true;
+            }
+            if (status == 0xA0) {
+                const float val = static_cast<float>(static_cast<double>(w1) / 4294967295.0);
+                outEvent = polyAftertouch(sampleOffset, ch, d1, val);
+                return true;
+            }
+            if (status == 0xD0) {
+                const float val = static_cast<float>(static_cast<double>(w1) / 4294967295.0);
+                outEvent = channelPressure(sampleOffset, ch, val);
                 return true;
             }
             if (status == 0xE0) {

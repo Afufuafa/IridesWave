@@ -174,6 +174,10 @@ void SoundFontNode::reset() noexcept {
     lpStateR_ = 0.0f;
     swellEnv_ = 1.0f;
     heldNotes_ = 0;
+    channelPressure_ = 0.0f;
+    modWheel_ = 0.0f;
+    brightnessCc_ = 0.0f;
+    vibPhase_ = 0.0;
 }
 
 void SoundFontNode::process(StereoBufferView& audio, const ProcessContext& ctx) noexcept {
@@ -194,12 +198,14 @@ void SoundFontNode::process(StereoBufferView& audio, const ProcessContext& ctx) 
     const float gainParam = std::clamp(gain_.load(std::memory_order_relaxed), 0.0f, 1.0f);
 
     // Post-sampler 1-pole warmth/brightness filter (bypassed near 1.0 for sparkling highs)
-    const float cutoffHz = 850.0f * std::pow(22.0f, bright);
-    const float lpAlpha = (bright >= 0.96f)
+    const float exprBright = std::max(channelPressure_, brightnessCc_);
+    const float effBright = std::clamp(bright * (0.78f + 0.22f * (1.0f - exprBright)) + exprBright * 0.35f, 0.0f, 1.0f);
+    const float cutoffHz = 850.0f * std::pow(22.0f, effBright);
+    const float lpAlpha = (effBright >= 0.96f)
         ? 1.0f
         : std::clamp(1.0f - std::exp(-6.2831853f * cutoffHz / static_cast<float>(sr)), 0.02f, 1.0f);
     const float widthScale = width * 2.0f; // 0.5 -> 1.0 natural stereo
-    const float outGain = 0.45f + gainParam * 1.45f;
+    const float outGain = (0.45f + gainParam * 1.45f) * (1.0f + channelPressure_ * 0.28f);
     const float swellStep = (atkParam > 0.015f)
         ? static_cast<float>(1.0 / (sr * (0.012 + atkParam * atkParam * 1.25)))
         : 1.0f;
@@ -225,11 +231,24 @@ void SoundFontNode::process(StereoBufferView& audio, const ProcessContext& ctx) 
             } else if (ev.kind == UmpMessageKind::PitchBend) {
                 const int pw = std::clamp(static_cast<int>(8192.0f + ev.value * 8191.0f), 0, 16383);
                 tsf_channel_set_pitchwheel(inst_, 0, pw);
+            } else if (ev.kind == UmpMessageKind::ChannelPressure || ev.kind == UmpMessageKind::PolyAftertouch) {
+                channelPressure_ = std::clamp(ev.value, 0.0f, 1.0f);
+                const int exprVal = std::clamp(static_cast<int>(std::lround((0.82f + 0.18f * channelPressure_) * 127.0f)), 0, 127);
+                tsf_channel_midi_control(inst_, 0, 11, exprVal);
             } else if (ev.kind == UmpMessageKind::ControlChange) {
                 const int cc = static_cast<int>(ev.noteOrCc);
-                if (cc == 64 || cc == 66 || cc == 67 || cc == 120 || cc == 123) {
+                if (cc == 1) {
+                    modWheel_ = std::clamp(ev.value, 0.0f, 1.0f);
+                } else if (cc == 74) {
+                    brightnessCc_ = std::clamp(ev.value, 0.0f, 1.0f);
+                } else if (cc == 64 || cc == 66 || cc == 67 || cc == 120 || cc == 123) {
                     const int ccVal = std::clamp(static_cast<int>(std::lround(ev.value * 127.0f)), 0, 127);
                     tsf_channel_midi_control(inst_, 0, cc, ccVal);
+                    if (cc == 120 || cc == 123) {
+                        channelPressure_ = 0.0f;
+                        modWheel_ = 0.0f;
+                        brightnessCc_ = 0.0f;
+                    }
                 }
             }
         }

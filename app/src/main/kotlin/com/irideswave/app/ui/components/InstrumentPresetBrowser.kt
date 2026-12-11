@@ -36,6 +36,7 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.engine.AapHostManager
 import com.irideswave.model.*
@@ -339,6 +340,8 @@ fun SynthPresetBrowserDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // Dialog windows do not inherit the studio's scaled density — rescale so presets follow uiScale.
+        ScaledUiOverlay {
         val shape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
@@ -525,6 +528,7 @@ fun SynthPresetBrowserDialog(
                 }
             }
         }
+        }
     }
 }
 
@@ -558,6 +562,8 @@ fun SoundFontPresetBrowserDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // Dialog windows do not inherit the studio's scaled density — rescale so presets follow uiScale.
+        ScaledUiOverlay {
         val shape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
@@ -748,6 +754,7 @@ fun SoundFontPresetBrowserDialog(
                 }
             }
         }
+        }
     }
 }
 
@@ -787,6 +794,8 @@ fun AapPresetBrowserDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // Dialog windows do not inherit the studio's scaled density — rescale so presets follow uiScale.
+        ScaledUiOverlay {
         val shape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
@@ -971,6 +980,7 @@ fun AapPresetBrowserDialog(
                     }
                 }
             }
+        }
         }
     }
 }

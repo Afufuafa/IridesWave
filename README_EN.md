@@ -7,7 +7,7 @@
 **Open-Source Modular Digital Audio Workstation (DAW) for Android Tablets**
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.4.4%20%28Pre--1.0%29-7B61FF.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.4.5%20%28Pre--1.0%29-7B61FF.svg)](CHANGELOG.md)
 [![Audio Core](https://img.shields.io/badge/Audio%20Core-C%2B%2B17%20RT%20%28Oboe%29-00A896.svg)](docs/ARCHITECTURE.md)
 [![Android 10+](https://img.shields.io/badge/Android-10%2B%20%28API%2029%2B%29-3DDC84.svg)](gradle/libs.versions.toml)
 

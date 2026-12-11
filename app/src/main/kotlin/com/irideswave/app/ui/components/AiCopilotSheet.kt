@@ -58,6 +58,7 @@ import androidx.compose.ui.window.PopupProperties
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.model.AiApiConfig
@@ -367,9 +368,6 @@ fun IridesAssistantPanel(
             IconToolButton(width = 24.dp, height = 24.dp, onClick = onOpenAiSettings) { fg ->
                 Icon(Icons.Default.Settings, contentDescription = s.settings, tint = fg, modifier = Modifier.size(14.dp))
             }
-            IconToolButton(width = 24.dp, height = 24.dp, onClick = onClose) { fg ->
-                Icon(Icons.Default.Close, contentDescription = s.close, tint = fg, modifier = Modifier.size(14.dp))
-            }
         }
 
         // 2. Model Switcher + Thinking Mode (Token Saver) Row
@@ -423,6 +421,8 @@ fun IridesAssistantPanel(
                         onDismissRequest = { showModelPicker = false },
                         properties = PopupProperties(focusable = true)
                     ) {
+                        // Popup window density is separate from the studio body — keep the picker in sync.
+                        ScaledUiOverlay {
                         androidx.compose.animation.AnimatedVisibility(
                             visibleState = modelPickerVisibleState,
                             enter = StudioMotion.topAnchoredPopoverEnter(animSpeed),
@@ -508,6 +508,7 @@ fun IridesAssistantPanel(
                                     Text(s.aiOpenSettingsBtn, color = p.accentPrimary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                                 }
                             }
+                        }
                         }
                     }
                 }
@@ -1827,6 +1828,54 @@ private fun AssistantVersionedBubble(
         } else {
             Text(ver.rawText, color = p.textPrimary, fontSize = 10.5.sp, lineHeight = 14.5.sp)
         }
+
+        // Per-turn token consumption & speed footer
+        val u = ver.usage
+        if (u.totalTokens > 0 || u.promptTokens > 0 || u.completionTokens > 0) {
+            val isZhTurn = language == AppLanguage.ZH_CN
+            val estPrefix = if (u.isEstimated) "~" else ""
+            val detailParts = buildList {
+                if (u.promptTokens > 0) add(if (isZhTurn) "入 ${u.promptTokens}" else "in ${u.promptTokens}")
+                if (u.completionTokens > 0) add(if (isZhTurn) "出 ${u.completionTokens}" else "out ${u.completionTokens}")
+                if (u.reasoningTokens > 0) add(if (isZhTurn) "思 ${u.reasoningTokens}" else "think ${u.reasoningTokens}")
+                if (u.cachedTokens > 0) add(if (isZhTurn) "缓 ${u.cachedTokens}" else "cache ${u.cachedTokens}")
+            }
+            val tokSummary = buildString {
+                append("$estPrefix${u.totalTokens} tok")
+                if (detailParts.isNotEmpty()) append(" (${detailParts.joinToString(" · ")})")
+                if (u.elapsedMs > 0L) append(" · ${"%.1f".format(u.elapsedMs / 1000.0)}s")
+            }
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(top = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = tokSummary,
+                    color = p.textMuted.copy(alpha = 0.85f),
+                    fontFamily = FontFamily.Monospace,
+                    fontSize = 8.5.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                val costLabel = when {
+                    u.costCny != null -> "¥%.4f".format(u.costCny)
+                    u.costUsd != null -> "$%.4f".format(u.costUsd)
+                    else -> null
+                }
+                if (costLabel != null) {
+                    Text(
+                        text = costLabel,
+                        color = p.accentSecondary.copy(alpha = 0.88f),
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 8.5.sp
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -2408,11 +2457,13 @@ private fun AiSkillManagerDialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        val dialogShape = StudioRoundedShape(20.dp)
+        // Dialog window density is independent from the studio body — follow the global uiScale here.
+        ScaledUiOverlay {
+        val dialogShape = StudioRoundedShape(22.dp)
         Column(
             modifier = Modifier
-                .fillMaxWidth(0.92f)
-                .widthIn(max = 560.dp)
+                .fillMaxWidth(0.86f)
+                .widthIn(max = 720.dp)
                 .heightIn(max = 600.dp)
                 .clip(dialogShape)
                 .background(p.bgElevated)
@@ -2633,6 +2684,7 @@ private fun AiSkillManagerDialog(
                     }
                 }
             }
+        }
         }
     }
 }

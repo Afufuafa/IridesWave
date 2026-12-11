@@ -54,7 +54,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.uiButton
+import com.irideswave.app.ui.theme.uiSpacing
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
@@ -212,6 +215,16 @@ fun StudioPillGroup(
 ) {
     val p = LocalStudioPalette.current
     val shape = StudioRoundedShape(18.dp)
+    // `height` is already spacing-scaled by the caller (`height = uiSpacing(36.dp)`), so it is
+    // used verbatim: scaling it a second time (`uiButton(height)`) made the pill shrink below the
+    // height of its own children, which then got clamped off-centre.
+    //
+    // Vertical centring is carried ONLY by `verticalAlignment` plus the unbounded
+    // `wrapContentHeight` below — never by vertical padding. A `padding(vertical = …)` combined
+    // with a fixed `.height()` subtracts its insets from the content area, so once the scaled
+    // pill gets shorter than its contents the remaining space collapses asymmetrically and the
+    // text drifts up/down. Removing the vertical inset keeps the content box centred and lets
+    // the (rare) overflow be cropped evenly on both edges instead of clamping to one side.
     Row(
         modifier = modifier
             .height(height)
@@ -219,9 +232,10 @@ fun StudioPillGroup(
             .clip(shape)
             .background(p.bgPanel.copy(alpha = if (p.isLight) 0.94f else 0.92f))
             .glassBorder(shape)
-            .padding(horizontal = 4.dp, vertical = 3.dp),
+            .padding(horizontal = uiSpacing(4.dp))
+            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(uiSpacing(2.dp)),
         content = content
     )
 }
@@ -245,7 +259,7 @@ fun IconToolButton(
     val p = LocalStudioPalette.current
     val fillActive = activeColor ?: p.accentPrimary
     val onAct = activeContentColor ?: p.onAccent
-    val shape = StudioRoundedShape(cornerRadius)
+    val shape = StudioRoundedShape(uiButton(cornerRadius))
     val bg = when {
         !enabled -> Color.Transparent
         active -> fillActive
@@ -258,10 +272,14 @@ fun IconToolButton(
     }
     Box(
         modifier = modifier
-            .size(width = width, height = height)
+            .size(width = uiButton(width), height = uiButton(height))
             .clip(shape)
             .background(bg)
-            .clickable(enabled = enabled) { onClick() },
+            .clickable(enabled = enabled) { onClick() }
+            // Symmetry guard: when a parent Row compresses this button, measure the glyph at its
+            // natural height and centre it inside the (smaller) button box instead of letting the
+            // height constraint clamp the content and push it visually up.
+            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
         contentAlignment = Alignment.Center
     ) {
         content(fg)
@@ -284,7 +302,7 @@ fun ElevatedIconToolButton(
 ) {
     val p = LocalStudioPalette.current
     val fillActive = activeColor ?: p.accentPrimary
-    val shape = StudioRoundedShape(10.dp)
+    val shape = StudioRoundedShape(uiButton(10.dp))
     val bg = when {
         !enabled -> p.bgSurface.copy(alpha = 0.4f)
         active -> fillActive
@@ -297,11 +315,13 @@ fun ElevatedIconToolButton(
     }
     Box(
         modifier = modifier
-            .size(width = width, height = height)
+            .size(width = uiButton(width), height = uiButton(height))
             .clip(shape)
             .background(bg)
             .glassBorder(shape)
-            .clickable(enabled = enabled) { onClick() },
+            .clickable(enabled = enabled) { onClick() }
+            // Same centre-on-overflow rule as `IconToolButton`.
+            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
         contentAlignment = Alignment.Center
     ) {
         content(fg)
@@ -556,13 +576,16 @@ fun StudioToggle(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(7.dp)
+    val shape = StudioRoundedShape(uiButton(7.dp))
     Box(
         modifier = modifier
-            .size(width = width, height = height)
+            .size(width = uiButton(width), height = uiButton(height))
             .clip(shape)
             .background(if (active) activeColor else p.bgSurface.copy(alpha = 0.85f))
-            .clickable { onClick() },
+            .clickable { onClick() }
+            // M / S / ● labels are centred by the box alignment AND by measuring the text at its
+            // natural height, so a shrunk toggle can never leave the glyph sitting high or low.
+            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -1022,7 +1045,13 @@ fun StudioDropdownMenu(
         modifier = modifier
             .widthIn(min = 180.dp)
             .glassBorder(shape),
-        content = content
+        content = {
+            // Long-press / context menus open inside their own popup window, which does not inherit
+            // the studio body's scaled density — rebuild it here so the menu follows `uiScale`.
+            ScaledUiOverlay {
+                content()
+            }
+        }
     )
 }
 

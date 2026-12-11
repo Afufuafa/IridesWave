@@ -51,6 +51,7 @@ import com.irideswave.app.storage.DiagnosticLogger
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.app.ui.theme.buildStudioPalette
@@ -59,6 +60,7 @@ import com.irideswave.app.ui.theme.glassBorderHighlightAlpha
 import com.irideswave.app.ui.theme.isMonetDynamicColorSupported
 import com.irideswave.app.ui.theme.rememberMonetColorScheme
 import com.irideswave.app.ui.theme.scaledRadius
+import com.irideswave.app.ui.theme.uiSpacing
 import com.irideswave.engine.CountInSoundPlayer
 import com.irideswave.model.*
 import kotlinx.coroutines.launch
@@ -146,6 +148,8 @@ fun SettingsDialog(
 
     // Draft UI scale while sliding (only applied on finger release!)
     var draftUiScale by remember(settings.uiScale) { mutableFloatStateOf(settings.uiScale) }
+    var draftUiButtonScale by remember(settings.uiButtonScale) { mutableFloatStateOf(settings.uiButtonScale) }
+    var draftUiSpacingScale by remember(settings.uiSpacingScale) { mutableFloatStateOf(settings.uiSpacingScale) }
     val lightwaveSelector = remember { LightwaveLyricSelector() }
     var versionTapCount by remember { mutableIntStateOf(0) }
     var lastVersionTapMs by remember { mutableLongStateOf(0L) }
@@ -242,7 +246,7 @@ fun SettingsDialog(
                         modifier = Modifier
                             .fillMaxWidth()
                             .background(p.bgPanel)
-                            .padding(start = 16.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                            .padding(start = 16.dp, end = 12.dp, top = uiSpacing(12.dp), bottom = uiSpacing(8.dp)),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -261,7 +265,7 @@ fun SettingsDialog(
                             .fillMaxWidth()
                             .background(p.bgPanel)
                             .horizontalScroll(rememberScrollState())
-                            .padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
+                            .padding(start = 12.dp, end = 12.dp, bottom = uiSpacing(10.dp)),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
                         categoryItems.forEach { (cat, icon, label) ->
@@ -292,6 +296,10 @@ fun SettingsDialog(
                         settings = settings,
                         draftUiScale = draftUiScale,
                         onDraftUiScaleChange = { draftUiScale = it },
+                        draftUiButtonScale = draftUiButtonScale,
+                        onDraftUiButtonScaleChange = { draftUiButtonScale = it },
+                        draftUiSpacingScale = draftUiSpacingScale,
+                        onDraftUiSpacingScaleChange = { draftUiSpacingScale = it },
                         audioStats = audioStats,
                         hardwareTrackLimit = hardwareTrackLimit,
                         onRequestEnableUnlimitedTracks = { showUnlimitedTrackWarning = true },
@@ -347,15 +355,15 @@ fun SettingsDialog(
                         .fillMaxHeight()
                         .background(p.bgPanel)
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 12.dp, vertical = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(3.dp)
+                        .padding(horizontal = 12.dp, vertical = uiSpacing(12.dp)),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(3.dp))
                 ) {
                     Text(
                         text = s.settingsTitle,
                         color = p.textPrimary,
                         fontSize = 15.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp)
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = uiSpacing(6.dp))
                     )
 
                     CategoryGroupLabel(s.settingsGroupPrefs)
@@ -399,7 +407,7 @@ fun SettingsDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(start = 20.dp, end = 16.dp, top = 14.dp, bottom = 6.dp),
+                            .padding(start = 20.dp, end = 16.dp, top = uiSpacing(14.dp), bottom = uiSpacing(6.dp)),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
@@ -429,6 +437,10 @@ fun SettingsDialog(
                         settings = settings,
                         draftUiScale = draftUiScale,
                         onDraftUiScaleChange = { draftUiScale = it },
+                        draftUiButtonScale = draftUiButtonScale,
+                        onDraftUiButtonScaleChange = { draftUiButtonScale = it },
+                        draftUiSpacingScale = draftUiSpacingScale,
+                        onDraftUiSpacingScaleChange = { draftUiSpacingScale = it },
                         audioStats = audioStats,
                         hardwareTrackLimit = hardwareTrackLimit,
                         onRequestEnableUnlimitedTracks = { showUnlimitedTrackWarning = true },
@@ -551,6 +563,10 @@ private fun SettingsCategoryContent(
     settings: DawSettingsModel,
     draftUiScale: Float,
     onDraftUiScaleChange: (Float) -> Unit,
+    draftUiButtonScale: Float,
+    onDraftUiButtonScaleChange: (Float) -> Unit,
+    draftUiSpacingScale: Float,
+    onDraftUiSpacingScaleChange: (Float) -> Unit,
     audioStats: AudioEngineStats,
     hardwareTrackLimit: HardwareTrackLimitSpec,
     onRequestEnableUnlimitedTracks: () -> Unit,
@@ -609,8 +625,8 @@ private fun SettingsCategoryContent(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .verticalScroll(rememberScrollState())
-                                .padding(horizontal = 18.dp, vertical = 8.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                .padding(horizontal = 18.dp, vertical = uiSpacing(8.dp)),
+                            verticalArrangement = Arrangement.spacedBy(uiSpacing(10.dp))
                         ) {
                             when (cat) {
                                 // ---------- 1. GENERAL (AT TOP!) ----------
@@ -701,7 +717,7 @@ private fun SettingsCategoryContent(
                                                                     )
                                                                 )
                                                             }
-                                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                            .padding(horizontal = 10.dp, vertical = uiSpacing(4.dp))
                                                     ) {
                                                         Text("−", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                                     }
@@ -725,7 +741,7 @@ private fun SettingsCategoryContent(
                                                                     )
                                                                 )
                                                             }
-                                                            .padding(horizontal = 10.dp, vertical = 4.dp)
+                                                            .padding(horizontal = 10.dp, vertical = uiSpacing(4.dp))
                                                     ) {
                                                         Text("+", color = p.textPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
                                                     }
@@ -781,7 +797,7 @@ private fun SettingsCategoryContent(
                                                 .fillMaxWidth()
                                                 .clip(StudioRoundedShape(10.dp))
                                                 .background(p.bgSurface)
-                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                .padding(horizontal = 12.dp, vertical = uiSpacing(9.dp)),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
@@ -791,7 +807,7 @@ private fun SettingsCategoryContent(
                                                 tint = if (hasCustomStorage) p.accentPlay else p.accentPrimary,
                                                 modifier = Modifier.size(16.dp)
                                             )
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(uiSpacing(2.dp))) {
                                                 Text(
                                                     text = s.settingsStorageCurrent,
                                                     color = p.textMuted,
@@ -877,7 +893,7 @@ private fun SettingsCategoryContent(
                                                     highlightAlpha = p.glassBorderHighlightAlpha()
                                                 )
                                                 .padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                                            verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
                                         ) {
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
@@ -898,7 +914,7 @@ private fun SettingsCategoryContent(
                                                         modifier = Modifier
                                                             .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
                                                             .background(p.bgSurface)
-                                                            .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                            .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
                                                     ) {
                                                         Text(
                                                             text = if (p.isLight) s.settingsThemeLightBadge else s.settingsThemeDarkBadge,
@@ -912,7 +928,7 @@ private fun SettingsCategoryContent(
                                                             modifier = Modifier
                                                                 .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
                                                                 .background(p.accentPrimary.copy(alpha = 0.18f))
-                                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
                                                         ) {
                                                             Text(
                                                                 text = s.settingsMonetActiveBadge,
@@ -926,7 +942,7 @@ private fun SettingsCategoryContent(
                                                             modifier = Modifier
                                                                 .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
                                                                 .background(p.accentPrimary.copy(alpha = 0.18f))
-                                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                                .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
                                                         ) {
                                                             Text(
                                                                 text = s.settingsCustomAccentActive,
@@ -964,7 +980,7 @@ private fun SettingsCategoryContent(
                                                     .clip(laneShape)
                                                     .background(p.bgCanvas)
                                                     .border(0.75.dp, p.glassBorder, laneShape)
-                                                    .padding(horizontal = 6.dp, vertical = 4.dp),
+                                                    .padding(horizontal = 6.dp, vertical = uiSpacing(4.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
@@ -1028,7 +1044,7 @@ private fun SettingsCategoryContent(
                                                     .fillMaxWidth()
                                                     .clip(RoundedCornerShape(p.scaledRadius(10.dp)))
                                                     .background(p.bgSurface)
-                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    .padding(horizontal = 10.dp, vertical = uiSpacing(7.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.SpaceBetween
                                             ) {
@@ -1062,7 +1078,7 @@ private fun SettingsCategoryContent(
 
                                     // All 7 SurfaceSkin Visual Theme Cards (2-column grid with live mini-preview)
                                     SettingsCard(title = s.settingsSurfaceSkin) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))) {
                                             SurfaceSkin.entries.chunked(2).forEach { rowSkins ->
                                                 Row(
                                                     modifier = Modifier.fillMaxWidth(),
@@ -1095,7 +1111,7 @@ private fun SettingsCategoryContent(
                                                                     shape = cardShape
                                                                 )
                                                                 .clickable { onUpdateSettings(settings.copy(surfaceSkin = skin)) }
-                                                                .padding(horizontal = 9.dp, vertical = 8.dp),
+                                                                .padding(horizontal = 9.dp, vertical = uiSpacing(8.dp)),
                                                             verticalAlignment = Alignment.CenterVertically,
                                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                         ) {
@@ -1143,7 +1159,7 @@ private fun SettingsCategoryContent(
                                                             }
                                                             Column(
                                                                 modifier = Modifier.weight(1f),
-                                                                verticalArrangement = Arrangement.spacedBy(1.dp)
+                                                                verticalArrangement = Arrangement.spacedBy(uiSpacing(1.dp))
                                                             ) {
                                                                 Text(
                                                                     text = s.skinName(skin),
@@ -1210,9 +1226,9 @@ private fun SettingsCategoryContent(
                                                                 )
                                                             )
                                                         }
-                                                        .padding(vertical = 8.dp),
+                                                        .padding(vertical = uiSpacing(8.dp)),
                                                     horizontalAlignment = Alignment.CenterHorizontally,
-                                                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                                                    verticalArrangement = Arrangement.spacedBy(uiSpacing(4.dp))
                                                 ) {
                                                     Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(c))
                                                     Text(
@@ -1268,7 +1284,7 @@ private fun SettingsCategoryContent(
                                             }
                                         }
 
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))) {
                                             CUSTOM_ACCENT_SWATCHES.chunked(6).forEach { rowHues ->
                                                 Row(
                                                     modifier = Modifier.fillMaxWidth(),
@@ -1365,18 +1381,18 @@ private fun SettingsCategoryContent(
                                             icon = Icons.Default.ZoomIn,
                                             label = s.settingsUiScale,
                                             value = draftUiScale,
-                                            valueRange = 0.75f..1.25f,
+                                            valueRange = 0.60f..1.25f,
                                             step = 0.05f,
                                             valueText = "${(draftUiScale * 100).roundToInt()}%",
                                             accentColor = if (abs(draftUiScale - settings.uiScale) > 0.005f) p.accentAmber else p.accentPrimary,
                                             defaultValue = 1.0f,
                                             onValueChange = { raw ->
-                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.75f, 1.25f)
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.60f, 1.25f)
                                                 latestDraftScaleRef[0] = snapped
                                                 onDraftUiScaleChange(snapped)
                                             },
                                             onValueChangeFinished = {
-                                                val committed = latestDraftScaleRef[0].coerceIn(0.75f, 1.25f)
+                                                val committed = latestDraftScaleRef[0].coerceIn(0.60f, 1.25f)
                                                 if (abs(committed - settings.uiScale) > 0.001f) {
                                                     onUpdateSettings(settings.copy(uiScale = committed))
                                                 }
@@ -1384,7 +1400,7 @@ private fun SettingsCategoryContent(
                                             modifier = Modifier.fillMaxWidth()
                                         )
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                            listOf(0.85f to "85%", 1.0f to "100%", 1.15f to "115%", 1.25f to "125%").forEach { (sc, lbl) ->
+                                            listOf(0.60f to "60%", 0.85f to "85%", 1.0f to "100%", 1.25f to "125%").forEach { (sc, lbl) ->
                                                 SegmentedChoice(
                                                     text = lbl,
                                                     selected = abs(settings.uiScale - sc) < 0.02f,
@@ -1393,6 +1409,89 @@ private fun SettingsCategoryContent(
                                                     latestDraftScaleRef[0] = sc
                                                     onDraftUiScaleChange(sc)
                                                     onUpdateSettings(settings.copy(uiScale = sc))
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    // BUTTON SIZE & SPACING DENSITY: draft while sliding, commit on release!
+                                    SettingsCard(
+                                        title = if (settings.language == AppLanguage.ZH_CN) "按钮尺寸与界面间距" else "Button Size & Spacing"
+                                    ) {
+                                        val isZhUiTuning = settings.language == AppLanguage.ZH_CN
+                                        val latestDraftButtonRef = remember { floatArrayOf(draftUiButtonScale) }
+                                        val latestDraftSpacingRef = remember { floatArrayOf(draftUiSpacingScale) }
+                                        SideEffect {
+                                            latestDraftButtonRef[0] = draftUiButtonScale
+                                            latestDraftSpacingRef[0] = draftUiSpacingScale
+                                        }
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.TouchApp,
+                                            label = if (isZhUiTuning) "按钮尺寸" else "Button Size",
+                                            value = draftUiButtonScale,
+                                            valueRange = 0.70f..1.20f,
+                                            step = 0.05f,
+                                            valueText = "${(draftUiButtonScale * 100).roundToInt()}%",
+                                            accentColor = if (abs(draftUiButtonScale - settings.uiButtonScale) > 0.005f) p.accentAmber else p.accentPrimary,
+                                            defaultValue = 1.0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.70f, 1.20f)
+                                                latestDraftButtonRef[0] = snapped
+                                                onDraftUiButtonScaleChange(snapped)
+                                            },
+                                            onValueChangeFinished = {
+                                                val committed = latestDraftButtonRef[0].coerceIn(0.70f, 1.20f)
+                                                if (abs(committed - settings.uiButtonScale) > 0.001f) {
+                                                    onUpdateSettings(settings.copy(uiButtonScale = committed))
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            listOf(0.70f to "70%", 0.85f to "85%", 1.0f to "100%", 1.20f to "120%").forEach { (sc, lbl) ->
+                                                SegmentedChoice(
+                                                    text = lbl,
+                                                    selected = abs(settings.uiButtonScale - sc) < 0.02f,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    latestDraftButtonRef[0] = sc
+                                                    onDraftUiButtonScaleChange(sc)
+                                                    onUpdateSettings(settings.copy(uiButtonScale = sc))
+                                                }
+                                            }
+                                        }
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.Straighten,
+                                            label = if (isZhUiTuning) "界面间距" else "UI Spacing",
+                                            value = draftUiSpacingScale,
+                                            valueRange = 0.60f..1.20f,
+                                            step = 0.05f,
+                                            valueText = "${(draftUiSpacingScale * 100).roundToInt()}%",
+                                            accentColor = if (abs(draftUiSpacingScale - settings.uiSpacingScale) > 0.005f) p.accentAmber else p.accentPrimary,
+                                            defaultValue = 1.0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.60f, 1.20f)
+                                                latestDraftSpacingRef[0] = snapped
+                                                onDraftUiSpacingScaleChange(snapped)
+                                            },
+                                            onValueChangeFinished = {
+                                                val committed = latestDraftSpacingRef[0].coerceIn(0.60f, 1.20f)
+                                                if (abs(committed - settings.uiSpacingScale) > 0.001f) {
+                                                    onUpdateSettings(settings.copy(uiSpacingScale = committed))
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                            listOf(0.60f to "60%", 0.80f to "80%", 1.0f to "100%", 1.20f to "120%").forEach { (sc, lbl) ->
+                                                SegmentedChoice(
+                                                    text = lbl,
+                                                    selected = abs(settings.uiSpacingScale - sc) < 0.02f,
+                                                    modifier = Modifier.weight(1f)
+                                                ) {
+                                                    latestDraftSpacingRef[0] = sc
+                                                    onDraftUiSpacingScaleChange(sc)
+                                                    onUpdateSettings(settings.copy(uiSpacingScale = sc))
                                                 }
                                             }
                                         }
@@ -1410,7 +1509,7 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
-                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = 4.dp))
+                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = uiSpacing(4.dp)))
                                         val isZhTheme = settings.language == AppLanguage.ZH_CN
                                         SettingsSwitchRow(
                                             label = if (isZhTheme) "回到开头与循环回绕平滑动画" else "Smooth Return-to-Start & Loop Wrap",
@@ -1424,7 +1523,7 @@ private fun SettingsCategoryContent(
                                             color = p.textMuted,
                                             fontSize = 10.sp
                                         )
-                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = 4.dp))
+                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = uiSpacing(4.dp)))
                                         SettingsSwitchRow(
                                             label = if (isZhTheme) "独立记忆设备机架与钢琴卷帘高度" else "Independent Rack & Piano Roll Heights",
                                             checked = settings.independentDockHeights
@@ -1455,7 +1554,7 @@ private fun SettingsCategoryContent(
                                                 .height(52.dp)
                                                 .clip(StudioRoundedShape(12.dp))
                                                 .background(p.bgDeepest)
-                                                .padding(horizontal = 8.dp, vertical = 4.dp)
+                                                .padding(horizontal = 8.dp, vertical = uiSpacing(4.dp))
                                         ) {
                                             androidx.compose.foundation.Canvas(modifier = Modifier.fillMaxSize()) {
                                                 drawStudioWaveform(
@@ -1516,6 +1615,111 @@ private fun SettingsCategoryContent(
                                         )
                                     }
 
+                                    SettingsCard(title = s.settingsWorkspaceSection) {
+                                        SettingsSwitchRow(
+                                            label = s.settingsDockingWorkspace,
+                                            checked = settings.enableDockingWorkspace
+                                        ) {
+                                            onUpdateSettings(settings.copy(enableDockingWorkspace = it))
+                                        }
+                                        Text(
+                                            text = s.settingsDockingWorkspaceDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                        Text(
+                                            text = s.settingsDockingWorkspaceFallbackHint,
+                                            color = p.accentAmber.copy(alpha = 0.85f),
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                        HorizontalDivider(color = p.borderHairline.copy(alpha = 0.6f))
+                                        SettingsRow(label = s.settingsRackLayoutOrientation) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                RackLayoutOrientation.entries.forEach { mode ->
+                                                    SegmentedChoice(
+                                                        text = s.rackLayoutOrientationName(mode),
+                                                        selected = settings.rackLayoutOrientation == mode
+                                                    ) {
+                                                        onUpdateSettings(settings.copy(rackLayoutOrientation = mode))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Text(
+                                            text = s.settingsRackLayoutOrientationDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                        HorizontalDivider(color = p.borderHairline.copy(alpha = 0.6f))
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                        ) {
+                                            ActionPill(
+                                                text = s.settingsDockSavePreset,
+                                                accent = p.accentPrimary
+                                            ) {
+                                                val encoded = settings.dockLayoutEncoded.ifBlank {
+                                                    DockLayoutCodec.encode(DockTreeOps.defaultSnapshot())
+                                                }
+                                                val name = "${s.settingsDockLayoutPresets} ${settings.dockPresets.size + 1}"
+                                                val next = (settings.dockPresets + DockLayoutPreset(name, encoded)).takeLast(8)
+                                                onUpdateSettings(settings.copy(dockPresets = next))
+                                            }
+                                            ActionPill(
+                                                text = s.settingsDockResetLayout,
+                                                accent = p.accentSecondary
+                                            ) {
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        dockLayoutEncoded = DockLayoutCodec.encode(DockTreeOps.defaultSnapshot())
+                                                    )
+                                                )
+                                            }
+                                        }
+                                        if (settings.dockPresets.isNotEmpty()) {
+                                            Text(
+                                                text = s.settingsDockLayoutPresets,
+                                                color = p.textMuted,
+                                                fontSize = 9.5.sp,
+                                                fontWeight = FontWeight.SemiBold
+                                            )
+                                            settings.dockPresets.forEach { preset ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                                ) {
+                                                    Text(
+                                                        text = preset.name,
+                                                        color = p.textPrimary,
+                                                        fontSize = 10.5.sp,
+                                                        maxLines = 1,
+                                                        overflow = TextOverflow.Ellipsis,
+                                                        modifier = Modifier.weight(1f)
+                                                    )
+                                                    ActionPill(
+                                                        text = s.settingsDockPresetLoad,
+                                                        accent = p.accentPrimary
+                                                    ) {
+                                                        onUpdateSettings(settings.copy(dockLayoutEncoded = preset.encoded))
+                                                    }
+                                                    ActionPill(
+                                                        text = s.settingsDockPresetDelete,
+                                                        accent = p.textMuted
+                                                    ) {
+                                                        onUpdateSettings(
+                                                            settings.copy(dockPresets = settings.dockPresets.filterNot { it.name == preset.name && it.encoded == preset.encoded })
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+
                                     SettingsCard(title = s.settingsClipNotePreviewColor) {
                                         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                             ClipNotePreviewColorMode.entries.forEach { cm ->
@@ -1574,7 +1778,7 @@ private fun SettingsCategoryContent(
 
                                         if (settings.trackColorMode == TrackColorMode.FIXED) {
                                             Row(
-                                                modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                                modifier = Modifier.fillMaxWidth().padding(top = uiSpacing(4.dp)),
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
                                                 verticalAlignment = Alignment.CenterVertically
                                             ) {
@@ -1595,7 +1799,7 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         } else {
-                                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(6.dp))) {
                                                 TrackColorPalette.entries.forEach { pal ->
                                                     val active = settings.trackColorPalette == pal
                                                     val rowShape = StudioRoundedShape(12.dp)
@@ -1610,7 +1814,7 @@ private fun SettingsCategoryContent(
                                                                 shape = rowShape
                                                             )
                                                             .clickable { onUpdateSettings(settings.copy(trackColorPalette = pal)) }
-                                                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                            .padding(horizontal = 12.dp, vertical = uiSpacing(8.dp)),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.SpaceBetween
                                                     ) {
@@ -1632,7 +1836,7 @@ private fun SettingsCategoryContent(
                                     }
 
                                     SettingsCard(title = s.settingsWorkspaceLayout) {
-                                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))) {
                                             Text(
                                                 text = s.settingsTrackHeight,
                                                 color = p.textPrimary,
@@ -1764,15 +1968,6 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
-                                        SettingsRow(label = s.settingsPianoSustainMode) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                PianoSustainMode.entries.forEach { mode ->
-                                                    SegmentedChoice(s.sustainModeName(mode), settings.pianoSustainMode == mode) {
-                                                        onUpdateSettings(settings.copy(pianoSustainMode = mode))
-                                                    }
-                                                }
-                                            }
-                                        }
                                         SettingsSwitchRow(s.layoutShowPan, settings.layout.showMixerPanSliders) {
                                             onUpdateSettings(settings.copy(layout = settings.layout.copy(showMixerPanSliders = it)))
                                         }
@@ -1782,9 +1977,6 @@ private fun SettingsCategoryContent(
                                         SettingsSwitchRow(s.settingsAuditionNotes, settings.auditionNotesInPianoRoll) {
                                             onUpdateSettings(settings.copy(auditionNotesInPianoRoll = it))
                                         }
-                                        SettingsSwitchRow(s.settingsShowKeyNames, settings.showKeyLabelsOnPiano) {
-                                            onUpdateSettings(settings.copy(showKeyLabelsOnPiano = it))
-                                        }
                                         SettingsSwitchRow(s.settingsNewClipLoopDefault, settings.newClipLoopByDefault) {
                                             onUpdateSettings(settings.copy(newClipLoopByDefault = it))
                                         }
@@ -1793,6 +1985,92 @@ private fun SettingsCategoryContent(
                                         }
                                         SettingsSwitchRow(s.settingsAutoPauseAfterLastClip, settings.autoPauseAfterLastClip) {
                                             onUpdateSettings(settings.copy(autoPauseAfterLastClip = it))
+                                        }
+                                    }
+
+                                    // Floating Piano专属区域：琴键音名、延音踏板模式与触后表情（Y轴纵滑 + X轴揉弦颤音）
+                                    SettingsCard(title = s.settingsFloatingPianoSection) {
+                                        SettingsSwitchRow(s.settingsShowKeyNames, settings.showKeyLabelsOnPiano) {
+                                            onUpdateSettings(settings.copy(showKeyLabelsOnPiano = it))
+                                        }
+                                        SettingsRow(label = s.settingsPianoSustainMode) {
+                                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                PianoSustainMode.entries.forEach { mode ->
+                                                    SegmentedChoice(s.sustainModeName(mode), settings.pianoSustainMode == mode) {
+                                                        onUpdateSettings(settings.copy(pianoSustainMode = mode))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        SettingsSwitchRow(s.settingsPianoAftertouchEnabled, settings.pianoAftertouchEnabled) {
+                                            onUpdateSettings(settings.copy(pianoAftertouchEnabled = it))
+                                        }
+                                        Text(
+                                            text = s.settingsPianoAftertouchDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
+                                        if (settings.pianoAftertouchEnabled) {
+                                            SettingsRow(label = s.settingsPianoAftertouchYTarget) {
+                                                Row(
+                                                    modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                                ) {
+                                                    PianoAftertouchYTarget.entries.forEach { target ->
+                                                        SegmentedChoice(
+                                                            s.pianoAftertouchYName(target),
+                                                            settings.pianoAftertouchYTarget == target
+                                                        ) {
+                                                            onUpdateSettings(settings.copy(pianoAftertouchYTarget = target))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            StudioCompactSlider(
+                                                icon = Icons.Default.SwipeVertical,
+                                                label = s.settingsPianoAftertouchSens,
+                                                value = settings.pianoAftertouchSensitivity,
+                                                valueRange = 0.5f..2.0f,
+                                                step = 0.1f,
+                                                valueText = "${(settings.pianoAftertouchSensitivity * 100).roundToInt()}%",
+                                                accentColor = p.accentPrimary,
+                                                defaultValue = 1.0f,
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw * 10f).roundToInt() / 10f).coerceIn(0.5f, 2.0f)
+                                                    onUpdateSettings(settings.copy(pianoAftertouchSensitivity = snapped))
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            SettingsRow(label = s.settingsPianoAftertouchXTarget) {
+                                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                                    PianoAftertouchXTarget.entries.forEach { target ->
+                                                        SegmentedChoice(
+                                                            s.pianoAftertouchXName(target),
+                                                            settings.pianoAftertouchXTarget == target
+                                                        ) {
+                                                            onUpdateSettings(settings.copy(pianoAftertouchXTarget = target))
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            if (settings.pianoAftertouchXTarget == PianoAftertouchXTarget.PITCH_BEND_VIBRATO) {
+                                                StudioCompactSlider(
+                                                    icon = Icons.Default.GraphicEq,
+                                                    label = s.settingsPianoVibratoRange,
+                                                    value = settings.pianoVibratoRangeSemitones,
+                                                    valueRange = 0.25f..2.0f,
+                                                    step = 0.25f,
+                                                    valueText = "±${"%.2f".format(settings.pianoVibratoRangeSemitones)} st",
+                                                    accentColor = p.accentSecondary,
+                                                    defaultValue = 0.75f,
+                                                    onValueChange = { raw ->
+                                                        val snapped = ((raw * 4f).roundToInt() / 4f).coerceIn(0.25f, 2.0f)
+                                                        onUpdateSettings(settings.copy(pianoVibratoRangeSemitones = snapped))
+                                                    },
+                                                    modifier = Modifier.fillMaxWidth()
+                                                )
+                                            }
                                         }
                                     }
 
@@ -1811,11 +2089,11 @@ private fun SettingsCategoryContent(
                                                 .fillMaxWidth()
                                                 .clip(StudioRoundedShape(10.dp))
                                                 .background(p.bgSurface)
-                                                .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                .padding(horizontal = 12.dp, vertical = uiSpacing(8.dp)),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.SpaceBetween
                                         ) {
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(uiSpacing(2.dp))) {
                                                 Text(
                                                     text = if (isZhLim) "当前音轨上限：$activeCapText" else "Active Track Limit: $activeCapText",
                                                     color = if (settings.unlimitedTrackLimit) p.accentAmber else p.textPrimary,
@@ -1868,6 +2146,12 @@ private fun SettingsCategoryContent(
                                         SettingsSwitchRow(s.recordOverdub, settings.recordOverdub) {
                                             onUpdateSettings(settings.copy(recordOverdub = it))
                                         }
+                                        SettingsSwitchRow(
+                                            if (s.cancel == "取消") "播放中直接录制（跳过准备拍）" else "Punch in while playing (skip count-in)",
+                                            settings.skipCountInWhenPlaying
+                                        ) {
+                                            onUpdateSettings(settings.copy(skipCountInWhenPlaying = it))
+                                        }
                                         SettingsRow(label = s.countInLabel) {
                                             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                                 listOf(0, 2, 4, 8).forEach { beats ->
@@ -1878,15 +2162,32 @@ private fun SettingsCategoryContent(
                                             }
                                         }
                                         SettingsRow(label = s.countInSoundLabel) {
-                                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                                            Row(
+                                                modifier = Modifier.horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                            ) {
                                                 CountInSoundType.entries.forEach { snd ->
                                                     SegmentedChoice(s.countInSoundName(snd), settings.countInSoundType == snd) {
+                                                        // 节拍器与录制准备音共用同一音色：切换后立即同步原生节拍器并试听
                                                         onUpdateSettings(settings.copy(countInSoundType = snd))
                                                         CountInSoundPlayer.playBeatTone(snd, accented = true)
                                                     }
                                                 }
                                             }
                                         }
+                                        // Live Monitoring Playback during Audio Recording (moved from Audio settings)
+                                        SettingsSwitchRow(
+                                            label = s.audioRecordMonitor,
+                                            checked = settings.recordAudioMonitorEnabled
+                                        ) {
+                                            onUpdateSettings(settings.copy(recordAudioMonitorEnabled = it))
+                                        }
+                                        Text(
+                                            text = s.audioRecordMonitorDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 14.sp
+                                        )
                                     }
                                 }
 
@@ -1969,7 +2270,7 @@ private fun SettingsCategoryContent(
                                                         .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { outExpanded = true }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        .padding(horizontal = 10.dp, vertical = uiSpacing(6.dp)),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
@@ -2010,7 +2311,7 @@ private fun SettingsCategoryContent(
                                                         .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { inExpanded = true }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        .padding(horizontal = 10.dp, vertical = uiSpacing(6.dp)),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
@@ -2051,20 +2352,8 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
-
-                                        // Live Monitoring Playback during Audio Recording
-                                        SettingsSwitchRow(
-                                            label = s.audioRecordMonitor,
-                                            checked = settings.recordAudioMonitorEnabled
-                                        ) {
-                                            onUpdateSettings(settings.copy(recordAudioMonitorEnabled = it))
-                                        }
-                                        Text(
-                                            text = s.audioRecordMonitorDesc,
-                                            color = p.textMuted,
-                                            fontSize = 10.sp,
-                                            lineHeight = 14.sp
-                                        )
+                                        // NOTE: 录音实时回放监听（Live Monitoring）已移至
+                                        // 设置 → 轨道 → 录制与准备音，与录音相关选项集中管理。
                                     }
                                 }
 
@@ -2089,7 +2378,7 @@ private fun SettingsCategoryContent(
                                                         .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { midiDevExpanded = true }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        .padding(horizontal = 10.dp, vertical = uiSpacing(6.dp)),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
@@ -2127,7 +2416,7 @@ private fun SettingsCategoryContent(
                                                         .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { midiChExpanded = true }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        .padding(horizontal = 10.dp, vertical = uiSpacing(6.dp)),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
@@ -2162,7 +2451,7 @@ private fun SettingsCategoryContent(
                                                     .fillMaxWidth()
                                                     .clip(StudioRoundedShape(10.dp))
                                                     .background(p.bgSurface)
-                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                    .padding(horizontal = 12.dp, vertical = uiSpacing(8.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
@@ -2225,7 +2514,7 @@ private fun SettingsCategoryContent(
                                                     .fillMaxWidth()
                                                     .clip(StudioRoundedShape(10.dp))
                                                     .background(p.bgSurface)
-                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                    .padding(horizontal = 12.dp, vertical = uiSpacing(8.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
@@ -2320,7 +2609,7 @@ private fun SettingsCategoryContent(
                                                 .fillMaxWidth()
                                                 .clip(StudioRoundedShape(10.dp))
                                                 .background(p.bgSurface)
-                                                .padding(horizontal = 12.dp, vertical = 9.dp),
+                                                .padding(horizontal = 12.dp, vertical = uiSpacing(9.dp)),
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
@@ -2343,7 +2632,7 @@ private fun SettingsCategoryContent(
                                                     .fillMaxWidth()
                                                     .clip(StudioRoundedShape(10.dp))
                                                     .background(p.bgSurface)
-                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                    .padding(horizontal = 12.dp, vertical = uiSpacing(8.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
@@ -2470,7 +2759,7 @@ private fun SettingsCategoryContent(
                                                         )
                                                         onConnectLanBridge("127.0.0.1", 24860)
                                                     }
-                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    .padding(horizontal = 10.dp, vertical = uiSpacing(6.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(5.dp)
                                             ) {
@@ -2551,7 +2840,7 @@ private fun SettingsCategoryContent(
                                                                 )
                                                                 onConnectLanBridge(srv.host, srv.port)
                                                             }
-                                                            .padding(horizontal = 9.dp, vertical = 5.dp),
+                                                            .padding(horizontal = 9.dp, vertical = uiSpacing(5.dp)),
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                                                     ) {
@@ -2575,7 +2864,7 @@ private fun SettingsCategoryContent(
                                                     .fillMaxWidth()
                                                     .clip(StudioRoundedShape(10.dp))
                                                     .background(p.accentPlay.copy(alpha = 0.12f))
-                                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                                    .padding(horizontal = 10.dp, vertical = uiSpacing(7.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
@@ -2604,7 +2893,7 @@ private fun SettingsCategoryContent(
                                                         .fillMaxWidth()
                                                         .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
-                                                        .padding(horizontal = 12.dp, vertical = 7.dp),
+                                                        .padding(horizontal = 12.dp, vertical = uiSpacing(7.dp)),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                                                 ) {
@@ -2820,7 +3109,7 @@ private fun SettingsCategoryContent(
                                                         .clip(StudioRoundedShape(10.dp))
                                                         .background(p.bgSurface)
                                                         .clickable { defaultVbExpanded = true }
-                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                        .padding(horizontal = 10.dp, vertical = uiSpacing(6.dp)),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                                 ) {
@@ -2879,7 +3168,7 @@ private fun SettingsCategoryContent(
                                                                         modifier = Modifier
                                                                             .clip(StudioRoundedShape(5.dp))
                                                                             .background(Color(vb.accentHex).copy(alpha = 0.16f))
-                                                                            .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                                            .padding(horizontal = 5.dp, vertical = uiSpacing(1.dp))
                                                                     ) {
                                                                         Text(
                                                                             text = vbTag,
@@ -2920,7 +3209,7 @@ private fun SettingsCategoryContent(
                                                         val nextId = if (isDefaultVb) "" else vb.id
                                                         onUpdateSettings(settings.copy(defaultVocalVoicebankId = nextId))
                                                     }
-                                                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                                                    .padding(horizontal = 12.dp, vertical = uiSpacing(8.dp)),
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
                                             ) {
@@ -2944,7 +3233,7 @@ private fun SettingsCategoryContent(
                                                                 modifier = Modifier
                                                                     .clip(StudioRoundedShape(5.dp))
                                                                     .background(p.accentPrimary.copy(alpha = 0.18f))
-                                                                    .padding(horizontal = 5.dp, vertical = 1.dp)
+                                                                    .padding(horizontal = 5.dp, vertical = uiSpacing(1.dp))
                                                             ) {
                                                                 Text(
                                                                     text = if (isZh) "默认" else "Default",
@@ -2987,7 +3276,7 @@ private fun SettingsCategoryContent(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(uiSpacing(2.dp))) {
                                                 Text(s.settingsVocalCacheTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.Medium)
                                                 Text(
                                                     text = vocalCacheSummary.ifBlank { s.settingsVocalCacheEmpty },
@@ -3048,7 +3337,7 @@ private fun SettingsCategoryContent(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp),
                                             verticalAlignment = Alignment.CenterVertically
                                         ) {
-                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(uiSpacing(2.dp))) {
                                                 Text(
                                                     text = if (isZh) {
                                                         "已安装 $installedRecognitionModelCount / $totalRecognitionModelCount 个本地模型"
@@ -3124,7 +3413,7 @@ private fun SettingsCategoryContent(
                                             contentScale = ContentScale.Fit,
                                             modifier = Modifier.size(56.dp)
                                         )
-                                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(3.dp))) {
                                             Row(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -3139,7 +3428,7 @@ private fun SettingsCategoryContent(
                                                             indication = null,
                                                             onClick = onVersionNumberTap
                                                         )
-                                                        .padding(horizontal = 7.dp, vertical = 2.dp)
+                                                        .padding(horizontal = 7.dp, vertical = uiSpacing(2.dp))
                                                 ) {
                                                     Text("v${BuildConfig.VERSION_NAME}", color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
                                                 }
@@ -3223,6 +3512,70 @@ private fun SettingsCategoryContent(
                                             accent = p.accentPrimary,
                                             onDismiss = { showChangelogModal = false }
                                         ) {
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5",
+                                                notes = if (isZh) {
+                                                    "正式发布（汇总 0.4.5dev1–dev17）：① 可停靠工作区——资源库、编曲窗、设备机架/钢琴卷帘、编曲助手四个面板可任意分割停靠、合并为标签组或拖出成浮动窗口，来回拖动不丢内部状态，布局自动保存并可存 8 套命名预设，插件原生界面同样作为工作区窗口参与拖动缩放，随时可一键回到固定布局；② 全局界面缩放——界面缩放（60%–125%）外新增「按钮尺寸」(70%–120%) 与「界面间距」(60%–120%)，缩放真正作用于所有浮层与菜单，间距也开始影响纵向排布；③ Clip 选择模式——编曲窗新增拖拽/选择模式切换，选择模式下单指框选、双指平移，与轨道复选彻底解耦；④ 浮层钢琴触后表情——落指锁定音高后，向上滑输出触后（通道/复音触后、CC1、CC74 可选，带实时压力光条），左右抖动输出揉弦颤音，灵敏度与幅度可调；触后已打通 MIDI 1.0/2.0 UMP、外接 MIDI、CLAP、LAN 桥、AAP 与全部内置乐器；⑤ 琴键音名、延音踏板、触后相关开关统一收进「设置 → 轨道 → 浮层钢琴」；⑥ 节拍器与录制准备音音色完全统一（4 种音色一处调节两边生效）；⑦ 主控栏更名并新增 TAP 测速，窄屏电平条并入。修复：主线程音频解码导致的 ANR、大工程与高 DPI 平板的时间轴宽度闪退、浮层钢琴频繁多指弹奏的触屏僵死与快捷键误触发、AAP 插件周期性爆音与拖浮黑屏、撤销后重做失效、录音片段起点偏移与波形挤压抖动、外接 MIDI 录制重叠音符等。"
+                                                } else {
+                                                    "Official release (aggregating 0.4.5dev1–dev17): 1) Dockable workspace — Library, Arrangement, Device Rack/Piano Roll and the Assistant can be split-docked anywhere, merged into tab groups, or detached into floating windows; internal state survives re-docking, layouts are auto-saved with up to 8 named presets, plugin GUIs participate as workspace windows, and the classic fixed layout is one switch away. 2) Global UI scaling — alongside UI Scale (60%–125%) there are now Button Size (70%–120%) and UI Spacing (60%–120%); scaling now really applies to every overlay and menu, and spacing also compacts vertical rhythm. 3) Clip selection mode — the arrangement toolbar gains a Drag/Select switch; select mode draws a marquee with one finger and pans with two, fully decoupled from track multi-select. 4) Floating piano aftertouch — with pitch locked on press, sliding up sends aftertouch (channel/poly aftertouch, CC1 or CC74, with a live pressure bar) and wiggling sideways sends vibrato; sensitivity and depth are adjustable. Aftertouch is wired through MIDI 1.0/2.0 UMP, external MIDI, CLAP, LAN bridge, AAP and all built-in instruments. 5) Key labels, sustain mode and every aftertouch option now live together in Settings → Tracks → Floating Piano. 6) Metronome and count-in share one set of four click sounds, adjusted in one place. 7) Master Bar gains a TAP button, and narrow screens fold the level strip into it. Fixed: main-thread audio decode ANR, timeline-width crashes on large projects and high-DPI tablets, touch lock-ups and accidental shortcut triggers on the floating piano, AAP periodic crackle and black screens after re-docking, broken redo after undo, recording clip start offset plus squeezed/trembling live waveform, and overlapping notes when recording from external MIDI."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev7",
+                                                notes = if (isZh) {
+                                                    "ANR 主因修复（主线程解码）+ 布局溢出二次修复 + 标签页秒切 + 选择模式独立 + 停靠/拖拽精修：① getOrDecodeAudio 拒绝在主线程执行（此前 ANR 时主线程阻塞在 MediaCodec），浮层钢琴手势拦截改用标准 detectTapGestures，修复按键不灵敏；② 时间轴宽度改为按密度反算 dp 上限，修复高 DPI 平板 123200px 的 Constraints 崩溃；③ 编曲窗新增拖拽/选择模式切换按钮，选择模式单指框选、双指平移，与轨道复选彻底解耦（复选时可正常上下滚动音轨）；④ 同窗格标签切换改为 keep-alive 常驻，秒切不再重建重面板；⑤ 插件独立窗格标签可点击/长按拖出，关闭插件同步清理空窗格，修复标签无法选中与 0:0 残留；⑥ 标签拖拽起点改为实时手指位置，消除起步滞后；⑦ 自由窗/插件窗整条标题栏空白区可拖动窗口；⑧ 工作区面板浮窗内开关面板不再关闭浮窗；⑨ 声码器中心随界面缩放，「界面间距」开始作用于垂直方向（顶栏高度/行距/设置页纵向间距）；⑩ 节拍器图标恢复两个点并按真实节拍相位明暗闪烁；⑪ 解码布局时新增面板唯一宿主去重。"
+                                                } else {
+                                                    "ANR Root Cause (Main-Thread Decode) + Layout Overflow #2 + Instant Tab Switching + Independent Selection Mode + Docking/Drag Polish: 1) getOrDecodeAudio now refuses to run on the main thread (the ANR stack was blocked in MediaCodec), and the piano sheet's gesture blocking uses plain detectTapGestures so menu keys respond reliably; 2) Timeline width is clamped in DP derived from density, fixing the 123200px Constraints crash on high-DPI tablets; 3) The arrangement toolbar gained a Drag/Select mode switch — select mode draws the marquee with one finger and pans with two, fully decoupled from track multi-select (so tracks still scroll while selecting); 4) Tabs inside a pane are now keep-alive, so switching is instant; 5) Dedicated plugin-pane tabs are clickable and long-press draggable, and closing a plugin removes its now-empty pane (no stale 0:0); 6) Tab drags now anchor at the live finger position, removing the startup lag; 7) The whole title bar background of floating/plugin windows drags the window; 8) Toggling panels inside the Workspace Panels popover no longer closes it; 9) The DiffSinger hub scales with the UI and UI Spacing now compacts vertical rhythm (top bar height/gaps, settings rows, hub); 10) The metronome button is again two dots that blink with the real beat phase; 11) Decoding a docking layout now de-duplicates panel hosts."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev6",
+                                                notes = if (isZh) {
+                                                    "Clip 选择模式重构 + 插件独立窗格 + 全局 UI 缩放/密度 + 工作区菜单浮窗化 + 录音跳过准备拍：① 移除长按空白区域框选，拖拽模式保持不变，新增「选择模式」（由音轨多选开关进入）——单指空白处滑动直接拉出选择框、双指滑动平移视图；② 停靠模型新增插件专属窗格（DockNode.PluginPane），插件标签拖到分割间隙或窗格边缘即在该处新开独立插件窗格，编码器以 P{track:slot} 表示且兼容旧布局；③ 界面缩放下限放宽到 60% 并让浮层类 UI 真正跟随缩放（拍号/调式/节拍器/时基聚合/工作区面板浮窗、长按与右键菜单、和弦生成器、预设浏览器、AI 面板与技能库、设置子弹窗），新增「按钮尺寸」(70%–120%) 与「界面间距」(60%–120%) 可调项，100% 时与原视觉一致；④ 顶部工作区面板菜单改为与调式/拍号一致统一浮窗；⑤ 录音设置新增「播放中直接录制（跳过准备拍）」；⑥ 节拍器「仅录制时开启」状态持久化。"
+                                                } else {
+                                                    "Clip Selection Mode + Dedicated Plugin Panes + Global UI Scale/Density + Workspace Menu Popover + Punch-In Recording: 1) Removed the long-press marquee; drag mode is unchanged, while a new Selection Mode (entered via the track multi-select toggle) draws the marquee with a single-finger swipe and pans the view with two fingers; 2) The dock model gained DockNode.PluginPane so dropping a plugin tab onto a splitter gutter or pane edge opens a dedicated plugin pane there (encoded as P{track:slot}, old layouts still load); 3) UI scale lower bound relaxed to 60% and overlay UIs now really scale (meter/tempo/scale/metronome/tempo-cluster/workspace popovers, long-press and context menus, chord generator, preset browsers, AI panel and skill manager, settings sub-modals), plus new Button Size (70-120%) and UI Spacing (60-120%) controls that are pixel-identical at 100%; 4) The top Workspace Panels menu became a unified popover matching the meter/scale popovers; 5) Added a Punch-In While Playing (skip count-in) recording setting; 6) The metronome record-only state is now persisted."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev5",
+                                                notes = if (isZh) {
+                                                    "卡顿/锁死回归修复 + 插件自由窗管理 + 标签拖拽阈值 + 节拍器与顶栏重构：① 浮层钢琴不再无差别吞掉子控件指针事件，修复全屏触屏锁死与菜单栏按钮难点（仅吞未被消费的空白区触摸）；② 音轨滑动连选改为按住 180ms 后纵向滑动即生效；③ 窄屏编曲助手浮窗显隐统一由单一条件判定，修复浮窗消失；④ 停靠工作区活动标签改为本地状态，切换标签不再复制/编码整棵快照，消除卡顿；⑤ 插件自由窗标签可拖入任意停靠窗格；⑥ 保参重载改为只增不重建，插件窗位置得以保持；⑦ 应用预设前强制停止试听并释放试听音符；⑧ 插件窗预设条替换为单个图标唤出按钮，不再遮挡标签；⑨ 标签拖拽加入 220ms 长按阈值，快速横滑仍可滚动标签栏；⑩ 顶栏移除保存按钮改为自动保存提示胶囊，节拍器改为纯图标 + 单击唤出统一浮窗并新增「仅录制时开启」联动，窄屏顶栏改为两行（时基/速度聚合按钮 + 播放控制栏），移除标签组右上角自由窗口化按钮。"
+                                                } else {
+                                                    "Stutter/Touch-Lock Regression Fixes + Plugin Window Management + Tab Drag Threshold + Metronome & Transport Refactor: 1) Piano overlay no longer swallows pointer events that children already handled, fixing full-screen touch lockup and unresponsive menu buttons; 2) Track swipe multi-select now starts with a 180ms press-and-hold plus vertical drag; 3) Portrait AI drawer visibility unified under a single condition, fixing the drawer disappearing on narrow screens; 4) Docking workspace active tab is now local state, so tab switching no longer copies/encodes the whole snapshot; 5) Plugin window tabs can be dropped into any dock pane; 6) Reload-keeping-params no longer recreates plugin windows, preserving their position; 7) Applying a preset now force-stops any running audition; 8) Plugin window preset strip replaced by a single icon button so it cannot occlude tabs; 9) Tab dragging now requires a 220ms press threshold so quick horizontal swipes still scroll the strip; 10) Transport: save button replaced by an auto-save pill, metronome became a pure icon opening the unified popover with a record-only toggle and linked open logic, narrow screens get a two-row layout (tempo cluster button + transport row), and the per-pane float button was removed."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev4",
+                                                notes = if (isZh) {
+                                                    "大工程崩溃/爆音/自动化/多指触控彻底修复 + 复选/竖屏 AI/进度条与全界面交互精修：① 修复过多轨道与超长工程下 Compose Constraints 打包位宽溢出崩溃（编曲窗音轨头与时间线车道改为同步虚拟化 LazyColumn，安全上限保护）；② 彻底消除 wavetable/fablesynth/EQ 等 AAP 插件约 48 次/分钟的周期性轻微爆音（移除 250ms×5 定时 getState/预设轮询，播放期间跳过同步状态抓包，延长空闲休眠静默阈值并取消唤醒淡入截断）；③ 修复沉浸式模式下高频多指触发浮层钢琴导致全屏触屏锁死并降低滑音擦响（钢琴底板改用非阻塞指针消费 + 4dp 琴键防抖滞回 + 禁止将钢琴多指纳入全局多指手势抑制）；④ 修复 Clip 级自动化在片段结束及空隙处残留尾值污染后续声音的问题（在片尾注入端点边界哨兵恢复基线）；⑤ 统一音轨与资源库复选方式（平时隐藏复选框、仅切换多选按钮后显示，支持双击复选框按住上下连选；空白轨道长按拖出框选框批量选中 Clip；抑制双指/三指手势误选中 Clip）；⑥ 修复竖屏 AI 编曲助手浮窗紧贴顶栏、全屏背景变暗与点击外部关闭；新增导出/分享文件及加载插件时的进度条提示；⑦ 精修多项 UI/交互：钢琴卷帘量化按钮仅保留尺子图标、歌词按钮改用「文A」；AI 回复底部展示单轮 Token 消耗与耗时、对齐 Skill 弹窗宽度、移除 AI 面板右上角关闭按钮；首页将导入工程移入更多菜单并将「…」置于设置左侧、底部新建改为圆形「+」悬浮按钮；首页导出 .irsp 同步提供工程文件结构预览；修复插件浮窗右下角缩放手柄被 SurfaceView 遮挡、支持将插件窗标签拖入停靠窗格、竖向机架改为手动调高、修复顶部边缘停靠与分割手柄拖一次失效并消除了切换标签卡顿。"
+                                                } else {
+                                                    "Large-Project Crash, AAP Crackle, Clip Automation & Multi-Touch Fixes + Selection/UI/Docking Polish: 1) Fixed Compose Constraints overflow crash on projects with many tracks/bars by virtualizing track headers & timeline lanes with synchronized LazyColumn and safe layout bounds; 2) Eliminated steady ~48/min AAP crackle (e.g. wavetable/fablesynth/EQ) by removing periodic 1.25s Binder state/preset polling, skipping state capture while playing, and tuning remote idle-sleep wake thresholds; 3) Fixed immersive-mode touch lockup from frequent multi-finger piano glissandos and added 4dp key-edge hysteresis; 4) Fixed clip-level automation holding its last value past clip end by emitting end-boundary reset sentinels; 5) Unified track multi-select with Library (hidden until toggle, double-tap-hold vertical swipe multi-select), added empty-lane marquee clip box selection, and suppressed 2/3-finger shortcuts from selecting touched clips; 6) Fixed portrait AI Assistant drawer flush beneath top bar with dimmed backdrop & tap-outside dismiss, and added progress bars for export/share & plugin loading; 7) UI & interaction polish: ruler-only Quantize & '文A' Lyric buttons, per-turn token stats in AI replies, aligned Skill modal width, removed AI close X, reorganized Home header & added bottom-right '+' FAB, added .irsp file-tree preview in Home Export, prevented SurfaceView from occluding plugin resize grips, enabled docking plugin tabs into panes, changed vertical DeviceRack manual resize to adjust height, fixed top-edge docking, split-gutter drag stalling, and tab-switch stutter."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev3",
+                                                notes = if (isZh) {
+                                                    "浏览器式标签拖拽 + 机架竖向模式 + 插件自由窗单行融合：① 设置→外观卡片标题改为「工作区」，去掉「（IDE 式）」字样，新增「机架排列方向」（自动/横向/竖向，自动根据宽高比切换）；② 彻底重做工作区标签拖拽为浏览器模式：拖入任意窗口（含自由窗）标签栏即可归入并支持同窗调整标签顺序，缩小窗口间隙至经典宽度，拖近间隙仅高亮细条间隙并在松手处新开分屏；自由浮窗全面标签化并支持双击标签快速最大化与靠边磁吸；③ 插件自由窗取消第二行工具栏，将预设选择（< / > / 弹窗）、保参重载与外部窗口按钮整合进单行标签栏，点击预设直接弹出与机架内嵌统一的搜索+试听 AAP 预设浏览器。"
+                                                } else {
+                                                    "Browser-Style Tab Dragging + Vertical Device Rack + Single-Row Plugin Windows: 1) Renamed the Appearance card to Workspace, dropped '(IDE-style)', and added Device Rack Layout (Auto / Horizontal / Vertical switching by panel aspect ratio); 2) Rebuilt workspace tab dragging like a browser: drop into any docked or floating tab strip with live insertion cursor to merge & reorder tabs, narrowed window gutters, and highlight-only gutter/edge slits to open new split panes; added double-click tab maximize and 8dp floating edge snap; 3) Collapsed plugin floating window actions (unified preset bar, keep-params reload, external window) into the single-row tab header and wired the unified searchable + auditioning AAP preset browser."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev2",
+                                                notes = if (isZh) {
+                                                    "停靠工作区精修：① 设备机架与钢琴卷帘解耦为两个独立停靠面板（默认以标签组并排），可分别拖出/分割/浮动，经典布局保持原有标签切换；② 停靠工作区启用时 AAP 插件原生界面不再以系统级浮窗出现，而是作为工作区窗口参与统一的拖动/缩放/置顶/关闭逻辑，标题栏与标签栏样式完全统一，并内置精简预设切换、重载保参与外部窗口操作条；③ 修复已拉伸的浮动窗口拖动时被重置回原尺寸、浮动窗口停靠回去总是跳到左上角（现还原到被拖出时的原位置）、拖动标签时拖影始终偏右下（现以手指为中心）三个缺陷；④ 标签样式改为与机架/钢琴窗一致的紧凑样式，标签栏与插件浮窗标题栏统一为同一组件，5 区磁吸高亮的上下左右面积缩小为 30%，移除最左栏左侧异常白色细线并取消标签组右上角的独立面板按钮；⑤ 顶栏右上角的 AI 编曲助手与底栏开关在工作区模式下收拢为统一的「工作区面板」菜单按钮。"
+                                                } else {
+                                                    "Dockable Workspace Polish: 1) Device Rack and Piano Roll are now two independent dock panels (tabbed side by side by default) that can be detached, split or floated separately, while the classic layout keeps its original tab switching; 2) With the docking workspace enabled, AAP plugin GUIs no longer appear as system-level floating windows but participate in the same drag/resize/z-order/close logic as workspace windows, sharing the exact title-bar style plus a compact preset / reload / external action strip; 3) Fixed resized floating windows snapping back to their old size while dragging, floating windows always docking back to the top-left (they now return to their original slot), and the drag ghost always offset to the bottom-right (it now centers on the finger); 4) Tab chips now match the compact Device Rack / Piano Roll tab style, tab strips and plugin window title bars share one header component, the 5-zone magnet highlight for top/bottom/left/right shrank to 30%, the stray white hairline on the left column was removed and the per-group panel menu button was dropped; 5) The top-bar AI Assistant and bottom-dock toggles are consolidated into a single Workspace Panels menu button while docking is active."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.4.5dev1",
+                                                notes = if (isZh) {
+                                                    "IDE 式可停靠工作区 + 自由浮动窗口 + 工作区快照持久化：① 编曲工作区升级为 VS Code / Rider 风格可停靠面板系统，资源库、编曲窗、设备机架/钢琴卷帘、Irides 编曲助手四个面板支持任意分割、合并为标签组、拖动调整比例；② 按住面板标签直接拖拽，拖到其他面板上/下/左/右边缘即在该侧分割停靠（实时 5 区磁吸高亮），拖到中心合并为标签组，拖到面板外脱离为独立浮窗；面板使用 movableContentOf 承载，重新停靠/浮动时不丢失滚动位置与编辑状态；③ 新增右上角「工作区面板」菜单，可显隐任意面板（至少保留一个）并一键恢复默认布局；④ 自由浮窗支持拖动、缩放、点击置顶、标题栏一键停靠回主工作区；⑤ 停靠树与浮窗列表以紧凑文本编解码自动保存至设置并完整还原，设置页新增布局预设（保存/载入/删除，最多 8 套）；⑥ 设置→外观新增「自由停靠工作区」总开关，关闭即回到经典固定布局，手机与小屏设备（<640dp）自动回退经典布局；⑦ 两种模式共用同一套面板实现，行为完全一致；⑧ 新增停靠树纯函数模型、编解码与单元测试。"
+                                                } else {
+                                                    "IDE-Style Dockable Workspace + Free Floating Windows + Layout Snapshot Persistence: 1) The studio workspace is now a VS Code / Rider style docking system: Library, Arrangement, Device Rack/Piano Roll and the Irides Assistant can be split, merged into tab groups and resized freely; 2) Drag a panel tab onto another panel's top/bottom/left/right edge to split-dock there (live 5-zone magnet highlight), drop on the centre to merge into its tab group, or drop outside the dock to detach it into a floating window; panels are carried by movableContentOf so scroll positions and edit state survive re-docking; 3) Added a top-right Workspace Panels menu to show/hide any panel (always keeping at least one) and reset the layout; 4) Floating windows support drag, resize, click-to-front and one-tap re-docking; 5) The dock tree and floating windows are auto-saved as a compact layout snapshot and fully restored on next launch, plus up to 8 named layout presets (save/load/delete) in Settings; 6) New Settings -> Appearance toggle for the docking workspace; turning it off instantly returns to the classic fixed layout, and phones / small screens (<640dp) fall back automatically; 7) Both modes share the exact same panel implementations; 8) Added a pure-function dock tree model, codec and unit tests."
+                                                }
+                                            )
                                             ChangelogEntryRow(
                                                 version = "v0.4.4",
                                                 notes = if (isZh) {
@@ -3570,7 +3923,7 @@ private fun GestureActionDropdownRow(
                     .clip(StudioRoundedShape(10.dp))
                     .background(p.bgSurface)
                     .clickable { expanded = true }
-                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                    .padding(horizontal = 12.dp, vertical = uiSpacing(7.dp)),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -3614,7 +3967,7 @@ private fun PluginListCollapseToggleRow(
             .background(accent.copy(alpha = 0.10f))
             .border(0.75.dp, accent.copy(alpha = 0.35f), shape)
             .clickable { onToggle() }
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .padding(horizontal = 12.dp, vertical = uiSpacing(7.dp)),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
@@ -3661,8 +4014,8 @@ private fun AboutInfoRow(
                 .fillMaxWidth()
                 .clip(StudioRoundedShape(10.dp))
                 .background(p.bgSurface.copy(alpha = 0.72f))
-                .padding(horizontal = 11.dp, vertical = 7.dp),
-            verticalArrangement = Arrangement.spacedBy(2.dp)
+                .padding(horizontal = 11.dp, vertical = uiSpacing(7.dp)),
+            verticalArrangement = Arrangement.spacedBy(uiSpacing(2.dp))
         ) {
             Text(
                 text = label,
@@ -3686,7 +4039,7 @@ private fun AboutInfoRow(
                 .fillMaxWidth()
                 .clip(StudioRoundedShape(10.dp))
                 .background(p.bgSurface.copy(alpha = 0.72f))
-                .padding(horizontal = 11.dp, vertical = 7.dp),
+                .padding(horizontal = 11.dp, vertical = uiSpacing(7.dp)),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -3729,7 +4082,7 @@ private fun AboutModalTriggerButton(
             .background(p.bgPanel)
             .glassBorder(shape, highlightAlpha = p.glassBorderHighlightAlpha())
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+            .padding(horizontal = 12.dp, vertical = uiSpacing(11.dp)),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
@@ -3785,6 +4138,8 @@ private fun SettingsFloatingModal(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // Dialog window: rescale the density so this modal follows the global UI zoom.
+        ScaledUiOverlay {
         BoxWithConstraints(
             modifier = Modifier
                 .fillMaxSize()
@@ -3816,7 +4171,7 @@ private fun SettingsFloatingModal(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(p.bgPanel)
-                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                        .padding(horizontal = 16.dp, vertical = uiSpacing(12.dp)),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
@@ -3852,11 +4207,12 @@ private fun SettingsFloatingModal(
                     modifier = Modifier
                         .fillMaxWidth()
                         .verticalScroll(rememberScrollState())
-                        .padding(horizontal = 16.dp, vertical = 14.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(horizontal = 16.dp, vertical = uiSpacing(14.dp)),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp)),
                     content = content
                 )
             }
+        }
         }
     }
 }
@@ -3871,7 +4227,7 @@ private fun CategoryGroupLabel(text: String) {
         fontWeight = FontWeight.SemiBold,
         maxLines = 1,
         overflow = TextOverflow.Ellipsis,
-        modifier = Modifier.padding(start = 10.dp, top = 4.dp, bottom = 2.dp)
+        modifier = Modifier.padding(start = 10.dp, top = uiSpacing(4.dp), bottom = uiSpacing(2.dp))
     )
 }
 
@@ -3881,7 +4237,7 @@ private fun CategorySectionDivider() {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 5.dp)
+            .padding(horizontal = 8.dp, vertical = uiSpacing(5.dp))
             .height(0.5.dp)
             .background(p.borderHairline)
     )
@@ -3931,7 +4287,7 @@ private fun SettingsBetaPill(label: String, accent: Color) {
             .clip(StudioRoundedShape(6.dp))
             .background(accent.copy(alpha = 0.16f))
             .border(0.6.dp, accent.copy(alpha = 0.55f), StudioRoundedShape(6.dp))
-            .padding(horizontal = 5.dp, vertical = 1.dp)
+            .padding(horizontal = 5.dp, vertical = uiSpacing(1.dp))
     ) {
         Text(
             text = label,
@@ -3955,7 +4311,7 @@ private fun SettingsGroupBanner(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 4.dp, bottom = 1.dp, start = 2.dp, end = 2.dp),
+            .padding(top = uiSpacing(4.dp), bottom = uiSpacing(1.dp), start = 2.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -3994,8 +4350,8 @@ private fun SettingsCard(
             .clip(shape)
             .background(p.bgPanel)
             .glassBorder(shape, highlightAlpha = p.glassBorderHighlightAlpha())
-            .padding(12.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(horizontal = 12.dp, vertical = uiSpacing(12.dp)),
+        verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -4018,7 +4374,7 @@ private fun SettingsCompactInputField(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(3.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(uiSpacing(3.dp))) {
         Text(label, color = p.textMuted, fontSize = 10.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
         Box(
             modifier = Modifier
@@ -4091,7 +4447,7 @@ private fun SegmentedChoice(
             .clip(shape)
             .background(if (selected) p.accentPrimary else p.bgSurface)
             .clickable { onClick() }
-            .padding(horizontal = 8.dp, vertical = 6.dp),
+            .padding(horizontal = 8.dp, vertical = uiSpacing(6.dp)),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -4113,7 +4469,7 @@ private fun ActionPill(text: String, accent: Color, onClick: () -> Unit) {
             .clip(shape)
             .background(accent.copy(alpha = 0.16f))
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 6.dp)
+            .padding(horizontal = 12.dp, vertical = uiSpacing(6.dp))
     ) {
         Text(text, color = accent, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
     }
@@ -4127,8 +4483,8 @@ private fun StatBadge(label: String, value: String, modifier: Modifier = Modifie
         modifier = modifier
             .clip(shape)
             .background(p.bgSurface)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalArrangement = Arrangement.spacedBy(2.dp)
+            .padding(horizontal = 12.dp, vertical = uiSpacing(9.dp)),
+        verticalArrangement = Arrangement.spacedBy(uiSpacing(2.dp))
     ) {
         Text(label, color = p.textMuted, fontSize = 10.sp)
         Text(value, color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
@@ -4153,8 +4509,8 @@ private fun ChangelogEntryRow(version: String, notes: String) {
             .fillMaxWidth()
             .clip(StudioRoundedShape(12.dp))
             .background(p.bgSurface.copy(alpha = 0.52f))
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(5.dp)
+            .padding(horizontal = 10.dp, vertical = uiSpacing(8.dp)),
+        verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -4164,7 +4520,7 @@ private fun ChangelogEntryRow(version: String, notes: String) {
                 modifier = Modifier
                     .clip(StudioRoundedShape(6.dp))
                     .background(p.accentPrimary.copy(alpha = 0.16f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp)
+                    .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
             ) {
                 Text(version, color = p.accentPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, fontWeight = FontWeight.Bold)
             }
@@ -4182,7 +4538,7 @@ private fun ChangelogEntryRow(version: String, notes: String) {
         val bodyLines = if (lines.isNotEmpty() && (lines.first().endsWith("：") || lines.first().endsWith(":"))) {
             lines.drop(1)
         } else lines
-        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(3.dp))) {
             bodyLines.forEach { line ->
                 Text(
                     text = line,

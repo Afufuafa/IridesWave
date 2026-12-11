@@ -65,6 +65,7 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.BassStyle
@@ -373,6 +374,8 @@ fun ChordGrooveGeneratorDialog(
         onDismissRequest = ::handleDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        // Dialog content lives in its own window: rescale the density so the sheet follows uiScale.
+        ScaledUiOverlay {
         val dialogShape = StudioRoundedShape(22.dp)
         val dialogWidth = if (screenWidthDp >= 720) {
             (screenWidthDp * 0.56f).dp.coerceIn(440.dp, 520.dp)
@@ -1347,6 +1350,7 @@ fun ChordGrooveGeneratorDialog(
                 }
             }
             }
+        }
         }
     }
 }

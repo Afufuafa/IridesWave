@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -874,12 +875,39 @@ fun AapEmbeddedSurfacePane(
         surfaceClient?.surfaceView
     }
 
+    var surfaceViewAttached by remember(surfaceClient, target) { mutableStateOf(false) }
+    var surfaceAttachEpoch by remember(surfaceClient, target) { mutableIntStateOf(0) }
+
     LaunchedEffect(target, isConnected, errorMessage) {
         latestOnConnectionStateChange(isConnected, errorMessage)
     }
 
     DisposableEffect(surfaceClient, target) {
-        if (surfaceClient != null) {
+        val attachListener = if (surfaceView != null) {
+            object : View.OnAttachStateChangeListener {
+                override fun onViewAttachedToWindow(v: View) {
+                    surfaceViewAttached = true
+                    surfaceAttachEpoch++
+                }
+
+                override fun onViewDetachedFromWindow(v: View) {
+                    surfaceViewAttached = false
+                    // Moving the plugin pane between floating and docked states temporarily
+                    // detaches AudioPluginSurfaceView, which makes AAP release its SurfacePackage
+                    // and disconnectRemoteUI(). Reset connection flags so re-attach reconnects cleanly.
+                    isConnected = false
+                    isConnecting = true
+                    errorMessage = null
+                    lastRequestedW = 0
+                    lastRequestedH = 0
+                }
+            }
+        } else null
+        if (surfaceClient != null && surfaceView != null) {
+            surfaceViewAttached = surfaceView.isAttachedToWindow && surfaceView.display != null
+            if (attachListener != null) {
+                surfaceView.addOnAttachStateChangeListener(attachListener)
+            }
             val onConnected: () -> Unit = {
                 isConnected = true
                 isConnecting = false
@@ -897,6 +925,9 @@ fun AapEmbeddedSurfacePane(
             surfaceClient.contentSizeChangedListeners.add(onContentSize)
         }
         onDispose {
+            if (surfaceView != null && attachListener != null) {
+                surfaceView.removeOnAttachStateChangeListener(attachListener)
+            }
             runCatching { surfaceClient?.close() }
             latestOnConnectionStateChange(false, null)
         }
@@ -944,7 +975,7 @@ fun AapEmbeddedSurfacePane(
             val widthDp = with(density) { targetW.toDp() }
             val heightDp = with(density) { targetH.toDp() }
 
-            LaunchedEffect(surfaceClient, target) {
+            LaunchedEffect(surfaceClient, target, surfaceAttachEpoch) {
                 isConnecting = true
                 errorMessage = null
 
@@ -963,6 +994,10 @@ fun AapEmbeddedSurfacePane(
                     }
                     return@LaunchedEffect
                 }
+                // Let the newly attached SurfaceView complete its first layout/frame before binding
+                // SurfaceControlViewHost, avoiding a race with previous reparent detach cleanup.
+                delay(16L)
+                if (!surfaceView.isAttachedToWindow || surfaceView.display == null) return@LaunchedEffect
 
                 // Query plugin's preferred GUI dimensions (non-fatal if plugin doesn't report one)
                 val pref = runCatching {
@@ -1755,7 +1790,7 @@ private fun AapFloatingWindowContent(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .padding(start = borderInsetDp, end = borderInsetDp, bottom = borderInsetDp)
+                    .padding(start = borderInsetDp, end = borderInsetDp)
                     .background(Color(0xFF0C0E13))
             ) {
             if (suspendSurface) {
@@ -1875,63 +1910,71 @@ private fun AapFloatingWindowContent(
             }
         }
 
-        // Bottom-Right Corner Resize Grip (bottom size hint bar removed; compact corner drag handle retained)
-        Box(
+        // Bottom Footer Strip strictly OUTSIDE the SurfaceView region so `setZOrderOnTop(true)` never occludes the resize grip
+        Row(
             modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .size(28.dp)
-                .pointerInput(target, minDragWDp, maxWinWDp, minDragHDp, maxWinHDp) {
-                    detectDragGestures(
-                        onDragStart = {
-                            latestOnRequestFocus()
-                            if (!latestHasManualResize || latestIsMaximized) {
-                                onBeginManualResize(
-                                    latestWinWDp,
-                                    latestWinHDp,
-                                    latestIsMaximized
-                                )
-                            }
-                        },
-                        onDrag = { change, dragAmount ->
-                            change.consume()
-                            val deltaWDp = with(density) { dragAmount.x.toDp().value }
-                            val deltaHDp = with(density) { dragAmount.y.toDp().value }
-                            val prevW = if (latestUserWidthDp > 0f) latestUserWidthDp else latestWinWDp
-                            val prevH = if (latestUserHeightDp > 0f) latestUserHeightDp else latestWinHDp
-                            val nextW = (prevW + deltaWDp).coerceIn(minDragWDp, maxWinWDp)
-                            val nextH = (prevH + deltaHDp).coerceIn(minDragHDp, maxWinHDp)
-                            // Keep top-left corner anchored as bottom-right expands/contracts
-                            val appliedDxPx = with(density) { (nextW - prevW).dp.toPx() }
-                            val appliedDyPx = with(density) { (nextH - prevH).dp.toPx() }
-                            val nextOffX = (latestOffsetX + appliedDxPx / 2f).coerceIn(latestMinOffX, latestMaxOffX)
-                            val nextOffY = (latestOffsetY + appliedDyPx / 2f).coerceIn(latestMinOffY, latestMaxOffY)
-                            onManualResizeStep(nextW, nextH, nextOffX, nextOffY)
-                        }
-                    )
-                },
-            contentAlignment = Alignment.BottomEnd
+                .fillMaxWidth()
+                .height(18.dp)
+                .background(p.bgPanel),
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            val gripColor = p.textMuted.copy(alpha = 0.85f)
-            Canvas(
+            Spacer(modifier = Modifier.weight(1f))
+            Box(
                 modifier = Modifier
-                    .padding(end = 5.dp, bottom = 5.dp)
-                    .size(12.dp)
+                    .size(width = 28.dp, height = 18.dp)
+                    .pointerInput(target, minDragWDp, maxWinWDp, minDragHDp, maxWinHDp) {
+                        detectDragGestures(
+                            onDragStart = {
+                                latestOnRequestFocus()
+                                if (!latestHasManualResize || latestIsMaximized) {
+                                    onBeginManualResize(
+                                        latestWinWDp,
+                                        latestWinHDp,
+                                        latestIsMaximized
+                                    )
+                                }
+                            },
+                            onDrag = { change, dragAmount ->
+                                change.consume()
+                                val deltaWDp = with(density) { dragAmount.x.toDp().value }
+                                val deltaHDp = with(density) { dragAmount.y.toDp().value }
+                                val prevW = if (latestUserWidthDp > 0f) latestUserWidthDp else latestWinWDp
+                                val prevH = if (latestUserHeightDp > 0f) latestUserHeightDp else latestWinHDp
+                                val nextW = (prevW + deltaWDp).coerceIn(minDragWDp, maxWinWDp)
+                                val nextH = (prevH + deltaHDp).coerceIn(minDragHDp, maxWinHDp)
+                                // Keep top-left corner anchored as bottom-right expands/contracts
+                                val appliedDxPx = with(density) { (nextW - prevW).dp.toPx() }
+                                val appliedDyPx = with(density) { (nextH - prevH).dp.toPx() }
+                                val nextOffX = (latestOffsetX + appliedDxPx / 2f).coerceIn(latestMinOffX, latestMaxOffX)
+                                val nextOffY = (latestOffsetY + appliedDyPx / 2f).coerceIn(latestMinOffY, latestMaxOffY)
+                                onManualResizeStep(nextW, nextH, nextOffX, nextOffY)
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.BottomEnd
             ) {
-                val strokeW = 1.6.dp.toPx()
-                drawLine(
-                    color = gripColor,
-                    start = Offset(size.width * 0.20f, size.height),
-                    end = Offset(size.width, size.height * 0.20f),
-                    strokeWidth = strokeW,
-                    cap = StrokeCap.Round
-                )
-                drawLine(
-                    color = gripColor,
-                    start = Offset(size.width * 0.56f, size.height),
-                    end = Offset(size.width, size.height * 0.56f),
-                    strokeWidth = strokeW,
-                    cap = StrokeCap.Round
-                )
+                val gripColor = p.textMuted.copy(alpha = 0.85f)
+                Canvas(
+                    modifier = Modifier
+                        .padding(end = 5.dp, bottom = 3.dp)
+                        .size(11.dp)
+                ) {
+                    val strokeW = 1.6.dp.toPx()
+                    drawLine(
+                        color = gripColor,
+                        start = Offset(size.width * 0.20f, size.height),
+                        end = Offset(size.width, size.height * 0.20f),
+                        strokeWidth = strokeW,
+                        cap = StrokeCap.Round
+                    )
+                    drawLine(
+                        color = gripColor,
+                        start = Offset(size.width * 0.56f, size.height),
+                        end = Offset(size.width, size.height * 0.56f),
+                        strokeWidth = strokeW,
+                        cap = StrokeCap.Round
+                    )
+                }
             }
         }
         }
@@ -1967,6 +2010,59 @@ private fun AapFloatingWindowContent(
             }
         } else {
             windowCardContent(Modifier.offset { IntOffset(clampedOffX.roundToInt(), clampedOffY.roundToInt()) })
+        }
+    }
+}
+
+/**
+ * AAP plugin native GUI rendered as a first-class workspace panel.
+ *
+ * All header controls (preset selector, reload-keep-params, external activity) now live directly inside
+ * the unified single-row tab bar of the surrounding dock window; this composable renders only the
+ * embedded native SurfaceView viewport (plus any fallback status message).
+ */
+@Composable
+fun DockPluginGuiPanel(
+    target: AapHostManager.AapGuiTarget?,
+    language: AppLanguage,
+    surfaceHidden: Boolean = false,
+    onLaunchExternalActivity: () -> Boolean,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    var errorMessage by remember(target) { mutableStateOf<String?>(null) }
+
+    if (target == null) {
+        Box(modifier = modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Text(
+                text = if (isZh) "插件界面已关闭" else "Plugin GUI closed",
+                color = p.textMuted,
+                fontSize = 11.sp
+            )
+        }
+        return
+    }
+
+    Box(modifier = modifier.fillMaxSize()) {
+        AapEmbeddedSurfacePane(
+            target = target,
+            language = language,
+            compactMode = false,
+            surfaceHidden = surfaceHidden,
+            onConnectionStateChange = { _, err -> errorMessage = err },
+            onLaunchExternalActivity = { onLaunchExternalActivity() },
+            modifier = Modifier.fillMaxSize()
+        )
+        errorMessage?.let { err ->
+            Text(
+                text = err,
+                color = p.textMuted,
+                fontSize = 10.sp,
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(6.dp)
+            )
         }
     }
 }

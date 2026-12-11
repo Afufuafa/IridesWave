@@ -87,6 +87,7 @@ private:
         int32_t note{-1};
         uint8_t channel{0};
         float velocity{0.0f};
+        float aftertouch{0.0f};
         uint64_t age{0};
         float osc1Phase[kMaxUnisonVoices]{};
         float osc2Phase{0.0f};
@@ -105,6 +106,8 @@ private:
     float invSampleRate_{1.0f / 48000.0f};
     uint64_t voiceAgeCounter_{0};
     float pitchBendSemitones_{0.0f};
+    float channelPressure_{0.0f};
+    float cc74Brightness_{0.0f};
     float lfoPhase_{0.0f};
 
     std::array<Voice, kMaxPolyphony> voices_{};

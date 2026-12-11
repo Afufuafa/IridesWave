@@ -823,6 +823,16 @@ void RemoteBridgeNode::process(StereoBufferView& audio, const ProcessContext& ct
                 we.data1 = static_cast<uint8_t>(pb & 0x7F);
                 we.data2 = static_cast<uint8_t>((pb >> 7) & 0x7F);
                 valid = true;
+            } else if (me.kind == UmpMessageKind::PolyAftertouch) {
+                we.status = static_cast<uint8_t>(0xA0u | (me.channel & 0x0Fu));
+                we.data1 = static_cast<uint8_t>(me.noteOrCc & 0x7F);
+                we.data2 = static_cast<uint8_t>(std::clamp(me.value, 0.0f, 1.0f) * 127.0f);
+                valid = true;
+            } else if (me.kind == UmpMessageKind::ChannelPressure) {
+                we.status = static_cast<uint8_t>(0xD0u | (me.channel & 0x0Fu));
+                we.data1 = static_cast<uint8_t>(std::clamp(me.value, 0.0f, 1.0f) * 127.0f);
+                we.data2 = 0;
+                valid = true;
             }
             if (!valid) continue;
 
