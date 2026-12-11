@@ -37,6 +37,8 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.nativeCanvas
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -313,8 +315,6 @@ private fun MixerFader(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
-    // Draft state is NOT keyed on `value`: the engine call inside the gesture updates the committed
-    // value on every pointer event, and `remember(value)` would then recreate the state mid-drag.
     var draft by remember { mutableFloatStateOf(value) }
     var dragging by remember { mutableStateOf(false) }
     var lastUpMs by remember { mutableLongStateOf(0L) }
@@ -326,6 +326,7 @@ private fun MixerFader(
     val latestValue by rememberUpdatedState(value)
     LaunchedEffect(value) { if (!dragging) draft = value }
     val shown = if (dragging) draft else value
+    val labelPaint = remember { android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply { textAlign = android.graphics.Paint.Align.RIGHT } }
     Box(
         modifier = modifier.pointerInput(Unit) {
             awaitEachGesture {
@@ -335,7 +336,6 @@ private fun MixerFader(
                 tapJob?.cancel()
                 tapJob = null
                 if (secondTap) {
-                    // Discard the first tap's pending commit so the reset is a single edit.
                     pendingTap = null
                     lastUpMs = 0L
                     do {
@@ -352,8 +352,6 @@ private fun MixerFader(
                 dragging = true
                 val startY = down.position.y
                 var moved = false
-                // The cap is inset by half its height so it never draws over the pan row or the
-                // dB readout, and the travel stays linear between those insets.
                 val capInset = 9.dp.toPx() + 2.dp.toPx()
                 val usable = (size.height - capInset * 2f).coerceAtLeast(1f)
                 fun apply(y: Float) {
@@ -374,7 +372,6 @@ private fun MixerFader(
                     lastUpMs = 0L
                     if (draft != latestValue) latestRelease(draft)
                 } else {
-                    // A stationary tap waits out the double-tap window before committing.
                     lastUpMs = SystemClock.uptimeMillis()
                     val v = draft
                     pendingTap = v
@@ -388,15 +385,14 @@ private fun MixerFader(
         }
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val trackW = 6.dp.toPx()
-            val scaleW = 13.dp.toPx()
-            val cx = size.width / 2f
+            val scaleW = 20.dp.toPx()
+            val cx = scaleW + (size.width - scaleW) / 2f
             val capH = 18.dp.toPx()
-            val capW = (size.width - 20.dp.toPx()).coerceIn(18.dp.toPx(), 32.dp.toPx())
+            val capW = (size.width - scaleW - 8.dp.toPx()).coerceIn(14.dp.toPx(), 24.dp.toPx())
+            val trackW = 6.dp.toPx()
             val inset = capH / 2f + 2.dp.toPx()
             val usable = (size.height - inset * 2f).coerceAtLeast(1f)
             fun pos(v: Float) = inset + (1f - faderPos(v)) * usable
-            // Groove: recessed track with a hairline rim, like a console fader slot.
             drawRoundRect(p.bgDeepest, Offset(cx - trackW / 2f, inset - 3.dp.toPx()), Size(trackW, usable + 6.dp.toPx()), CornerRadius(trackW / 2f))
             val capY = pos(shown)
             val fillH = (pos(0f) - capY).coerceAtLeast(0f)
@@ -404,24 +400,26 @@ private fun MixerFader(
                 drawRoundRect(accent.copy(alpha = if (dragging) 0.95f else 0.62f),
                     Offset(cx - trackW / 2f, capY), Size(trackW, fillH), CornerRadius(trackW / 2f))
             }
-            // Scale on the LEFT edge of the fader; 0 dB is the bright reference line.
+            labelPaint.color = p.textSecondary.copy(alpha = 0.9f).toArgb()
+            labelPaint.textSize = 7.5.sp.toPx()
+            val tickRight = scaleW - 3.dp.toPx()
             listOf(3f, 0f, -6f, -12f, -18f, -24f, -36f, -48f, -60f).forEach { db ->
                 val ty = pos(db)
                 val unity = db == 0f
-                val len = if (unity) 10.dp.toPx() else 6.dp.toPx()
                 drawLine(
-                    if (unity) p.textSecondary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.55f),
-                    Offset(0f, ty), Offset(len, ty),
-                    strokeWidth = if (unity) 1.2.dp.toPx() else 1.dp.toPx()
+                    if (unity) p.accentPrimary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.55f),
+                    Offset(tickRight - if (unity) 7.dp.toPx() else 4.dp.toPx(), ty), Offset(tickRight, ty),
+                    strokeWidth = if (unity) 1.6.dp.toPx() else 1.1.dp.toPx()
                 )
+                val label = when (db) { 3f -> "+3"; 0f -> "0"; -12f -> "-12"; -24f -> "-24"; -48f -> "-48"; else -> null }
+                if (label != null) drawContext.canvas.nativeCanvas.drawText(label, tickRight - 8.dp.toPx(), ty + labelPaint.textSize / 3f, labelPaint)
             }
-            // Cap: a raised, shadowed body with a grip line; tinted while dragging.
             drawRoundRect(p.bgCanvas.copy(alpha = 0.55f),
                 Offset(cx - capW / 2f, capY - capH / 2f + 2.dp.toPx()), Size(capW, capH), CornerRadius(5.dp.toPx()))
             drawRoundRect(if (dragging) accent.copy(alpha = 0.95f) else p.bgSurfaceHover,
                 Offset(cx - capW / 2f, capY - capH / 2f), Size(capW, capH), CornerRadius(5.dp.toPx()))
             drawRoundRect(p.textPrimary.copy(alpha = if (dragging) 0.9f else 0.5f),
-                Offset(cx - capW / 2f + 5.dp.toPx(), capY - 0.75.dp.toPx()), Size(capW - 10.dp.toPx(), 1.5.dp.toPx()), CornerRadius(1.dp.toPx()))
+                Offset(cx - capW / 2f + 4.dp.toPx(), capY - 0.75.dp.toPx()), Size(capW - 8.dp.toPx(), 1.5.dp.toPx()), CornerRadius(1.dp.toPx()))
         }
     }
 }
@@ -519,7 +517,7 @@ private fun ChannelStrip(
             .then(
                 when {
                     selected -> Modifier.glassBorder(shape).then(Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape))
-                    strip.kind == StripKind.TRACK -> Modifier.glassBorder(shape)
+                    strip.kind == StripKind.TRACK -> Modifier.glassBorder(shape).then(Modifier.border(0.8.dp, p.borderSubtle.copy(alpha = 0.45f), shape))
                     else -> Modifier.glassBorder(shape).then(Modifier.border(0.9.dp, strip.color.copy(alpha = 0.18f), shape))
                 }
             )
@@ -925,8 +923,7 @@ internal fun MixerPanel(
         selected = bus.id
     }
 
-    val panelShape = StudioRoundedShape(14.dp)
-    BoxWithConstraints(modifier.fillMaxSize().padding(2.dp).clip(panelShape).background(p.bgCanvas).glassBorder(panelShape)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(p.bgCanvas)) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().background(p.bgPanel).padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
@@ -943,7 +940,7 @@ internal fun MixerPanel(
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(p.borderSubtle.copy(alpha = 0.35f)))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(p.borderSubtle.copy(alpha = 0.6f)))
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val stripHeight = (maxHeight - 4.dp).coerceAtLeast(236.dp)
             Row(Modifier.fillMaxSize()) {
