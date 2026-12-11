@@ -35,6 +35,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -45,6 +46,8 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -72,6 +75,9 @@ import kotlin.math.cos
 import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.sin
+
+/** Root-space geometry of one mixer strip, so the workspace can hit-test a library drop onto it. */
+data class MixerStripHit(val id: String, val isTrack: Boolean, val trackIndex: Int, val bounds: Rect)
 
 // Travel is logarithmic (-60 dB .. +3.5 dB) so the usable mix range is not squeezed into the top quarter.
 private const val FaderMinDb = -60f
@@ -528,7 +534,8 @@ private fun ChannelStrip(
     onBusParam: (String, Int, Int, Float) -> Unit,
     pollGainReduction: (String, Int) -> Float?,
     onDetectorListen: (String, Int, Boolean) -> Unit,
-    onSelect: () -> Unit, onOpenSettings: () -> Unit
+    onSelect: () -> Unit, onOpenSettings: () -> Unit,
+    dropHighlighted: Boolean = false, onBounds: (Rect) -> Unit = {}
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
@@ -568,9 +575,18 @@ private fun ChannelStrip(
                 if (selected) strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f)
                 else p.bgCanvas.copy(alpha = if (p.isLight) 0.7f else 0.55f)
             )
+            .onGloballyPositioned { onBounds(it.boundsInRoot()) }
             .border(
-                width = if (selected) 0.9.dp else 0.dp,
-                color = if (selected) strip.color.copy(alpha = 0.55f) else Color.Transparent,
+                width = when {
+                    dropHighlighted -> 1.6.dp
+                    selected -> 0.9.dp
+                    else -> 0.dp
+                },
+                color = when {
+                    dropHighlighted -> p.accentPrimary
+                    selected -> strip.color.copy(alpha = 0.55f)
+                    else -> Color.Transparent
+                },
                 shape = shape
             )
             .padding(horizontal = 6.dp, vertical = 6.dp)
@@ -1186,6 +1202,10 @@ internal fun MixerPanel(
     /** Hoisted so the workspace can mirror the mixer selection (e.g. into the device rack). */
     selectedStripId: String? = null,
     onSelectStrip: (String?) -> Unit = {},
+    /** Reports each strip's root-space bounds so a library drag can be dropped on a channel. */
+    onStripHit: (MixerStripHit) -> Unit = {},
+    /** Strip that shows the drop highlight while a library item hovers it. */
+    dropStripId: String? = null,
     modifier: Modifier = Modifier,
     headerActions: @Composable RowScope.() -> Unit = {}
 ) {
@@ -1279,6 +1299,8 @@ internal fun MixerPanel(
                         items(strips, key = { it.id }) { strip ->
                             ChannelStrip(project, strip, meters, stripHeight, selectedStripId == strip.id, previewGain, previewPan, previewSend, onEdit,
                                 onBusParam, pollGainReduction, onDetectorListen,
+                                dropHighlighted = dropStripId == strip.id,
+                                onBounds = { rect -> onStripHit(MixerStripHit(strip.id, strip.kind == StripKind.TRACK, strip.meter, rect)) },
                                 onSelect = { onSelectStrip(if (selectedStripId == strip.id) null else strip.id) },
                                 onOpenSettings = { settingsFor = strip.id })
                         }
@@ -1287,6 +1309,8 @@ internal fun MixerPanel(
                 Spacer(Modifier.width(uiSpacing(6.dp)))
                 ChannelStrip(project, master, meters, stripHeight, selectedStripId == master.id, previewGain, previewPan, previewSend, onEdit,
                     onBusParam, pollGainReduction, onDetectorListen,
+                    dropHighlighted = dropStripId == master.id,
+                    onBounds = { rect -> onStripHit(MixerStripHit(master.id, false, -1, rect)) },
                     onSelect = { onSelectStrip(if (selectedStripId == master.id) null else master.id) },
                     onOpenSettings = { settingsFor = master.id })
                 Spacer(Modifier.width(uiSpacing(8.dp)))

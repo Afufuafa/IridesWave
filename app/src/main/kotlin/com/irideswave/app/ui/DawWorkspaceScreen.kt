@@ -244,6 +244,9 @@ fun DawWorkspaceScreen(
     // Mixer strip selection is hoisted here so clicking a strip also selects that track for the
     // device rack and piano roll, instead of the mixer keeping its own private selection.
     var mixerSelectedStripId by remember { mutableStateOf<String?>(null) }
+    // Root-space strip geometry reported by the mixer, used to drop library items on a channel.
+    val mixerStripHits = remember { HashMap<String, MixerStripHit>() }
+    var mixerDropStripId by remember { mutableStateOf<String?>(null) }
     var selectedTrackIndex by remember {
         mutableIntStateOf(3.coerceAtMost((initialProject.tracks.size - 1).coerceAtLeast(0)))
     }
@@ -6274,6 +6277,7 @@ fun DawWorkspaceScreen(
                                                                         draggingResource = item
                                                                         resourceDragRootPos = rootPos
                                                                         val isAudioItem = !item.audioFilePath.isNullOrBlank()
+                                                                        mixerDropStripId = mixerStripHits.values.firstOrNull { it.bounds.contains(rootPos) }?.id
                                                                         val overRack = !isAudioItem && (deviceRackBounds?.contains(rootPos) == true)
                                                                         isDroppingOnDeviceRack = overRack
                                                                         if (overRack) {
@@ -6299,6 +6303,7 @@ fun DawWorkspaceScreen(
                                                                     },
                                                                     onDragMove = { delta ->
                                                                         resourceDragRootPos += delta
+                                                                        mixerDropStripId = mixerStripHits.values.firstOrNull { it.bounds.contains(resourceDragRootPos) }?.id
                                                                         val item = draggingResource
                                                                         val isAudioItem = !(item?.audioFilePath.isNullOrBlank())
                                                                         val overRack = !isAudioItem && (deviceRackBounds?.contains(resourceDragRootPos) == true)
@@ -6330,13 +6335,43 @@ fun DawWorkspaceScreen(
                                                                         val headerInsert = resourceHeaderInsertTrackIdx
                                                                         val dropRack = isDroppingOnDeviceRack
                                                                         val dropEmpty = isDroppingOnEmptyArrangement
+                                                                        val dropStrip = mixerDropStripId
                                                                         draggingResource = null
+                                                                        mixerDropStripId = null
                                                                         resourceDropTrackIdx = null
                                                                         resourceHeaderInsertTrackIdx = null
                                                                         isDroppingOnDeviceRack = false
                                                                         isDroppingOnEmptyArrangement = false
                                                                         if (item != null) {
+                                                                            val stripHit = dropStrip?.let { mixerStripHits[it] }
                                                                             when {
+                                                                                // Dropped on a mixer strip: tracks take any resource like the arrangement
+                                                                                // header does, buses and master take FX as a new insert.
+                                                                                stripHit != null && stripHit.isTrack -> applyResourceToTrack(item, stripHit.trackIndex)
+                                                                                stripHit != null && item.fxPluginId != null -> {
+                                                                                    val cur = latestProject
+                                                                                    val pid = item.fxPluginId!!
+                                                                                    val slotOf = { used: Set<Int> ->
+                                                                                        var slot = 0
+                                                                                        while (slot in used) slot++
+                                                                                        slot
+                                                                                    }
+                                                                                    if (stripHit.id == "master") {
+                                                                                        if (cur.masterInserts.size < 8) {
+                                                                                            val dev = DemoProjectFactory.createBuiltinFxDevice(slotOf(cur.masterInserts.map { it.slotIndex }.toSet()), pid)
+                                                                                            commitProject(cur.copy(masterInserts = (cur.masterInserts + dev).sortedBy { it.slotIndex }), label = "+ ${item.name}")
+                                                                                        }
+                                                                                    } else {
+                                                                                        val bus = cur.mixBuses.firstOrNull { it.id == stripHit.id }
+                                                                                        if (bus != null && bus.devices.size < 8) {
+                                                                                            val dev = DemoProjectFactory.createBuiltinFxDevice(slotOf(bus.devices.map { it.slotIndex }.toSet()), pid)
+                                                                                            commitProject(
+                                                                                                cur.copy(mixBuses = cur.mixBuses.map { b -> if (b.id == stripHit.id) b.copy(devices = (b.devices + dev).sortedBy { d -> d.slotIndex }) else b }),
+                                                                                                label = "+ ${item.name}"
+                                                                                            )
+                                                                                        }
+                                                                                    }
+                                                                                }
                                                                                 dropRack -> applyResourceToTrack(item, safeTrackIdx)
                                                                                 headerInsert != null && !item.audioFilePath.isNullOrBlank() -> {
                                                                                     insertNewAudioTrackWithSample(item, headerInsert)
@@ -7930,6 +7965,8 @@ fun DawWorkspaceScreen(
                                                             onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
                                                             pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
                                                             onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
+                                                            onStripHit = { hit -> mixerStripHits[hit.id] = hit },
+                                                            dropStripId = mixerDropStripId,
                                                             selectedStripId = mixerSelectedStripId,
                                                             onSelectStrip = { stripId ->
                                                                 mixerSelectedStripId = stripId
@@ -8038,6 +8075,8 @@ fun DawWorkspaceScreen(
                                                             onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
                                                             pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
                                                             onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
+                                                            onStripHit = { hit -> mixerStripHits[hit.id] = hit },
+                                                            dropStripId = mixerDropStripId,
                                                             selectedStripId = mixerSelectedStripId,
                                                             onSelectStrip = { stripId ->
                                                                 mixerSelectedStripId = stripId
