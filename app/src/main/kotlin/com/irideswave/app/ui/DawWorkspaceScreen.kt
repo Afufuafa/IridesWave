@@ -244,6 +244,9 @@ fun DawWorkspaceScreen(
     // Mixer strip selection is hoisted here so clicking a strip also selects that track for the
     // device rack and piano roll, instead of the mixer keeping its own private selection.
     var mixerSelectedStripId by remember { mutableStateOf<String?>(null) }
+    // Track index at the moment the strip was picked; if the arrangement selects another track the
+    // rack must fall back to that track instead of staying on the bus.
+    var mixerSelectionTrackIdx by remember { mutableStateOf(-1) }
     // Root-space strip geometry reported by the mixer, used to drop library items on a channel.
     val mixerStripHits = remember { HashMap<String, MixerStripHit>() }
     var mixerDropStripId by remember { mutableStateOf<String?>(null) }
@@ -7437,8 +7440,9 @@ fun DawWorkspaceScreen(
                                                                 // A selected bus (or the master) shows its own insert chain in the
                                                                 // same device rack: a virtual track carries the devices while every
                                                                 // device edit is routed back onto the bus instead of a track.
-                                                                val rackBus = project.mixBuses.firstOrNull { it.id == mixerSelectedStripId }
-                                                                val rackIsMaster = mixerSelectedStripId == "master"
+                                                                val stripSelectionLive = selectedTrackIndex == mixerSelectionTrackIdx
+                                                                val rackBus = if (stripSelectionLive) project.mixBuses.firstOrNull { it.id == mixerSelectedStripId } else null
+                                                                val rackIsMaster = stripSelectionLive && mixerSelectedStripId == "master"
                                                                 val rackChannelId: String? = when {
                                                                     rackIsMaster -> "master"
                                                                     rackBus != null -> rackBus.id
@@ -8047,6 +8051,7 @@ fun DawWorkspaceScreen(
                                                                 mixerSelectedStripId = stripId
                                                                 val idx = project.tracks.indexOfFirst { it.trackUid == stripId }
                                                                 if (idx >= 0) selectedTrackIndex = idx
+                                                                mixerSelectionTrackIdx = if (idx >= 0) idx else selectedTrackIndex
                                                             },
                                                             headerActions = { classicViewSwitch() },
                                                             onEdit = { next, label ->
@@ -8157,6 +8162,7 @@ fun DawWorkspaceScreen(
                                                                 mixerSelectedStripId = stripId
                                                                 val idx = project.tracks.indexOfFirst { it.trackUid == stripId }
                                                                 if (idx >= 0) selectedTrackIndex = idx
+                                                                mixerSelectionTrackIdx = if (idx >= 0) idx else selectedTrackIndex
                                                             },
                                                             headerActions = { classicViewSwitch() },
                                                             onEdit = { next, label ->
