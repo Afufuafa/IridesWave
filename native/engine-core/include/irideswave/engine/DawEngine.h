@@ -125,6 +125,9 @@ public:
     IRIDES_CONTROL_THREAD bool setMixBusControls(int bus, float gain, float pan, float trim, bool muted, bool solo);
     IRIDES_CONTROL_THREAD bool setMixSendControls(int source, bool fromTrack, int index, float gain, float pan);
     IRIDES_CONTROL_THREAD bool setMixTrackTrim(int track, float trim);
+    IRIDES_CONTROL_THREAD bool setMixBusDeviceParameter(int bus, int slot, int paramId, float value);
+    IRIDES_CONTROL_THREAD bool setMixBusDeviceBypass(int bus, int slot, bool bypassed);
+    IRIDES_CONTROL_THREAD bool setDetectorListen(int bus, int slot, bool on);
     IRIDES_CONTROL_THREAD std::vector<MeterValues> mixerMeters() const;
     // Only set on an isolated offline handle; -1 = master, -2/-3 = legacy returns A/B.
     IRIDES_CONTROL_THREAD float mixGainReduction(int bus,int slot) const;

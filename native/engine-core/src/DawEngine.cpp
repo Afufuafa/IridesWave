@@ -385,6 +385,39 @@ bool DawEngine::setMixTrackTrim(int track,float trim) {
     tracks_[static_cast<size_t>(track)]->setInputTrim(trim); return true;
 }
 
+bool DawEngine::setMixBusDeviceParameter(int bus,int slot,int paramId,float value) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if(!mixGraph_ || bus<0 || static_cast<size_t>(bus)>=mixGraph_->buses.size()) return false;
+    auto& chain=mixGraph_->buses[bus].inserts;
+    if(slot<0 || static_cast<size_t>(slot)>=chain.size() || !chain[slot]) return false;
+    ScopedRenderPause pause(audioMutedForReconfig_,activeRenderCallbacks_);
+    chain[slot]->setParameter(paramId,value); return true;
+}
+
+bool DawEngine::setMixBusDeviceBypass(int bus,int slot,bool bypassed) {
+    bool ok=false;
+    {
+        std::lock_guard<std::mutex> lock(trackTableMutex_);
+        if(!mixGraph_ || bus<0 || static_cast<size_t>(bus)>=mixGraph_->buses.size()) return false;
+        auto& chain=mixGraph_->buses[bus].inserts;
+        if(slot<0 || static_cast<size_t>(slot)>=chain.size() || !chain[slot]) return false;
+        ScopedRenderPause pause(audioMutedForReconfig_,activeRenderCallbacks_);
+        chain[slot]->setBypassed(bypassed); ok=true;
+    }
+    // Recompute PDC with the new bypass state outside the table lock.
+    if(ok) refreshMixLatency();
+    return ok;
+}
+
+bool DawEngine::setDetectorListen(int bus,int slot,bool on) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if(!mixGraph_ || bus<0 || static_cast<size_t>(bus)>=mixGraph_->buses.size()) return false;
+    if(slot<0 || static_cast<size_t>(slot)>=mixGraph_->buses[bus].inserts.size()) return false;
+    mixGraph_->listenBus.store(on?bus:-1,std::memory_order_relaxed);
+    mixGraph_->listenSlot.store(on?slot:-1,std::memory_order_relaxed);
+    return true;
+}
+
 bool DawEngine::setMixGraph(std::unique_ptr<MixGraph> graph) {
     std::lock_guard<std::mutex> lock(trackTableMutex_);
     const int n = trackCount_.load(std::memory_order_acquire);

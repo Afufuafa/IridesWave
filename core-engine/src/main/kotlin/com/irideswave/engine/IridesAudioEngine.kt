@@ -757,6 +757,29 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeSetBusControls(handle: Long, bus: Int, gain: Float, pan: Float, trim: Float, mute: Boolean, solo: Boolean): Boolean
     private external fun nativeSetSendControls(handle: Long, source: Int, fromTrack: Boolean, index: Int, gain: Float, pan: Float): Boolean
     private external fun nativeSetMixTrackTrim(handle: Long, track: Int, trim: Float): Boolean
+    private external fun nativeSetBusDeviceParam(handle: Long, bus: Int, slot: Int, paramId: Int, value: Float): Boolean
+    private external fun nativeSetBusDeviceBypass(handle: Long, bus: Int, slot: Int, bypassed: Boolean): Boolean
+    private external fun nativeSetDetectorListen(handle: Long, bus: Int, slot: Int, on: Boolean): Boolean
+
+    /** Live insert-parameter edit on a bus (no graph rebuild, so tails and PDC stay intact). */
+    fun setBusDeviceParameter(project: DawProjectModel, busId: String, slot: Int, paramId: Int, value: Float): Boolean {
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, project.tracks.map { it.mixRoute }) ?: return false
+        val index = ordered.indexOfFirst { it.id == busId }; if (index < 0) return false
+        return nativeSetBusDeviceParam(nativeHandle, index, slot, paramId, value)
+    }
+
+    fun setBusDeviceBypass(project: DawProjectModel, busId: String, slot: Int, bypassed: Boolean): Boolean {
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, project.tracks.map { it.mixRoute }) ?: return false
+        val index = ordered.indexOfFirst { it.id == busId }; if (index < 0) return false
+        return nativeSetBusDeviceBypass(nativeHandle, index, slot, bypassed)
+    }
+
+    /** Monitor the detector key of a bus insert (sidechain listen); pass on=false to stop. */
+    fun setDetectorListen(project: DawProjectModel, busId: String, slot: Int, on: Boolean): Boolean {
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, project.tracks.map { it.mixRoute }) ?: return false
+        val index = ordered.indexOfFirst { it.id == busId }; if (index < 0) return false
+        return nativeSetDetectorListen(nativeHandle, index, slot, on)
+    }
     private var liveMixPacket: IntArray? = null
     fun syncMixGraph(project: DawProjectModel): Boolean {
         // Reject invalid edits before touching the active render graph (e.g. a detector's

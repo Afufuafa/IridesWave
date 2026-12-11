@@ -380,6 +380,15 @@ JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSe
 JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetMixTrackTrim(JNIEnv*, jobject, jlong handle, jint track, jfloat trim) {
     auto h=fromHandle(handle); return h && h->engine.setMixTrackTrim(track,trim);
 }
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetBusDeviceParam(JNIEnv*, jobject, jlong handle, jint bus, jint slot, jint paramId, jfloat value) {
+    auto h=fromHandle(handle); return h && h->engine.setMixBusDeviceParameter(bus,slot,paramId,value);
+}
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetBusDeviceBypass(JNIEnv*, jobject, jlong handle, jint bus, jint slot, jboolean bypassed) {
+    auto h=fromHandle(handle); return h && h->engine.setMixBusDeviceBypass(bus,slot,bypassed==JNI_TRUE);
+}
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetDetectorListen(JNIEnv*, jobject, jlong handle, jint bus, jint slot, jboolean on) {
+    auto h=fromHandle(handle); return h && h->engine.setDetectorListen(bus,slot,on==JNI_TRUE);
+}
 JNIEXPORT jfloatArray JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeMixerMeters(JNIEnv* env,jobject,jlong handle) {
     auto h=fromHandle(handle); if(!h)return nullptr;
     auto meters=h->engine.mixerMeters();std::vector<float> values;values.reserve(4*meters.size());

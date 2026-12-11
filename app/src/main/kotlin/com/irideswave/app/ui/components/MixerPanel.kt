@@ -32,6 +32,7 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -43,6 +44,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -350,8 +352,12 @@ private fun MixerFader(
                 dragging = true
                 val startY = down.position.y
                 var moved = false
+                // The cap is inset by half its height so it never draws over the pan row or the
+                // dB readout, and the travel stays linear between those insets.
+                val capInset = 9.dp.toPx() + 2.dp.toPx()
+                val usable = (size.height - capInset * 2f).coerceAtLeast(1f)
                 fun apply(y: Float) {
-                    draft = faderValue((1f - y / size.height.toFloat()).coerceIn(0f, 1f))
+                    draft = faderValue((1f - ((y - capInset) / usable)).coerceIn(0f, 1f))
                     latestLive(draft)
                 }
                 apply(down.position.y)
@@ -382,27 +388,39 @@ private fun MixerFader(
         }
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val trackW = 8.dp.toPx()
+            val trackW = 6.dp.toPx()
             val cx = size.width / 2f
-            val thumbH = 14.dp.toPx()
-            val thumbW = size.width.coerceAtMost(34.dp.toPx())
-            drawRoundRect(p.bgDeepest, Offset(cx - trackW / 2f, 0f), Size(trackW, size.height), CornerRadius(trackW / 2f))
-            val y = (1f - faderPos(shown)) * size.height
-            val fillH = (size.height - y).coerceAtLeast(0f)
+            val capH = 18.dp.toPx()
+            val capW = (size.width - 20.dp.toPx()).coerceIn(18.dp.toPx(), 32.dp.toPx())
+            val inset = capH / 2f + 2.dp.toPx()
+            val usable = (size.height - inset * 2f).coerceAtLeast(1f)
+            fun pos(v: Float) = inset + (1f - faderPos(v)) * usable
+            // Groove: recessed track with a hairline rim, like a console fader slot.
+            drawRoundRect(p.bgDeepest, Offset(cx - trackW / 2f, inset - 3.dp.toPx()), Size(trackW, usable + 6.dp.toPx()), CornerRadius(trackW / 2f))
+            val capY = pos(shown)
+            val fillH = (pos(0f) - capY).coerceAtLeast(0f)
             if (fillH > 0f) {
-                drawRoundRect(accent.copy(alpha = if (dragging) 0.95f else 0.70f), Offset(cx - trackW / 2f, y), Size(trackW, fillH), CornerRadius(trackW / 2f))
+                drawRoundRect(accent.copy(alpha = if (dragging) 0.95f else 0.62f),
+                    Offset(cx - trackW / 2f, capY), Size(trackW, fillH), CornerRadius(trackW / 2f))
             }
-            // dB ticks: unity is the reference line, everything else stays quiet.
-            listOf(3f, 0f, -6f, -12f, -24f, -36f, -48f).forEach { db ->
-                val ty = (1f - ((db - FaderMinDb) / (FaderMaxDb - FaderMinDb))) * size.height
+            // Scale on the LEFT edge of the fader; 0 dB is the bright reference line.
+            listOf(3f, 0f, -6f, -12f, -18f, -24f, -36f, -48f, -60f).forEach { db ->
+                val ty = pos(db)
                 val unity = db == 0f
-                drawLine(if (unity) p.textSecondary else p.textMuted.copy(alpha = 0.28f),
-                    Offset(0f, ty), Offset(if (unity) cx - trackW / 2f - 2.dp.toPx() else 5.dp.toPx(), ty),
-                    strokeWidth = if (unity) 1.5.dp.toPx() else 1.dp.toPx())
+                val len = if (unity) 9.dp.toPx() else 5.dp.toPx()
+                drawLine(
+                    if (unity) p.textSecondary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.6f),
+                    Offset(0f, ty), Offset(len, ty),
+                    strokeWidth = if (unity) 1.2.dp.toPx() else 1.dp.toPx()
+                )
             }
-            drawRoundRect(p.bgSurfaceHover, Offset(cx - thumbW / 2f, y - thumbH / 2f), Size(thumbW, thumbH), CornerRadius(4.dp.toPx()))
-            drawRoundRect(if (dragging) accent else p.textPrimary.copy(alpha = 0.85f),
-                Offset(cx - thumbW / 2f + 3.dp.toPx(), y - 1.dp.toPx()), Size(thumbW - 6.dp.toPx(), 2.dp.toPx()), CornerRadius(1.dp.toPx()))
+            // Cap: a raised, shadowed body with a grip line; tinted while dragging.
+            drawRoundRect(p.bgCanvas.copy(alpha = 0.55f),
+                Offset(cx - capW / 2f, capY - capH / 2f + 2.dp.toPx()), Size(capW, capH), CornerRadius(5.dp.toPx()))
+            drawRoundRect(if (dragging) accent.copy(alpha = 0.95f) else p.bgSurfaceHover,
+                Offset(cx - capW / 2f, capY - capH / 2f), Size(capW, capH), CornerRadius(5.dp.toPx()))
+            drawRoundRect(p.textPrimary.copy(alpha = if (dragging) 0.9f else 0.5f),
+                Offset(cx - capW / 2f + 5.dp.toPx(), capY - 0.75.dp.toPx()), Size(capW - 10.dp.toPx(), 1.5.dp.toPx()), CornerRadius(1.dp.toPx()))
         }
     }
 }
@@ -468,7 +486,11 @@ private fun ChannelStrip(
     project: DawProjectModel, strip: Strip, meters: State<FloatArray>, stripHeight: Dp,
     selected: Boolean, previewGain: (String?, Float) -> Unit, previewPan: (String?, Float) -> Unit,
     previewSend: (String, String, Float, Float) -> Unit,
-    onEdit: (DawProjectModel, String) -> Unit, onSelect: () -> Unit, onOpenSettings: () -> Unit
+    onEdit: (DawProjectModel, String) -> Unit,
+    onBusParam: (String, Int, Int, Float) -> Unit,
+    pollGainReduction: (String, Int) -> Float?,
+    onDetectorListen: (String, Int, Boolean) -> Unit,
+    onSelect: () -> Unit, onOpenSettings: () -> Unit
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
@@ -477,9 +499,8 @@ private fun ChannelStrip(
     val label = "Mix: ${strip.name}"
     val buses = project.mixBuses
     val shape = StudioRoundedShape(12.dp)
-    // Header + pan/M-S row + readout are fixed; the routing sections scroll, the fader never moves.
-    val chrome = 112.dp
-    val faderHeight = (stripHeight - chrome - 96.dp).coerceIn(96.dp, 148.dp)
+    // Fixed chrome: padding 12 + header 24 + gap 4 + gain/pan 52 + gap 2 + M/S 30 + gap 2 + fader + readout 22
+    val faderHeight = (stripHeight - 152.dp - 56.dp).coerceIn(84.dp, 168.dp)
     var liveGain by remember(id) { mutableStateOf<Float?>(null) }
     LaunchedEffect(strip.volume) { liveGain = null }
     Column(
@@ -487,8 +508,20 @@ private fun ChannelStrip(
             .width(if (isMaster) 132.dp else 124.dp)
             .height(stripHeight)
             .clip(shape)
-            .background(if (selected) strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f) else p.bgPanel)
-            .then(if (selected) Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape) else Modifier.glassBorder(shape))
+            .background(
+                when {
+                    selected -> strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f)
+                    strip.kind == StripKind.TRACK -> p.bgPanel
+                    else -> p.bgElevated.copy(alpha = if (p.isLight) 0.5f else 0.4f)
+                }
+            )
+            .then(
+                when {
+                    selected -> Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape)
+                    strip.kind == StripKind.TRACK -> Modifier.glassBorder(shape)
+                    else -> Modifier.border(0.9.dp, strip.color.copy(alpha = 0.30f), shape)
+                }
+            )
             .padding(horizontal = 6.dp, vertical = 6.dp)
     ) {
         Row(Modifier.fillMaxWidth().height(24.dp).clickable { onSelect() }, verticalAlignment = Alignment.CenterVertically) {
@@ -560,14 +593,31 @@ private fun ChannelStrip(
         }
         Spacer(Modifier.height(4.dp))
         if (!isMaster) {
-            Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(
+                Modifier.fillMaxWidth().height(56.dp),
+                horizontalArrangement = Arrangement.Center,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                MixKnob(
+                    value = strip.route.trim, min = 0f, max = 4f, default = 1f, accent = p.textSecondary, bipolar = false,
+                    valueText = { dbLabel(it) }, onLive = null,
+                    onCommit = { v -> onEdit(withRoute(project, id) { r -> r.copy(trim = v) }, label) },
+                    knobSize = 36.dp
+                )
+                Spacer(Modifier.width(10.dp))
                 MixKnob(
                     value = strip.pan, min = -1f, max = 1f, default = 0f, accent = strip.color, bipolar = true,
                     valueText = { panLabel(it) },
                     onLive = { v -> previewPan(id, v) },
-                    onCommit = { v -> onEdit(withPan(project, id, v), label) }
+                    onCommit = { v -> onEdit(withPan(project, id, v), label) },
+                    knobSize = 36.dp
                 )
-                Spacer(Modifier.weight(1f))
+            }
+            Row(
+                Modifier.fillMaxWidth().height(30.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
                 StudioToggle("M", strip.muted, p.accentArm, width = 28.dp, height = 28.dp, onClick = {
                     if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(muted = !it.muted) }, label)
                     else onEdit(withBus(project, id) { it.copy(muted = !it.muted) }, label)
@@ -580,21 +630,26 @@ private fun ChannelStrip(
             }
             Spacer(Modifier.height(2.dp))
         }
-        Row(Modifier.fillMaxWidth().height(faderHeight)) {
+        Row(
+            Modifier.fillMaxWidth().height(faderHeight),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
             MixerFader(
                 value = strip.volume, accent = strip.color,
                 onLive = { v -> liveGain = v; previewGain(if (isMaster) null else id, v) },
                 onRelease = { v -> onEdit(if (isMaster) project.copy(masterVolume = v) else withVolume(project, id, v), label) },
-                modifier = Modifier.weight(1f).fillMaxHeight()
+                modifier = Modifier.width(46.dp).fillMaxHeight().clipToBounds()
             )
-            Spacer(Modifier.width(4.dp))
-            MixerMeter(meters, strip.meter, Modifier.width(20.dp).fillMaxHeight())
+            Spacer(Modifier.width(6.dp))
+            MixerMeter(meters, strip.meter, Modifier.width(18.dp).fillMaxHeight())
         }
         Spacer(Modifier.height(2.dp))
-        Row(Modifier.fillMaxWidth().height(20.dp), verticalAlignment = Alignment.CenterVertically) {
+        Row(Modifier.fillMaxWidth().height(22.dp), verticalAlignment = Alignment.CenterVertically) {
             var typing by remember { mutableStateOf(false) }
             val shownGain = liveGain ?: strip.volume
-            Text(dbLabel(shownGain), color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, maxLines = 1,
+            Text(dbLabel(shownGain), color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, maxLines = 1,
+                textAlign = TextAlign.Center,
                 modifier = Modifier.fillMaxWidth().clip(StudioRoundedShape(4.dp)).clickable { typing = true }.padding(vertical = 3.dp))
             if (typing) NumericInputDialog(
                 title = s.mixerFaderGain, initialText = if (strip.volume <= 0.001f) "-60.0" else "%.1f".format(20f * log10(strip.volume)), unit = "dB",
@@ -606,7 +661,12 @@ private fun ChannelStrip(
 }
 
 @Composable
-private fun ChannelSettingsDialog(project: DawProjectModel, strip: Strip, onDismiss: () -> Unit, onEdit: (DawProjectModel, String) -> Unit) {
+private fun ChannelSettingsDialog(
+    project: DawProjectModel, strip: Strip, onDismiss: () -> Unit, onEdit: (DawProjectModel, String) -> Unit,
+    onBusParam: (String, Int, Int, Float) -> Unit,
+    pollGainReduction: (String, Int) -> Float?,
+    onDetectorListen: (String, Int, Boolean) -> Unit
+) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val id = strip.id
@@ -615,6 +675,7 @@ private fun ChannelSettingsDialog(project: DawProjectModel, strip: Strip, onDism
     val isMaster = strip.kind == StripKind.MASTER
     val isBus = strip.kind == StripKind.GROUP || strip.kind == StripKind.RETURN
     var name by remember(id) { mutableStateOf(strip.name) }
+    var paramsFor by remember(id) { mutableStateOf<Int?>(null) }
     fun commitName() {
         val trimmed = name.trim()
         if (isBus && trimmed.isNotEmpty() && trimmed != strip.name) onEdit(withBus(project, id) { it.copy(name = trimmed) }, label)
@@ -690,6 +751,56 @@ private fun ChannelSettingsDialog(project: DawProjectModel, strip: Strip, onDism
                         }
                     })
                 }
+                if (isBus) {
+                    Text(s.mixerSidechainDrives, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    val allChannels = project.tracks.map { Triple(it.trackUid, it.name, it.mixRoute) } +
+                        project.mixBuses.map { Triple(it.id, it.name, it.route) }
+                    val compressors = strip.inserts.filter { it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }
+                    compressors.forEach { comp ->
+                        val slot = comp.slotIndex
+                        var listening by remember(slot) { mutableStateOf(false) }
+                        var gr by remember(slot) { mutableFloatStateOf(0f) }
+                        LaunchedEffect(slot) { while (true) { gr = pollGainReduction(id, slot) ?: 0f; delay(60) } }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text(comp.displayName, color = p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                            Text("%.1f".format(gr), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp, modifier = Modifier.width(34.dp))
+                            MixPill(s.mixerPre + "/" + s.mixerPost + " · 试听", active = listening) {
+                                listening = !listening
+                                onDetectorListen(id, slot, listening)
+                            }
+                        }
+                        Box(Modifier.fillMaxWidth().height(5.dp).clip(StudioRoundedShape(3.dp)).background(p.bgDeepest)) {
+                            Box(Modifier.fillMaxHeight().fillMaxWidth((-gr / 24f).coerceIn(0f, 1f)).background(p.accentAmber))
+                        }
+                        allChannels.filter { (srcId, _, r) -> r.detectors.any { it.busId == id && it.slot == slot } }
+                            .forEach { (srcId, srcName, route) ->
+                                val det = route.detectors.first { it.busId == id && it.slot == slot }
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(srcName, color = p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(72.dp))
+                                    var gain by remember(det.gain) { mutableFloatStateOf(det.gain) }
+                                    StudioHorizontalSlider(gain, 0f..4f, strip.color, { gain = it }, {
+                                        if (gain != det.gain) onEdit(withRoute(project, srcId) { r ->
+                                            r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(gain = gain) else d })
+                                        }, label)
+                                    }, Modifier.weight(1f))
+                                    MixPill(if (det.preFader) s.mixerPre else s.mixerPost) {
+                                        onEdit(withRoute(project, srcId) { r ->
+                                            r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(preFader = !d.preFader) else d })
+                                        }, label)
+                                    }
+                                    Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable {
+                                        onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors.filterNot { it.busId == id && it.slot == slot }) }, label)
+                                    })
+                                }
+                            }
+                        MixMenu(s.mixerAddDetector, choices = allChannels
+                            .filter { (srcId, _, r) -> srcId != id && r.detectors.none { it.busId == id && it.slot == slot } && routeIsValid(project, srcId) { r -> r.copy(detectors = r.detectors + DetectorSend(id, slot)) } }
+                            .map { (srcId, srcName, _) -> srcName to {
+                                onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors + DetectorSend(id, slot)) }, label)
+                            } })
+                    }
+                    if (compressors.isEmpty()) Text(s.mixerNoChannels, color = p.textMuted, fontSize = 10.sp)
+                }
                 Text(s.mixerInserts, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                 strip.inserts.forEachIndexed { i, dev ->
                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -697,8 +808,27 @@ private fun ChannelSettingsDialog(project: DawProjectModel, strip: Strip, onDism
                         MixPill(if (dev.bypassed) s.mixerEnable else s.mixerBypass, active = dev.bypassed) {
                             onEdit(withInserts(project, strip, strip.inserts.mapIndexed { j, d -> if (j == i) d.copy(bypassed = !d.bypassed) else d }), label)
                         }
+                        if (isBus) MixPill(s.mixerParams, active = paramsFor == dev.slotIndex) {
+                            paramsFor = if (paramsFor == dev.slotIndex) null else dev.slotIndex
+                        }
                         if (i > 0) MixPill("↑") { onEdit(withInserts(project, strip, strip.inserts.toMutableList().apply { add(i - 1, removeAt(i)) }), label) }
                         Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable { onEdit(withInserts(project, strip, strip.inserts.filterIndexed { j, _ -> j != i }), label) })
+                    }
+                    if (isBus && paramsFor == dev.slotIndex) {
+                        dev.parameters.forEach { pm ->
+                            var pv by remember(dev.slotIndex, pm.id, pm.value) { mutableFloatStateOf(pm.value) }
+                            Text(pm.name + if (pm.unit.isBlank()) "" else " · ${pm.unit}", color = p.textMuted, fontSize = 9.5.sp)
+                            StudioHorizontalSlider(pv, pm.minValue..pm.maxValue, strip.color, { v ->
+                                pv = v
+                                onBusParam(id, dev.slotIndex, pm.id, v)
+                            }, {
+                                if (pv != pm.value) onEdit(withBus(project, id) { b ->
+                                    b.copy(devices = b.devices.map { d ->
+                                        if (d.slotIndex == dev.slotIndex) d.copy(parameters = d.parameters.map { q -> if (q.id == pm.id) q.copy(value = pv) else q }) else d
+                                    })
+                                }, label)
+                            }, Modifier.fillMaxWidth())
+                        }
                     }
                 }
                 if (insertRoom(project, strip) > 0) MixMenu(s.mixerAddInsert, choices = builtinFx.map { pid ->
@@ -735,6 +865,9 @@ internal fun MixerPanel(
     previewPan: (String?, Float) -> Unit,
     previewSend: (String, String, Float, Float) -> Unit,
     onEdit: (DawProjectModel, String) -> Unit,
+    onBusParam: (String, Int, Int, Float) -> Unit = { _, _, _, _ -> },
+    pollGainReduction: (String, Int) -> Float? = { _, _ -> null },
+    onDetectorListen: (String, Int, Boolean) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier,
     headerActions: @Composable RowScope.() -> Unit = {}
 ) {
@@ -795,10 +928,9 @@ internal fun MixerPanel(
     }
 
     BoxWithConstraints(modifier.fillMaxSize().background(p.bgCanvas)) {
-        val stripHeight = (maxHeight - uiSpacing(40.dp)).coerceAtLeast(280.dp)
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxWidth().padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
+                Modifier.fillMaxWidth().background(p.bgPanel).padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
             ) {
@@ -812,7 +944,10 @@ internal fun MixerPanel(
                     }
                 }
             }
-            Row(Modifier.weight(1f).fillMaxWidth()) {
+            Box(Modifier.fillMaxWidth().height(1.dp).background(p.textMuted.copy(alpha = 0.12f)))
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+            val stripHeight = (maxHeight - 4.dp).coerceAtLeast(236.dp)
+            Row(Modifier.fillMaxSize()) {
                 if (strips.isEmpty()) {
                     Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
                         Text(s.mixerNoChannels, color = p.textMuted, fontSize = 12.sp)
@@ -825,6 +960,7 @@ internal fun MixerPanel(
                     ) {
                         items(strips, key = { it.id }) { strip ->
                             ChannelStrip(project, strip, meters, stripHeight, selected == strip.id, previewGain, previewPan, previewSend, onEdit,
+                                onBusParam, pollGainReduction, onDetectorListen,
                                 onSelect = { selected = if (selected == strip.id) null else strip.id },
                                 onOpenSettings = { settingsFor = strip.id })
                         }
@@ -832,11 +968,17 @@ internal fun MixerPanel(
                 }
                 Spacer(Modifier.width(uiSpacing(6.dp)))
                 ChannelStrip(project, master, meters, stripHeight, selected == master.id, previewGain, previewPan, previewSend, onEdit,
+                    onBusParam, pollGainReduction, onDetectorListen,
                     onSelect = { selected = if (selected == master.id) null else master.id },
                     onOpenSettings = { settingsFor = master.id })
                 Spacer(Modifier.width(uiSpacing(8.dp)))
             }
+            }
         }
     }
-    settingsFor?.let { id -> (strips + master).firstOrNull { it.id == id }?.let { ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit) } }
+    settingsFor?.let { id ->
+        (strips + master).firstOrNull { it.id == id }?.let {
+            ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit, onBusParam, pollGainReduction, onDetectorListen)
+        }
+    }
 }

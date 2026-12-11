@@ -700,6 +700,8 @@ interface AppStrings {
     val mixerSendLevel: String
     val mixerSendPan: String
     val mixerPan: String
+    val mixerParams: String
+    val mixerSidechainDrives: String
 }
 
 object ZhStrings : AppStrings {
@@ -1560,6 +1562,8 @@ object ZhStrings : AppStrings {
     override val mixerSendLevel: String = "发送量"
     override val mixerSendPan: String = "发送声像"
     override val mixerPan: String = "声像"
+    override val mixerParams: String = "参数"
+    override val mixerSidechainDrives: String = "侧链：驱动本通道压缩器"
 }
 
 object EnStrings : AppStrings {
@@ -2420,6 +2424,8 @@ object EnStrings : AppStrings {
     override val mixerSendLevel: String = "Level"
     override val mixerSendPan: String = "Send pan"
     override val mixerPan: String = "Pan"
+    override val mixerParams: String = "Params"
+    override val mixerSidechainDrives: String = "Sidechain into this bus"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

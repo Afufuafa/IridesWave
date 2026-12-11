@@ -7913,6 +7913,9 @@ fun DawWorkspaceScreen(
                                                             previewGain = { id, gain -> engine.previewMixerGain(project, id, gain) },
                                                             previewPan = { id, pan -> if (id != null) engine.previewMixerPan(project, id, pan) },
                                                             previewSend = { id, bus, level, pan -> engine.previewMixSend(project, id, bus, level, pan) },
+                                                            onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
+                                                            pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
+                                                            onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
                                                             headerActions = { classicViewSwitch() },
                                                             onEdit = { next, label ->
                                                                 if (engine.syncMixGraph(next)) {
@@ -8012,6 +8015,9 @@ fun DawWorkspaceScreen(
                                                             previewGain = { id, gain -> engine.previewMixerGain(project, id, gain) },
                                                             previewPan = { id, pan -> if (id != null) engine.previewMixerPan(project, id, pan) },
                                                             previewSend = { id, bus, level, pan -> engine.previewMixSend(project, id, bus, level, pan) },
+                                                            onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
+                                                            pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
+                                                            onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
                                                             headerActions = { classicViewSwitch() },
                                                             onEdit = { next, label ->
                                                                 if (engine.syncMixGraph(next)) {

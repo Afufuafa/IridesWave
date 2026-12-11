@@ -33,6 +33,9 @@ struct MixGraph {
     std::unique_ptr<MixBusLive[]> live;
     std::vector<std::vector<std::unique_ptr<StereoBuffer>>> keys;
     int masterArrival{0};
+    // Monitoring only: when set, the detector key of that insert is added to master so the user can
+    // hear what is driving the compressor. Never part of the normal mix path.
+    std::atomic<int> listenBus{-1}, listenSlot{-1};
     std::vector<std::array<PdcDelay,kMaxReturnBuses>> legacySendDelays;
     std::array<StereoBuffer,kMaxReturnBuses> legacyScratch;
     std::vector<int> compiledTrackLatency;
@@ -206,6 +209,14 @@ struct MixGraph {
             c.peakL=pl;c.peakR=pr;c.rmsL=std::sqrt(sl/audio.numFrames);c.rmsR=std::sqrt(sr/audio.numFrames);
             if (allowEdge(b.route.output,full)) b.route.direct.add(destination(b.route.output, master),audio,1.f,1.f);
             send(b.route,false,audio,full);
+        }
+        const int lb=listenBus.load(std::memory_order_relaxed);
+        if(lb>=0 && static_cast<size_t>(lb)<buses.size()){
+            const int ls=listenSlot.load(std::memory_order_relaxed);
+            if(ls>=0 && static_cast<size_t>(ls)<keys[lb].size() && keys[lb][ls]){
+                auto k=keys[lb][ls]->view(master.numFrames);
+                for(int j=0;j<master.numFrames;++j){master.left[j]+=k.left[j];master.right[j]+=k.right[j];}
+            }
         }
     }
 };
