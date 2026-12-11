@@ -390,7 +390,7 @@ private fun MixerFader(
         Canvas(Modifier.fillMaxSize()) {
             val trackW = 6.dp.toPx()
             val scaleW = 13.dp.toPx()
-            val cx = scaleW + (size.width - scaleW) / 2f
+            val cx = size.width / 2f
             val capH = 18.dp.toPx()
             val capW = (size.width - 20.dp.toPx()).coerceIn(18.dp.toPx(), 32.dp.toPx())
             val inset = capH / 2f + 2.dp.toPx()
@@ -408,10 +408,10 @@ private fun MixerFader(
             listOf(3f, 0f, -6f, -12f, -18f, -24f, -36f, -48f, -60f).forEach { db ->
                 val ty = pos(db)
                 val unity = db == 0f
-                val len = if (unity) 11.dp.toPx() else 7.dp.toPx()
+                val len = if (unity) 10.dp.toPx() else 6.dp.toPx()
                 drawLine(
-                    if (unity) p.textSecondary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.45f),
-                    Offset(scaleW - len, ty), Offset(scaleW - 1.dp.toPx(), ty),
+                    if (unity) p.textSecondary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.55f),
+                    Offset(0f, ty), Offset(len, ty),
                     strokeWidth = if (unity) 1.2.dp.toPx() else 1.dp.toPx()
                 )
             }
@@ -925,7 +925,8 @@ internal fun MixerPanel(
         selected = bus.id
     }
 
-    BoxWithConstraints(modifier.fillMaxSize().background(p.bgCanvas)) {
+    val panelShape = StudioRoundedShape(14.dp)
+    BoxWithConstraints(modifier.fillMaxSize().padding(2.dp).clip(panelShape).background(p.bgCanvas).glassBorder(panelShape)) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().background(p.bgPanel).padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
@@ -942,7 +943,7 @@ internal fun MixerPanel(
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(p.textMuted.copy(alpha = 0.12f)))
+            Box(Modifier.fillMaxWidth().height(1.dp).background(p.borderSubtle.copy(alpha = 0.35f)))
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val stripHeight = (maxHeight - 4.dp).coerceAtLeast(236.dp)
             Row(Modifier.fillMaxSize()) {
