@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.roundedShape
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.uiButton
 import com.irideswave.app.ui.theme.uiSpacing
@@ -73,8 +74,16 @@ private const val FaderMinDb = -60f
 private const val FaderMaxDb = 3.52f
 private const val DoubleTapMs = 300L
 
-private fun faderPos(v: Float): Float =
-    if (v <= 0.001f) 0f else ((20f * log10(v) - FaderMinDb) / (FaderMaxDb - FaderMinDb)).coerceIn(0f, 1f)
+/** Position (0 bottom .. 1 top) of a dB value on the fader travel. */
+private fun faderPosDb(db: Float): Float = ((db - FaderMinDb) / (FaderMaxDb - FaderMinDb)).coerceIn(0f, 1f)
+
+private fun faderPos(v: Float): Float = if (v <= 0.001f) 0f else faderPosDb(20f * log10(v))
+
+/** dB value -> label; null draws a tick without a number. */
+private val FaderScale = listOf(
+    3f to "+3", 0f to "0", -6f to null, -12f to "-12", -18f to null,
+    -24f to "-24", -36f to null, -48f to "-48", -60f to null
+)
 
 private fun faderValue(pos: Float): Float =
     if (pos <= 0.004f) 0f else 10f.pow((pos * (FaderMaxDb - FaderMinDb) + FaderMinDb) / 20f).coerceIn(0f, 1.5f)
@@ -191,6 +200,7 @@ private fun MixMenu(label: String, active: Boolean = false, choices: List<Pair<S
  */
 @Composable
 private fun MixKnob(
+    caption: String,
     value: Float,
     min: Float,
     max: Float,
@@ -215,6 +225,7 @@ private fun MixKnob(
     LaunchedEffect(value) { if (!dragging) draft = value }
     val shown = if (dragging) draft else value
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(caption, color = p.textMuted, fontSize = 7.sp, fontWeight = FontWeight.Medium, maxLines = 1, letterSpacing = 0.3.sp)
         Box(
             modifier = Modifier
                 .size(knobSize)
@@ -250,25 +261,26 @@ private fun MixKnob(
                             latestLive?.invoke(draft)
                         }
                         dragging = false
-                        // Only a stationary tap arms the double-tap reset; two quick drags must not reset.
                         lastUpMs = if (moved) 0L else SystemClock.uptimeMillis()
                         if (draft != latestValue) latestCommit(draft)
                     }
                 }
         ) {
             Canvas(Modifier.fillMaxSize()) {
-                val pad = 3.dp.toPx()
+                val pad = 2.dp.toPx()
                 val stroke = 3.dp.toPx()
-                val topLeft = Offset(pad, pad)
-                val arcSize = Size(size.width - pad * 2, size.height - pad * 2)
                 val center = Offset(size.width / 2f, size.height / 2f)
                 val radius = size.minDimension / 2f - pad
-                drawCircle(p.bgDeepest.copy(alpha = 0.55f), radius - 2.dp.toPx(), center)
+                val bodyRadius = radius - stroke - 1.5.dp.toPx()
+                drawCircle(p.bgDeepest.copy(alpha = 0.7f), bodyRadius, center)
+                drawCircle(p.textMuted.copy(alpha = 0.2f), bodyRadius, center, style = Stroke(1.dp.toPx()))
+                val topLeft = Offset(center.x - radius, center.y - radius)
+                val arcSize = Size(radius * 2f, radius * 2f)
                 fun arc(color: Color, start: Float, sweep: Float) = drawArc(
                     color = color, startAngle = start, sweepAngle = sweep, useCenter = false,
                     topLeft = topLeft, size = arcSize, style = Stroke(width = stroke, cap = StrokeCap.Round)
                 )
-                arc(p.textMuted.copy(alpha = 0.22f), 135f, 270f)
+                arc(p.textMuted.copy(alpha = 0.25f), 135f, 270f)
                 val norm = ((shown - min) / span).coerceIn(0f, 1f)
                 val angleDeg = if (bipolar) {
                     val sweep = 135f * ((shown - default) / (span / 2f)).coerceIn(-1f, 1f)
@@ -280,15 +292,16 @@ private fun MixKnob(
                 }
                 val angle = angleDeg * PI / 180.0
                 drawLine(
-                    p.textPrimary,
-                    Offset(center.x + (cos(angle) * radius * 0.25f).toFloat(), center.y + (sin(angle) * radius * 0.25f).toFloat()),
-                    Offset(center.x + (cos(angle) * radius * 0.72f).toFloat(), center.y + (sin(angle) * radius * 0.72f).toFloat()),
+                    if (dragging) accent else p.textPrimary.copy(alpha = 0.85f),
+                    Offset(center.x + (cos(angle) * bodyRadius * 0.30f).toFloat(), center.y + (sin(angle) * bodyRadius * 0.30f).toFloat()),
+                    Offset(center.x + (cos(angle) * bodyRadius * 0.88f).toFloat(), center.y + (sin(angle) * bodyRadius * 0.88f).toFloat()),
                     strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round
                 )
             }
         }
         Text(
-            valueText(shown), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 8.sp, maxLines = 1,
+            valueText(shown), color = if (dragging) p.textPrimary else p.textSecondary,
+            fontFamily = FontFamily.Monospace, fontSize = 8.5.sp, maxLines = 1,
             modifier = Modifier.clip(StudioRoundedShape(4.dp)).clickable { typing = true }.padding(horizontal = 2.dp, vertical = 1.dp)
         )
     }
@@ -307,7 +320,7 @@ private fun MixKnob(
 
 /**
  * Channel fader. Drag to ride the level, tap to jump, double-tap for 0 dB.
- * [onLive] reports the draft on every pointer event so the dB readout follows the thumb.
+ * The scale column on the left and the groove in the strip centre share one dB mapping.
  */
 @Composable
 private fun MixerFader(
@@ -315,6 +328,8 @@ private fun MixerFader(
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
+    // Draft state is NOT keyed on `value`: the engine call inside the gesture updates the committed
+    // value on every pointer event, and `remember(value)` would then recreate the state mid-drag.
     var draft by remember { mutableFloatStateOf(value) }
     var dragging by remember { mutableStateOf(false) }
     var lastUpMs by remember { mutableLongStateOf(0L) }
@@ -336,6 +351,7 @@ private fun MixerFader(
                 tapJob?.cancel()
                 tapJob = null
                 if (secondTap) {
+                    // Discard the first tap's pending commit so the reset is a single edit.
                     pendingTap = null
                     lastUpMs = 0L
                     do {
@@ -352,10 +368,11 @@ private fun MixerFader(
                 dragging = true
                 val startY = down.position.y
                 var moved = false
-                val capInset = 9.dp.toPx() + 2.dp.toPx()
-                val usable = (size.height - capInset * 2f).coerceAtLeast(1f)
+                // Same insets as the drawing below: the cap never leaves the fader box.
+                val inset = (9.dp + 2.dp).toPx()
+                val usable = (size.height - inset * 2f).coerceAtLeast(1f)
                 fun apply(y: Float) {
-                    draft = faderValue((1f - ((y - capInset) / usable)).coerceIn(0f, 1f))
+                    draft = faderValue((1f - ((y - inset) / usable)).coerceIn(0f, 1f))
                     latestLive(draft)
                 }
                 apply(down.position.y)
@@ -372,6 +389,7 @@ private fun MixerFader(
                     lastUpMs = 0L
                     if (draft != latestValue) latestRelease(draft)
                 } else {
+                    // A stationary tap waits out the double-tap window before committing.
                     lastUpMs = SystemClock.uptimeMillis()
                     val v = draft
                     pendingTap = v
@@ -385,41 +403,58 @@ private fun MixerFader(
         }
     ) {
         Canvas(Modifier.fillMaxSize()) {
-            val scaleW = 20.dp.toPx()
-            val cx = scaleW + (size.width - scaleW) / 2f
             val capH = 18.dp.toPx()
-            val capW = (size.width - scaleW - 8.dp.toPx()).coerceIn(14.dp.toPx(), 24.dp.toPx())
+            val capW = 22.dp.toPx()
             val trackW = 6.dp.toPx()
+            val cx = size.width / 2f
+            val grooveLeft = cx - trackW / 2f
             val inset = capH / 2f + 2.dp.toPx()
             val usable = (size.height - inset * 2f).coerceAtLeast(1f)
-            fun pos(v: Float) = inset + (1f - faderPos(v)) * usable
-            drawRoundRect(p.bgDeepest, Offset(cx - trackW / 2f, inset - 3.dp.toPx()), Size(trackW, usable + 6.dp.toPx()), CornerRadius(trackW / 2f))
-            val capY = pos(shown)
-            val fillH = (pos(0f) - capY).coerceAtLeast(0f)
-            if (fillH > 0f) {
-                drawRoundRect(accent.copy(alpha = if (dragging) 0.95f else 0.62f),
-                    Offset(cx - trackW / 2f, capY), Size(trackW, fillH), CornerRadius(trackW / 2f))
+            val bottom = inset + usable
+            fun yOf(v: Float) = inset + (1f - faderPos(v)) * usable
+            fun yOfDb(db: Float) = inset + (1f - faderPosDb(db)) * usable
+            // Recessed groove with a hairline rim.
+            drawRoundRect(p.bgDeepest, Offset(grooveLeft, inset - 3.dp.toPx()), Size(trackW, usable + 6.dp.toPx()), CornerRadius(trackW / 2f))
+            drawRoundRect(p.textMuted.copy(alpha = 0.16f), Offset(grooveLeft, inset - 3.dp.toPx()), Size(trackW, usable + 6.dp.toPx()), CornerRadius(trackW / 2f), style = Stroke(1.dp.toPx()))
+            val capY = yOf(shown)
+            if (bottom - capY > 0.5f) {
+                drawRoundRect(accent.copy(alpha = if (dragging) 0.95f else 0.6f),
+                    Offset(grooveLeft, capY), Size(trackW, bottom - capY), CornerRadius(trackW / 2f))
             }
-            labelPaint.color = p.textSecondary.copy(alpha = 0.9f).toArgb()
+            // Scale: ticks hug the groove, numbers sit left of them, 0 dB is the bright reference.
             labelPaint.textSize = 7.5.sp.toPx()
-            val tickRight = scaleW - 3.dp.toPx()
-            listOf(3f, 0f, -6f, -12f, -18f, -24f, -36f, -48f, -60f).forEach { db ->
-                val ty = pos(db)
+            val tickRight = grooveLeft - 5.dp.toPx()
+            val labelRight = tickRight - 12.dp.toPx()
+            val unityY = yOfDb(0f)
+            drawLine(p.accentPrimary.copy(alpha = 0.35f), Offset(tickRight - 9.dp.toPx(), unityY), Offset(grooveLeft, unityY), strokeWidth = 1.dp.toPx())
+            FaderScale.forEach { (db, label) ->
+                val ty = yOfDb(db)
                 val unity = db == 0f
+                val len = if (unity) 9.dp.toPx() else if (label != null) 6.dp.toPx() else 3.5.dp.toPx()
                 drawLine(
-                    if (unity) p.accentPrimary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.55f),
-                    Offset(tickRight - if (unity) 7.dp.toPx() else 4.dp.toPx(), ty), Offset(tickRight, ty),
+                    when {
+                        unity -> p.accentPrimary
+                        label != null -> p.textSecondary.copy(alpha = 0.62f)
+                        else -> p.textSecondary.copy(alpha = 0.40f)
+                    },
+                    Offset(tickRight - len, ty), Offset(tickRight, ty),
                     strokeWidth = if (unity) 1.6.dp.toPx() else 1.1.dp.toPx()
                 )
-                val label = when (db) { 3f -> "+3"; 0f -> "0"; -12f -> "-12"; -24f -> "-24"; -48f -> "-48"; else -> null }
-                if (label != null) drawContext.canvas.nativeCanvas.drawText(label, tickRight - 8.dp.toPx(), ty + labelPaint.textSize / 3f, labelPaint)
+                if (label != null) {
+                    labelPaint.color = (if (unity) p.accentPrimary else p.textSecondary.copy(alpha = 0.8f)).toArgb()
+                    drawContext.canvas.nativeCanvas.drawText(label, labelRight, ty + labelPaint.textSize / 3f, labelPaint)
+                }
             }
-            drawRoundRect(p.bgCanvas.copy(alpha = 0.55f),
-                Offset(cx - capW / 2f, capY - capH / 2f + 2.dp.toPx()), Size(capW, capH), CornerRadius(5.dp.toPx()))
+            // Cap: shadow, body, top sheen and a grip line; tinted while dragging.
+            val capLeft = cx - capW / 2f
+            drawRoundRect(p.bgCanvas.copy(alpha = 0.6f),
+                Offset(capLeft, capY - capH / 2f + 2.dp.toPx()), Size(capW, capH), CornerRadius(5.dp.toPx()))
             drawRoundRect(if (dragging) accent.copy(alpha = 0.95f) else p.bgSurfaceHover,
-                Offset(cx - capW / 2f, capY - capH / 2f), Size(capW, capH), CornerRadius(5.dp.toPx()))
-            drawRoundRect(p.textPrimary.copy(alpha = if (dragging) 0.9f else 0.5f),
-                Offset(cx - capW / 2f + 4.dp.toPx(), capY - 0.75.dp.toPx()), Size(capW - 8.dp.toPx(), 1.5.dp.toPx()), CornerRadius(1.dp.toPx()))
+                Offset(capLeft, capY - capH / 2f), Size(capW, capH), CornerRadius(5.dp.toPx()))
+            drawRoundRect(p.textPrimary.copy(alpha = 0.12f),
+                Offset(capLeft + 2.dp.toPx(), capY - capH / 2f + 2.dp.toPx()), Size(capW - 4.dp.toPx(), 2.dp.toPx()), CornerRadius(1.dp.toPx()))
+            drawRoundRect(p.textPrimary.copy(alpha = if (dragging) 0.95f else 0.6f),
+                Offset(capLeft + 5.dp.toPx(), capY - 0.75.dp.toPx()), Size(capW - 10.dp.toPx(), 1.5.dp.toPx()), CornerRadius(1.dp.toPx()))
         }
     }
 }
@@ -498,8 +533,9 @@ private fun ChannelStrip(
     val label = "Mix: ${strip.name}"
     val buses = project.mixBuses
     val shape = StudioRoundedShape(12.dp)
-    // Fixed chrome: padding 12 + header 24 + gap 4 + gain/pan 52 + gap 2 + M/S 30 + gap 2 + fader + readout 22
-    val faderHeight = (stripHeight - 152.dp - 56.dp).coerceIn(84.dp, 168.dp)
+    // Fixed chrome: padding 12 + accent line 2 + header 24 + gap 4 + deck (padding 10 + knobs 57 + 3 +
+    // M/S 28 + 4 + fader + 2 + readout 24). The routing block keeps the rest.
+    val faderHeight = (stripHeight - 172.dp - 36.dp).coerceIn(72.dp, 168.dp)
     var liveGain by remember(id) { mutableStateOf<Float?>(null) }
     LaunchedEffect(strip.volume) { liveGain = null }
     Column(
@@ -508,21 +544,21 @@ private fun ChannelStrip(
             .height(stripHeight)
             .clip(shape)
             .background(
-                when {
-                    selected -> strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f)
-                    strip.kind == StripKind.TRACK -> p.bgPanel
-                    else -> p.bgElevated.copy(alpha = if (p.isLight) 0.42f else 0.32f)
-                }
+                if (selected) strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f)
+                else p.bgCanvas.copy(alpha = if (p.isLight) 0.7f else 0.55f)
             )
-            .then(
-                when {
-                    selected -> Modifier.glassBorder(shape).then(Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape))
-                    strip.kind == StripKind.TRACK -> Modifier.glassBorder(shape).then(Modifier.border(0.8.dp, p.borderSubtle.copy(alpha = 0.45f), shape))
-                    else -> Modifier.glassBorder(shape).then(Modifier.border(0.9.dp, strip.color.copy(alpha = 0.18f), shape))
-                }
+            .border(
+                width = if (selected) 0.9.dp else 0.dp,
+                color = if (selected) strip.color.copy(alpha = 0.55f) else Color.Transparent,
+                shape = shape
             )
             .padding(horizontal = 6.dp, vertical = 6.dp)
     ) {
+        // Buses and Master are marked by a thin accent line, never by a filled card, so tapping the
+        // header again really clears the selection highlight.
+        if (strip.kind != StripKind.TRACK) {
+            Box(Modifier.fillMaxWidth().height(2.dp).background(strip.color.copy(alpha = 0.6f)))
+        }
         Row(Modifier.fillMaxWidth().height(24.dp).clickable { onSelect() }, verticalAlignment = Alignment.CenterVertically) {
             Box(Modifier.size(width = 4.dp, height = 16.dp).clip(StudioRoundedShape(2.dp)).background(strip.color))
             Spacer(Modifier.width(4.dp))
@@ -571,12 +607,14 @@ private fun ChannelStrip(
                             ))
                             Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
                                 MixKnob(
+                                    caption = s.mixerSendLevel,
                                     value = send.level, min = 0f, max = 1f, default = 0f, accent = strip.color, bipolar = false,
                                     valueText = { dbLabel(it) },
                                     onLive = { v -> previewSend(id, send.busId, v, send.pan) },
                                     onCommit = { v -> onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(level = v) else x }) }, label) }
                                 )
                                 MixKnob(
+                                    caption = s.mixerSendPan,
                                     value = send.pan, min = -1f, max = 1f, default = 0f, accent = strip.color, bipolar = true,
                                     valueText = { panLabel(it) },
                                     onLive = { v -> previewSend(id, send.busId, send.level, v) },
@@ -591,67 +629,72 @@ private fun ChannelStrip(
             }
         }
         Spacer(Modifier.height(4.dp))
-        if (!isMaster) {
-            Row(
-                Modifier.fillMaxWidth().height(56.dp),
-                horizontalArrangement = Arrangement.Center,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                MixKnob(
-                    value = strip.route.trim, min = 0f, max = 4f, default = 1f, accent = p.textSecondary, bipolar = false,
-                    valueText = { dbLabel(it) }, onLive = null,
-                    onCommit = { v -> onEdit(withRoute(project, id) { r -> r.copy(trim = v) }, label) },
-                    knobSize = 36.dp
-                )
-                Spacer(Modifier.width(10.dp))
-                MixKnob(
-                    value = strip.pan, min = -1f, max = 1f, default = 0f, accent = strip.color, bipolar = true,
-                    valueText = { panLabel(it) },
-                    onLive = { v -> previewPan(id, v) },
-                    onCommit = { v -> onEdit(withPan(project, id, v), label) },
-                    knobSize = 36.dp
-                )
+        // One deck surface for the whole control block, matching the insert / send panels above.
+        Column(
+            Modifier.fillMaxWidth().clip(StudioRoundedShape(8.dp)).background(p.bgDeepest.copy(alpha = 0.32f)).padding(5.dp)
+        ) {
+            if (!isMaster) {
+                Row(
+                    Modifier.fillMaxWidth().wrapContentHeight(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.Top
+                ) {
+                    MixKnob(
+                        caption = s.mixerTrim,
+                        value = strip.route.trim, min = 0f, max = 4f, default = 1f, accent = p.textSecondary, bipolar = false,
+                        valueText = { dbLabel(it) }, onLive = null,
+                        onCommit = { v -> onEdit(withRoute(project, id) { r -> r.copy(trim = v) }, label) }
+                    )
+                    MixKnob(
+                        caption = s.mixerPan,
+                        value = strip.pan, min = -1f, max = 1f, default = 0f, accent = strip.color, bipolar = true,
+                        valueText = { panLabel(it) },
+                        onLive = { v -> previewPan(id, v) },
+                        onCommit = { v -> onEdit(withPan(project, id, v), label) }
+                    )
+                }
+                Spacer(Modifier.height(3.dp))
+                Row(
+                    Modifier.fillMaxWidth().height(28.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    StudioToggle("M", strip.muted, p.accentArm, width = 28.dp, height = 28.dp, onClick = {
+                        if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(muted = !it.muted) }, label)
+                        else onEdit(withBus(project, id) { it.copy(muted = !it.muted) }, label)
+                    })
+                    StudioToggle("S", strip.solo, p.accentSolo, width = 28.dp, height = 28.dp, onClick = {
+                        if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(solo = !it.solo) }, label)
+                        else onEdit(withBus(project, id) { it.copy(solo = !it.solo) }, label)
+                    })
+                }
+                Spacer(Modifier.height(4.dp))
             }
-            Row(
-                Modifier.fillMaxWidth().height(30.dp),
-                horizontalArrangement = Arrangement.SpaceEvenly,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                StudioToggle("M", strip.muted, p.accentArm, width = 28.dp, height = 28.dp, onClick = {
-                    if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(muted = !it.muted) }, label)
-                    else onEdit(withBus(project, id) { it.copy(muted = !it.muted) }, label)
-                })
-                Spacer(Modifier.width(4.dp))
-                StudioToggle("S", strip.solo, p.accentSolo, width = 28.dp, height = 28.dp, onClick = {
-                    if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(solo = !it.solo) }, label)
-                    else onEdit(withBus(project, id) { it.copy(solo = !it.solo) }, label)
-                })
+            Box(Modifier.fillMaxWidth().height(faderHeight)) {
+                // The fader fills the deck width and keeps its groove on the centre line; the meter
+                // overlays the right edge so it can never push the fader off-centre.
+                MixerFader(
+                    value = strip.volume, accent = strip.color,
+                    onLive = { v -> liveGain = v; previewGain(if (isMaster) null else id, v) },
+                    onRelease = { v -> onEdit(if (isMaster) project.copy(masterVolume = v) else withVolume(project, id, v), label) },
+                    modifier = Modifier.fillMaxSize()
+                )
+                MixerMeter(meters, strip.meter, Modifier.align(Alignment.CenterEnd).width(22.dp).fillMaxHeight())
             }
             Spacer(Modifier.height(2.dp))
-        }
-        Box(Modifier.fillMaxWidth().height(faderHeight)) {
-            // The fader alone is centred in the strip; the meter overlaps at the right edge so it can
-            // never push the fader off-centre.
-            MixerFader(
-                value = strip.volume, accent = strip.color,
-                onLive = { v -> liveGain = v; previewGain(if (isMaster) null else id, v) },
-                onRelease = { v -> onEdit(if (isMaster) project.copy(masterVolume = v) else withVolume(project, id, v), label) },
-                modifier = Modifier.align(Alignment.Center).width(56.dp).fillMaxHeight().clipToBounds()
-            )
-            MixerMeter(meters, strip.meter, Modifier.align(Alignment.CenterEnd).width(16.dp).fillMaxHeight())
-        }
-        Spacer(Modifier.height(2.dp))
-        Row(Modifier.fillMaxWidth().height(22.dp), verticalAlignment = Alignment.CenterVertically) {
-            var typing by remember { mutableStateOf(false) }
-            val shownGain = liveGain ?: strip.volume
-            Text(dbLabel(shownGain), color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, maxLines = 1,
-                textAlign = TextAlign.Center,
-                modifier = Modifier.fillMaxWidth().clip(StudioRoundedShape(4.dp)).clickable { typing = true }.padding(vertical = 3.dp))
-            if (typing) NumericInputDialog(
-                title = s.mixerFaderGain, initialText = if (strip.volume <= 0.001f) "-60.0" else "%.1f".format(20f * log10(strip.volume)), unit = "dB",
-                onConfirm = { onEdit(if (isMaster) project.copy(masterVolume = dbToLinear(it)) else withVolume(project, id, dbToLinear(it)), label) },
-                onDismiss = { typing = false }
-            )
+            Row(Modifier.fillMaxWidth().height(24.dp), verticalAlignment = Alignment.CenterVertically) {
+                var typing by remember { mutableStateOf(false) }
+                val shownGain = liveGain ?: strip.volume
+                Text(dbLabel(shownGain), color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 9.5.sp, maxLines = 1,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.fillMaxWidth().clip(StudioRoundedShape(5.dp))
+                        .background(p.bgDeepest.copy(alpha = 0.45f)).clickable { typing = true }.padding(vertical = 2.dp))
+                if (typing) NumericInputDialog(
+                    title = s.mixerFaderGain, initialText = if (strip.volume <= 0.001f) "-60.0" else "%.1f".format(20f * log10(strip.volume)), unit = "dB",
+                    onConfirm = { onEdit(if (isMaster) project.copy(masterVolume = dbToLinear(it)) else withVolume(project, id, dbToLinear(it)), label) },
+                    onDismiss = { typing = false }
+                )
+            }
         }
     }
 }
@@ -923,7 +966,8 @@ internal fun MixerPanel(
         selected = bus.id
     }
 
-    BoxWithConstraints(modifier.fillMaxSize().background(p.bgCanvas)) {
+    val containerShape = p.roundedShape(18.dp)
+    BoxWithConstraints(modifier.fillMaxSize().clip(containerShape).background(p.bgPanel).glassBorder(containerShape)) {
         Column(Modifier.fillMaxSize()) {
             Row(
                 Modifier.fillMaxWidth().background(p.bgPanel).padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
@@ -940,7 +984,7 @@ internal fun MixerPanel(
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().height(1.dp).background(p.borderSubtle.copy(alpha = 0.6f)))
+            Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val stripHeight = (maxHeight - 4.dp).coerceAtLeast(236.dp)
             Row(Modifier.fillMaxSize()) {
