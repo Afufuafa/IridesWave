@@ -702,6 +702,13 @@ interface AppStrings {
     val mixerPan: String
     val mixerParams: String
     val mixerSidechainDrives: String
+    val mixerSectionChannel: String
+    val mixerSectionRouting: String
+    val mixerSectionSidechain: String
+    val mixerSectionDanger: String
+    val mixerDone: String
+    val mixerEmptyList: String
+    val mixerListen: String
 }
 
 object ZhStrings : AppStrings {
@@ -1564,6 +1571,13 @@ object ZhStrings : AppStrings {
     override val mixerPan: String = "声像"
     override val mixerParams: String = "参数"
     override val mixerSidechainDrives: String = "侧链：驱动本通道压缩器"
+    override val mixerSectionChannel: String = "通道"
+    override val mixerSectionRouting: String = "路由与发送"
+    override val mixerSectionSidechain: String = "侧链"
+    override val mixerSectionDanger: String = "危险操作"
+    override val mixerDone: String = "完成"
+    override val mixerEmptyList: String = "还没有内容"
+    override val mixerListen: String = "试听"
 }
 
 object EnStrings : AppStrings {
@@ -2426,6 +2440,13 @@ object EnStrings : AppStrings {
     override val mixerPan: String = "Pan"
     override val mixerParams: String = "Params"
     override val mixerSidechainDrives: String = "Sidechain into this bus"
+    override val mixerSectionChannel: String = "Channel"
+    override val mixerSectionRouting: String = "Routing & sends"
+    override val mixerSectionSidechain: String = "Sidechain"
+    override val mixerSectionDanger: String = "Danger zone"
+    override val mixerDone: String = "Done"
+    override val mixerEmptyList: String = "Nothing here yet"
+    override val mixerListen: String = "Listen"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {
