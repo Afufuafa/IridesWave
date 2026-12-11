@@ -18,6 +18,7 @@ enum class DockPanelId {
     DEVICE_RACK,
     PIANO_ROLL,
     AI_ASSISTANT,
+    MIXER,
 
     /** Legacy combined bottom dock (kept so older snapshots still decode). */
     BOTTOM_DOCK;
@@ -25,7 +26,7 @@ enum class DockPanelId {
     companion object {
         /** Panels offered in the workspace panel menu, in display order. */
         val visibleOrder: List<DockPanelId> = listOf(
-            LIBRARY, ARRANGEMENT, DEVICE_RACK, PIANO_ROLL, AI_ASSISTANT
+            LIBRARY, ARRANGEMENT, MIXER, DEVICE_RACK, PIANO_ROLL, AI_ASSISTANT
         )
 
         /** Maps a persisted panel name onto a live panel id (handles the legacy combined dock). */
@@ -709,6 +710,18 @@ object DockTreeOps {
             DockPanelId.DEVICE_RACK, DockPanelId.PIANO_ROLL, DockPanelId.BOTTOM_DOCK -> DockDropZone.BOTTOM
             else -> DockDropZone.CENTER
         }
+        if (panel == DockPanelId.MIXER) {
+            // Mixer is a sibling tab of Arrangement, placed immediately to its right.
+            val arrangementPath = groupPaths(root).firstOrNull { p ->
+                groupAt(root, p)?.tabs?.contains(DockPanelId.ARRANGEMENT) == true
+            }
+            return if (arrangementPath != null) {
+                addToGroup(root, arrangementPath, panel, insertIndex = 1)
+            } else {
+                val target = groupPaths(root).firstOrNull()
+                if (target != null) addToGroup(root, target, panel) else DockNode.TabGroup(listOf(panel), panel)
+            }
+        }
         val ratio = naturalRatioForPanel(panel, zone)
         if (panel == DockPanelId.LIBRARY) {
             // Library belongs on the far-left edge of the workspace (never inside the right split),
@@ -824,12 +837,12 @@ object DockTreeOps {
         return snapshot.copy(root = root, floating = floating)
     }
 
-    /** IDE-like default layout: Library | (Arrangement over Rack/Piano tabs) | Assistant. */
+    /** IDE-like default layout: Library | (Arrangement+Mixer tabs over Rack/Piano tabs) | Assistant. */
     fun defaultRoot(): DockNode {
         val centre = DockNode.Split(
             axis = DockSplitAxis.VERTICAL,
             ratio = 0.68f,
-            first = DockNode.TabGroup(listOf(DockPanelId.ARRANGEMENT), DockPanelId.ARRANGEMENT),
+            first = DockNode.TabGroup(listOf(DockPanelId.ARRANGEMENT, DockPanelId.MIXER), DockPanelId.ARRANGEMENT),
             second = DockNode.TabGroup(
                 listOf(DockPanelId.DEVICE_RACK, DockPanelId.PIANO_ROLL),
                 DockPanelId.DEVICE_RACK

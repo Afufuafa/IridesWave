@@ -16,15 +16,15 @@ data class ProjectDecodeReport(
 
 object ProjectSerializer {
 
-    const val CURRENT_SCHEMA_VERSION = 5
-    const val APP_VERSION_TAG = "0.4.5"
+    const val CURRENT_SCHEMA_VERSION = 8
+    const val APP_VERSION_TAG = "0.5.0dev5"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
         "version", "schemaVersion", "minReaderVersion", "appVersion", "app", "name", "bpm",
         "timeSigNumerator", "timeSigDenominator", "scaleEnabled", "scaleRoot", "scaleType",
         "totalBars", "loopEnabled", "loopStartBeat", "loopEndBeat", "metronomeEnabled",
-        "masterVolume", "workTimeSeconds", "editCount", "createdAtMs", "tracks",
+        "masterVolume", "workTimeSeconds", "editCount", "createdAtMs", "tracks", "masterInserts", "mixBuses",
         "aiChatHistory", "editHistory", "editHistoryCursor"
     )
 
@@ -51,7 +51,7 @@ object ProjectSerializer {
         append("{")
         append("\"version\":$CURRENT_SCHEMA_VERSION,")
         append("\"schemaVersion\":$CURRENT_SCHEMA_VERSION,")
-        append("\"minReaderVersion\":${project.minReaderVersion.coerceIn(1, CURRENT_SCHEMA_VERSION)},")
+        append("\"minReaderVersion\":${project.minReaderVersion.coerceAtLeast(if ((project.tracks.asSequence().map { it.mixRoute } + project.mixBuses.asSequence().map { it.route }).any { it.detectors.isNotEmpty() || it.lanes.isNotEmpty() || it.sends.any { s -> s.pan != 0f } }) 8 else if (project.mixBuses.isNotEmpty() || project.masterInserts.isNotEmpty() || project.tracks.any { it.mixRoute != MixRoute() }) 6 else 1)},")
         append("\"appVersion\":${jsonStr(APP_VERSION_TAG)},")
         append("\"app\":\"IridesWave\",")
         append("\"name\":${jsonStr(project.name)},")
@@ -70,12 +70,22 @@ object ProjectSerializer {
         append("\"workTimeSeconds\":${project.workTimeSeconds},")
         append("\"editCount\":${project.editCount},")
         append("\"createdAtMs\":${project.createdAtMs},")
-        append("\"tracks\":[")
+        append("\"masterInserts\":["); appendDeviceItems(project.masterInserts); append("],")
+        append("\"mixBuses\":[")
+        project.mixBuses.forEachIndexed { i, bus ->
+            if (i > 0) append(",")
+            append("{\"id\":${jsonStr(bus.id)},\"name\":${jsonStr(bus.name)},\"kind\":${jsonStr(bus.kind.name)},")
+            append("\"route\":${routeJson(bus.route)},\"volume\":${bus.volume},\"pan\":${bus.pan},")
+            append("\"muted\":${bus.muted},\"solo\":${bus.solo},\"devices\":[")
+            appendDeviceItems(bus.devices); append("]}")
+        }
+        append("],\"tracks\":[")
         project.tracks.forEachIndexed { ti, t ->
             if (ti > 0) append(",")
             append("{")
             append("\"index\":${t.index},")
             append("\"trackUid\":${jsonStr(t.trackUid)},")
+            if (t.mixRoute != MixRoute()) append("\"mixRoute\":${routeJson(t.mixRoute)},")
             append("\"trackType\":${jsonStr(t.trackType.name)},")
             if (t.groupId != null) append("\"groupId\":${jsonStr(t.groupId)},")
             append("\"groupCollapsed\":${t.groupCollapsed},")
@@ -161,35 +171,7 @@ object ProjectSerializer {
             }
             append("],")
             append("\"devices\":[")
-            t.devices.forEachIndexed { di, d ->
-                if (di > 0) append(",")
-                append("{")
-                append("\"slotIndex\":${d.slotIndex},")
-                append("\"pluginId\":${jsonStr(d.pluginId)},")
-                append("\"packageName\":${jsonStr(d.packageName)},")
-                if (d.sourcePath.isNotEmpty()) append("\"sourcePath\":${jsonStr(d.sourcePath)},")
-                append("\"displayName\":${jsonStr(d.displayName)},")
-                append("\"isInstrument\":${d.isInstrument},")
-                append("\"bypassed\":${d.bypassed},")
-                if (d.hasNativeGui) append("\"hasNativeGui\":true,")
-                if (d.aapStateBase64.isNotEmpty()) append("\"aapStateBase64\":${jsonStr(d.aapStateBase64)},")
-                if (d.aapPresetIndex >= 0) append("\"aapPresetIndex\":${d.aapPresetIndex},")
-                if (d.aapPresetName.isNotEmpty()) append("\"aapPresetName\":${jsonStr(d.aapPresetName)},")
-                append("\"backend\":${jsonStr(d.backend.name)},")
-                val persistMeta = d.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
-                    d.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
-                    d.backend == DeviceBackend.REMOTE_AAP_PLUGIN
-                append("\"params\":[")
-                d.parameters.forEachIndexed { pi, p ->
-                    if (pi > 0) append(",")
-                    if (persistMeta) {
-                        append("[${p.id},${p.value},${p.minValue},${p.maxValue},${jsonStr(p.name)},${jsonStr(p.group)}]")
-                    } else {
-                        append("[${p.id},${p.value}]")
-                    }
-                }
-                append("]}")
-            }
+            appendDeviceItems(t.devices)
             append("]}")
         }
         append("]")
@@ -222,6 +204,120 @@ object ProjectSerializer {
             }
         }
         append("}")
+    }
+
+    private fun StringBuilder.appendDeviceItems(devices: List<DeviceModel>) {
+        devices.forEachIndexed { di, d ->
+            if (di > 0) append(",")
+            append("{")
+            append("\"slotIndex\":${d.slotIndex},")
+            append("\"pluginId\":${jsonStr(d.pluginId)},")
+            append("\"packageName\":${jsonStr(d.packageName)},")
+            if (d.sourcePath.isNotEmpty()) append("\"sourcePath\":${jsonStr(d.sourcePath)},")
+            append("\"displayName\":${jsonStr(d.displayName)},")
+            append("\"isInstrument\":${d.isInstrument},")
+            append("\"bypassed\":${d.bypassed},")
+            if (d.hasNativeGui) append("\"hasNativeGui\":true,")
+            if (d.aapStateBase64.isNotEmpty()) append("\"aapStateBase64\":${jsonStr(d.aapStateBase64)},")
+            if (d.aapPresetIndex >= 0) append("\"aapPresetIndex\":${d.aapPresetIndex},")
+            if (d.aapPresetName.isNotEmpty()) append("\"aapPresetName\":${jsonStr(d.aapPresetName)},")
+            append("\"backend\":${jsonStr(d.backend.name)},")
+            val persistMeta = d.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                d.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                d.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+            append("\"params\":[")
+            d.parameters.forEachIndexed { pi, p ->
+                if (pi > 0) append(",")
+                if (persistMeta) {
+                    append("[${p.id},${p.value},${p.minValue},${p.maxValue},${jsonStr(p.name)},${jsonStr(p.group)}]")
+                } else {
+                    append("[${p.id},${p.value}]")
+                }
+            }
+            append("]}")
+        }
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun decodeDevices(raw: Any?): List<DeviceModel> {
+        val devicesRaw = raw as? List<Map<String, Any?>> ?: emptyList()
+        return devicesRaw.map { dm ->
+            val paramsRaw = dm["params"] as? List<List<Any?>> ?: emptyList()
+            val paramMap = paramsRaw.mapNotNull { arr ->
+                if (arr.size < 2) null else arr[0].asInt(-1) to arr[1].asFloat(0f)
+            }.toMap()
+            val pluginId = dm["pluginId"] as? String ?: DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID
+            val presetIdx = paramMap[27]?.toInt() ?: 0
+            val backendName = dm["backend"] as? String ?: DeviceBackend.BUILTIN_WAVETABLE_AAP.name
+            val backend = runCatching { DeviceBackend.valueOf(backendName) }
+                .getOrDefault(DeviceBackend.BUILTIN_WAVETABLE_AAP)
+            val baseParams = if (
+                backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
+                backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
+                backend == DeviceBackend.REMOTE_AAP_PLUGIN
+            ) {
+                paramsRaw.mapNotNull { arr ->
+                    if (arr.size < 2) null else ParameterModel(
+                        id = arr[0].asInt(0),
+                        name = (arr.getOrNull(4) as? String)?.ifBlank { null } ?: "Param ${arr[0].asInt(0)}",
+                        group = (arr.getOrNull(5) as? String)?.ifBlank { null } ?: "Plugin",
+                        minValue = arr.getOrNull(2).asFloat(0f),
+                        maxValue = arr.getOrNull(3).asFloat(1f).let { mx ->
+                            val mn = arr.getOrNull(2).asFloat(0f)
+                            if (mx > mn) mx else mn + 1f
+                        },
+                        value = arr[1].asFloat(0f)
+                    )
+                }
+            } else if (backend == DeviceBackend.OPENUTAU_VOCAL) {
+                val prof = paramMap[0]?.toInt() ?: 0
+                DemoProjectFactory.defaultOpenUtauVocalParams(prof).map { base ->
+                    val savedVal = paramMap[base.id]
+                    if (savedVal != null) base.copy(value = savedVal) else base
+                }
+            } else {
+                DemoProjectFactory.defaultParamsForPlugin(pluginId, presetIdx).map { base ->
+                    val savedVal = paramMap[base.id]
+                    if (savedVal != null) base.copy(value = savedVal) else base
+                }
+            }
+            DeviceModel(
+                slotIndex = dm["slotIndex"].asInt(0),
+                pluginId = pluginId,
+                packageName = dm["packageName"] as? String ?: "",
+                sourcePath = dm["sourcePath"] as? String ?: "",
+                displayName = dm["displayName"] as? String ?: "IridesWave Synth",
+                isInstrument = dm["isInstrument"].asBool(true),
+                bypassed = dm["bypassed"].asBool(false),
+                hasNativeGui = dm["hasNativeGui"].asBool(false),
+                backend = backend,
+                parameters = baseParams,
+                aapStateBase64 = dm["aapStateBase64"] as? String ?: "",
+                aapPresetIndex = dm["aapPresetIndex"].asInt(-1),
+                aapPresetName = dm["aapPresetName"] as? String ?: ""
+            )
+        }
+    }
+
+    private fun routeJson(r: MixRoute) = encodeAnyJson(mapOf("output" to r.output, "trim" to r.trim,
+        "lanes" to r.lanes.map { l -> mapOf("param" to l.parameter.name,"send" to l.sendBusId,"read" to l.enabled,"points" to l.points.map { listOf(it.beat,it.value) }) },
+        "detectors" to r.detectors.map { mapOf("busId" to it.busId,"slot" to it.slot,"gain" to it.gain,"pre" to it.preFader) },
+        "sends" to r.sends.map { mapOf("busId" to it.busId, "level" to it.level, "preFader" to it.preFader, "pan" to it.pan) }))
+
+    private fun decodeRoute(raw: Any?): MixRoute {
+        val r = raw as? Map<*, *> ?: return MixRoute()
+        return MixRoute(r["output"] as? String, (r["sends"] as? List<*>).orEmpty().map { item ->
+            val m = item as Map<*, *>
+            MixSend(m["busId"] as String, m["level"].asFloat(0f), m["preFader"].asBool(false), m["pan"].asFloat(0f).coerceIn(-1f, 1f))
+        }, r["trim"].asFloat(1f), (r["detectors"] as? List<*>).orEmpty().map { entry ->
+            val d = entry as Map<*, *>
+            DetectorSend(d["busId"] as String,d["slot"].asInt(-1),d["gain"].asFloat(1f),d["pre"].asBool(true))
+        }, (r["lanes"] as? List<*>).orEmpty().map { item ->
+            val l=item as Map<*, *>
+            MixLane(MixParameter.valueOf(l["param"] as String),l["send"] as? String,(l["points"] as List<*>).map { pair ->
+                val pt=pair as List<*>; MixPoint((pt[0] as Number).toDouble(),(pt[1] as Number).toFloat())
+            }, l["read"].asBool(true))
+        })
     }
 
     fun decodeProject(json: String): DawProjectModel = decodeProjectBundle(json).project
@@ -412,63 +508,7 @@ object ProjectSerializer {
             }
 
             val trackType = runCatching { TrackType.valueOf(tm["trackType"] as String) }.getOrDefault(TrackType.MIDI)
-            val devicesRaw = tm["devices"] as? List<Map<String, Any?>> ?: emptyList()
-            val devices = devicesRaw.map { dm ->
-                val paramsRaw = dm["params"] as? List<List<Any?>> ?: emptyList()
-                val paramMap = paramsRaw.mapNotNull { arr ->
-                    if (arr.size < 2) null else arr[0].asInt(-1) to arr[1].asFloat(0f)
-                }.toMap()
-                val pluginId = dm["pluginId"] as? String ?: DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID
-                val presetIdx = paramMap[27]?.toInt() ?: 0
-                val backendName = dm["backend"] as? String ?: DeviceBackend.BUILTIN_WAVETABLE_AAP.name
-                val backend = runCatching { DeviceBackend.valueOf(backendName) }
-                    .getOrDefault(DeviceBackend.BUILTIN_WAVETABLE_AAP)
-                val baseParams = if (
-                    backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
-                    backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
-                    backend == DeviceBackend.REMOTE_AAP_PLUGIN
-                ) {
-                    paramsRaw.mapNotNull { arr ->
-                        if (arr.size < 2) null else ParameterModel(
-                            id = arr[0].asInt(0),
-                            name = (arr.getOrNull(4) as? String)?.ifBlank { null } ?: "Param ${arr[0].asInt(0)}",
-                            group = (arr.getOrNull(5) as? String)?.ifBlank { null } ?: "Plugin",
-                            minValue = arr.getOrNull(2).asFloat(0f),
-                            maxValue = arr.getOrNull(3).asFloat(1f).let { mx ->
-                                val mn = arr.getOrNull(2).asFloat(0f)
-                                if (mx > mn) mx else mn + 1f
-                            },
-                            value = arr[1].asFloat(0f)
-                        )
-                    }
-                } else if (backend == DeviceBackend.OPENUTAU_VOCAL) {
-                    val prof = paramMap[0]?.toInt() ?: 0
-                    DemoProjectFactory.defaultOpenUtauVocalParams(prof).map { base ->
-                        val savedVal = paramMap[base.id]
-                        if (savedVal != null) base.copy(value = savedVal) else base
-                    }
-                } else {
-                    DemoProjectFactory.defaultParamsForPlugin(pluginId, presetIdx).map { base ->
-                        val savedVal = paramMap[base.id]
-                        if (savedVal != null) base.copy(value = savedVal) else base
-                    }
-                }
-                DeviceModel(
-                    slotIndex = dm["slotIndex"].asInt(0),
-                    pluginId = pluginId,
-                    packageName = dm["packageName"] as? String ?: "",
-                    sourcePath = dm["sourcePath"] as? String ?: "",
-                    displayName = dm["displayName"] as? String ?: "IridesWave Synth",
-                    isInstrument = dm["isInstrument"].asBool(true),
-                    bypassed = dm["bypassed"].asBool(false),
-                    hasNativeGui = dm["hasNativeGui"].asBool(false),
-                    backend = backend,
-                    parameters = baseParams,
-                    aapStateBase64 = dm["aapStateBase64"] as? String ?: "",
-                    aapPresetIndex = dm["aapPresetIndex"].asInt(-1),
-                    aapPresetName = dm["aapPresetName"] as? String ?: ""
-                )
-            }.let { list ->
+            val devices = decodeDevices(tm["devices"]).let { list ->
                 if (list.isNotEmpty() || trackType != TrackType.MIDI) list
                 else listOf(
                     DeviceModel(
@@ -504,10 +544,17 @@ object ProjectSerializer {
                 sendDelay = tm["sendDelay"].asFloat(0.0f).coerceIn(0f, 1f),
                 sendReverb = tm["sendReverb"].asFloat(0.0f).coerceIn(0f, 1f),
                 clips = clips,
-                devices = devices
+                devices = devices, mixRoute = decodeRoute(tm["mixRoute"])
             )
         }
 
+        val buses = (root["mixBuses"] as? List<*>).orEmpty().map { item ->
+            val b = item as Map<*, *>
+            MixBus(b["id"] as String, b["name"] as String, MixBusKind.valueOf(b["kind"] as String),
+                decodeRoute(b["route"]), b["volume"].asFloat(1f), b["pan"].asFloat(0f),
+                b["muted"].asBool(false), b["solo"].asBool(false), decodeDevices(b["devices"]))
+        }
+        require(MixerRouting.orderedBuses(buses, tracks.map { it.mixRoute }) != null) { "Invalid mixer routing" }
         val unknownExts = LinkedHashMap<String, String>()
         root.forEach { (k, v) ->
             if (k !in KNOWN_PROJECT_ROOT_KEYS && v != null) {
@@ -536,7 +583,7 @@ object ProjectSerializer {
             minReaderVersion = fileMinReaderVersion,
             appVersion = fileAppVersion.ifBlank { APP_VERSION_TAG },
             unknownExtensionsJson = unknownExts,
-            tracks = tracks
+            tracks = tracks, mixBuses = buses, masterInserts = decodeDevices(root["masterInserts"])
         )
     }
 

@@ -212,6 +212,8 @@ public:
     };
 
     StudioCompressorNode() = default;
+    bool acceptsDetector() const noexcept override { return true; }
+    float gainReductionDb() const noexcept override { return reductionDb_.load(std::memory_order_relaxed); }
 
     const char* getName() const noexcept override { return "IridesWave Studio Comp"; }
     const char* getPluginId() const noexcept override { return "urn:irideswave:fx:compressor"; }
@@ -229,6 +231,7 @@ public:
 private:
     double sampleRate_{kDefaultSampleRate};
     float envDb_{-60.0f};
+    std::atomic<float> reductionDb_{0.f};
 
     std::atomic<float> thresholdDb_{-14.0f};
     std::atomic<float> ratio_{4.0f};

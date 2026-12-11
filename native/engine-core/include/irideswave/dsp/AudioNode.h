@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 
 #include <cstdint>
 #include <string>
@@ -35,6 +36,8 @@ struct ProcessContext {
     double beatPosition{0.0};
     const MidiEventBuffer* midiIn{nullptr};
     MidiEventBuffer* midiOut{nullptr};
+    // Detector port is read-only, valid only for this call, never summed into main input.
+    const StereoBufferView* detector{nullptr};
 };
 
 /**
@@ -54,6 +57,15 @@ public:
     virtual NodeKind getKind() const noexcept = 0;
 
     virtual void prepare(double sampleRate, int32_t maxBlockFrames) = 0;
+
+    // Control-thread guard: re-preparing an effect at an unchanged rate/size calls reset() and
+    // wipes its tail (delay/reverb). A graph rebuild must not do that to untouched inserts.
+    void prepareNode(double sampleRate, int32_t maxBlockFrames) {
+        if (prepared_ && sampleRate == preparedRate_ && maxBlockFrames == preparedFrames_) return;
+        prepare(sampleRate, maxBlockFrames);
+        prepared_ = true; preparedRate_ = sampleRate; preparedFrames_ = maxBlockFrames;
+    }
+    bool isPrepared() const noexcept { return prepared_; }
     virtual void reset() noexcept {}
     virtual void release() {}
 
@@ -77,10 +89,15 @@ public:
     // Bypass & latency reporting (for future PDC)
     void setBypassed(bool bypassed) noexcept { bypassed_ = bypassed; }
     bool isBypassed() const noexcept { return bypassed_; }
+    virtual bool acceptsDetector() const noexcept { return false; }
+    virtual float gainReductionDb() const noexcept { return 0.f; }
     virtual int32_t getLatencySamples() const noexcept { return 0; }
 
 protected:
-    bool bypassed_{false};
+    std::atomic<bool> bypassed_{false};
+    bool prepared_{false};
+    double preparedRate_{0.0};
+    int32_t preparedFrames_{0};
 };
 
 } // namespace irideswave

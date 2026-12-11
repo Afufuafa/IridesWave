@@ -2683,7 +2683,7 @@ class DawModelsTest {
 
     @Test
     fun aapDeviceAndNewSettingsRoundtripInSerializer() {
-        assertEquals("0.4.5", ProjectSerializer.APP_VERSION_TAG)
+        assertEquals("0.5.0dev5", ProjectSerializer.APP_VERSION_TAG)
 
         val aapDev = DeviceModel(
             slotIndex = 0,
@@ -3077,6 +3077,7 @@ class DawModelsTest {
             setOf(
                 DockPanelId.LIBRARY,
                 DockPanelId.ARRANGEMENT,
+                DockPanelId.MIXER,
                 DockPanelId.DEVICE_RACK,
                 DockPanelId.PIANO_ROLL,
                 DockPanelId.AI_ASSISTANT
@@ -3084,6 +3085,12 @@ class DawModelsTest {
             default.allPanels
         )
         assertEquals(4, DockTreeOps.groupPaths(default.root).size)
+        // Mixer shares the Arrangement tab group, immediately to its right, and Arrangement stays active.
+        val arrangementGroup = DockTreeOps.groupPaths(default.root)
+            .mapNotNull { DockTreeOps.groupAt(default.root, it) }
+            .first { DockPanelId.ARRANGEMENT in it.tabs }
+        assertEquals(listOf(DockPanelId.ARRANGEMENT, DockPanelId.MIXER), arrangementGroup.tabs)
+        assertEquals(DockPanelId.ARRANGEMENT, arrangementGroup.active)
 
         val encoded = DockLayoutCodec.encode(default)
         val decoded = DockLayoutCodec.decode(encoded)
@@ -3095,7 +3102,7 @@ class DawModelsTest {
         val withoutLibrary = DockTreeOps.removePanel(default.root, DockPanelId.LIBRARY)
         assertNotNull(withoutLibrary)
         assertFalse(withoutLibrary!!.panels.contains(DockPanelId.LIBRARY))
-        assertEquals(4, withoutLibrary.panels.size)
+        assertEquals(5, withoutLibrary.panels.size)
 
         // Centre-drop merges two panels into one tab group
         val aiGroupPath = DockTreeOps.groupPaths(default.root).last()
@@ -3128,7 +3135,7 @@ class DawModelsTest {
         assertEquals(listOf(DockPanelId.AI_ASSISTANT), aiAfterSplit!!.tabs)
         assertTrue(splitGroups.any { DockPanelId.ARRANGEMENT in it.tabs })
         // Every remaining panel is still present exactly once after the structural change
-        assertEquals(5, split.panels.size)
+        assertEquals(6, split.panels.size)
 
         // Detach to a floating window and dock it back
         val floating = DockTreeOps.detachToFloating(
@@ -3250,7 +3257,7 @@ class DawModelsTest {
         // 3. Gutter split at root split path creates a new independent pane
         val gutterSplit = DockTreeOps.moveAnyPanelToGutter(default, DockPanelId.AI_ASSISTANT, "")
         assertNotNull(gutterSplit)
-        assertEquals(5, gutterSplit!!.allPanels.size)
+        assertEquals(6, gutterSplit!!.allPanels.size)
         assertTrue(DockTreeOps.groupPaths(gutterSplit.root).size >= 4)
 
         // 4. Multi-tab floating window: detach LIBRARY, then merge PIANO_ROLL into that floating window

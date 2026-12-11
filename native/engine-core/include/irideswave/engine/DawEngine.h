@@ -14,6 +14,7 @@
 #include "irideswave/dsp/BuiltinFx.h"
 #include "irideswave/engine/Metronome.h"
 #include "irideswave/engine/Track.h"
+#include "irideswave/engine/MixGraph.h"
 #include "irideswave/midi/UmpEvent.h"
 #include "irideswave/transport/TransportClock.h"
 
@@ -121,6 +122,16 @@ public:
     bool isRecordingActive() const noexcept { return recordingActive_.load(std::memory_order_acquire); }
     double getLiveBeatPosition() const noexcept { return telBeatPos_.load(std::memory_order_relaxed); }
 
+    IRIDES_CONTROL_THREAD bool setMixBusControls(int bus, float gain, float pan, float trim, bool muted, bool solo);
+    IRIDES_CONTROL_THREAD bool setMixSendControls(int source, bool fromTrack, int index, float gain, float pan);
+    IRIDES_CONTROL_THREAD bool setMixTrackTrim(int track, float trim);
+    IRIDES_CONTROL_THREAD std::vector<MeterValues> mixerMeters() const;
+    // Only set on an isolated offline handle; -1 = master, -2/-3 = legacy returns A/B.
+    IRIDES_CONTROL_THREAD float mixGainReduction(int bus,int slot) const;
+    IRIDES_CONTROL_THREAD bool refreshMixLatency();
+    IRIDES_CONTROL_THREAD bool selectOfflineTap(int bus);
+    IRIDES_CONTROL_THREAD bool setMixGraph(std::unique_ptr<MixGraph> graph);
+
     // Direct Return Bus FX access (Return A = Delay, Return B = Reverb by default)
     AudioNode* getReturnFx(int32_t returnIndex) noexcept;
 
@@ -189,6 +200,13 @@ private:
     std::array<int32_t, kMaxReturnBuses> returnIdleSamples_{};
 
     // Master bus scratch & limiter
+    std::unique_ptr<MixGraph> mixGraph_;
+    int offlineTap_{-1};
+    bool preservePdcOnStop_{false};
+public:
+    // Offline drain only: stop scheduled sources but allow delayed samples to emerge.
+    void beginOfflineTail() noexcept { preservePdcOnStop_=true; stop(); }
+private:
     StereoBuffer masterBuffer_;
     MasterLimiter masterLimiter_;
     Metronome metronome_;

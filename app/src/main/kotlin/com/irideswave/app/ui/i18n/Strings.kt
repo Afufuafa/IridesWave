@@ -665,6 +665,41 @@ interface AppStrings {
     val settingsTrackLimitSection: String
     val settingsUnlimitedTrackLimit: String
     val settingsTrackLimitReachedToast: (Int) -> String
+    // Mixer panel (dockable)
+    val mixerAddGroup: String
+    val mixerAddReturn: String
+    val mixerKindGroup: String
+    val mixerKindReturn: String
+    val mixerKindMaster: String
+    val mixerMaster: String
+    val mixerUnity: String
+    val mixerFaderGain: String
+    val mixerAddInsert: String
+    val mixerAddSend: String
+    val mixerAddDetector: String
+    val mixerInserts: String
+    val mixerFixedDevices: String
+    val mixerSends: String
+    val mixerSidechain: String
+    val mixerTrim: String
+    val mixerName: String
+    val mixerPre: String
+    val mixerPost: String
+    val mixerBypass: String
+    val mixerEnable: String
+    val mixerMoveUp: String
+    val mixerRemove: String
+    val mixerRemoveBus: String
+    val mixerClearSolo: String
+    val mixerNoChannels: String
+    val mixerNoTarget: String
+    val mixerTagMidi: String
+    val mixerTagAudio: String
+    val mixerTagVocal: String
+    val mixerOutput: String
+    val mixerSendLevel: String
+    val mixerSendPan: String
+    val mixerPan: String
 }
 
 object ZhStrings : AppStrings {
@@ -890,6 +925,7 @@ object ZhStrings : AppStrings {
     override val dockPanelTitle: (DockPanelId) -> String = { id ->
         when (id) {
             DockPanelId.LIBRARY -> "资源库"
+            DockPanelId.MIXER -> "混音台"
             DockPanelId.ARRANGEMENT -> "编曲窗"
             DockPanelId.DEVICE_RACK -> "设备机架"
             DockPanelId.PIANO_ROLL -> "钢琴卷帘"
@@ -1490,6 +1526,40 @@ object ZhStrings : AppStrings {
     override val settingsTrackLimitReachedToast: (Int) -> String = { cap ->
         "已达本机推荐音轨上限（$cap 轨），可在「设置 → 音轨」中关闭限制"
     }
+    override val mixerAddGroup: String = "＋ 编组"
+    override val mixerAddReturn: String = "＋ 返回"
+    override val mixerKindGroup: String = "编组"
+    override val mixerKindReturn: String = "返回"
+    override val mixerKindMaster: String = "主"
+    override val mixerMaster: String = "主输出"
+    override val mixerUnity: String = "0 dB"
+    override val mixerFaderGain: String = "推子增益"
+    override val mixerAddInsert: String = "＋ 插入效果"
+    override val mixerAddSend: String = "＋ 发送"
+    override val mixerAddDetector: String = "＋ 侧链"
+    override val mixerInserts: String = "插入效果"
+    override val mixerFixedDevices: String = "乐器与插件"
+    override val mixerSends: String = "发送"
+    override val mixerSidechain: String = "侧链检测"
+    override val mixerTrim: String = "输入增益"
+    override val mixerName: String = "名称"
+    override val mixerPre: String = "推子前"
+    override val mixerPost: String = "推子后"
+    override val mixerBypass: String = "旁通"
+    override val mixerEnable: String = "启用"
+    override val mixerMoveUp: String = "上移"
+    override val mixerRemove: String = "移除"
+    override val mixerRemoveBus: String = "删除总线"
+    override val mixerClearSolo: String = "清除独奏"
+    override val mixerNoChannels: String = "暂无通道"
+    override val mixerNoTarget: String = "没有可用的目标"
+    override val mixerTagMidi: String = "MIDI"
+    override val mixerTagAudio: String = "音频"
+    override val mixerTagVocal: String = "人声"
+    override val mixerOutput: String = "输出"
+    override val mixerSendLevel: String = "发送量"
+    override val mixerSendPan: String = "发送声像"
+    override val mixerPan: String = "声像"
 }
 
 object EnStrings : AppStrings {
@@ -1715,6 +1785,7 @@ object EnStrings : AppStrings {
     override val dockPanelTitle: (DockPanelId) -> String = { id ->
         when (id) {
             DockPanelId.LIBRARY -> "Library"
+            DockPanelId.MIXER -> "Mixer"
             DockPanelId.ARRANGEMENT -> "Arrangement"
             DockPanelId.DEVICE_RACK -> "Device Rack"
             DockPanelId.PIANO_ROLL -> "Piano Roll"
@@ -2315,6 +2386,40 @@ object EnStrings : AppStrings {
     override val settingsTrackLimitReachedToast: (Int) -> String = { cap ->
         "Reached recommended track limit ($cap tracks). Disable limit in Settings → Tracks."
     }
+    override val mixerAddGroup: String = "+ Group"
+    override val mixerAddReturn: String = "+ Return"
+    override val mixerKindGroup: String = "GRP"
+    override val mixerKindReturn: String = "RTN"
+    override val mixerKindMaster: String = "MST"
+    override val mixerMaster: String = "Master"
+    override val mixerUnity: String = "0 dB"
+    override val mixerFaderGain: String = "Fader gain"
+    override val mixerAddInsert: String = "+ Insert"
+    override val mixerAddSend: String = "+ Send"
+    override val mixerAddDetector: String = "+ Sidechain"
+    override val mixerInserts: String = "Inserts"
+    override val mixerFixedDevices: String = "Instrument & plugins"
+    override val mixerSends: String = "Sends"
+    override val mixerSidechain: String = "Sidechain detector"
+    override val mixerTrim: String = "Input trim"
+    override val mixerName: String = "Name"
+    override val mixerPre: String = "Pre-fader"
+    override val mixerPost: String = "Post-fader"
+    override val mixerBypass: String = "Bypass"
+    override val mixerEnable: String = "Enable"
+    override val mixerMoveUp: String = "Move up"
+    override val mixerRemove: String = "Remove"
+    override val mixerRemoveBus: String = "Remove bus"
+    override val mixerClearSolo: String = "Clear solo"
+    override val mixerNoChannels: String = "No channels"
+    override val mixerNoTarget: String = "No target available"
+    override val mixerTagMidi: String = "MIDI"
+    override val mixerTagAudio: String = "AUD"
+    override val mixerTagVocal: String = "VOC"
+    override val mixerOutput: String = "Output"
+    override val mixerSendLevel: String = "Level"
+    override val mixerSendPan: String = "Send pan"
+    override val mixerPan: String = "Pan"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

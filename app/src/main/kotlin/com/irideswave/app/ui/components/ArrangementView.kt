@@ -248,6 +248,7 @@ fun ArrangementView(
     onToggleArm: (Int) -> Unit,
     showLyricsOnMidiClips: Boolean = true,
     hasClipClipboard: Boolean = false,
+    toolbarTrailing: @Composable () -> Unit = {},
     onCutClips: (Set<Pair<Int, String>>) -> Unit = {},
     onCopyClips: (Set<Pair<Int, String>>) -> Unit = {},
     onPasteClipsAt: (trackIndex: Int, beat: Double) -> Unit = { _, _ -> },
@@ -626,7 +627,8 @@ fun ArrangementView(
             onChangeClipGridSnap = onChangeClipGridSnap,
             onImportAudioToTrack = onImportAudioToTrack,
             onCreateClipAt = onCreateClipAt,
-            onChangeTrackHeightDp = onChangeTrackHeightDp
+            onChangeTrackHeightDp = onChangeTrackHeightDp,
+            toolbarTrailing = toolbarTrailing
         )
 
         Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
@@ -1877,17 +1879,22 @@ private fun ArrangementSubToolbar(
     onChangeClipGridSnap: (ClipGridSnap) -> Unit,
     onImportAudioToTrack: (Int) -> Unit,
     onCreateClipAt: (Int, Double) -> Unit,
-    onChangeTrackHeightDp: (Float) -> Unit
+    onChangeTrackHeightDp: (Float) -> Unit,
+    toolbarTrailing: @Composable () -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
     val s = LocalStrings.current
+    // Trailing actions stay pinned at the right edge instead of scrolling away with the options.
+    Row(
+        modifier = Modifier.fillMaxWidth().height(34.dp).background(p.bgPanel),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
     Row(
         modifier = Modifier
-            .fillMaxWidth()
-            .height(34.dp)
-            .background(p.bgPanel)
+            .weight(1f)
+            .fillMaxHeight()
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp),
+            .padding(start = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -2246,6 +2253,8 @@ private fun ArrangementSubToolbar(
                 )
             }
         }
+    }
+    Box(Modifier.padding(horizontal = 8.dp), contentAlignment = Alignment.Center) { toolbarTrailing() }
     }
 }
 

@@ -8,6 +8,22 @@
 
 namespace irideswave {
 
+namespace {
+// Callers hold trackTableMutex_. A render callback never takes that mutex: it
+// announces itself before checking the gate. Seq-cst prevents the two threads
+// from both observing the old values of these independent atomics.
+class ScopedRenderPause {
+    std::atomic<bool>& gate_;
+public:
+    ScopedRenderPause(std::atomic<bool>& gate, std::atomic<int32_t>& readers) : gate_(gate) {
+        gate_.store(true, std::memory_order_seq_cst);
+        while (readers.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+    }
+    ~ScopedRenderPause() { gate_.store(false, std::memory_order_seq_cst); }
+    ScopedRenderPause(const ScopedRenderPause&) = delete;
+};
+}
+
 DawEngine::DawEngine() {
     tracks_.resize(static_cast<size_t>(kInitialTrackCapacity));
     liveMidiPerTrack_.resize(static_cast<size_t>(kInitialTrackCapacity));
@@ -164,12 +180,18 @@ bool DawEngine::dispatchParallelTracks(const TransportSnapshot& snap,
 
 void DawEngine::prepare(double sampleRate, int32_t maxBlockFrames) {
     std::lock_guard<std::mutex> tableLock(trackTableMutex_);
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
     sampleRate_ = (sampleRate > 8000.0) ? sampleRate : kDefaultSampleRate;
     maxBlockFrames_ = std::clamp(maxBlockFrames, 32, kMaxBlockFrames);
 
     transport_.prepare(sampleRate_);
     masterLimiter_.prepare(sampleRate_);
     metronome_.prepare(sampleRate_);
+    if (mixGraph_) {
+        auto prepare = [&](const MixInserts& chain) { for (const auto& fx : chain) if (fx) fx->prepareNode(sampleRate_, maxBlockFrames_); };
+        for (auto& b : mixGraph_->buses) prepare(b.inserts);
+        prepare(mixGraph_->masterInserts);
+    }
 
     for (int32_t r = 0; r < kMaxReturnBuses; ++r) {
         returnIdleSamples_[static_cast<size_t>(r)] = 0;
@@ -188,10 +210,7 @@ void DawEngine::prepare(double sampleRate, int32_t maxBlockFrames) {
 
 void DawEngine::reset() {
     std::lock_guard<std::mutex> tableLock(trackTableMutex_);
-    audioMutedForReconfig_.store(true, std::memory_order_release);
-    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
-        std::this_thread::yield();
-    }
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
     while (commandPushLock_.test_and_set(std::memory_order_acquire)) {}
     commandQueue_.clear();
     commandPushLock_.clear(std::memory_order_release);
@@ -217,13 +236,18 @@ void DawEngine::reset() {
     for (auto& fx : returnFx_) {
         if (fx) fx->reset();
     }
+    if (mixGraph_) {
+        auto reset = [](const MixInserts& chain) { for (const auto& fx : chain) if (fx) fx->reset(); };
+        for (auto& b : mixGraph_->buses) reset(b.inserts);
+        reset(mixGraph_->masterInserts);
+    }
     const int32_t count = trackCount_.load(std::memory_order_acquire);
     for (int32_t t = 0; t < count; ++t) {
         if (tracks_[static_cast<size_t>(t)]) {
             tracks_[static_cast<size_t>(t)]->reset();
         }
     }
-    audioMutedForReconfig_.store(false, std::memory_order_release);
+
     DeferredReclaimer::instance().collect();
 }
 
@@ -242,15 +266,12 @@ int32_t DawEngine::addTrack(const std::string& name, uint32_t colorArgb) {
             tracks_.size() * 2,
             static_cast<size_t>(idx) + 32
         );
-        audioMutedForReconfig_.store(true, std::memory_order_release);
-        while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
-            std::this_thread::yield();
-        }
+        ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
         tracks_.resize(newCap);
         liveMidiPerTrack_.resize(newCap);
         tracks_[static_cast<size_t>(idx)] = std::move(track);
         trackCount_.store(idx + 1, std::memory_order_release);
-        audioMutedForReconfig_.store(false, std::memory_order_release);
+
         return idx;
     }
 
@@ -264,9 +285,10 @@ bool DawEngine::removeTrack(int32_t trackIndex) {
     const int32_t count = trackCount_.load(std::memory_order_acquire);
     if (trackIndex < 0 || trackIndex >= count) return false;
 
-    audioMutedForReconfig_.store(true, std::memory_order_release);
-    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
-        std::this_thread::yield();
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
+    if (mixGraph_ && static_cast<size_t>(trackIndex) < mixGraph_->tracks.size()) {
+        mixGraph_->legacySendDelays.erase(mixGraph_->legacySendDelays.begin()+trackIndex);
+        mixGraph_->tracks.erase(mixGraph_->tracks.begin() + trackIndex);
     }
     // Shift remaining tracks left while audio callback is guaranteed quiescent
     for (int32_t i = trackIndex; i < count - 1; ++i) {
@@ -275,19 +297,147 @@ bool DawEngine::removeTrack(int32_t trackIndex) {
             tracks_[static_cast<size_t>(i)]->setIndex(i);
         }
     }
+    if(mixGraph_)for(int i=trackIndex;i<count-1;++i){
+        const auto* r=static_cast<size_t>(i)<mixGraph_->tracks.size()?&mixGraph_->tracks[i]:nullptr;
+        tracks_[i]->bindMixLanes(r?&r->fader:nullptr,r?&r->pan:nullptr);
+    }
     tracks_[static_cast<size_t>(count - 1)].reset();
     trackCount_.store(count - 1, std::memory_order_release);
-    audioMutedForReconfig_.store(false, std::memory_order_release);
+
     DeferredReclaimer::instance().collect();
+    return true;
+}
+
+bool DawEngine::setMixBusControls(int bus,float gain,float pan,float trim,bool muted,bool solo) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if (!mixGraph_ || bus<0 || static_cast<size_t>(bus)>=mixGraph_->buses.size() || !(gain>=0 && gain<=4 && pan>=-1 && pan<=1 && trim>=0 && trim<=4)) return false;
+    auto& c=mixGraph_->live[bus]; c.gain=gain;c.pan=pan;c.trim=trim;c.mute=muted;
+    if(mixGraph_->buses[bus].solo!=solo){
+        ScopedRenderPause pause(audioMutedForReconfig_,activeRenderCallbacks_);
+        mixGraph_->buses[bus].solo=solo; mixGraph_->prepareSolo();
+    }
+    return true;
+}
+
+std::vector<MeterValues> DawEngine::mixerMeters() const {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    std::vector<MeterValues> out;
+    for(int i=0;i<trackCount_.load();++i) out.push_back(tracks_[i]->getMeterValues());
+    if(mixGraph_) for(size_t i=0;i<mixGraph_->buses.size();++i) {
+        auto& c=mixGraph_->live[i]; out.push_back({c.peakL.load(),c.peakR.load(),c.rmsL.load(),c.rmsR.load()});
+    }
+    out.push_back(getTelemetry().masterMeter);return out;
+}
+
+float DawEngine::mixGainReduction(int bus,int slot) const {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if(!mixGraph_ || bus<0 || static_cast<size_t>(bus)>=mixGraph_->buses.size())return -1.f;
+    const auto& chain=mixGraph_->buses[bus].inserts;
+    if(slot<0 || static_cast<size_t>(slot)>=chain.size() || !chain[slot] || !chain[slot]->acceptsDetector())return -1.f;
+    return chain[slot]->isBypassed()?0.f:chain[slot]->gainReductionDb();
+}
+
+bool DawEngine::refreshMixLatency() {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    const int count=trackCount_.load(std::memory_order_acquire);
+    if(mixGraph_ && mixGraph_->tracks.size()!=static_cast<size_t>(count))return false;
+    std::vector<int> latency(count);
+    for(int t=0;t<count;++t)for(int s=0;s<kMaxDevicesPerTrack;++s){
+        auto fx=tracks_[t]->getDevice(s);
+        if(!fx || fx->isBypassed())continue;
+        int d=fx->getLatencySamples();if(d<0 || d>262144-latency[t])return false;latency[t]+=d;
+    }
+    if(!mixGraph_){
+        if(std::all_of(latency.begin(),latency.end(),[](int n){return n==0;}))return true;
+        auto compat=std::make_unique<MixGraph>();compat->tracks.resize(count);
+        if(!compat->preparePdc(latency))return false;
+        ScopedRenderPause pause(audioMutedForReconfig_,activeRenderCallbacks_);
+        mixGraph_=std::move(compat);return true;
+    }
+    if(latency==mixGraph_->compiledTrackLatency)return true;
+    ScopedRenderPause pause(audioMutedForReconfig_,activeRenderCallbacks_);
+    return mixGraph_->preparePdc(latency);
+}
+
+bool DawEngine::selectOfflineTap(int bus) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if(bus < -3 || (bus>=0 && (!mixGraph_ || static_cast<size_t>(bus)>=mixGraph_->buses.size())))return false;
+    ScopedRenderPause pause(audioMutedForReconfig_,activeRenderCallbacks_);
+    offlineTap_=bus; return true;
+}
+
+bool DawEngine::setMixSendControls(int source,bool fromTrack,int index,float gain,float pan) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if(!mixGraph_ || !(gain>=0.f && gain<=1.f) || !(pan>=-1.f && pan<=1.f)) return false;
+    MixRouteSpec* route = fromTrack
+        ? (static_cast<size_t>(source)<mixGraph_->tracks.size() ? &mixGraph_->tracks[source] : nullptr)
+        : (static_cast<size_t>(source)<mixGraph_->buses.size() ? &mixGraph_->buses[source].route : nullptr);
+    if(!route || index<0 || static_cast<size_t>(index)>=route->sends.size()) return false;
+    // No render pause: the audio thread reads these through atomics and PdcDelay ramps them.
+    auto& send=route->sends[static_cast<size_t>(index)];
+    if(send.ctl){send.ctl->gain.store(gain,std::memory_order_relaxed);send.ctl->pan.store(pan,std::memory_order_relaxed);}
+    send.gain=gain; send.pan=pan; send.liveGain=gain; return true;
+}
+
+bool DawEngine::setMixTrackTrim(int track,float trim) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    if(track<0 || track>=trackCount_.load(std::memory_order_acquire) || !(trim>=0.f && trim<=4.f)) return false;
+    tracks_[static_cast<size_t>(track)]->setInputTrim(trim); return true;
+}
+
+bool DawEngine::setMixGraph(std::unique_ptr<MixGraph> graph) {
+    std::lock_guard<std::mutex> lock(trackTableMutex_);
+    const int n = trackCount_.load(std::memory_order_acquire);
+    if (graph) {
+        if (graph->tracks.size() != static_cast<size_t>(n) || !graph->valid()) return false;
+        graph->prepareLive();
+        graph->prepareSolo();
+        graph->buffers.resize(graph->buses.size());
+        // Reuse insert instances from the outgoing graph where the slot still holds the same
+        // plugin: re-preparing them would reset delay/reverb tails on every unrelated edit.
+        auto adopt=[&](MixInserts& fresh,const MixInserts& old){
+            for(size_t i=0;i<fresh.size() && i<old.size();++i){
+                if(!fresh[i] || !old[i]) continue;
+                const char* a=fresh[i]->getPluginId(); const char* b=old[i]->getPluginId();
+                if(!a || !b || std::string(a)!=std::string(b)) continue;
+                const int count=fresh[i]->getParameterCount();
+                for(int p=0;p<count;++p){
+                    const auto desc=fresh[i]->getParameterDescriptor(p);
+                    old[i]->setParameter(desc.id,fresh[i]->getParameter(desc.id));
+                }
+                old[i]->setBypassed(fresh[i]->isBypassed());
+                fresh[i]=old[i];
+            }
+        };
+        if(mixGraph_){
+            for(size_t i=0;i<graph->buses.size() && i<mixGraph_->buses.size();++i) adopt(graph->buses[i].inserts,mixGraph_->buses[i].inserts);
+            adopt(graph->masterInserts,mixGraph_->masterInserts);
+        }
+        auto prepareChain = [&](const MixInserts& chain) { for (const auto& fx : chain) if (fx) fx->prepareNode(sampleRate_, maxBlockFrames_); };
+        for (auto& b : graph->buses) prepareChain(b.inserts);
+        prepareChain(graph->masterInserts);
+        std::vector<int> latency(n);
+        for(int i=0;i<n;++i) for(int slot=0;slot<kMaxDevicesPerTrack;++slot){
+            const auto node=tracks_[i]->getDevice(slot);
+            if(node && !node->isBypassed()) {int d=node->getLatencySamples(); if(d<0 || d>262144-latency[i])return false;latency[i]+=d;}
+        }
+        if(!graph->preparePdc(latency))return false;
+    }
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
+    graph.swap(mixGraph_);
+    for(int i=0;i<n;++i){
+        const auto* route=mixGraph_?&mixGraph_->tracks[i]:nullptr;
+        tracks_[i]->setInputTrim(route?route->trim:1.f);
+        tracks_[i]->bindMixLanes(route?&route->fader:nullptr,route?&route->pan:nullptr);
+    }
+
     return true;
 }
 
 void DawEngine::clearTracks() {
     std::lock_guard<std::mutex> tableLock(trackTableMutex_);
-    audioMutedForReconfig_.store(true, std::memory_order_release);
-    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
-        std::this_thread::yield();
-    }
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
+    mixGraph_.reset();
     const int32_t count = trackCount_.exchange(0, std::memory_order_acq_rel);
     for (int32_t i = 0; i < count; ++i) {
         tracks_[static_cast<size_t>(i)].reset();
@@ -296,7 +446,7 @@ void DawEngine::clearTracks() {
     commandQueue_.clear();
     commandPushLock_.clear(std::memory_order_release);
     transportDiscontinuity_ = true;
-    audioMutedForReconfig_.store(false, std::memory_order_release);
+
     DeferredReclaimer::instance().collect();
 }
 
@@ -314,17 +464,14 @@ bool DawEngine::removeDeviceQuiesced(
     auto existing = track->getDevice(deviceSlot);
     if (!existing) return false;
 
-    audioMutedForReconfig_.store(true, std::memory_order_release);
-    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
-        std::this_thread::yield();
-    }
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
     if (beforeRelease) {
         beforeRelease(existing);
     }
     existing.reset();
     track->removeDevice(deviceSlot);
     DeferredReclaimer::instance().collect();
-    audioMutedForReconfig_.store(false, std::memory_order_release);
+
     return true;
 }
 
@@ -334,10 +481,7 @@ void DawEngine::forEachDeviceQuiesced(
     if (!fn) return;
     std::lock_guard<std::mutex> tableLock(trackTableMutex_);
     const int32_t count = trackCount_.load(std::memory_order_acquire);
-    audioMutedForReconfig_.store(true, std::memory_order_release);
-    while (activeRenderCallbacks_.load(std::memory_order_acquire) > 0) {
-        std::this_thread::yield();
-    }
+    ScopedRenderPause pause(audioMutedForReconfig_, activeRenderCallbacks_);
     const int32_t startIdx = (onlyTrackIndex >= 0) ? onlyTrackIndex : 0;
     const int32_t endIdx = (onlyTrackIndex >= 0) ? std::min(onlyTrackIndex + 1, count) : count;
     for (int32_t t = startIdx; t < endIdx; ++t) {
@@ -350,7 +494,7 @@ void DawEngine::forEachDeviceQuiesced(
             }
         }
     }
-    audioMutedForReconfig_.store(false, std::memory_order_release);
+
 }
 
 Track* DawEngine::getTrack(int32_t trackIndex) noexcept {
@@ -623,14 +767,14 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
     struct RenderGuard {
         std::atomic<int32_t>& counter;
         explicit RenderGuard(std::atomic<int32_t>& c) noexcept : counter(c) {
-            counter.fetch_add(1, std::memory_order_acq_rel);
+            counter.fetch_add(1, std::memory_order_seq_cst);
         }
         ~RenderGuard() noexcept {
-            counter.fetch_sub(1, std::memory_order_acq_rel);
+            counter.fetch_sub(1, std::memory_order_seq_cst);
         }
     } guard(activeRenderCallbacks_);
 
-    if (audioMutedForReconfig_.load(std::memory_order_acquire)) {
+    if (audioMutedForReconfig_.load(std::memory_order_seq_cst)) {
         std::memset(outLeft, 0, static_cast<size_t>(numFrames) * sizeof(float));
         std::memset(outRight, 0, static_cast<size_t>(numFrames) * sizeof(float));
         return;
@@ -724,19 +868,37 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
                                  numTracks >= 2 &&
                                  audibleTrackCount >= 2 &&
                                  (snap.playing || anyLiveMidi || parallelTailSamples_ > 0);
-        if (useParallel && dispatchParallelTracks(snap, chunk, anySolo, isDisc, numTracks)) {
-            for (int32_t t = 0; t < numTracks; ++t) {
-                Track* track = tracks_[static_cast<size_t>(t)].get();
-                if (!track) continue;
-                track->mixToBuses(chunk, masterView, returnViews, kMaxReturnBuses);
+        auto* graph = mixGraph_.get();
+        if (graph) { graph->automationBeat=snap.playing?snap.beatPosition:-1.0; graph->updateSendGains(); if(isDisc && !preservePdcOnStop_)graph->clearDelays(); graph->clearInputs(chunk); }
+        const bool renderedByWorkers = useParallel && dispatchParallelTracks(snap, chunk, anySolo, isDisc, numTracks);
+        for (int32_t t = 0; t < numTracks; ++t) {
+            auto* track = tracks_[static_cast<size_t>(t)].get();
+            if (!track) continue;
+            if (!renderedByWorkers) {
+                track->processDspOnly(snap, transport_, chunk, anySolo, isDisc,
+                                      &liveMidiPerTrack_[static_cast<size_t>(t)]);
             }
-        } else {
-            for (int32_t t = 0; t < numTracks; ++t) {
-                Track* track = tracks_[static_cast<size_t>(t)].get();
-                if (!track) continue;
-                track->processBlock(snap, transport_, chunk, anySolo, isDisc,
-                                    &liveMidiPerTrack_[static_cast<size_t>(t)],
-                                    masterView, returnViews, kMaxReturnBuses);
+            // Single deterministic hand-off from private track DSP to summing, in track order.
+            if (!graph || static_cast<size_t>(t) >= graph->tracks.size()) {
+                track->mixToBuses(chunk, masterView, returnViews, kMaxReturnBuses);
+            } else {
+                auto& route = graph->tracks[t];
+                auto dest = graph->destination(route.output, masterView);
+                const bool direct = graph->allowEdge(route.output,false);
+                const int legacyCount = graph->hasBusSolo ? 0 : kMaxReturnBuses;
+                auto* returns = returnViews;
+                StereoBufferView isolated[kMaxReturnBuses];
+                const bool alignReturns=legacyCount && !graph->legacySendDelays[t][0].empty();
+                if(alignReturns){for(int j=0;j<legacyCount;++j){isolated[j]=graph->legacyScratch[j].view(chunk);isolated[j].clear();}returns=isolated;}
+                if (route.sends.empty() && route.detectors.empty() && route.direct.empty() && direct) track->mixToBuses(chunk, dest, returns, legacyCount);
+                else {
+                    if (track->isAudible(anySolo)) graph->send(route, true, track->preFaderView(chunk));
+                    auto post = graph->postScratch.view(chunk); post.clear();
+                    track->mixToBuses(chunk, post, returns, legacyCount);
+                    if (direct) route.direct.add(dest,post,1.f,1.f);
+                    graph->send(route, false, post);
+                }
+                if(alignReturns)for(int j=0;j<legacyCount;++j)graph->legacySendDelays[t][j].add(returnViews[j],isolated[j],1.f,1.f);
             }
         }
 
@@ -790,12 +952,28 @@ void DawEngine::renderPlanar(float* outLeft, float* outRight, int32_t numFrames)
             }
         }
 
+        if (graph) {
+            graph->processBuses(masterView, returnCtx);
+            MixGraph::processInserts(graph->masterInserts, masterView, returnCtx);
+        }
+
         // Optional built-in Metronome click on master bus
         metronome_.processBlock(masterView, snap.playing, snap.beatPosition, snap.blockEndBeat, snap.timeSigNumerator);
 
         // Master bus soft limiter + DC blocker
         masterLimiter_.process(masterView, masterVolume_.load(std::memory_order_relaxed));
 
+        // Stem extraction is after selected channel inserts/fader and before its
+        // destination, Master FX, limiter, and metronome. Render upstream normally:
+        // implementing this by solo would alter detector signals and shared returns.
+        if (offlineTap_>=0) {
+            if(graph && static_cast<size_t>(offlineTap_)<graph->buffers.size() && !graph->live[offlineTap_].mute.load())
+                masterView.copyFrom(graph->buffers[offlineTap_].view(chunk));
+            else masterView.clear();
+        } else if (offlineTap_==-2 || offlineTap_==-3) {
+            const int r=-offlineTap_-2;masterView.clear();
+            if(returnFx_[r] && !returnFx_[r]->isBypassed()) masterView.addFrom(returnViews[r],returnGains_[r],returnGains_[r]);
+        }
         // Copy to caller planar outputs & compute master meters
         float peakL = 0.0f, peakR = 0.0f;
         float sumSqL = 0.0f, sumSqR = 0.0f;

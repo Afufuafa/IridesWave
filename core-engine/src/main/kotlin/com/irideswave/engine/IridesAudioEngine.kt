@@ -465,7 +465,11 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         if (ok && telemetryJob == null) {
             telemetryJob = scope.launch {
                 var idleZeroTicks = 0
+                var nextLatencyCheck = 0L
                 while (isActive) {
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if(now>=nextLatencyCheck){ nativeRefreshPdc(nativeHandle); nextLatencyCheck=now+1000 }
+
                     val raw = nativePollTelemetry(nativeHandle)
                     var playingNow = false
                     if (raw.size >= 11) {
@@ -699,6 +703,95 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             val parentGroup = track.groupId?.let { groupByUid[it] }
             addTrackToHandle(handle, track, parentGroup, bpm = project.bpm, offlineSync = offlineSync)
         }
+        val packet = MixGraphPacket.encode(project)
+        check(nativeSetMixGraph(handle, packet)) { "Engine rejected project mixer routing" }
+        if (!offlineSync && handle == nativeHandle) { liveMixPacket = packet; liveMixProject = project }
+    }
+
+    private var liveMixProject: DawProjectModel? = null
+    fun previewMixerGain(project: DawProjectModel, id: String?, gain: Float) {
+        if (id == null) { setMasterVolume(gain); return }
+        val track = project.tracks.find { it.trackUid == id }
+        if (track != null) {
+            applyEffectiveMixer(nativeHandle, track.index, track.copy(volume=gain), project.tracks.find { it.isGroupTrack && it.trackUid == track.groupId }); return
+        }
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, emptyList()) ?: return
+        val index = ordered.indexOfFirst { it.id == id }; if(index < 0) return
+        val b = ordered[index]; nativeSetBusControls(nativeHandle,index,gain,b.pan,b.route.trim,b.muted,b.solo)
+    }
+
+    fun previewMixerPan(project: DawProjectModel, id: String, pan: Float) {
+        val track = project.tracks.find { it.trackUid == id }
+        if (track != null) {
+            applyEffectiveMixer(nativeHandle, track.index, track.copy(pan = pan), project.tracks.find { it.isGroupTrack && it.trackUid == track.groupId }); return
+        }
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, emptyList()) ?: return
+        val index = ordered.indexOfFirst { it.id == id }; if(index < 0) return
+        val b = ordered[index]; nativeSetBusControls(nativeHandle,index,b.volume,pan,b.route.trim,b.muted,b.solo)
+    }
+
+    /** Live send level/balance while dragging; false when the cached topology no longer matches. */
+    fun previewMixSend(project: DawProjectModel, id: String, sendBusId: String, level: Float, pan: Float): Boolean {
+        val track = project.tracks.find { it.trackUid == id }
+        if (track != null) {
+            val index = track.mixRoute.sends.indexOfFirst { it.busId == sendBusId }
+            return index >= 0 && nativeSetSendControls(nativeHandle, track.index, true, index, level, pan)
+        }
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, project.tracks.map { it.mixRoute }) ?: return false
+        val bus = ordered.indexOfFirst { it.id == id }; if (bus < 0) return false
+        val index = ordered[bus].route.sends.indexOfFirst { it.busId == sendBusId }
+        return index >= 0 && nativeSetSendControls(nativeHandle, bus, false, index, level, pan)
+    }
+    fun readMixerMeters(): FloatArray = nativeMixerMeters(nativeHandle) ?: floatArrayOf()
+    fun readBusGainReductionDb(busId:String,slot:Int):Float? {
+        val p=liveMixProject ?: return null
+        val order=com.irideswave.model.MixerRouting.orderedBuses(p.mixBuses,emptyList()) ?: return null
+        val bus=order.indexOfFirst { it.id==busId }; if(bus<0)return null
+        val insert=order[bus].devices.indexOfFirst { it.slotIndex==slot }
+        return nativeBusReduction(nativeHandle,bus,insert).takeIf { it>=0f }
+    }
+    private external fun nativeBusReduction(handle:Long,bus:Int,slot:Int):Float
+    fun refreshMixerLatency(): Boolean = nativeRefreshPdc(nativeHandle)
+    private external fun nativeRefreshPdc(handle:Long):Boolean
+    private external fun nativeMixerMeters(handle: Long): FloatArray?
+    private external fun nativeSetBusControls(handle: Long, bus: Int, gain: Float, pan: Float, trim: Float, mute: Boolean, solo: Boolean): Boolean
+    private external fun nativeSetSendControls(handle: Long, source: Int, fromTrack: Boolean, index: Int, gain: Float, pan: Float): Boolean
+    private external fun nativeSetMixTrackTrim(handle: Long, track: Int, trim: Float): Boolean
+    private var liveMixPacket: IntArray? = null
+    fun syncMixGraph(project: DawProjectModel): Boolean {
+        // Reject invalid edits before touching the active render graph (e.g. a detector's
+        // compressor was removed without disconnecting its key, or a dependency is cyclic).
+        val packet = try { MixGraphPacket.encode(project) } catch (_: IllegalArgumentException) { return false }
+        if (liveMixPacket?.contentEquals(packet) == true) return true
+        val prev = liveMixProject
+        // Edits that only move a control value must not rebuild the graph: a rebuild reallocates
+        // every delay line and (before insert adoption) cut delay/reverb tails. Topology — output,
+        // send targets/order, pre/post, detectors, lanes, insert chains — still needs a rebuild.
+        fun com.irideswave.model.MixRoute.topology() = copy(trim = 1f, sends = sends.map { it.copy(level = 0f, pan = 0f) })
+        fun com.irideswave.model.MixBus.topology() = copy(
+            name = "", volume = 1f, pan = 0f, muted = false, solo = false,
+            route = route.copy(trim = 1f, sends = route.sends.map { it.copy(level = 0f, pan = 0f) })
+        )
+        // An empty packet means the engine holds no graph at all (or must drop it), so every
+        // change on that boundary needs the rebuild path.
+        val controlsOnly = prev != null && packet.isNotEmpty() && liveMixPacket?.isNotEmpty() == true &&
+            prev.tracks.map { Triple(it.trackUid, it.index, it.mixRoute.topology()) } == project.tracks.map { Triple(it.trackUid, it.index, it.mixRoute.topology()) } &&
+            prev.masterInserts == project.masterInserts &&
+            prev.mixBuses.map { it.topology() } == project.mixBuses.map { it.topology() }
+        if (controlsOnly) {
+            val buses = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses, project.tracks.map { it.mixRoute }) ?: return false
+            for ((i, b) in buses.withIndex()) {
+                if (!nativeSetBusControls(nativeHandle, i, b.volume, b.pan, b.route.trim, b.muted, b.solo)) return false
+                b.route.sends.forEachIndexed { s, send -> if (!nativeSetSendControls(nativeHandle, i, false, s, send.level, send.pan)) return false }
+            }
+            for (t in project.tracks) {
+                if (!nativeSetMixTrackTrim(nativeHandle, t.index, t.mixRoute.trim)) return false
+                t.mixRoute.sends.forEachIndexed { s, send -> if (!nativeSetSendControls(nativeHandle, t.index, true, s, send.level, send.pan)) return false }
+            }
+        } else if (!nativeSetMixGraph(nativeHandle, packet)) return false
+        liveMixProject = project
+        liveMixPacket = packet
+        return true
     }
 
     fun addTrack(track: TrackModel, parentGroup: TrackModel? = null, bpm: Double = 124.0): Int =
@@ -1702,6 +1795,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             }
         }
 
+        if (!syncMixGraph(restored)) return false
         syncAllTrackMixers(restored)
         return true
     }
@@ -2770,6 +2864,27 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
      * Renders any DawProjectModel offline into a stereo WAV file (16 / 24-bit PCM or 32-bit float)
      * using an isolated temporary C++ DawEngine instance — never disturbs live Oboe playback!
      */
+    suspend fun exportMixWav(project: DawProjectModel, output: File, options: MixExportOptions = MixExportOptions()): Boolean = withContext(Dispatchers.IO) {
+        val ordered = com.irideswave.model.MixerRouting.orderedBuses(project.mixBuses,project.tracks.map { it.mixRoute }) ?: return@withContext false
+        val tap = when(val target=options.target){
+            MixExportTarget.Master -> -1
+            MixExportTarget.ReturnA -> -2
+            MixExportTarget.ReturnB -> -3
+            is MixExportTarget.Bus -> ordered.indexOfFirst { it.id==target.id }.takeIf { it>=0 } ?: return@withContext false
+        }
+        val clean=project.copy(metronomeEnabled=false,loopEnabled=false,tracks=project.tracks.map { it.copy(solo=false) },mixBuses=project.mixBuses.map { it.copy(solo=false) })
+        val beats=ClipArrangementOps.computeProjectLengthBeats(clean).coerceIn(1.0,options.maxBeats)
+        val destination=output.absoluteFile;val dir=destination.parentFile ?: return@withContext false
+        dir.mkdirs();val tmp=File.createTempFile(".mix-", ".wav",dir);val handle=nativeCreate()
+        try {
+            loadProjectIntoHandle(handle,clean,offlineSync=true)
+            if(!nativeBounceMixTap(handle,tmp.absolutePath,project.bpm,beats,options.sampleRate,options.bitDepth,tap,options.tailSeconds)) return@withContext false
+            java.nio.file.Files.move(tmp.toPath(),destination.toPath(),java.nio.file.StandardCopyOption.ATOMIC_MOVE,java.nio.file.StandardCopyOption.REPLACE_EXISTING);true
+        } finally { nativeDestroy(handle);tmp.delete() }
+    }
+
+    private external fun nativeBounceMixTap(handle:Long,path:String,bpm:Double,beats:Double,rate:Int,depth:Int,tap:Int,tail:Double):Boolean
+
     suspend fun renderProjectToWav(
         project: DawProjectModel,
         outputFile: File,
@@ -3234,6 +3349,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     }
 
     // JNI bindings
+    private external fun nativeSetMixGraph(handle: Long, words: IntArray): Boolean
     private external fun nativeCreate(): Long
     private external fun nativeDestroy(handle: Long)
     private external fun nativeStartAudio(handle: Long): Boolean

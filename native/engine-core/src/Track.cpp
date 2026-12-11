@@ -739,6 +739,9 @@ void Track::processDspOnly(const TransportSnapshot& transport,
         }
     }
 
+    const float trim = inputTrim_.load(std::memory_order_relaxed);
+    if (trim != 1.f) for (int i=0; i<numFrames; ++i) { audio.left[i] *= trim; audio.right[i] *= trim; }
+
     // 3c. Process Insert Audio Effects Chain (Slot 0 if FX + Slots 1..N-1)
     for (size_t s = 0; s < devices_.size(); ++s) {
         auto device = std::atomic_load_explicit(&devices_[s], std::memory_order_acquire);
@@ -795,8 +798,11 @@ void Track::processDspOnly(const TransportSnapshot& transport,
     }
     float panL = 1.0f;
     float panR = 1.0f;
+    if(panLane_ && transport.playing)effectivePan=panLane_->read(transport.beatPosition,effectivePan);
     computeEqualPowerPan(effectivePan, panL, panR);
-    const float vol = audible ? (volume_.load(std::memory_order_relaxed) * clipGainMult) : 0.0f;
+    const float manual = volume_.load(std::memory_order_relaxed);
+    const float fader = faderLane_ && transport.playing ? faderLane_->read(transport.beatPosition,manual) : manual;
+    const float vol = audible ? (fader * clipGainMult) : 0.0f;
     cachedTargetGainL_ = vol * panL;
     cachedTargetGainR_ = vol * panR;
 

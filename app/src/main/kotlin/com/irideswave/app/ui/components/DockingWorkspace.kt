@@ -46,6 +46,7 @@ import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -156,7 +157,7 @@ private sealed class DockDropTarget {
 fun dockPanelIcon(panel: DockPanelId): ImageVector = when (panel) {
     DockPanelId.LIBRARY -> Icons.Default.FolderOpen
     DockPanelId.ARRANGEMENT -> Icons.Default.GridOn
-    DockPanelId.DEVICE_RACK -> Icons.Default.Tune
+    DockPanelId.MIXER, DockPanelId.DEVICE_RACK -> Icons.Default.Tune
     DockPanelId.PIANO_ROLL -> Icons.Default.Piano
     DockPanelId.BOTTOM_DOCK -> Icons.Default.Tune
     DockPanelId.AI_ASSISTANT -> Icons.Default.AutoAwesome
@@ -253,6 +254,7 @@ fun ColumnScope.DockPanelsMenuContent(
  * never destroys internal state (scroll positions, piano-roll viewport, text fields, etc.).
  */
 private class DockMovers(
+    val mixer: @Composable () -> Unit,
     val library: @Composable () -> Unit,
     val arrangement: @Composable () -> Unit,
     val deviceRack: @Composable () -> Unit,
@@ -261,8 +263,14 @@ private class DockMovers(
     val assistant: @Composable () -> Unit
 ) {
     @Composable
-    fun render(panel: DockPanelId) {
+    fun render(panel: DockPanelId, shown: Boolean = true) {
+        CompositionLocalProvider(LocalDockPanelActive provides shown) { renderPanel(panel) }
+    }
+
+    @Composable
+    private fun renderPanel(panel: DockPanelId) {
         when (panel) {
+            DockPanelId.MIXER -> mixer()
             DockPanelId.LIBRARY -> library()
             DockPanelId.ARRANGEMENT -> arrangement()
             DockPanelId.DEVICE_RACK -> deviceRack()
@@ -304,6 +312,7 @@ fun DockingWorkspace(
 
     val movers = remember {
         DockMovers(
+            mixer = movableContentOf { contentState.value(DockPanelId.MIXER) },
             library = movableContentOf { contentState.value(DockPanelId.LIBRARY) },
             arrangement = movableContentOf { contentState.value(DockPanelId.ARRANGEMENT) },
             deviceRack = movableContentOf { contentState.value(DockPanelId.DEVICE_RACK) },
@@ -555,7 +564,7 @@ fun DockingWorkspace(
             DockPanelId.LIBRARY -> 240f
             DockPanelId.AI_ASSISTANT -> 310f
             DockPanelId.DEVICE_RACK, DockPanelId.PIANO_ROLL, DockPanelId.BOTTOM_DOCK -> 420f
-            DockPanelId.ARRANGEMENT -> 460f
+            DockPanelId.MIXER, DockPanelId.ARRANGEMENT -> 460f
         }
         val cap = if (hostWDp > MIN_FLOATING_W_DP) {
             when (panel) {
@@ -1666,7 +1675,7 @@ private fun DockTabGroupView(
                                         }
                                     )
                             ) {
-                                movers.render(panel)
+                                movers.render(panel, isShown)
                             }
                         }
                     }

@@ -1247,7 +1247,8 @@ data class TrackModel(
     val sendDelay: Float = 0.0f,
     val sendReverb: Float = 0.0f,
     val clips: List<MidiClipModel> = emptyList(),
-    val devices: List<DeviceModel> = emptyList()
+    val devices: List<DeviceModel> = emptyList(),
+    val mixRoute: MixRoute = MixRoute()
 ) {
     val isMidiTrack: Boolean get() = trackType == TrackType.MIDI
     val isVocalTrack: Boolean get() = trackType == TrackType.VOCAL
@@ -1277,7 +1278,9 @@ data class DawProjectModel(
     val minReaderVersion: Int = 1,
     val appVersion: String = ProjectSerializer.APP_VERSION_TAG,
     val unknownExtensionsJson: Map<String, String> = emptyMap(),
-    val tracks: List<TrackModel>
+    val tracks: List<TrackModel>,
+    val mixBuses: List<MixBus> = emptyList(),
+    val masterInserts: List<DeviceModel> = emptyList()
 ) {
     val beatsPerBar: Double
         get() = (timeSigNumerator.coerceIn(1, 16) * (4.0 / timeSigDenominator.coerceIn(1, 16))).coerceAtLeast(0.5)

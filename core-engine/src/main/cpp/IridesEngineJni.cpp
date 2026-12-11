@@ -365,6 +365,90 @@ Java_com_irideswave_engine_IridesAudioEngine_nativePurgeAllocator(JNIEnv*, jobje
 #endif
 }
 
+JNIEXPORT jfloat JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeBusReduction(JNIEnv*,jobject,jlong handle,jint bus,jint slot) {
+    auto h=fromHandle(handle);return h?h->engine.mixGainReduction(bus,slot):-1.f;
+}
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeRefreshPdc(JNIEnv*,jobject,jlong handle) {
+    auto h=fromHandle(handle);return h && h->engine.refreshMixLatency();
+}
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetBusControls(JNIEnv*, jobject, jlong handle, jint bus, jfloat gain, jfloat pan, jfloat trim, jboolean mute, jboolean solo) {
+    auto h=fromHandle(handle); return h && h->engine.setMixBusControls(bus,gain,pan,trim,mute,solo);
+}
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetSendControls(JNIEnv*, jobject, jlong handle, jint source, jboolean fromTrack, jint index, jfloat gain, jfloat pan) {
+    auto h=fromHandle(handle); return h && h->engine.setMixSendControls(source,fromTrack==JNI_TRUE,index,gain,pan);
+}
+JNIEXPORT jboolean JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeSetMixTrackTrim(JNIEnv*, jobject, jlong handle, jint track, jfloat trim) {
+    auto h=fromHandle(handle); return h && h->engine.setMixTrackTrim(track,trim);
+}
+JNIEXPORT jfloatArray JNICALL Java_com_irideswave_engine_IridesAudioEngine_nativeMixerMeters(JNIEnv* env,jobject,jlong handle) {
+    auto h=fromHandle(handle); if(!h)return nullptr;
+    auto meters=h->engine.mixerMeters();std::vector<float> values;values.reserve(4*meters.size());
+    for(const auto& m: meters)values.insert(values.end(),{m.peakL,m.peakR,m.rmsL,m.rmsR});
+    auto arr=env->NewFloatArray(static_cast<jsize>(values.size())); if(arr)env->SetFloatArrayRegion(arr,0,values.size(),values.data());return arr;
+}
+
+static std::shared_ptr<AudioNode> makeMixFx(int type) {
+    switch (type) {
+        case 0: return std::make_shared<StudioFilterNode>();
+        case 1: return std::make_shared<SimpleReverbNode>(false);
+        case 2: return std::make_shared<StereoDelayNode>(false);
+        case 3: return std::make_shared<ParametricEq3Node>();
+        case 4: return std::make_shared<StudioCompressorNode>();
+        case 5: return std::make_shared<ChorusEnsembleNode>();
+        case 6: return std::make_shared<TubeOverdriveNode>();
+        default: return nullptr;
+    }
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeSetMixGraph(JNIEnv* env, jobject, jlong handle, jintArray packet) {
+    auto h = fromHandle(handle);
+    if (!h || !packet) return JNI_FALSE;
+    const int size = env->GetArrayLength(packet);
+    if (!size) return h->engine.setMixGraph(nullptr);
+    std::vector<jint> words(size);
+    env->GetIntArrayRegion(packet, 0, size, words.data());
+    if (env->ExceptionCheck()) return JNI_FALSE;
+    int pos=0; bool ok=true;
+    auto integer = [&]() -> int { if (pos>=size) { ok=false; return 0; } return words[pos++]; };
+    auto scalar = [&]() { int bits=integer(); float v; static_assert(sizeof(v)==sizeof(bits)); std::memcpy(&v,&bits,sizeof(v)); if (!std::isfinite(v)) ok=false; return v; };
+    auto count = [&](int limit) { int n=integer(); if(n<0 || n>limit || n>size-pos) {ok=false;return 0;} return n; };
+    if(integer()!=3) return JNI_FALSE;
+    int tracks=count(h->engine.getTrackCount()), buses=count(1024);
+    if (!ok || tracks != h->engine.getTrackCount()) return JNI_FALSE;
+    auto graph=std::make_unique<MixGraph>();
+    graph->tracks.resize(tracks); graph->buses.resize(buses);
+    auto route = [&](MixRouteSpec& r) {
+        r.output=integer(); r.trim=scalar(); const int n=count(buses);
+        for(int i=0;i<n && ok;++i){
+            MixSendSpec s; s.target=integer(); s.gain=scalar(); s.pre=integer()!=0; s.pan=scalar();
+            if(!(s.gain>=0.f && s.gain<=1.f && s.pan>=-1.f && s.pan<=1.f)) ok=false;
+            r.sends.push_back(std::move(s));
+        }
+        const int keys=count(buses*128);
+        for(int i=0;i<keys && ok;++i) r.detectors.push_back({integer(),integer(),scalar(),integer()!=0});
+        int lanes=count(n+2);for(int i=0;i<lanes && ok;++i){
+            int kind=integer(),slot=integer();MixLane* l=nullptr;
+            if(kind==0)l=&r.fader;else if(kind==1)l=&r.pan;else if(kind==2 && slot>=0 && slot<n)l=&r.sends[slot].lane;
+            if(!l){ok=false;return;}int points=count(65536);
+            for(int j=0;j<points && ok;++j){uint64_t bits=static_cast<uint32_t>(integer());bits|=uint64_t(static_cast<uint32_t>(integer()))<<32;double beat;std::memcpy(&beat,&bits,sizeof(beat));l->points.push_back({beat,scalar()});}
+        }
+    };
+    auto chain = [&](MixInserts& inserts) {
+        int n=count(128);
+        for(int i=0;i<n && ok;++i) {
+            auto fx=makeMixFx(integer()); if(!fx) {ok=false;return;}
+            fx->setBypassed(integer()!=0); const int params=count(1024);
+            for(int j=0;j<params && ok;++j) {int id=integer(); fx->setParameter(id,scalar());}
+            inserts.push_back(std::move(fx));
+        }
+    };
+    for(auto& r:graph->tracks) route(r);
+    for(auto& b:graph->buses) {route(b.route); b.gain=scalar(); b.pan=scalar(); b.mute=integer()!=0; b.solo=integer()!=0;chain(b.inserts);}
+    chain(graph->masterInserts);
+    return ok && pos==size && h->engine.setMixGraph(std::move(graph));
+}
+
 JNIEXPORT void JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeAttachBuiltinFx(JNIEnv*, jobject, jlong handle,
                                                                jint trackIndex, jint deviceSlot,
@@ -374,18 +458,7 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAttachBuiltinFx(JNIEnv*, jobj
     auto* track = h->engine.getTrack(trackIndex);
     if (!track) return;
 
-    std::shared_ptr<AudioNode> node;
-    switch (fxType) {
-        case 0: node = std::make_shared<StudioFilterNode>(); break;
-        case 1: node = std::make_shared<SimpleReverbNode>(false); break;
-        case 2: node = std::make_shared<StereoDelayNode>(false); break;
-        case 3: node = std::make_shared<ParametricEq3Node>(); break;
-        case 4: node = std::make_shared<StudioCompressorNode>(); break;
-        case 5: node = std::make_shared<ChorusEnsembleNode>(); break;
-        case 6: node = std::make_shared<TubeOverdriveNode>(); break;
-        default: return;
-    }
-    track->setDevice(deviceSlot, node);
+    if (auto node = makeMixFx(fxType)) track->setDevice(deviceSlot, node);
 }
 
 JNIEXPORT void JNICALL
@@ -1078,6 +1151,7 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeSetDeviceBypass(JNIEnv*, jobj
         if (auto* t = h->engine.getTrack(trackIndex)) {
             if (auto dev = t->getDevice(deviceSlot)) {
                 dev->setBypassed(bypassed == JNI_TRUE);
+                h->engine.refreshMixLatency();
             }
         }
     }
@@ -3637,7 +3711,7 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToVocal(
 
 static jboolean bounceOfflineWavImpl(
     JNIEnv* env, jlong handle, jstring outputPath,
-    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth) {
+    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth, int tap=-1, double tailSeconds=.6) {
     auto h = fromHandle(handle);
     if (!h || !outputPath) return JNI_FALSE;
 
@@ -3651,12 +3725,12 @@ static jboolean bounceOfflineWavImpl(
     const uint16_t audioFormat = (bitsPerSample == 32) ? 3 : 1; // 3 = IEEE Float, 1 = Linear PCM
     const double safeBpm = std::clamp(bpm, 40.0, 240.0);
     const double safeBeats = std::clamp(durationBeats, 1.0, 2400.0);
-    const double durationSec = (safeBeats * 60.0) / safeBpm + 0.6; // +0.6s reverb tail
-    const int64_t totalFrames = std::min<int64_t>(
-        static_cast<int64_t>(durationSec * sr),
-        static_cast<int64_t>(sr) * 600); // safety cap 10 min
+    if (!std::isfinite(bpm) || !std::isfinite(durationBeats) || !std::isfinite(tailSeconds) || tailSeconds<0 || tailSeconds>30 || !h->engine.selectOfflineTap(tap)) return JNI_FALSE;
+    const int64_t programFrames=std::min<int64_t>(static_cast<int64_t>(safeBeats*60.0/safeBpm*sr),static_cast<int64_t>(sr)*600);
+    const int64_t totalFrames=programFrames+static_cast<int64_t>(std::llround(tailSeconds*sr));
 
     h->engine.prepare(static_cast<double>(sr), 512);
+    if(!h->engine.refreshMixLatency())return JNI_FALSE;
     h->engine.setBpm(safeBpm);
     h->engine.setLoopEnabled(false);
     h->engine.setMetronomeEnabled(false);
@@ -3697,7 +3771,10 @@ static jboolean bounceOfflineWavImpl(
 
     int64_t remaining = totalFrames;
     while (remaining > 0) {
-        const int32_t chunk = static_cast<int32_t>(std::min<int64_t>(remaining, kBlock));
+        const auto written=totalFrames-remaining;
+        if(written==programFrames)h->engine.beginOfflineTail();
+        const auto untilBoundary=written<programFrames ? programFrames-written : remaining;
+        const int32_t chunk=static_cast<int32_t>(std::min<int64_t>(untilBoundary,kBlock));
         h->engine.renderInterleaved(floatBuf.data(), chunk);
         const int32_t sampleCount = chunk * 2;
         if (bitsPerSample == 32) {
@@ -3736,6 +3813,11 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
     JNIEnv* env, jobject, jlong handle, jstring outputPath,
     jdouble bpm, jdouble durationBeats, jint sampleRate) {
     return bounceOfflineWavImpl(env, handle, outputPath, bpm, durationBeats, sampleRate, 16);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeBounceMixTap(JNIEnv* env,jobject,jlong handle,jstring path,jdouble bpm,jdouble beats,jint rate,jint depth,jint tap,jdouble tail) {
+    return bounceOfflineWavImpl(env,handle,path,bpm,beats,rate,depth,tap,tail);
 }
 
 JNIEXPORT jboolean JNICALL

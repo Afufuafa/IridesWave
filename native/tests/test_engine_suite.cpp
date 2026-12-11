@@ -747,7 +747,278 @@ static void testDynamicTrackGrowthBeyond16() {
     std::cout << "[PASS] DynamicTrackGrowthBeyond16 (tracks=" << kNumTestTracks << ", energy=" << energy << ")\n";
 }
 
+// v0.4.5 reference: dry stereo + isolated echo/reverb tails from the same short clip.
+// Golden window energies are captured on the unmodified legacy engine (before graph work).
+static void testLegacyMixerBaseline() {
+    for (int mode = 0; mode < 5; ++mode) {
+        DawEngine engine;
+        engine.prepare(48000.0, 256);
+        engine.setLoopEnabled(false);
+        auto* tr = engine.getTrack(engine.addTrack("Reference", 0));
+        tr->setVolume(0.8f);
+        tr->setPan(-0.25f);
+        tr->setSendLevel(0, mode == 1 ? 0.6f : 0.0f);
+        tr->setSendLevel(1, mode == 2 ? 0.6f : 0.0f);
+        if (mode == 3) {
+            auto env = std::make_shared<TrackAutomationSet>();
+            env->lanes[TrackAutomationSet::kSendDelay] = {{0.0, 0.6f}};
+            tr->setTrackAutomation(env);
+        }
+        if (mode == 4) {
+            engine.getTrack(engine.addTrack("Solo silent source", 0))->setSolo(true);
+        }
+        auto pcm = std::make_shared<std::vector<int16_t>>(2048);
+        for (size_t i = 0; i < pcm->size(); ++i) (*pcm)[i] = (i % 96 < 48) ? 3200 : -3200;
+        AudioClipData clip;
+        clip.startBeat = 0; clip.lengthBeats = 2048.0 / 24000; clip.sampleRate = 48000;
+        clip.left = pcm; clip.right = pcm; clip.gain = 1;
+        tr->setAudioClips(std::make_shared<std::vector<AudioClipData>>(1, clip));
+        engine.play();
+        double l = 0, r = 0, tail = 0;
+        float buf[512];
+        for (int b = 0; b < 200; ++b) {
+            engine.renderInterleaved(buf, 256);
+            for (int i = 0; i < 256; ++i) {
+                double a = buf[2*i], c = buf[2*i+1];
+                if (b < 8) { l += a*a; r += c*c; }
+                if (b >= 12) tail += a*a+c*c;
+            }
+        }
+        std::cout << "LegacyReference " << mode << ": " << l << " " << r << " " << tail << "\n";
+        constexpr double reference[][3] = {
+            {6.53263, 2.95688, 0.0}, {6.53263, 2.95688, 2.30905},
+            {6.44345, 2.95280, 0.0718556}, {6.53263, 2.95688, 2.30905},
+            {0.0166372, 0.0166372, 0.0}
+        };
+        EXPECT_TRUE(std::isfinite(l+r+tail));
+        EXPECT_NEAR(l, reference[mode][0], 0.0005);
+        EXPECT_NEAR(r, reference[mode][1], 0.0005);
+        EXPECT_NEAR(tail, reference[mode][2], 0.0002);
+    }
+}
+
+static std::vector<float> renderNestedMix(bool group, bool mute, bool workers, int sendMode = 0) {
+    DawEngine e; e.prepare(48000, 256); e.setLoopEnabled(false); e.setParallelProcessingEnabled(workers);
+    for (int i=0;i<2;++i) {
+        auto* t=e.getTrack(e.addTrack("Source",0));
+        auto pcm=std::make_shared<std::vector<int16_t>>(8192);
+        for (size_t f=0; f<pcm->size(); ++f) (*pcm)[f]=((f%64)<32?1:-1)*(i+1)*700;
+        AudioClipData clip; clip.startBeat=0; clip.lengthBeats=1; clip.sampleRate=48000; clip.left=pcm; clip.right=pcm;
+        t->setAudioClips(std::make_shared<std::vector<AudioClipData>>(1,clip));
+        t->setVolume(sendMode ? 0.f : 1.f);
+    }
+    if (group) {
+        auto graph=std::make_unique<MixGraph>(); graph->tracks.resize(2); graph->buses.resize(2);
+        for (auto& route:graph->tracks) {route.output=0; if(sendMode) route.sends.push_back({1,1.f,sendMode==1});}
+        graph->buses[0].route.output=1; graph->buses[0].mute=mute;
+        EXPECT_TRUE(e.setMixGraph(std::move(graph)));
+        auto bad=std::make_unique<MixGraph>(); bad->tracks.resize(2); bad->buses.resize(1); bad->buses[0].route.output=0;
+        EXPECT_TRUE(!e.setMixGraph(std::move(bad)));
+    }
+    e.play(); std::vector<float> samples(8192*2); for(int i=0;i<8192;i+=256)e.renderInterleaved(samples.data()+i*2,256);
+    return samples;
+}
+
+static void testNestedMix() {
+    auto direct=renderNestedMix(false,false,false);
+    auto grouped=renderNestedMix(true,false,false);
+    auto parallel=renderNestedMix(true,false,true);
+    auto muted=renderNestedMix(true,true,false);
+    auto pre=renderNestedMix(true,true,false,1), post=renderNestedMix(true,true,false,2);
+    double preEnergy=0, postEnergy=0, dryEnergy=0;
+    for(size_t i=2048;i<direct.size();++i){
+        EXPECT_NEAR(direct[i],grouped[i],1e-6); EXPECT_NEAR(direct[i],parallel[i],1e-6);
+        EXPECT_NEAR(muted[i],0.f,1e-6); dryEnergy+=direct[i]*direct[i];
+        preEnergy+=pre[i]*pre[i]; postEnergy+=post[i]*post[i];
+    }
+    EXPECT_TRUE(dryEnergy>1.0 && preEnergy>1.0 && postEnergy<0.00001);
+}
+
+static void testReturnSoloIsolation() {
+    // Two tracks feed Master. Soloing a return must keep its feeder's send,
+    // not its dry signal or a sibling source. A downstream group must pass it once.
+    MixGraph g; g.buses.resize(3); g.buses[0].solo=true; g.buses[0].route.output=2;
+    g.buffers.resize(3);g.prepareSolo();g.prepareLive();
+    StereoBuffer output; auto master=output.view(16);
+    MixRouteSpec route;route.sends={{0,.5f,false},{1,.75f,false}};
+    StereoBuffer src;auto v=src.view(16);v.left[0]=1;v.right[0]=-1;
+    EXPECT_TRUE(!g.allowEdge(-1,false));g.send(route,false,v);
+    ProcessContext ctx;ctx.numFrames=16;g.processBuses(master,ctx);
+    EXPECT_NEAR(master.left[0],.5f,1e-7);EXPECT_NEAR(master.right[0],-.5f,1e-7);
+}
+
+static void testRebuildKeepsInsertTails() {
+    DawEngine e;e.prepare(48000,256);e.setLoopEnabled(false);
+    auto* tr=e.getTrack(e.addTrack("src",0));
+    auto pcm=std::make_shared<std::vector<int16_t>>(128,0);(*pcm)[32]=16000;
+    AudioClipData c;c.startBeat=0;c.lengthBeats=.125;c.sampleRate=48000;c.left=pcm;c.right=pcm;
+    tr->setAudioClips(std::make_shared<std::vector<AudioClipData>>(1,c));
+    auto build=[&](const char* id,float send){
+        auto g=std::make_unique<MixGraph>();g->tracks.resize(1);g->tracks[0].output=0;g->tracks[0].sends.push_back({1,send,false});
+        g->buses.resize(2);g->buses[0].inserts.push_back(std::make_shared<StereoDelayNode>(true));return g;
+    };
+    EXPECT_TRUE(e.setMixGraph(build("a",.5f)));e.play();float audio[512];
+    for(int i=0;i<4;++i)e.renderInterleaved(audio,256);
+    // Same plugin in the same slot on a rebuilt graph must keep ringing.
+    EXPECT_TRUE(e.setMixGraph(build("b",.5f)));EXPECT_TRUE(e.setMixBusControls(0,1,0,1,false,true));
+    float tail=0;for(int i=0;i<200;++i){e.renderInterleaved(audio,256);tail=std::max(tail,e.mixerMeters()[1].peakL);}
+    EXPECT_TRUE(tail>.001f);
+    // A different plugin in that slot legitimately starts empty.
+    auto other=build("c",.5f);other->buses[0].inserts[0]=std::make_shared<SimpleReverbNode>(true);
+    EXPECT_TRUE(e.setMixGraph(std::move(other)));float fresh=0;
+    for(int i=0;i<200;++i){e.renderInterleaved(audio,256);fresh=std::max(fresh,e.mixerMeters()[1].peakL);}
+    EXPECT_TRUE(fresh<.0001f);
+}
+
+static void testSendControlsLive() {
+    MixGraph g; g.tracks.resize(1); g.buses.resize(2); g.buffers.resize(2);
+    g.tracks[0].output=0; g.tracks[0].sends.push_back({1,1.f,false});
+    g.prepareLive(); g.prepareSolo();
+    StereoBuffer out; auto master=out.view(16);
+    StereoBuffer src; auto v=src.view(16);
+    auto feed=[&]{ g.clearInputs(16); master.clear(); v.clear(); v.left[15]=1; v.right[15]=1; g.send(g.tracks[0],false,v); };
+    feed();
+    EXPECT_NEAR(g.buffers[1].view(16).left[15],1.f,1e-6); EXPECT_NEAR(g.buffers[1].view(16).right[15],1.f,1e-6);
+    auto& s=g.tracks[0].sends[0];
+    EXPECT_TRUE(s.ctl!=nullptr);
+    // Balance acts on the sent copy only, and the ramp lands exactly on the new gains by block end.
+    s.ctl->gain.store(.5f); s.ctl->pan.store(-1.f); feed();
+    EXPECT_NEAR(g.buffers[1].view(16).left[15],.5f,1e-6); EXPECT_NEAR(g.buffers[1].view(16).right[15],0.f,1e-6);
+    EXPECT_NEAR(g.buffers[1].view(16).left[0],0.f,1e-6);
+    s.ctl->gain.store(0.f); feed();
+    EXPECT_NEAR(g.buffers[1].view(16).left[15],0.f,1e-6);
+    // Engine surface: range and index checks, no rebuild required.
+    DawEngine e; e.prepare(48000,256); e.addTrack("t");
+    auto gr=std::make_unique<MixGraph>(); gr->tracks.resize(1); gr->buses.resize(1); gr->tracks[0].sends.push_back({0,1.f,false});
+    EXPECT_TRUE(e.setMixGraph(std::move(gr)));
+    EXPECT_TRUE(!e.setMixSendControls(0,true,0,2.f,0.f));
+    EXPECT_TRUE(!e.setMixSendControls(0,true,0,.5f,1.5f));
+    EXPECT_TRUE(!e.setMixSendControls(0,true,1,.5f,0.f));
+    EXPECT_TRUE(e.setMixSendControls(0,true,0,.5f,-1.f));
+    EXPECT_TRUE(!e.setMixSendControls(7,true,0,.5f,0.f));
+}
+
+static void testBusTailAcrossFaderChange() {
+    DawEngine engine; engine.prepare(48000,256);
+    auto* track=engine.getTrack(engine.addTrack("impulse",0));
+    auto pcm=std::make_shared<std::vector<int16_t>>(128,0); (*pcm)[32]=16000;
+    AudioClipData clip;clip.startBeat=0;clip.lengthBeats=.125;clip.sampleRate=48000;clip.left=pcm;clip.right=pcm;
+    track->setAudioClips(std::make_shared<std::vector<AudioClipData>>(1,clip));
+    auto graph=std::make_unique<MixGraph>();graph->tracks.resize(1);graph->tracks[0].output=0;graph->buses.resize(1);
+    graph->buses[0].inserts.push_back(std::make_shared<StereoDelayNode>(true));
+    EXPECT_TRUE(engine.setMixGraph(std::move(graph)));engine.play();float audio[512];engine.renderInterleaved(audio,256);
+    EXPECT_TRUE(engine.setMixBusControls(0,.6f,0,1,false,false));
+    float tail=0;for(int i=0;i<300;++i){engine.renderInterleaved(audio,256);auto meters=engine.mixerMeters();EXPECT_TRUE(meters.size()==3);tail=std::max(tail,meters[1].peakL);}
+    EXPECT_TRUE(tail>.001f);
+}
+
+static std::vector<float> automationStem(int tap,float masterGain,bool workers) {
+    DawEngine e;e.prepare(48000,128);e.setBpm(120);e.setMasterVolume(masterGain);e.setLoopEnabled(false);
+    for(int t=0;t<2;t++){
+        auto* tr=e.getTrack(e.addTrack("src",0));auto pcm=std::make_shared<std::vector<int16_t>>(48000);
+        for(size_t i=0;i<pcm->size();i++)(*pcm)[i]=(i%64<32?1:-1)*3000;
+        AudioClipData c;c.startBeat=0;c.lengthBeats=2;c.sampleRate=48000;c.left=pcm;c.right=pcm;
+        tr->setAudioClips(std::make_shared<std::vector<AudioClipData>>(1,c));
+    }
+    auto g=std::make_unique<MixGraph>();g->tracks.resize(2);g->buses.resize(2);
+    g->tracks[0].output=0;g->tracks[1].output=1;
+    g->buses[0].route.fader.points={{.25,1.f},{.5,0.f},{1.,0.f}};
+    EXPECT_TRUE(e.setMixGraph(std::move(g)));EXPECT_TRUE(!e.selectOfflineTap(123));EXPECT_TRUE(e.selectOfflineTap(tap));
+    e.setParallelProcessingEnabled(workers);e.play();std::vector<float> out(32768*2);
+    for(int i=0;i<32768;i+=128)e.renderInterleaved(out.data()+2*i,128);return out;
+}
+static void testOfflineTapAndAutomation() {
+    auto stem=automationStem(0,0,false), live=automationStem(0,1,true), other=automationStem(1,0,false);
+    double early=0,late=0,sibling=0;
+    for(int i=0;i<32768;i++){EXPECT_NEAR(stem[2*i],live[2*i],1e-6f);if(i>1024&&i<4096)early+=std::abs(stem[2*i]);if(i>16000){late+=std::abs(stem[2*i]);sibling+=std::abs(other[2*i]);}}
+    EXPECT_TRUE(early>1 && late<.0001 && sibling>1);
+}
+
+static void testExternalDetector() {
+    StudioCompressorNode comp; comp.prepare(48000,128); comp.setParameter(0,-24); comp.setParameter(1,8); comp.setParameter(2,0); comp.setParameter(4,0);
+    StereoBuffer main, key; auto v=main.view(128), k=key.view(128); ProcessContext ctx; ctx.numFrames=128;ctx.detector=&k;
+    std::fill_n(k.left,128,1.f);std::fill_n(k.right,128,-1.f);
+    for(int b=0;b<16;++b) comp.process(v,ctx);
+    EXPECT_TRUE(comp.gainReductionDb()>15); EXPECT_NEAR(v.left[127],0,1e-9); EXPECT_NEAR(v.right[127],0,1e-9);
+    std::fill_n(v.left,128,.02f);std::fill_n(v.right,128,.02f);comp.process(v,ctx);EXPECT_TRUE(v.left[127]>0 && v.left[127]<.005f);
+    comp.reset();ctx.detector=nullptr;std::fill_n(v.left,128,.02f);std::fill_n(v.right,128,.02f);comp.process(v,ctx);EXPECT_NEAR(v.left[127],.02f,1e-6);
+}
+
+// Explicit algorithmic latency, unlike a musical echo whose delay is intentional.
+class FixedLatencyProbe final : public AudioNode {
+    int d_, pos_{0}; std::vector<float> ring_;
+public:
+    explicit FixedLatencyProbe(int frames):d_(frames),ring_(frames){}
+    int getLatencySamples() const noexcept override{return d_;}
+    const char* getName() const noexcept override{return "Test latency";}
+    const char* getPluginId() const noexcept override{return "test:latency";}
+    NodeKind getKind() const noexcept override{return NodeKind::AudioEffect;}
+    void prepare(double,int32_t) override{}
+    void process(StereoBufferView& a,const ProcessContext&) noexcept override{for(int i=0;i<a.numFrames;++i){std::swap(a.left[i],ring_[pos_]);pos_=(pos_+1)%d_;}}
+};
+static void testLatencyRefreshOnBypass() {
+    DawEngine e;e.prepare(48000,128);e.setLoopEnabled(false);
+    auto delay=std::make_shared<FixedLatencyProbe>(17);
+    for(int t=0;t<2;++t){auto* tr=e.getTrack(e.addTrack("test"));auto pcm=std::make_shared<std::vector<int16_t>>(8192);
+        for(size_t i=0;i<pcm->size();++i)(*pcm)[i]=((i%64<32)?3000:-3000)*(t?1:-1);
+        AudioClipData c;c.startBeat=0;c.lengthBeats=2;c.sampleRate=48000;c.left=pcm;c.right=std::make_shared<std::vector<int16_t>>(8192,0);
+        tr->setAudioClips(std::make_shared<std::vector<AudioClipData>>(1,c));if(t==0)tr->setDevice(1,delay);
+    }
+    EXPECT_TRUE(e.refreshMixLatency());e.play();float a[256];
+    for(int phase=0;phase<2;++phase){
+        if(phase){delay->setBypassed(true);EXPECT_TRUE(e.refreshMixLatency());}
+        for(int i=0;i<20;++i){e.renderInterleaved(a,128);if(i>14)for(float x:a)EXPECT_TRUE(std::abs(x)<.0001f);}
+    }
+}
+static void testPdcImpulseAndDetector() {
+    MixGraph g;g.tracks.resize(2);g.buses.resize(2);g.buffers.resize(2);
+    g.tracks[0].output=0;g.buses[0].route.output=1;
+    g.buses[0].inserts.push_back(std::make_shared<FixedLatencyProbe>(17));
+    g.buses[1].inserts.push_back(std::make_shared<FixedLatencyProbe>(3));
+    auto comp=std::make_shared<StudioCompressorNode>();g.buses[1].inserts.push_back(comp);
+    comp->setBypassed(true); // inspect the key independently of gain reduction
+    g.tracks[1].detectors.push_back({1,1,1,true});g.prepareLive();g.prepareSolo();
+    EXPECT_TRUE(g.preparePdc({0,0}));EXPECT_TRUE(g.masterArrival==20);
+    int absolute=0;for(int n:{7,5,11,13}){
+        StereoBuffer a,b,m;auto wet=a.view(n),dry=b.view(n),out=m.view(n);g.clearInputs(n);
+        if(absolute==0){wet.left[0]=1;dry.left[0]=-1;}
+        g.tracks[0].direct.add(g.destination(0,out),wet,1,1);g.tracks[1].direct.add(out,dry,1,1);
+        g.send(g.tracks[1],true,dry);ProcessContext ctx;ctx.numFrames=n;g.processBuses(out,ctx);
+        for(int i=0;i<n;++i){EXPECT_NEAR(out.left[i],0,1e-8);EXPECT_NEAR(g.keys[1][1]->left[i],absolute+i==20?-1.f:0.f,1e-8);}absolute+=n;
+    }
+    EXPECT_TRUE(!g.preparePdc({262145,0}));
+}
+
+static void testBusDetectorRouting() {
+    MixGraph g;g.tracks.resize(1);g.buses.resize(2);g.buffers.resize(2);
+    auto comp=std::make_shared<StudioCompressorNode>();comp->prepare(48000,256);comp->setParameter(2,0);
+    g.buses[1].inserts.push_back(comp);g.tracks[0].detectors.push_back({1,0,1,true});
+    EXPECT_TRUE(g.valid());g.prepareLive();g.prepareSolo();
+    StereoBuffer src,out;auto source=src.view(256), dest=out.view(256);std::fill_n(source.left,256,1.f);
+    ProcessContext ctx;ctx.numFrames=256;
+    for(int i=0;i<8;++i){g.clearInputs(256);g.send(g.tracks[0],true,source);g.processBuses(dest,ctx);}
+    EXPECT_TRUE(comp->gainReductionDb()>5);EXPECT_NEAR(dest.left[127],0,1e-8);
+    g.clearInputs(256);EXPECT_NEAR(g.keys[1][0]->left[127],0,1e-8);
+    g.buses[1].route.detectors.push_back({1,0,1,true});EXPECT_TRUE(!g.valid());
+}
+
+static void testPrepareWhileRendering() {
+    DawEngine e; e.prepare(48000,256);e.addTrack("source");e.addTrack("second");e.setParallelProcessingEnabled(true);e.play();
+    std::atomic<int> blocks{0};std::atomic<bool> done{false}, finite{true};
+    std::thread render([&]{float audio[512];while(!done.load()){e.renderInterleaved(audio,256);for(float x:audio) if(!std::isfinite(x)) finite=false;++blocks;}});
+    while(!blocks.load())std::this_thread::yield();
+    for(int i=0;i<64;++i){e.prepare(i%2?48000:44100,256);auto g=std::make_unique<MixGraph>();g->tracks.resize(2);g->buses.resize(1);g->tracks[0].output=0;EXPECT_TRUE(e.setMixGraph(std::move(g)));}
+    done=true;render.join(); EXPECT_TRUE(finite.load());
+}
+
 int main() {
+    testLatencyRefreshOnBypass();testOfflineTapAndAutomation();testPdcImpulseAndDetector();testExternalDetector();testBusDetectorRouting();testPrepareWhileRendering();
+    testReturnSoloIsolation();
+    testRebuildKeepsInsertTails();
+    testSendControlsLive();
+    testBusTailAcrossFaderChange();
+    testNestedMix();
+    testLegacyMixerBaseline();
     std::cout << "=== IridesWave Core Engine Verification Suite ===\n";
     testLockFreeRingBuffer();
     testMidi2UmpRoundtrip();

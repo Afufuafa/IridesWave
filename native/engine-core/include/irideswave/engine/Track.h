@@ -1,4 +1,5 @@
 #pragma once
+#include "irideswave/engine/MixLane.h"
 
 #include <array>
 #include <atomic>
@@ -230,6 +231,11 @@ public:
                                        bool transportDiscontinuity,
                                        const MidiEventBuffer* liveMidiIn) noexcept;
 
+    // Non-owning: bound only while render is quiescent; owned by current MixGraph.
+    void bindMixLanes(const MixLane* f,const MixLane* p) noexcept { faderLane_=f;panLane_=p; }
+    void setInputTrim(float trim) noexcept { inputTrim_.store(trim, std::memory_order_relaxed); }
+    StereoBufferView preFaderView(int frames) noexcept { return scratchAudio_.view(lastBlockSkipped_ ? 0 : frames); }
+
     IRIDES_RT_SAFE void mixToBuses(int32_t numFrames,
                                    StereoBufferView& masterBus,
                                    StereoBufferView* returnBuses,
@@ -314,6 +320,9 @@ private:
     std::array<WsolaSlot, kMaxWsolaSlots> wsolaSlots_{};
     uint64_t wsolaUsageCounter_{0};
 
+    const MixLane* faderLane_{nullptr};
+    const MixLane* panLane_{nullptr};
+    std::atomic<float> inputTrim_{1.f};
     std::atomic<float> volume_{0.85f};
     std::atomic<float> pan_{0.0f};
     std::atomic<bool> muted_{false};

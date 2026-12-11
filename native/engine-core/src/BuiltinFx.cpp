@@ -527,6 +527,7 @@ void StudioCompressorNode::prepare(double sampleRate, int32_t) {
 }
 
 void StudioCompressorNode::reset() noexcept {
+    reductionDb_.store(0.f,std::memory_order_relaxed);
     envDb_ = -60.0f;
 }
 
@@ -543,9 +544,10 @@ void StudioCompressorNode::process(StereoBufferView& audio, const ProcessContext
     const float atkCoeff = static_cast<float>(std::exp(-1.0 / (atkSec * sr)));
     const float relCoeff = static_cast<float>(std::exp(-1.0 / (relSec * sr)));
     const float slope = 1.0f - (1.0f / ratio);
-
+    const auto& key = ctx.detector ? *ctx.detector : audio;
+    float maxReduction = 0.f;
     for (int32_t i = 0; i < audio.numFrames; ++i) {
-        const float peak = std::max(std::fabs(audio.left[i]), std::fabs(audio.right[i]));
+        const float peak = i < key.numFrames && key.left && key.right ? std::max(std::fabs(key.left[i]), std::fabs(key.right[i])) : 0.f;
         const float inDb = 20.0f * std::log10(std::max(peak, 1e-4f));
         const float coeff = (inDb > envDb_) ? atkCoeff : relCoeff;
         envDb_ = coeff * envDb_ + (1.0f - coeff) * inDb;
@@ -553,11 +555,13 @@ void StudioCompressorNode::process(StereoBufferView& audio, const ProcessContext
 
         const float overDb = std::max(0.0f, envDb_ - thresh);
         const float grDb = -overDb * slope;
+        maxReduction = std::max(maxReduction,-grDb);
         const float gain = std::pow(10.0f, grDb / 20.0f) * makeupLin;
 
         audio.left[i]  = std::clamp(audio.left[i] * gain, -4.0f, 4.0f);
         audio.right[i] = std::clamp(audio.right[i] * gain, -4.0f, 4.0f);
     }
+    reductionDb_.store(maxReduction,std::memory_order_relaxed);
 }
 
 ParameterDescriptor StudioCompressorNode::getParameterDescriptor(int32_t index) const {

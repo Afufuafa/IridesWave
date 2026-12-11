@@ -1,0 +1,842 @@
+package com.irideswave.app.ui.components
+
+import android.os.SystemClock
+import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.FolderCopy
+import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.Piano
+import androidx.compose.material.icons.filled.RecordVoiceOver
+import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.uiButton
+import com.irideswave.app.ui.theme.uiSpacing
+import com.irideswave.model.*
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.log10
+import kotlin.math.pow
+import kotlin.math.sin
+
+// Travel is logarithmic (-60 dB .. +3.5 dB) so the usable mix range is not squeezed into the top quarter.
+private const val FaderMinDb = -60f
+private const val FaderMaxDb = 3.52f
+private const val DoubleTapMs = 300L
+
+private fun faderPos(v: Float): Float =
+    if (v <= 0.001f) 0f else ((20f * log10(v) - FaderMinDb) / (FaderMaxDb - FaderMinDb)).coerceIn(0f, 1f)
+
+private fun faderValue(pos: Float): Float =
+    if (pos <= 0.004f) 0f else 10f.pow((pos * (FaderMaxDb - FaderMinDb) + FaderMinDb) / 20f).coerceIn(0f, 1.5f)
+
+private fun dbLabel(v: Float): String = if (v <= 0.001f) "-∞" else "%+.1f".format(20f * log10(v))
+private fun dbToLinear(db: Double): Float = if (db <= -59.5) 0f else 10.0.pow(db / 20.0).toFloat().coerceIn(0f, 1.5f)
+private fun panLabel(v: Float): String = when {
+    abs(v) < 0.05f -> "C"
+    v < 0f -> "${(-v * 50).toInt()}L"
+    else -> "${(v * 50).toInt()}R"
+}
+
+/** False while a docking workspace keeps this panel composed but hidden; the mixer then stops polling. */
+val LocalDockPanelActive = staticCompositionLocalOf { true }
+
+private enum class StripKind { TRACK, GROUP, RETURN, MASTER }
+
+private data class Strip(
+    val id: String, val name: String, val color: Color, val kind: StripKind, val route: MixRoute,
+    val volume: Float, val pan: Float, val muted: Boolean, val solo: Boolean,
+    val inserts: List<DeviceModel>, val meter: Int,
+    val icon: ImageVector, val iconTint: Color, val badge: String
+)
+
+private fun isTrackId(p: DawProjectModel, id: String) = p.tracks.any { it.trackUid == id }
+
+private fun withTrack(p: DawProjectModel, id: String, f: (TrackModel) -> TrackModel) =
+    p.copy(tracks = p.tracks.map { if (it.trackUid == id) f(it) else it })
+
+private fun withBus(p: DawProjectModel, id: String, f: (MixBus) -> MixBus) =
+    p.copy(mixBuses = p.mixBuses.map { if (it.id == id) f(it) else it })
+
+private fun withRoute(p: DawProjectModel, id: String, f: (MixRoute) -> MixRoute) =
+    if (isTrackId(p, id)) withTrack(p, id) { it.copy(mixRoute = f(it.mixRoute)) }
+    else withBus(p, id) { it.copy(route = f(it.route)) }
+
+private fun withVolume(p: DawProjectModel, id: String, v: Float) =
+    if (isTrackId(p, id)) withTrack(p, id) { it.copy(volume = v) } else withBus(p, id) { it.copy(volume = v) }
+
+private fun withPan(p: DawProjectModel, id: String, v: Float) =
+    if (isTrackId(p, id)) withTrack(p, id) { it.copy(pan = v) } else withBus(p, id) { it.copy(pan = v) }
+
+private fun routeIsValid(p: DawProjectModel, id: String, f: (MixRoute) -> MixRoute): Boolean {
+    val next = withRoute(p, id, f)
+    return MixerRouting.orderedBuses(next.mixBuses, next.tracks.map { it.mixRoute }) != null
+}
+
+/** FX occupy only slots left free by the track's instrument / plugin devices. */
+private fun freeFxSlots(t: TrackModel): List<Int> =
+    (0..7).filter { slot -> t.devices.none { it.slotIndex == slot } && (t.isAudioTrack || slot != 0) }
+
+private fun withTrackFx(t: TrackModel, fx: List<DeviceModel>): TrackModel {
+    val fixed = t.devices.filter { it.backend != DeviceBackend.BUILTIN_FX }
+    val slots = freeFxSlots(t)
+    if (slots.isEmpty()) return t
+    return t.copy(devices = (fixed + fx.take(slots.size).mapIndexed { i, d -> d.copy(slotIndex = slots[i]) }).sortedBy { it.slotIndex })
+}
+
+private fun withInserts(p: DawProjectModel, strip: Strip, chain: List<DeviceModel>): DawProjectModel = when (strip.kind) {
+    StripKind.MASTER -> p.copy(masterInserts = chain.mapIndexed { i, d -> d.copy(slotIndex = i) })
+    StripKind.TRACK -> withTrack(p, strip.id) { withTrackFx(it, chain) }
+    else -> withBus(p, strip.id) { it.copy(devices = chain.mapIndexed { i, d -> d.copy(slotIndex = i) }) }
+}
+
+private fun insertRoom(p: DawProjectModel, strip: Strip): Int = when (strip.kind) {
+    StripKind.TRACK -> p.tracks.firstOrNull { it.trackUid == strip.id }?.let { freeFxSlots(it).size - strip.inserts.size } ?: 0
+    else -> 8 - strip.inserts.size
+}
+
+private val builtinFx: List<String> = with(DemoProjectFactory) {
+    listOf(BUILTIN_COMP_PLUGIN_ID, BUILTIN_EQ3_PLUGIN_ID, BUILTIN_REVERB_PLUGIN_ID, BUILTIN_DELAY_PLUGIN_ID,
+        BUILTIN_FILTER_PLUGIN_ID, BUILTIN_CHORUS_PLUGIN_ID, BUILTIN_DRIVE_PLUGIN_ID)
+}
+
+@Composable
+private fun MixPill(text: String, active: Boolean = false, onClick: () -> Unit) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(13.dp)
+    Box(
+        modifier = Modifier
+            .height(uiButton(26.dp))
+            .clip(shape)
+            .background(if (active) p.accentPrimary.copy(alpha = 0.22f) else p.bgSurface.copy(alpha = 0.85f))
+            .glassBorder(shape)
+            .clickable(onClick = onClick)
+            .padding(horizontal = uiSpacing(9.dp)),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(text, color = if (active) p.textPrimary else p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
+@Composable
+private fun MixMenu(label: String, active: Boolean = false, choices: List<Pair<String, () -> Unit>>) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    var opened by remember { mutableStateOf(false) }
+    Box {
+        MixPill(label, active) { opened = true }
+        StudioDropdownMenu(expanded = opened, onDismissRequest = { opened = false }) {
+            if (choices.isEmpty()) {
+                DropdownMenuItem(text = { Text(s.mixerNoTarget, color = p.textMuted, fontSize = 12.sp) }, onClick = { opened = false })
+            }
+            choices.forEach { (name, run) ->
+                DropdownMenuItem(text = { Text(name, color = p.textPrimary, fontSize = 12.sp) }, onClick = { opened = false; run() })
+            }
+        }
+    }
+}
+
+/**
+ * Rotary control for strip values. Drag up/down to turn, double-tap for [default], tap the
+ * readout to type an exact value. [onLive] follows the gesture, [onCommit] fires once per gesture.
+ */
+@Composable
+private fun MixKnob(
+    value: Float,
+    min: Float,
+    max: Float,
+    default: Float,
+    accent: Color,
+    bipolar: Boolean,
+    valueText: (Float) -> String,
+    onLive: ((Float) -> Unit)?,
+    onCommit: (Float) -> Unit,
+    modifier: Modifier = Modifier,
+    knobSize: Dp = 34.dp
+) {
+    val p = LocalStudioPalette.current
+    val span = (max - min).coerceAtLeast(1e-5f)
+    var draft by remember { mutableFloatStateOf(value) }
+    var dragging by remember { mutableStateOf(false) }
+    var typing by remember { mutableStateOf(false) }
+    var lastUpMs by remember { mutableLongStateOf(0L) }
+    val latestLive by rememberUpdatedState(onLive)
+    val latestCommit by rememberUpdatedState(onCommit)
+    val latestValue by rememberUpdatedState(value)
+    LaunchedEffect(value) { if (!dragging) draft = value }
+    val shown = if (dragging) draft else value
+    Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        Box(
+            modifier = Modifier
+                .size(knobSize)
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false)
+                        down.consume()
+                        if (SystemClock.uptimeMillis() - lastUpMs < DoubleTapMs) {
+                            lastUpMs = 0L
+                            do {
+                                val event = awaitPointerEvent()
+                                event.changes.forEach { it.consume() }
+                            } while (event.changes.any { it.pressed })
+                            val reset = default.coerceIn(min, max)
+                            draft = reset
+                            latestLive?.invoke(reset)
+                            latestCommit(reset)
+                            return@awaitEachGesture
+                        }
+                        dragging = true
+                        var norm = ((draft - min) / span).coerceIn(0f, 1f)
+                        var lastY = down.position.y
+                        var moved = false
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                            if (!change.pressed) break
+                            change.consume()
+                            if (abs(lastY - change.position.y) > 3.dp.toPx()) moved = true
+                            norm = (norm + (lastY - change.position.y) / 140f).coerceIn(0f, 1f)
+                            lastY = change.position.y
+                            draft = min + norm * span
+                            latestLive?.invoke(draft)
+                        }
+                        dragging = false
+                        // Only a stationary tap arms the double-tap reset; two quick drags must not reset.
+                        lastUpMs = if (moved) 0L else SystemClock.uptimeMillis()
+                        if (draft != latestValue) latestCommit(draft)
+                    }
+                }
+        ) {
+            Canvas(Modifier.fillMaxSize()) {
+                val pad = 3.dp.toPx()
+                val stroke = 3.dp.toPx()
+                val topLeft = Offset(pad, pad)
+                val arcSize = Size(size.width - pad * 2, size.height - pad * 2)
+                val center = Offset(size.width / 2f, size.height / 2f)
+                val radius = size.minDimension / 2f - pad
+                drawCircle(p.bgDeepest.copy(alpha = 0.55f), radius - 2.dp.toPx(), center)
+                fun arc(color: Color, start: Float, sweep: Float) = drawArc(
+                    color = color, startAngle = start, sweepAngle = sweep, useCenter = false,
+                    topLeft = topLeft, size = arcSize, style = Stroke(width = stroke, cap = StrokeCap.Round)
+                )
+                arc(p.textMuted.copy(alpha = 0.22f), 135f, 270f)
+                val norm = ((shown - min) / span).coerceIn(0f, 1f)
+                val angleDeg = if (bipolar) {
+                    val sweep = 135f * ((shown - default) / (span / 2f)).coerceIn(-1f, 1f)
+                    if (abs(sweep) > 0.5f) arc(accent, 270f, sweep)
+                    270f + sweep
+                } else {
+                    if (norm > 0.001f) arc(accent, 135f, 270f * norm)
+                    135f + 270f * norm
+                }
+                val angle = angleDeg * PI / 180.0
+                drawLine(
+                    p.textPrimary,
+                    Offset(center.x + (cos(angle) * radius * 0.25f).toFloat(), center.y + (sin(angle) * radius * 0.25f).toFloat()),
+                    Offset(center.x + (cos(angle) * radius * 0.72f).toFloat(), center.y + (sin(angle) * radius * 0.72f).toFloat()),
+                    strokeWidth = 2.dp.toPx(), cap = StrokeCap.Round
+                )
+            }
+        }
+        Text(
+            valueText(shown), color = p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 8.sp, maxLines = 1,
+            modifier = Modifier.clip(StudioRoundedShape(4.dp)).clickable { typing = true }.padding(horizontal = 2.dp, vertical = 1.dp)
+        )
+    }
+    if (typing) NumericInputDialog(
+        title = if (bipolar) LocalStrings.current.mixerPan else LocalStrings.current.mixerSendLevel,
+        initialText = if (bipolar) "${(value * 50).toInt()}" else "%.1f".format(20f * log10(value.coerceAtLeast(1e-4f))),
+        unit = if (bipolar) "" else "dB",
+        onConfirm = { v ->
+            val next = if (bipolar) (v / 50.0).toFloat().coerceIn(min, max) else dbToLinear(v).coerceIn(min, max)
+            onLive?.invoke(next)
+            onCommit(next)
+        },
+        onDismiss = { typing = false }
+    )
+}
+
+/**
+ * Channel fader. Drag to ride the level, tap to jump, double-tap for 0 dB.
+ * [onLive] reports the draft on every pointer event so the dB readout follows the thumb.
+ */
+@Composable
+private fun MixerFader(
+    value: Float, accent: Color, onLive: (Float) -> Unit, onRelease: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    // Draft state is NOT keyed on `value`: the engine call inside the gesture updates the committed
+    // value on every pointer event, and `remember(value)` would then recreate the state mid-drag.
+    var draft by remember { mutableFloatStateOf(value) }
+    var dragging by remember { mutableStateOf(false) }
+    var lastUpMs by remember { mutableLongStateOf(0L) }
+    var tapJob by remember { mutableStateOf<Job?>(null) }
+    var pendingTap by remember { mutableStateOf<Float?>(null) }
+    val scope = rememberCoroutineScope()
+    val latestLive by rememberUpdatedState(onLive)
+    val latestRelease by rememberUpdatedState(onRelease)
+    val latestValue by rememberUpdatedState(value)
+    LaunchedEffect(value) { if (!dragging) draft = value }
+    val shown = if (dragging) draft else value
+    Box(
+        modifier = modifier.pointerInput(Unit) {
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                down.consume()
+                val secondTap = SystemClock.uptimeMillis() - lastUpMs < DoubleTapMs
+                tapJob?.cancel()
+                tapJob = null
+                if (secondTap) {
+                    // Discard the first tap's pending commit so the reset is a single edit.
+                    pendingTap = null
+                    lastUpMs = 0L
+                    do {
+                        val event = awaitPointerEvent()
+                        event.changes.forEach { it.consume() }
+                    } while (event.changes.any { it.pressed })
+                    latestRelease(1f)
+                    return@awaitEachGesture
+                }
+                pendingTap?.let { v ->
+                    pendingTap = null
+                    if (v != latestValue) latestRelease(v)
+                }
+                dragging = true
+                val startY = down.position.y
+                var moved = false
+                fun apply(y: Float) {
+                    draft = faderValue((1f - y / size.height.toFloat()).coerceIn(0f, 1f))
+                    latestLive(draft)
+                }
+                apply(down.position.y)
+                while (true) {
+                    val event = awaitPointerEvent()
+                    val change = event.changes.firstOrNull { it.id == down.id } ?: break
+                    if (!change.pressed) break
+                    change.consume()
+                    if (abs(change.position.y - startY) > 6.dp.toPx()) moved = true
+                    apply(change.position.y)
+                }
+                dragging = false
+                if (moved) {
+                    lastUpMs = 0L
+                    if (draft != latestValue) latestRelease(draft)
+                } else {
+                    // A stationary tap waits out the double-tap window before committing.
+                    lastUpMs = SystemClock.uptimeMillis()
+                    val v = draft
+                    pendingTap = v
+                    tapJob = scope.launch {
+                        delay(DoubleTapMs)
+                        pendingTap = null
+                        if (v != latestValue) latestRelease(v)
+                    }
+                }
+            }
+        }
+    ) {
+        Canvas(Modifier.fillMaxSize()) {
+            val trackW = 8.dp.toPx()
+            val cx = size.width / 2f
+            val thumbH = 14.dp.toPx()
+            val thumbW = size.width.coerceAtMost(34.dp.toPx())
+            drawRoundRect(p.bgDeepest, Offset(cx - trackW / 2f, 0f), Size(trackW, size.height), CornerRadius(trackW / 2f))
+            val y = (1f - faderPos(shown)) * size.height
+            val fillH = (size.height - y).coerceAtLeast(0f)
+            if (fillH > 0f) {
+                drawRoundRect(accent.copy(alpha = if (dragging) 0.95f else 0.70f), Offset(cx - trackW / 2f, y), Size(trackW, fillH), CornerRadius(trackW / 2f))
+            }
+            // dB ticks: unity is the reference line, everything else stays quiet.
+            listOf(3f, 0f, -6f, -12f, -24f, -36f, -48f).forEach { db ->
+                val ty = (1f - ((db - FaderMinDb) / (FaderMaxDb - FaderMinDb))) * size.height
+                val unity = db == 0f
+                drawLine(if (unity) p.textSecondary else p.textMuted.copy(alpha = 0.28f),
+                    Offset(0f, ty), Offset(if (unity) cx - trackW / 2f - 2.dp.toPx() else 5.dp.toPx(), ty),
+                    strokeWidth = if (unity) 1.5.dp.toPx() else 1.dp.toPx())
+            }
+            drawRoundRect(p.bgSurfaceHover, Offset(cx - thumbW / 2f, y - thumbH / 2f), Size(thumbW, thumbH), CornerRadius(4.dp.toPx()))
+            drawRoundRect(if (dragging) accent else p.textPrimary.copy(alpha = 0.85f),
+                Offset(cx - thumbW / 2f + 3.dp.toPx(), y - 1.dp.toPx()), Size(thumbW - 6.dp.toPx(), 2.dp.toPx()), CornerRadius(1.dp.toPx()))
+        }
+    }
+}
+
+@Composable
+private fun MixerMeter(meters: State<FloatArray>, channel: Int, modifier: Modifier = Modifier) {
+    val p = LocalStudioPalette.current
+    val hold = remember { floatArrayOf(0f, 0f) }
+    var clipped by remember(channel) { mutableStateOf(false) }
+    Canvas(modifier.clickable { clipped = false }) {
+        // Read in the draw phase only: the 25 Hz poll then invalidates this canvas instead of
+        // recomposing every strip in the panel.
+        val v = meters.value
+        val base = channel * 4
+        if (!clipped && ((v.getOrNull(base) ?: 0f) >= 1f || (v.getOrNull(base + 1) ?: 0f) >= 1f)) clipped = true
+        val led = 4.dp.toPx()
+        val body = (size.height - led - 2.dp.toPx()).coerceAtLeast(1f)
+        val gap = 2.dp.toPx()
+        val lane = ((size.width - gap) / 2f).coerceAtLeast(1f)
+        fun y(db: Float): Float = led + 2.dp.toPx() + body * (1f - ((db + 60f) / 66f).coerceIn(0f, 1f))
+        val bands = listOf(Triple(-60f, -12f, p.accentPlay), Triple(-12f, -3f, p.accentAmber), Triple(-3f, 6f, p.accentArm))
+        listOf(0f to 0, lane + gap to 1).forEach { (x, i) ->
+            val peak = v.getOrNull(base + i) ?: 0f
+            val rms = v.getOrNull(base + 2 + i) ?: 0f
+            hold[i] = if (peak >= hold[i]) peak else (hold[i] - 0.02f).coerceAtLeast(0f)
+            drawRoundRect(p.bgDeepest, Offset(x, led + 2.dp.toPx()), Size(lane, body), CornerRadius(2.dp.toPx()))
+            val peakDb = 20f * log10(peak.coerceAtLeast(1e-4f))
+            val rmsDb = 20f * log10(rms.coerceAtLeast(1e-4f))
+            bands.forEach { (lo, hi, color) ->
+                if (peakDb <= lo) return@forEach
+                val top = y(minOf(peakDb, hi))
+                val bottom = y(lo)
+                if (bottom > top) drawRect(color.copy(alpha = 0.45f), Offset(x, top), Size(lane, bottom - top))
+                if (rmsDb > lo) {
+                    val rmsTop = y(minOf(rmsDb, hi))
+                    if (bottom > rmsTop) drawRect(color, Offset(x, rmsTop), Size(lane, bottom - rmsTop))
+                }
+            }
+            if (hold[i] > 1e-3f) {
+                val hy = y(20f * log10(hold[i]))
+                drawRect(p.textPrimary.copy(alpha = 0.85f), Offset(x, hy - 0.75.dp.toPx()), Size(lane, 1.5.dp.toPx()))
+            }
+        }
+        drawRoundRect(if (clipped) p.accentArm else p.bgDeepest, Offset(0f, 0f), Size(size.width, led), CornerRadius(2.dp.toPx()))
+    }
+}
+
+@Composable
+private fun StripSection(title: String, content: @Composable ColumnScope.() -> Unit) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(8.dp)
+    Column(
+        modifier = Modifier.fillMaxWidth().clip(shape).background(p.bgDeepest.copy(alpha = 0.32f)).padding(4.dp),
+        verticalArrangement = Arrangement.spacedBy(3.dp)
+    ) {
+        Text(title, color = p.textMuted, fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
+        content()
+    }
+}
+
+@Composable
+private fun ChannelStrip(
+    project: DawProjectModel, strip: Strip, meters: State<FloatArray>, stripHeight: Dp,
+    selected: Boolean, previewGain: (String?, Float) -> Unit, previewPan: (String?, Float) -> Unit,
+    previewSend: (String, String, Float, Float) -> Unit,
+    onEdit: (DawProjectModel, String) -> Unit, onSelect: () -> Unit, onOpenSettings: () -> Unit
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val id = strip.id
+    val isMaster = strip.kind == StripKind.MASTER
+    val label = "Mix: ${strip.name}"
+    val buses = project.mixBuses
+    val shape = StudioRoundedShape(12.dp)
+    // Header + pan/M-S row + readout are fixed; the routing sections scroll, the fader never moves.
+    val chrome = 112.dp
+    val faderHeight = (stripHeight - chrome - 96.dp).coerceIn(96.dp, 148.dp)
+    var liveGain by remember(id) { mutableStateOf<Float?>(null) }
+    LaunchedEffect(strip.volume) { liveGain = null }
+    Column(
+        modifier = Modifier
+            .width(if (isMaster) 132.dp else 124.dp)
+            .height(stripHeight)
+            .clip(shape)
+            .background(if (selected) strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f) else p.bgPanel)
+            .then(if (selected) Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape) else Modifier.glassBorder(shape))
+            .padding(horizontal = 6.dp, vertical = 6.dp)
+    ) {
+        Row(Modifier.fillMaxWidth().height(24.dp).clickable { onSelect() }, verticalAlignment = Alignment.CenterVertically) {
+            Box(Modifier.size(width = 4.dp, height = 16.dp).clip(StudioRoundedShape(2.dp)).background(strip.color))
+            Spacer(Modifier.width(4.dp))
+            Icon(strip.icon, strip.name, tint = if (selected) strip.color else strip.iconTint, modifier = Modifier.size(13.dp))
+            Spacer(Modifier.width(4.dp))
+            Text(strip.name, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            if (strip.badge.isNotEmpty()) Text(strip.badge, color = if (strip.kind == StripKind.TRACK) p.textMuted else strip.color, fontSize = 8.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            Box(Modifier.size(28.dp).clickable { onOpenSettings() }, contentAlignment = Alignment.Center) {
+                Icon(Icons.Default.Tune, s.mixerInserts, tint = p.textMuted, modifier = Modifier.size(15.dp))
+            }
+        }
+        Column(
+            Modifier.fillMaxWidth().weight(1f).verticalScroll(rememberScrollState()),
+            verticalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            StripSection(s.mixerInserts) {
+                strip.inserts.forEachIndexed { i, dev ->
+                    MixMenu((if (dev.bypassed) "○ " else "● ") + dev.displayName, active = !dev.bypassed, choices = buildList {
+                        add((if (dev.bypassed) s.mixerEnable else s.mixerBypass) to {
+                            onEdit(withInserts(project, strip, strip.inserts.mapIndexed { j, d -> if (j == i) d.copy(bypassed = !d.bypassed) else d }), label)
+                        })
+                        if (i > 0) add(s.mixerMoveUp to {
+                            onEdit(withInserts(project, strip, strip.inserts.toMutableList().apply { add(i - 1, removeAt(i)) }), label)
+                        })
+                        add(s.mixerRemove to { onEdit(withInserts(project, strip, strip.inserts.filterIndexed { j, _ -> j != i }), label) })
+                    })
+                }
+                if (insertRoom(project, strip) > 0) MixMenu(s.mixerAddInsert, choices = builtinFx.map { pid ->
+                    val dev = DemoProjectFactory.createBuiltinFxDevice(strip.inserts.size, pid)
+                    dev.displayName to { onEdit(withInserts(project, strip, strip.inserts + dev), label) }
+                })
+            }
+            if (!isMaster) {
+                StripSection(s.mixerSends) {
+                    val outputs = listOf<Pair<String, () -> Unit>>(s.mixerMaster to { onEdit(withRoute(project, id) { it.copy(output = null) }, label) }) +
+                        buses.filter { target -> routeIsValid(project, id) { r -> r.copy(output = target.id) } }
+                            .map { target -> target.name to { onEdit(withRoute(project, id) { r -> r.copy(output = target.id) }, label) } }
+                    MixMenu("→ " + (buses.firstOrNull { it.id == strip.route.output }?.name ?: s.mixerMaster), active = strip.route.output != null, choices = outputs)
+                    strip.route.sends.forEachIndexed { i, send ->
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            MixMenu(buses.firstOrNull { it.id == send.busId }?.name ?: "?", active = send.level > 0f, choices = listOf(
+                                (if (send.preFader) s.mixerPost else s.mixerPre) to {
+                                    onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(preFader = !x.preFader) else x }) }, label)
+                                },
+                                s.mixerRemove to { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends - send) }, label) }
+                            ))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)) {
+                                MixKnob(
+                                    value = send.level, min = 0f, max = 1f, default = 0f, accent = strip.color, bipolar = false,
+                                    valueText = { dbLabel(it) },
+                                    onLive = { v -> previewSend(id, send.busId, v, send.pan) },
+                                    onCommit = { v -> onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(level = v) else x }) }, label) }
+                                )
+                                MixKnob(
+                                    value = send.pan, min = -1f, max = 1f, default = 0f, accent = strip.color, bipolar = true,
+                                    valueText = { panLabel(it) },
+                                    onLive = { v -> previewSend(id, send.busId, send.level, v) },
+                                    onCommit = { v -> onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(pan = v) else x }) }, label) }
+                                )
+                            }
+                        }
+                    }
+                    MixMenu(s.mixerAddSend, choices = buses.filter { t -> t.id != id && strip.route.sends.none { it.busId == t.id } && routeIsValid(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) } }
+                        .map { t -> t.name to { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) }, label) } })
+                }
+            }
+        }
+        Spacer(Modifier.height(4.dp))
+        if (!isMaster) {
+            Row(Modifier.fillMaxWidth().height(46.dp), verticalAlignment = Alignment.CenterVertically) {
+                MixKnob(
+                    value = strip.pan, min = -1f, max = 1f, default = 0f, accent = strip.color, bipolar = true,
+                    valueText = { panLabel(it) },
+                    onLive = { v -> previewPan(id, v) },
+                    onCommit = { v -> onEdit(withPan(project, id, v), label) }
+                )
+                Spacer(Modifier.weight(1f))
+                StudioToggle("M", strip.muted, p.accentArm, width = 28.dp, height = 28.dp, onClick = {
+                    if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(muted = !it.muted) }, label)
+                    else onEdit(withBus(project, id) { it.copy(muted = !it.muted) }, label)
+                })
+                Spacer(Modifier.width(4.dp))
+                StudioToggle("S", strip.solo, p.accentSolo, width = 28.dp, height = 28.dp, onClick = {
+                    if (strip.kind == StripKind.TRACK) onEdit(withTrack(project, id) { it.copy(solo = !it.solo) }, label)
+                    else onEdit(withBus(project, id) { it.copy(solo = !it.solo) }, label)
+                })
+            }
+            Spacer(Modifier.height(2.dp))
+        }
+        Row(Modifier.fillMaxWidth().height(faderHeight)) {
+            MixerFader(
+                value = strip.volume, accent = strip.color,
+                onLive = { v -> liveGain = v; previewGain(if (isMaster) null else id, v) },
+                onRelease = { v -> onEdit(if (isMaster) project.copy(masterVolume = v) else withVolume(project, id, v), label) },
+                modifier = Modifier.weight(1f).fillMaxHeight()
+            )
+            Spacer(Modifier.width(4.dp))
+            MixerMeter(meters, strip.meter, Modifier.width(20.dp).fillMaxHeight())
+        }
+        Spacer(Modifier.height(2.dp))
+        Row(Modifier.fillMaxWidth().height(20.dp), verticalAlignment = Alignment.CenterVertically) {
+            var typing by remember { mutableStateOf(false) }
+            val shownGain = liveGain ?: strip.volume
+            Text(dbLabel(shownGain), color = p.textPrimary, fontFamily = FontFamily.Monospace, fontSize = 10.sp, maxLines = 1,
+                modifier = Modifier.fillMaxWidth().clip(StudioRoundedShape(4.dp)).clickable { typing = true }.padding(vertical = 3.dp))
+            if (typing) NumericInputDialog(
+                title = s.mixerFaderGain, initialText = if (strip.volume <= 0.001f) "-60.0" else "%.1f".format(20f * log10(strip.volume)), unit = "dB",
+                onConfirm = { onEdit(if (isMaster) project.copy(masterVolume = dbToLinear(it)) else withVolume(project, id, dbToLinear(it)), label) },
+                onDismiss = { typing = false }
+            )
+        }
+    }
+}
+
+@Composable
+private fun ChannelSettingsDialog(project: DawProjectModel, strip: Strip, onDismiss: () -> Unit, onEdit: (DawProjectModel, String) -> Unit) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val id = strip.id
+    val label = "Mix: ${strip.name}"
+    val buses = project.mixBuses
+    val isMaster = strip.kind == StripKind.MASTER
+    val isBus = strip.kind == StripKind.GROUP || strip.kind == StripKind.RETURN
+    var name by remember(id) { mutableStateOf(strip.name) }
+    fun commitName() {
+        val trimmed = name.trim()
+        if (isBus && trimmed.isNotEmpty() && trimmed != strip.name) onEdit(withBus(project, id) { it.copy(name = trimmed) }, label)
+    }
+    fun setSend(i: Int, v: Float) = onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(level = v) else x }) }, label)
+    fun setSendPan(i: Int, v: Float) = onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(pan = v) else x }) }, label)
+    fun toggleSend(i: Int) = onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends.mapIndexed { j, x -> if (j == i) x.copy(preFader = !x.preFader) else x }) }, label)
+    fun setDetector(i: Int, v: Float) = onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors.mapIndexed { j, x -> if (j == i) x.copy(gain = v) else x }) }, label)
+    fun toggleDetector(i: Int) = onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors.mapIndexed { j, x -> if (j == i) x.copy(preFader = !x.preFader) else x }) }, label)
+    AlertDialog(
+        onDismissRequest = { commitName(); onDismiss() },
+        containerColor = p.bgElevated,
+        shape = StudioRoundedShape(20.dp),
+        title = { Text(strip.name, color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Column(Modifier.heightIn(max = 460.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                if (isBus) {
+                    Text(s.mixerName, color = p.textMuted, fontSize = 10.sp)
+                    OutlinedTextField(
+                        value = name, onValueChange = { name = it }, singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { commitName() }),
+                        shape = StudioRoundedShape(10.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary,
+                            focusedBorderColor = p.accentPrimary, unfocusedBorderColor = p.borderSubtle,
+                            focusedContainerColor = p.bgPanel, unfocusedContainerColor = p.bgPanel
+                        )
+                    )
+                }
+                if (!isMaster) {
+                    Text("${s.mixerTrim}  ${dbLabel(strip.route.trim)}", color = p.textMuted, fontSize = 10.sp)
+                    var trim by remember(strip.route.trim) { mutableFloatStateOf(strip.route.trim) }
+                    StudioHorizontalSlider(trim, 0f..4f, strip.color, { trim = it },
+                        { if (trim != strip.route.trim) onEdit(withRoute(project, id) { r -> r.copy(trim = trim) }, label) }, Modifier.fillMaxWidth())
+                    Text(s.mixerSends, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    strip.route.sends.forEachIndexed { i, send ->
+                        Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(buses.firstOrNull { it.id == send.busId }?.name ?: "?", color = p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(72.dp))
+                                MixPill(if (send.preFader) s.mixerPre else s.mixerPost) { toggleSend(i) }
+                                Spacer(Modifier.weight(1f))
+                                Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends - send) }, label) })
+                            }
+                            Text("${s.mixerSendLevel}  ${dbLabel(send.level)}", color = p.textMuted, fontSize = 9.5.sp)
+                            var level by remember(send.level) { mutableFloatStateOf(send.level) }
+                            StudioHorizontalSlider(level, 0f..1f, strip.color, { level = it }, { if (level != send.level) setSend(i, level) }, Modifier.fillMaxWidth())
+                            Text("${s.mixerSendPan}  ${panLabel(send.pan)}", color = p.textMuted, fontSize = 9.5.sp)
+                            var sendPan by remember(send.pan) { mutableFloatStateOf(send.pan) }
+                            StudioHorizontalSlider(sendPan, -1f..1f, strip.color, { sendPan = it }, { if (sendPan != send.pan) setSendPan(i, sendPan) }, Modifier.fillMaxWidth())
+                        }
+                    }
+                    MixMenu(s.mixerAddSend, choices = buses.filter { t -> t.id != id && strip.route.sends.none { it.busId == t.id } && routeIsValid(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) } }
+                        .map { t -> t.name to { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) }, label) } })
+                    Text(s.mixerSidechain, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                    strip.route.detectors.forEachIndexed { i, det ->
+                        val target = buses.firstOrNull { it.id == det.busId }
+                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("${target?.name ?: "?"} · ${target?.devices?.firstOrNull { it.slotIndex == det.slot }?.displayName ?: "?"}",
+                                color = p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(120.dp))
+                            var gain by remember(det.gain) { mutableFloatStateOf(det.gain) }
+                            StudioHorizontalSlider(gain, 0f..4f, strip.color, { gain = it }, { if (gain != det.gain) setDetector(i, gain) }, Modifier.weight(1f))
+                            MixPill(if (det.preFader) s.mixerPre else s.mixerPost) { toggleDetector(i) }
+                            Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable { onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors - det) }, label) })
+                        }
+                    }
+                    val compressors = buses.flatMap { b -> b.devices.filter { it.backend == DeviceBackend.BUILTIN_FX && it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }.map { b to it } }
+                        .filter { (b, d) -> b.id != id && strip.route.detectors.none { it.busId == b.id && it.slot == d.slotIndex } }
+                    MixMenu(s.mixerAddDetector, choices = compressors.map { (b, d) ->
+                        val add = DetectorSend(b.id, d.slotIndex)
+                        "${b.name} · ${d.displayName}" to {
+                            if (routeIsValid(project, id) { r -> r.copy(detectors = r.detectors + add) }) onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors + add) }, label)
+                        }
+                    })
+                }
+                Text(s.mixerInserts, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                strip.inserts.forEachIndexed { i, dev ->
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(dev.displayName, color = if (dev.bypassed) p.textMuted else p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        MixPill(if (dev.bypassed) s.mixerEnable else s.mixerBypass, active = dev.bypassed) {
+                            onEdit(withInserts(project, strip, strip.inserts.mapIndexed { j, d -> if (j == i) d.copy(bypassed = !d.bypassed) else d }), label)
+                        }
+                        if (i > 0) MixPill("↑") { onEdit(withInserts(project, strip, strip.inserts.toMutableList().apply { add(i - 1, removeAt(i)) }), label) }
+                        Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable { onEdit(withInserts(project, strip, strip.inserts.filterIndexed { j, _ -> j != i }), label) })
+                    }
+                }
+                if (insertRoom(project, strip) > 0) MixMenu(s.mixerAddInsert, choices = builtinFx.map { pid ->
+                    val dev = DemoProjectFactory.createBuiltinFxDevice(strip.inserts.size, pid)
+                    dev.displayName to { onEdit(withInserts(project, strip, strip.inserts + dev), label) }
+                })
+                if (strip.kind == StripKind.TRACK) {
+                    val fixed = project.tracks.firstOrNull { it.trackUid == id }?.devices.orEmpty().filter { it.backend != DeviceBackend.BUILTIN_FX }
+                    if (fixed.isNotEmpty()) {
+                        Text(s.mixerFixedDevices, color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                        fixed.forEach { Text(it.displayName, color = p.textMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis) }
+                    }
+                }
+                if (isBus) {
+                    MixPill(s.mixerRemoveBus) {
+                        onEdit(project.copy(
+                            mixBuses = buses.filterNot { it.id == id }.map { it.copy(route = MixerRouting.withoutTarget(it.route, id)) },
+                            tracks = project.tracks.map { it.copy(mixRoute = MixerRouting.withoutTarget(it.mixRoute, id)) }
+                        ), "Remove ${strip.name}")
+                        onDismiss()
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { commitName(); onDismiss() }) { Text(s.confirm, color = p.accentPrimary, fontWeight = FontWeight.Bold) } }
+    )
+}
+
+@Composable
+internal fun MixerPanel(
+    project: DawProjectModel,
+    pollMeters: () -> FloatArray,
+    previewGain: (String?, Float) -> Unit,
+    previewPan: (String?, Float) -> Unit,
+    previewSend: (String, String, Float, Float) -> Unit,
+    onEdit: (DawProjectModel, String) -> Unit,
+    modifier: Modifier = Modifier,
+    headerActions: @Composable RowScope.() -> Unit = {}
+) {
+    val s = LocalStrings.current
+    val p = LocalStudioPalette.current
+    val meters = remember { mutableStateOf(FloatArray(0)) }
+    val latestPoll by rememberUpdatedState(pollMeters)
+    val panelActive = LocalDockPanelActive.current
+    LaunchedEffect(panelActive) {
+        while (panelActive) { meters.value = latestPoll(); delay(40) }
+        meters.value = FloatArray(0)
+    }
+    var selected by remember { mutableStateOf<String?>(null) }
+    var settingsFor by remember { mutableStateOf<String?>(null) }
+
+    // Native meter slots follow the same topological order the engine compiled from this snapshot.
+    val ordered = remember(project.mixBuses, project.tracks) {
+        MixerRouting.orderedBuses(project.mixBuses, project.tracks.map { it.mixRoute }).orEmpty()
+    }
+    val busIndex = remember(ordered) { ordered.mapIndexed { i, b -> b.id to i }.toMap() }
+    val tracks = project.tracks.filterNot { it.isGroupTrack }
+    val strips = tracks.map { t ->
+        val color = Color(t.colorHex.toInt())
+        val icon = when {
+            t.isGroupTrack -> Icons.Default.FolderCopy
+            t.isAudioTrack -> Icons.Default.GraphicEq
+            t.isVocalTrack -> Icons.Default.RecordVoiceOver
+            else -> Icons.Default.Piano
+        }
+        val tint = when {
+            t.isGroupTrack -> color
+            t.isAudioTrack -> p.accentSecondary
+            t.isVocalTrack -> p.accentPrimary
+            else -> p.textSecondary
+        }
+        val tag = when {
+            t.isVocalTrack -> s.mixerTagVocal
+            t.isAudioTrack -> s.mixerTagAudio
+            else -> s.mixerTagMidi
+        }
+        Strip(t.trackUid, t.name, color, StripKind.TRACK, t.mixRoute, t.volume, t.pan, t.muted, t.solo,
+            t.devices.filter { it.backend == DeviceBackend.BUILTIN_FX }.sortedBy { it.slotIndex }, t.index, icon, tint, tag)
+    } + project.mixBuses.map { b ->
+        val group = b.kind == MixBusKind.GROUP
+        val color = if (group) p.accentSecondary else p.accentAmber
+        Strip(b.id, b.name, color, if (group) StripKind.GROUP else StripKind.RETURN, b.route, b.volume, b.pan, b.muted, b.solo,
+            b.devices.sortedBy { it.slotIndex }, project.tracks.size + busIndex.getOrElse(b.id) { 0 },
+            if (group) Icons.Default.FolderCopy else Icons.Default.Tune, color, if (group) s.mixerKindGroup else s.mixerKindReturn)
+    }
+    val master = Strip("master", s.mixerMaster, p.accentPrimary, StripKind.MASTER, MixRoute(), project.masterVolume, 0f, false, false,
+        project.masterInserts.sortedBy { it.slotIndex }, project.tracks.size + project.mixBuses.size,
+        Icons.Default.GraphicEq, p.accentPrimary, s.mixerKindMaster)
+    fun addBus(kind: MixBusKind) {
+        val base = if (kind == MixBusKind.GROUP) s.mixerKindGroup else s.mixerKindReturn
+        val bus = MixBus(UUID.randomUUID().toString(), "$base ${project.mixBuses.count { it.kind == kind } + 1}", kind)
+        onEdit(project.copy(mixBuses = project.mixBuses + bus), "Add $base")
+        selected = bus.id
+    }
+
+    BoxWithConstraints(modifier.fillMaxSize().background(p.bgCanvas)) {
+        val stripHeight = (maxHeight - uiSpacing(40.dp)).coerceAtLeast(280.dp)
+        Column(Modifier.fillMaxSize()) {
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
+            ) {
+                MixPill(s.mixerAddGroup) { addBus(MixBusKind.GROUP) }
+                MixPill(s.mixerAddReturn) { addBus(MixBusKind.RETURN) }
+                Spacer(Modifier.weight(1f))
+                headerActions()
+                if (project.tracks.any { it.solo } || project.mixBuses.any { it.solo }) {
+                    MixPill(s.mixerClearSolo, active = true) {
+                        onEdit(project.copy(tracks = project.tracks.map { it.copy(solo = false) }, mixBuses = project.mixBuses.map { it.copy(solo = false) }), "Clear solo")
+                    }
+                }
+            }
+            Row(Modifier.weight(1f).fillMaxWidth()) {
+                if (strips.isEmpty()) {
+                    Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.Center) {
+                        Text(s.mixerNoChannels, color = p.textMuted, fontSize = 12.sp)
+                    }
+                } else {
+                    LazyRow(
+                        modifier = Modifier.weight(1f).fillMaxHeight(),
+                        contentPadding = PaddingValues(horizontal = uiSpacing(8.dp)),
+                        horizontalArrangement = Arrangement.spacedBy(uiSpacing(6.dp))
+                    ) {
+                        items(strips, key = { it.id }) { strip ->
+                            ChannelStrip(project, strip, meters, stripHeight, selected == strip.id, previewGain, previewPan, previewSend, onEdit,
+                                onSelect = { selected = if (selected == strip.id) null else strip.id },
+                                onOpenSettings = { settingsFor = strip.id })
+                        }
+                    }
+                }
+                Spacer(Modifier.width(uiSpacing(6.dp)))
+                ChannelStrip(project, master, meters, stripHeight, selected == master.id, previewGain, previewPan, previewSend, onEdit,
+                    onSelect = { selected = if (selected == master.id) null else master.id },
+                    onOpenSettings = { settingsFor = master.id })
+                Spacer(Modifier.width(uiSpacing(8.dp)))
+            }
+        }
+    }
+    settingsFor?.let { id -> (strips + master).firstOrNull { it.id == id }?.let { ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit) } }
+}

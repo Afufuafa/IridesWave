@@ -5028,6 +5028,36 @@ fun DawWorkspaceScreen(
                                 // Library / AI Assistant always open as slide-over drawers in portrait).
                                 val dockWorkspaceSupported = true
                                 val useDockingWorkspace = settings.enableDockingWorkspace && dockWorkspaceSupported
+                                // Classic (non-docking) layout has no tab strip, so Arrangement and
+                                // Mixer swap in place through the pinned toolbar switch.
+                                var classicMixerView by remember { mutableStateOf(false) }
+                                val classicViewSwitch: @Composable () -> Unit = {
+                                    if (!useDockingWorkspace) {
+                                        Row(
+                                            modifier = Modifier
+                                                .heightIn(min = 28.dp)
+                                                .clip(StudioRoundedShape(15.dp))
+                                                .background(p.bgSurface)
+                                                .padding(horizontal = 1.dp),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                        ) {
+                                            val isZhSwitch = settings.language == AppLanguage.ZH_CN
+                                            listOf(
+                                                Triple(false, if (isZhSwitch) "编曲" else "Arr", Icons.Default.GridOn),
+                                                Triple(true, if (isZhSwitch) "混音" else "Mix", Icons.Default.Tune)
+                                            ).forEach { (mixer, label, icon) ->
+                                                IconToolButton(
+                                                    width = 34.dp, height = 28.dp, cornerRadius = 14.dp,
+                                                    active = classicMixerView == mixer,
+                                                    onClick = { classicMixerView = mixer }
+                                                ) { fg ->
+                                                    Icon(icon, label, tint = fg, modifier = Modifier.size(15.dp))
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 var dockSnapshot by remember {
                                     mutableStateOf(
                                         DockLayoutCodec.decode(settings.dockLayoutEncoded)
@@ -6326,6 +6356,7 @@ fun DawWorkspaceScreen(
                                                     val renderArrangementPanel: @Composable (Modifier) -> Unit = { m ->
                                                         ArrangementView(
                                                             project = project,
+                                                            toolbarTrailing = classicViewSwitch,
                                                             playheadBeatProvider = { smoothPlayheadState.value },
                                                             isPlaying = isPlaying,
                                                             playheadFollowMode = settings.playheadFollowMode,
@@ -7876,6 +7907,22 @@ fun DawWorkspaceScreen(
                                                     modifier = Modifier.fillMaxSize()
                                                 ) { panelId ->
                                                     when (panelId) {
+                                                        DockPanelId.MIXER -> MixerPanel(
+                                                            project = project,
+                                                            pollMeters = engine::readMixerMeters,
+                                                            previewGain = { id, gain -> engine.previewMixerGain(project, id, gain) },
+                                                            previewPan = { id, pan -> if (id != null) engine.previewMixerPan(project, id, pan) },
+                                                            previewSend = { id, bus, level, pan -> engine.previewMixSend(project, id, bus, level, pan) },
+                                                            headerActions = { classicViewSwitch() },
+                                                            onEdit = { next, label ->
+                                                                if (engine.syncMixGraph(next)) {
+                                                                    next.tracks.filter { it.devices != project.tracks.getOrNull(it.index)?.devices }.forEach { engine.syncTrackDevicesInPlace(next,it.index) }
+                                                                    engine.syncAllTrackMixers(next)
+                                                                    engine.setMasterVolume(next.masterVolume)
+                                                                    commitProject(next, label = label)
+                                                                } else statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能应用混音路由" else "Mixer routing was rejected"
+                                                            }
+                                                        )
                                                         DockPanelId.LIBRARY ->
                                                             renderLibraryPanel(Modifier.fillMaxSize())
                                                         DockPanelId.ARRANGEMENT ->
@@ -7958,7 +8005,27 @@ fun DawWorkspaceScreen(
                                                         }
                                                     }
 
-                                                    renderArrangementPanel(Modifier.weight(1f).fillMaxHeight())
+                                                    if (classicMixerView) {
+                                                        MixerPanel(
+                                                            project = project,
+                                                            pollMeters = engine::readMixerMeters,
+                                                            previewGain = { id, gain -> engine.previewMixerGain(project, id, gain) },
+                                                            previewPan = { id, pan -> if (id != null) engine.previewMixerPan(project, id, pan) },
+                                                            previewSend = { id, bus, level, pan -> engine.previewMixSend(project, id, bus, level, pan) },
+                                                            headerActions = { classicViewSwitch() },
+                                                            onEdit = { next, label ->
+                                                                if (engine.syncMixGraph(next)) {
+                                                                    next.tracks.filter { it.devices != project.tracks.getOrNull(it.index)?.devices }.forEach { engine.syncTrackDevicesInPlace(next,it.index) }
+                                                                    engine.syncAllTrackMixers(next)
+                                                                    engine.setMasterVolume(next.masterVolume)
+                                                                    commitProject(next, label = label)
+                                                                } else statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能应用混音路由" else "Mixer routing was rejected"
+                                                            },
+                                                            modifier = Modifier.weight(1f).fillMaxHeight()
+                                                        )
+                                                    } else {
+                                                        renderArrangementPanel(Modifier.weight(1f).fillMaxHeight())
+                                                    }
                                                 }
                                             } else {
                                                 // Keep a flexible spacer above maximized bottom dock so its expandVertically
