@@ -42,6 +42,53 @@ object MixerRouting {
         return order.takeIf { it.size == buses.size }
     }
 
+    /**
+     * GROUP tracks are the legacy way to build a submix. Buses are the single source of truth, so a
+     * project that still carries GROUP tracks is converted: each group becomes a GROUP bus, its
+     * members output into it, and the group's fader, pan, mute/solo and FX move onto the bus. Projects
+     * without group tracks come back untouched, which also makes the conversion idempotent.
+     *
+     * A member that already had an explicit output keeps it — only members that went straight to the
+     * master are re-routed, so no explicit routing decision is silently overwritten.
+     */
+    fun migrateGroupTracks(project: DawProjectModel): DawProjectModel {
+        val groups = project.tracks.filter { it.isGroupTrack }
+        if (groups.isEmpty()) return project
+        val usedIds = project.mixBuses.map { it.id }.toMutableSet()
+        val busIdByGroupUid = LinkedHashMap<String, String>()
+        val newBuses = groups.map { g ->
+            val base = g.trackUid.ifBlank { "group_${g.index}" }
+            var id = base
+            var n = 2
+            while (!usedIds.add(id)) { id = "${base}_$n"; n++ }
+            busIdByGroupUid[g.trackUid] = id
+            MixBus(
+                id = id,
+                name = g.name,
+                kind = MixBusKind.GROUP,
+                route = g.mixRoute,
+                volume = g.volume,
+                pan = g.pan,
+                muted = g.muted,
+                solo = g.solo,
+                devices = g.devices.filter { it.backend == DeviceBackend.BUILTIN_FX }.sortedBy { it.slotIndex }
+            )
+        }
+        val tracks = project.tracks.filterNot { it.isGroupTrack }.map { t ->
+            val busId = t.groupId?.let { busIdByGroupUid[it] }
+            if (busId == null) {
+                t.copy(groupId = null, groupCollapsed = false)
+            } else {
+                t.copy(
+                    groupId = null,
+                    groupCollapsed = false,
+                    mixRoute = if (t.mixRoute.output == null) t.mixRoute.copy(output = busId) else t.mixRoute
+                )
+            }
+        }.mapIndexed { idx, t -> t.copy(index = idx) }
+        return project.copy(tracks = tracks, mixBuses = project.mixBuses + newBuses)
+    }
+
     fun withoutTarget(route: MixRoute, id: String) = route.copy(
         output = route.output.takeUnless { it == id }, sends = route.sends.filterNot { it.busId == id }, detectors = route.detectors.filterNot { it.busId == id }, lanes = route.lanes.filterNot { it.sendBusId == id }
     )

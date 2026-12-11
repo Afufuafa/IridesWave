@@ -17,7 +17,7 @@ data class ProjectDecodeReport(
 object ProjectSerializer {
 
     const val CURRENT_SCHEMA_VERSION = 8
-    const val APP_VERSION_TAG = "0.5.0dev17"
+    const val APP_VERSION_TAG = "0.5.0dev18"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
@@ -562,7 +562,9 @@ object ProjectSerializer {
             }
         }
 
-        return DawProjectModel(
+        // Legacy GROUP tracks become real group buses here, so the rest of the app only ever sees
+        // tracks plus buses (single source of truth for submixes, no double gain staging).
+        return MixerRouting.migrateGroupTracks(DawProjectModel(
             name = root["name"] as? String ?: "Untitled",
             bpm = root["bpm"].asDouble(124.0).coerceIn(40.0, 240.0),
             timeSigNumerator = root["timeSigNumerator"].asInt(4).coerceIn(1, 16),
@@ -584,7 +586,7 @@ object ProjectSerializer {
             appVersion = fileAppVersion.ifBlank { APP_VERSION_TAG },
             unknownExtensionsJson = unknownExts,
             tracks = tracks, mixBuses = buses, masterInserts = decodeDevices(root["masterInserts"])
-        )
+        ))
     }
 
     fun encodeFolders(folders: List<ProjectFolder>, assignments: Map<String, String>): String = buildString {

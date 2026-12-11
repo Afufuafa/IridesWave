@@ -709,6 +709,9 @@ interface AppStrings {
     val mixerDone: String
     val mixerEmptyList: String
     val mixerListen: String
+    val mixerScCurve: String
+    val mixerScHistory: String
+    val mixerScListenHint: String
 }
 
 object ZhStrings : AppStrings {
@@ -1578,6 +1581,9 @@ object ZhStrings : AppStrings {
     override val mixerDone: String = "完成"
     override val mixerEmptyList: String = "还没有内容"
     override val mixerListen: String = "试听"
+    override val mixerScCurve: String = "压缩传递曲线"
+    override val mixerScHistory: String = "增益衰减历史"
+    override val mixerScListenHint: String = "试听只送入检测通路，不会混进这条总线的声音"
 }
 
 object EnStrings : AppStrings {
@@ -2447,6 +2453,9 @@ object EnStrings : AppStrings {
     override val mixerDone: String = "Done"
     override val mixerEmptyList: String = "Nothing here yet"
     override val mixerListen: String = "Listen"
+    override val mixerScCurve: String = "Compressor transfer"
+    override val mixerScHistory: String = "Gain reduction"
+    override val mixerScListenHint: String = "Audition feeds the detector only and never reaches the bus output"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

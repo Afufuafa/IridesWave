@@ -7011,6 +7011,16 @@ fun DawWorkspaceScreen(
                                                                 engine.setLoop(next.loopEnabled, startBeat, endBeat)
                                                             },
                                                             onAddTrack = { trackType ->
+                                                                if (trackType == TrackType.GROUP) {
+                                                                    // Groups are buses now: the submix strip is created in the
+                                                                    // mixer and no track row is added to the arrangement.
+                                                                    val bus = MixBus(
+                                                                        "bus_${System.nanoTime()}",
+                                                                        "${strings.mixerKindGroup} ${project.mixBuses.count { it.kind == MixBusKind.GROUP } + 1}",
+                                                                        MixBusKind.GROUP
+                                                                    )
+                                                                    commitProject(project.copy(mixBuses = project.mixBuses + bus), label = "+ ${bus.name}")
+                                                                } else {
                                                                 val nextIdx = project.tracks.size
                                                                 if (canAddMoreTracks(nextIdx)) {
                                                                     val color = TrackColorResolver.resolveNewTrackColor(
@@ -7053,6 +7063,7 @@ fun DawWorkspaceScreen(
                                                                         selectedTrackIndex = engineIdx
                                                                         selectedClipId = null
                                                                     }
+                                                                }
                                                                 }
                                                             },
                                                             onImportAudioToTrack = { trackIdx ->

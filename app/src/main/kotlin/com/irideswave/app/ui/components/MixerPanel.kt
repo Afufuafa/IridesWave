@@ -38,6 +38,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.StrokeCap
@@ -540,6 +541,23 @@ private fun ChannelStrip(
     // M/S 28 + 4 + fader + 2 + readout 24). The routing block keeps the rest.
     val faderHeight = (stripHeight - 172.dp - 36.dp).coerceIn(72.dp, 168.dp)
     var liveGain by remember(id) { mutableStateOf<Float?>(null) }
+    // A strip shows an SC badge when it drives a compressor (as a source) or its own compressor is
+    // driven by other channels; the badge turns amber while that compressor is actually reducing gain.
+    val drivenSlot = remember(strip.inserts) {
+        strip.inserts.firstOrNull { it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }?.slotIndex
+    }
+    // Only claim "driven" when another channel really feeds a detector into this strip's compressor.
+    val scDriven = remember(drivenSlot, project.tracks, project.mixBuses) {
+        drivenSlot != null && (project.tracks.map { it.mixRoute } + project.mixBuses.map { it.route })
+            .any { r -> r.detectors.any { it.busId == id && it.slot == drivenSlot } }
+    }
+    val scBadge = strip.route.detectors.isNotEmpty() || scDriven
+    var scGr by remember(id) { mutableFloatStateOf(0f) }
+    LaunchedEffect(id, drivenSlot) {
+        if (drivenSlot != null) {
+            if (scDriven) while (true) { scGr = pollGainReduction(id, drivenSlot) ?: 0f; delay(90) }
+        }
+    }
     LaunchedEffect(strip.volume) { liveGain = null }
     Column(
         modifier = Modifier
@@ -568,6 +586,10 @@ private fun ChannelStrip(
             Icon(strip.icon, strip.name, tint = if (selected) strip.color else strip.iconTint, modifier = Modifier.size(13.dp))
             Spacer(Modifier.width(4.dp))
             Text(strip.name, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+            if (scBadge) {
+                Text("SC", color = if (scGr < -0.15f) p.accentAmber else p.textMuted, fontSize = 7.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Spacer(Modifier.width(3.dp))
+            }
             if (strip.badge.isNotEmpty()) Text(strip.badge, color = if (strip.kind == StripKind.TRACK) p.textMuted else strip.color, fontSize = 8.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             Box(Modifier.size(28.dp).clickable { onOpenSettings() }, contentAlignment = Alignment.Center) {
                 Icon(Icons.Default.Tune, s.mixerInserts, tint = p.textMuted, modifier = Modifier.size(15.dp))
@@ -707,6 +729,61 @@ private fun ChannelStrip(
  * reads as a structure (channel / routing / inserts / sidechain / devices / danger) rather than as
  * one long list of sliders.
  */
+/** Static compressor transfer curve: input dB (left to right) against output dB (bottom to top). */
+@Composable
+private fun ScTransferCurve(thresholdDb: Float, ratio: Float, makeupDb: Float, modifier: Modifier = Modifier) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(9.dp)
+    Box(modifier.clip(shape).background(p.bgDeepest.copy(alpha = 0.45f)).border(0.9.dp, p.borderHairline, shape)) {
+        Canvas(Modifier.fillMaxSize().padding(5.dp)) {
+            val w = size.width
+            val h = size.height
+            fun xOf(db: Float) = ((db + 60f) / 60f).coerceIn(0f, 1f) * w
+            fun yOf(db: Float) = h - ((db + 60f) / 60f).coerceIn(0f, 1f) * h
+            // unity reference
+            drawLine(p.textMuted.copy(alpha = 0.28f), Offset(0f, h), Offset(w, 0f), strokeWidth = 1.dp.toPx())
+            val r = ratio.coerceIn(1f, 12f)
+            val th = thresholdDb.coerceIn(-60f, 0f)
+            val path = Path()
+            var first = true
+            var db = -60f
+            while (db <= 0.01f) {
+                val out = if (db <= th) db else th + (db - th) / r
+                val y = yOf((out + makeupDb).coerceIn(-60f, 6f))
+                if (first) { path.moveTo(xOf(db), y); first = false } else path.lineTo(xOf(db), y)
+                db += 1f
+            }
+            drawPath(path, p.accentAmber, style = Stroke(1.6.dp.toPx(), cap = StrokeCap.Round))
+            // threshold marker
+            drawLine(p.borderHairline, Offset(xOf(th), 0f), Offset(xOf(th), h), strokeWidth = 1.dp.toPx())
+        }
+    }
+}
+
+/** Rolling gain-reduction trace: right edge is "now", height is GR down from 0 dB. */
+@Composable
+private fun ScGrHistory(history: List<Float>, modifier: Modifier = Modifier) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(9.dp)
+    Box(modifier.clip(shape).background(p.bgDeepest.copy(alpha = 0.45f)).border(0.9.dp, p.borderHairline, shape)) {
+        Canvas(Modifier.fillMaxSize().padding(5.dp)) {
+            val w = size.width
+            val h = size.height
+            drawLine(p.borderHairline, Offset(0f, h), Offset(w, h), strokeWidth = 1.dp.toPx())
+            if (history.size >= 2) {
+                val step = w / 60f
+                val path = Path()
+                history.forEachIndexed { i, g ->
+                    val x = w - (history.size - 1 - i) * step
+                    val y = h - ((-g / 24f).coerceIn(0f, 1f)) * h
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path, p.accentAmber, style = Stroke(1.6.dp.toPx(), cap = StrokeCap.Round))
+            }
+        }
+    }
+}
+
 @Composable
 private fun SettingsPanel(
     title: String,
@@ -752,8 +829,14 @@ private fun SettingsCaption(text: String) {
 
 @Composable
 private fun SettingsItemDivider() {
+    // `copy(alpha = 0.6f)` would *replace* the hairline's own 0.086 alpha and paint a near-solid
+    // light line, so the divider keeps the palette alpha and fades out at both ends instead.
     val p = LocalStudioPalette.current
-    Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline.copy(alpha = 0.6f)))
+    Box(
+        Modifier.fillMaxWidth().height(1.dp).background(
+            Brush.horizontalGradient(listOf(Color.Transparent, p.borderHairline, Color.Transparent))
+        )
+    )
 }
 
 @Composable
@@ -968,38 +1051,69 @@ private fun ChannelSettingsDialog(
                                     val slot = comp.slotIndex
                                     var listening by remember(slot) { mutableStateOf(false) }
                                     var gr by remember(slot) { mutableFloatStateOf(0f) }
-                                    LaunchedEffect(slot) { while (true) { gr = pollGainReduction(id, slot) ?: 0f; delay(60) } }
+                                    val history = remember(slot) { mutableStateListOf<Float>() }
+                                    LaunchedEffect(slot) {
+                                        while (true) {
+                                            val next = pollGainReduction(id, slot) ?: 0f
+                                            gr = next
+                                            history.add(next)
+                                            while (history.size > 60) history.removeAt(0)
+                                            delay(60)
+                                        }
+                                    }
+                                    val threshold = comp.parameters.firstOrNull { it.id == 0 }?.value ?: -14f
+                                    val ratio = comp.parameters.firstOrNull { it.id == 1 }?.value ?: 4f
+                                    val makeup = comp.parameters.firstOrNull { it.id == 4 }?.value ?: 0f
                                     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(comp.displayName, color = p.textPrimary, fontSize = 11.sp, maxLines = 1,
                                             overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                        Text("%.1f".format(gr), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp, modifier = Modifier.width(34.dp))
-                                        MixPill("${s.mixerPre}/${s.mixerPost} · ${s.mixerListen}", active = listening) {
+                                        Text("%.1f dB".format(gr), color = if (gr < -0.15f) p.accentAmber else p.textMuted,
+                                            fontFamily = FontFamily.Monospace, fontSize = 9.sp, modifier = Modifier.width(52.dp), textAlign = TextAlign.End)
+                                        MixPill(s.mixerListen, active = listening) {
                                             listening = !listening
                                             onDetectorListen(id, slot, listening)
                                         }
                                     }
-                                    Box(Modifier.fillMaxWidth().height(5.dp).clip(StudioRoundedShape(3.dp)).background(p.bgDeepest)) {
+                                    Box(Modifier.fillMaxWidth().height(6.dp).clip(StudioRoundedShape(3.dp)).background(p.bgDeepest)) {
                                         Box(Modifier.fillMaxHeight().fillMaxWidth((-gr / 24f).coerceIn(0f, 1f)).background(p.accentAmber))
+                                    }
+                                    SettingsCaption(s.mixerScListenHint)
+                                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            SettingsCaption(s.mixerScCurve)
+                                            ScTransferCurve(threshold, ratio, makeup, Modifier.fillMaxWidth().height(72.dp))
+                                        }
+                                        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                            SettingsCaption(s.mixerScHistory)
+                                            ScGrHistory(history, Modifier.fillMaxWidth().height(72.dp))
+                                        }
                                     }
                                     allChannels.filter { (_, _, r) -> r.detectors.any { it.busId == id && it.slot == slot } }
                                         .forEach { (srcId, srcName, route) ->
                                             val det = route.detectors.first { it.busId == id && it.slot == slot }
-                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                Text(srcName, color = p.textPrimary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
+                                            Column(
+                                                Modifier.fillMaxWidth().clip(StudioRoundedShape(9.dp))
+                                                    .background(p.bgPanel.copy(alpha = 0.55f)).padding(7.dp),
+                                                verticalArrangement = Arrangement.spacedBy(3.dp)
+                                            ) {
+                                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                    Text(srcName, color = p.textPrimary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                                    MixPill(if (det.preFader) s.mixerPre else s.mixerPost) {
+                                                        onEdit(withRoute(project, srcId) { r ->
+                                                            r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(preFader = !d.preFader) else d })
+                                                        }, label)
+                                                    }
+                                                    Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable {
+                                                        onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors.filterNot { it.busId == id && it.slot == slot }) }, label)
+                                                    })
+                                                }
+                                                SettingsCaption("${s.mixerSendLevel}  ${dbLabel(det.gain)}")
                                                 var gain by remember(det.gain) { mutableFloatStateOf(det.gain) }
                                                 StudioHorizontalSlider(gain, 0f..4f, strip.color, { gain = it }, {
                                                     if (gain != det.gain) onEdit(withRoute(project, srcId) { r ->
                                                         r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(gain = gain) else d })
                                                     }, label)
-                                                }, Modifier.weight(1f))
-                                                MixPill(if (det.preFader) s.mixerPre else s.mixerPost) {
-                                                    onEdit(withRoute(project, srcId) { r ->
-                                                        r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(preFader = !d.preFader) else d })
-                                                    }, label)
-                                                }
-                                                Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable {
-                                                    onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors.filterNot { it.busId == id && it.slot == slot }) }, label)
-                                                })
+                                                }, Modifier.fillMaxWidth())
                                             }
                                         }
                                     MixMenu(s.mixerAddDetector, choices = allChannels

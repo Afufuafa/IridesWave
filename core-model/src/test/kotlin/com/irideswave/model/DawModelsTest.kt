@@ -352,11 +352,17 @@ class DawModelsTest {
         )
         val proj = DawProjectModel(name = "GroupFxTest", tracks = listOf(grp, audio))
         val rt = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
-        assertEquals(TrackType.GROUP, rt.tracks[0].trackType)
-        assertEquals(2, rt.tracks[0].devices.size)
-        assertEquals(DeviceBackend.BUILTIN_FX, rt.tracks[0].devices[0].backend)
-        assertEquals(TrackType.AUDIO, rt.tracks[1].trackType)
-        assertEquals(grp.trackUid, rt.tracks[1].groupId)
+        // GROUP tracks are migrated to real buses on load: no group row survives, its FX move onto the
+        // bus and the member is wired into it.
+        assertEquals(1, rt.tracks.size)
+        assertEquals(TrackType.AUDIO, rt.tracks[0].trackType)
+        assertNull(rt.tracks[0].groupId)
+        assertEquals(grp.trackUid, rt.tracks[0].mixRoute.output)
+        val groupBus = rt.mixBuses.single()
+        assertEquals(grp.trackUid, groupBus.id)
+        assertEquals(MixBusKind.GROUP, groupBus.kind)
+        assertEquals(2, groupBus.devices.size)
+        assertEquals(DeviceBackend.BUILTIN_FX, groupBus.devices[0].backend)
 
         val settings = DawSettingsModel(
             maxUndoSteps = 128,
@@ -2683,7 +2689,7 @@ class DawModelsTest {
 
     @Test
     fun aapDeviceAndNewSettingsRoundtripInSerializer() {
-        assertEquals("0.5.0dev17", ProjectSerializer.APP_VERSION_TAG)
+        assertEquals("0.5.0dev18", ProjectSerializer.APP_VERSION_TAG)
 
         val aapDev = DeviceModel(
             slotIndex = 0,

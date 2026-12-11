@@ -5,6 +5,49 @@ import org.junit.Test
 
 class MixerRoutingTest {
     private val kit = MixBus("kit", "鼓组", MixBusKind.GROUP)
+
+    @Test fun groupTracksBecomeGroupBuses() {
+        val comp = DemoProjectFactory.createBuiltinFxDevice(0, DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID)
+        val project = DawProjectModel(
+            name = "legacy",
+            tracks = listOf(
+                TrackModel(0, "Bass", 0xFF112233, trackUid = "trk_bass", groupId = "grp_drums"),
+                TrackModel(1, "Drums", 0xFF445566, trackUid = "grp_drums", trackType = TrackType.GROUP,
+                    volume = 0.5f, pan = 0.25f, muted = true, solo = true, devices = listOf(comp)),
+                TrackModel(2, "Pad", 0xFF778899, trackUid = "trk_pad", mixRoute = MixRoute(output = null))
+            )
+        )
+        val migrated = MixerRouting.migrateGroupTracks(project)
+        assertEquals(2, migrated.tracks.size)
+        assertEquals(listOf(0, 1), migrated.tracks.map { it.index })
+        assertEquals(listOf("trk_bass", "trk_pad"), migrated.tracks.map { it.trackUid })
+        assertNull(migrated.tracks[0].groupId)
+        val bus = migrated.mixBuses.single()
+        assertEquals("grp_drums", bus.id)
+        assertEquals(MixBusKind.GROUP, bus.kind)
+        assertEquals("Drums", bus.name)
+        assertEquals(0.5f, bus.volume, 0f)
+        assertEquals(0.25f, bus.pan, 0f)
+        assertTrue(bus.muted && bus.solo)
+        assertEquals(listOf(comp.pluginId), bus.devices.map { it.pluginId })
+        assertEquals("grp_drums", migrated.tracks[0].mixRoute.output)
+        assertNull(migrated.tracks[1].mixRoute.output)
+        assertEquals(migrated, MixerRouting.migrateGroupTracks(migrated))
+    }
+
+    @Test fun explicitOutputSurvivesGroupMigration() {
+        val project = DawProjectModel(
+            name = "legacy",
+            mixBuses = listOf(MixBus("fx", "FX", MixBusKind.RETURN)),
+            tracks = listOf(
+                TrackModel(0, "Drums", 0xFF0000, trackUid = "grp_x", trackType = TrackType.GROUP),
+                TrackModel(1, "Snare", 0xFF0000, trackUid = "trk_snare", groupId = "grp_x", mixRoute = MixRoute(output = "fx"))
+            )
+        )
+        val migrated = MixerRouting.migrateGroupTracks(project)
+        assertEquals("fx", migrated.tracks.single { it.trackUid == "trk_snare" }.mixRoute.output)
+        assertEquals(2, migrated.mixBuses.size)
+    }
     private val hall = MixBus("hall", "Room", MixBusKind.RETURN)
 
     @Test fun nestedRoutesAndInsertsSurviveReopen() {

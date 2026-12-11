@@ -3513,6 +3513,62 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev18",
+                                                notes = if (isZh) {
+                                                    "编组并入总线：① 旧工程里的 GROUP 轨道在读取时自动转成编组总线——成员输出接进该总线，编组的推子、声像、静音/独奏与插入效果（FX）整体搬到总线上，轨道行消失；已经手动指定了输出目标的成员保留原输出，不会被悄悄改线；② 编组按钮现在直接创建一条编组总线（不再新增轨道行），编组与总线共用一套语义，彻底消除过去音量被乘两次的叠乘路径；③ 通道设置窗口里侧链驱动区上方的分隔线原本因为直接覆盖 alpha 而变成一条近白的实线，现改为保持主题发丝透明度并向两端渐隐；④ 新增迁移回归测试，覆盖嵌套编组、显式输出与幂等性。"
+                                                } else {
+                                                    "Groups merge into buses: 1) Legacy GROUP tracks are converted to group buses while loading - members are routed into the bus and the group's fader, pan, mute/solo and FX move onto it, so the group row disappears; members that already had an explicit output keep it and are never silently re-routed. 2) The group button now creates a group bus directly instead of adding a track row, so groups and buses share one model and the old double gain-staging path is gone. 3) The divider above the sidechain-drives block in channel settings replaced the palette alpha with a near-solid light line; it now keeps the theme hairline alpha and fades out at both ends. 4) Added regression tests for nested groups, explicit outputs and idempotency."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev16",
+                                                notes = if (isZh) {
+                                                    "通道设置窗口按类型分区：① 窗口改为自定义弹窗，标题栏显示通道色条、名称与类型标签，右上角关闭、底部完成；② 设置项拆成通道（名称 / 输入增益）、路由与发送、插入效果、侧链、乐器与插件、危险操作六个分区，每个分区独立卡片、标题栏与分隔线；③ 添加类操作固定在分区标题栏右侧，列表为空时显示占位文案；④ 窗口高度上限 720 dp，内容超出时底部渐隐，被裁切的面板读起来是还有更多；⑤ 试听等此前硬编码的中文改为双语字符串。"
+                                                } else {
+                                                    "Channel settings grouped by type: 1) The window is a custom dialog with a colour bar, channel name and type badge in the header, a close button and a Done button in the footer. 2) Settings are split into channel (name / input trim), routing and sends, inserts, sidechain, instrument and plugins, and a danger zone - each an independent card with its own header and divider. 3) Add actions sit in each card header and empty lists show a placeholder. 4) The window caps at 720 dp and fades its bottom edge while more content can be scrolled, so a clipped card reads as continuation. 5) The listen label and other hardcoded Chinese strings became bilingual resources."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev15",
+                                                notes = if (isZh) {
+                                                    "推子刻度与旋钮读数修复：① 刻度此前用线性增益映射去画 dB 值（3 dB 被当成 3 倍增益），除首尾外全部被夹到端点，这就是刻度只剩上下两条的根因——现在刻度、数字、0 dB 参考线与推子帽共用同一套 dB 映射，共 9 档、5 档带数字；② 旋钮加上标题、底盘、指针与下方读数，增益与声像等距成对；③ 增益旋钮、静音/独奏、推子与 dB 读数放进同一块甲板底板，样式与上方插入/发送面板一致；④ 修掉旋钮读数与推子底部读数被固定行高裁掉的问题；⑤ 编组与主输出不再常驻填充高亮，再次点击标题即可取消选中。"
+                                                } else {
+                                                    "Fader scale and knob readouts: 1) The scale painted dB values through the linear gain mapping (3 dB treated as 3x gain), so every tick except the extremes collapsed onto the ends - which is why only two ticks were visible. Ticks, labels, the 0 dB reference and the cap now share one dB mapping: nine ticks, five labelled. 2) Knobs gained a caption, a body disc, a pointer and a value readout, with gain and pan evenly paired. 3) Gain knob, mute/solo, fader and dB readout share one control deck matching the insert and send panels. 4) Fixed the knob readout and the fader readout being clipped by fixed row heights. 5) Bus and master strips no longer carry a permanent filled highlight, so tapping the header again clears the selection."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev13",
+                                                notes = if (isZh) {
+                                                    "混音台面板容器与选中态：① 根容器改用与编曲窗相同的圆角、玻璃描边与面板底色；② 选项栏下方的分隔线改用极细发丝线，不再是一条扎眼的白线；③ 通道条选中时的底色与边框高光对齐编曲窗轨道卡片。"
+                                                } else {
+                                                    "Mixer panel container and selection: 1) The root container now uses the same radius, glass rim and panel colour as the arrangement window. 2) The separator under the option bar is a hairline instead of a glaring white line. 3) A selected strip uses the same background and border highlight as an arrangement track card."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev10",
+                                                notes = if (isZh) {
+                                                    "混音台推子与面板迭代：① 推子居中、刻度列放在左侧凹槽旁，左右不再被电平表挤偏；② 面板改为圆角玻璃容器，与编曲窗顶栏统一；③ 多次试做刻度列的线与数字，直至 dev15 找到真正的映射错误。"
+                                                } else {
+                                                    "Mixer fader and panel iterations: 1) The fader is centred with the scale column beside the groove, so the meter can no longer push it off centre. 2) The panel became a rounded glass container matching the arrangement toolbar. 3) Several attempts at the scale column's ticks and numbers followed; the real mapping bug was only found in dev15."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev7",
+                                                notes = if (isZh) {
+                                                    "混音台推子与通道条布局修复：推子不再在第一次拖动后卡顿（草稿状态曾绑定已提交值），通道条不再整体滚动，插入与路由区只在内部滚动，推子、电平、dB 读数与静音/独奏固定在底部。"
+                                                } else {
+                                                    "Mixer fader and strip layout fixes: the fader no longer stutters after the first drag (the draft state was keyed on the committed value), strips no longer scroll as a whole, inserts and routing scroll internally, and the fader, meter, dB readout and mute/solo stay pinned at the bottom."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev6",
+                                                notes = if (isZh) {
+                                                    "混音台交互补全：① 总线插入效果可调参数与旁通，参数改动走原生实时接口；② 侧链检测支持试听（只送检测、不入声）；③ 通道设置里可看到压缩器实时增益衰减，并为每条检测源单独调节增益与推子前/后。"
+                                                } else {
+                                                    "Mixer interaction: 1) Bus insert parameters and bypass are editable and applied live through the native engine. 2) Sidechain detectors can be auditioned without leaking into the mix. 3) Channel settings show live compressor gain reduction and let each detector source set its own gain and pre/post."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev5",
                                                 notes = if (isZh) {
                                                     "混音台通道条与布局：① 默认工作区把混音台作为编曲窗右侧的同级标签页；关闭自由停靠时，编曲窗与混音台顶栏选项区右上角各有一个「编曲 / 混音」切换开关；② 通道条选中时使用与编曲窗轨道相同的底色与边框高光；③ 轨道类型改用编曲窗同款图标；插入效果与发送/接收分为两个独立面板；④ 推子拖动时 dB 读数实时跟随，去掉底部 0 dB 按钮，改为双击推子归零；⑤ 发送面板强化为旋钮——发送量与发送声像各一个旋钮（拖动实时预览、双击复位、点击读数输入精确值），轨道声像同样改为旋钮；⑥ 静音/独奏移到声像旋钮右侧，按钮尺寸回到 28 dp。内核：总线改名、独奏、发送量与发送声像不再重建路由图，插入效果器尾音（延迟、混响）不会被打断；发送量自动化改为逐采样平滑，发送声像写入工程文件（schema 8）。"
