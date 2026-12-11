@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev21",
+                                                notes = if (isZh) {
+                                                    "设备机架与通道联动：① 选中编组、返回或主输出通道条后，下方设备机架直接显示并编辑该总线的插入链——参数、旁通、加效果、删除与排序都会写回总线，而不是写到轨道上；② 混音台的选中状态提升到工作区，点音轨通道条即选中该轨道，机架与钢琴卷帘跟随；③ 资源库可以把效果拖到通道条上（编组/返回/主输出自动取最小空闲槽位，上限 8），乐器与采样只落在音轨；④ 通道条加宽到 134 dp，通道名不再被截断。"
+                                                } else {
+                                                    "Device rack and channel link: 1) Selecting a group, return or master strip shows and edits that channel's insert chain in the device rack below - parameters, bypass, add FX, remove and reorder all write back to the bus instead of a track. 2) Mixer selection is hoisted to the workspace, so clicking a track strip selects that track and the rack and piano roll follow. 3) Library effects can be dragged onto a strip (buses and master take the lowest free insert slot, 8 max) while instruments and samples only land on tracks. 4) Strips are 134 dp wide so channel names are no longer truncated."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev18",
                                                 notes = if (isZh) {
                                                     "编组并入总线：① 旧工程里的 GROUP 轨道在读取时自动转成编组总线——成员输出接进该总线，编组的推子、声像、静音/独奏与插入效果（FX）整体搬到总线上，轨道行消失；已经手动指定了输出目标的成员保留原输出，不会被悄悄改线；② 编组按钮现在直接创建一条编组总线（不再新增轨道行），编组与总线共用一套语义，彻底消除过去音量被乘两次的叠乘路径；③ 通道设置窗口里侧链驱动区上方的分隔线原本因为直接覆盖 alpha 而变成一条近白的实线，现改为保持主题发丝透明度并向两端渐隐；④ 新增迁移回归测试，覆盖嵌套编组、显式输出与幂等性。"

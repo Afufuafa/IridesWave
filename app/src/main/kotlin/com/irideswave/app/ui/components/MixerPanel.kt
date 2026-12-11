@@ -568,7 +568,7 @@ private fun ChannelStrip(
     LaunchedEffect(strip.volume) { liveGain = null }
     Column(
         modifier = Modifier
-            .width(if (isMaster) 132.dp else 124.dp)
+            .width(if (isMaster) 142.dp else 134.dp)
             .height(stripHeight)
             .clip(shape)
             .background(

@@ -7434,10 +7434,47 @@ fun DawWorkspaceScreen(
                                                             Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
 
                                                             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                                                                when (if (trk.isGroupTrack) BottomDetailTab.DEVICE_CHAIN else effTab) {
+                                                                // A selected bus (or the master) shows its own insert chain in the
+                                                                // same device rack: a virtual track carries the devices while every
+                                                                // device edit is routed back onto the bus instead of a track.
+                                                                val rackBus = project.mixBuses.firstOrNull { it.id == mixerSelectedStripId }
+                                                                val rackIsMaster = mixerSelectedStripId == "master"
+                                                                val rackChannelId: String? = when {
+                                                                    rackIsMaster -> "master"
+                                                                    rackBus != null -> rackBus.id
+                                                                    else -> null
+                                                                }
+                                                                val rackDevices = when {
+                                                                    rackIsMaster -> project.masterInserts
+                                                                    rackBus != null -> rackBus.devices
+                                                                    else -> trk.devices
+                                                                }
+                                                                val rackTrack = if (rackChannelId == null) trk else TrackModel(
+                                                                    index = -1,
+                                                                    name = if (rackIsMaster) strings.mixerMaster else rackBus!!.name,
+                                                                    colorHex = if (rackIsMaster) 0xFF7AA2FF else 0xFFB38AFF,
+                                                                    trackUid = rackChannelId,
+                                                                    trackType = TrackType.AUDIO,
+                                                                    devices = rackDevices
+                                                                )
+                                                                fun commitRackDevices(devices: List<DeviceModel>, label: String) {
+                                                                    val next = when {
+                                                                        rackIsMaster -> project.copy(masterInserts = sortDevicesBySlot(devices))
+                                                                        rackBus != null -> project.copy(mixBuses = project.mixBuses.map { b -> if (b.id == rackBus.id) b.copy(devices = sortDevicesBySlot(devices)) else b })
+                                                                        else -> return
+                                                                    }
+                                                                    commitProject(next, label = label)
+                                                                }
+                                                                fun nextRackSlot(): Int {
+                                                                    val used = rackDevices.map { it.slotIndex }.toSet()
+                                                                    var slot = 0
+                                                                    while (slot in used) slot++
+                                                                    return slot
+                                                                }
+                                                                when (if (rackChannelId != null || trk.isGroupTrack) BottomDetailTab.DEVICE_CHAIN else effTab) {
                                                                     BottomDetailTab.DEVICE_CHAIN -> {
                                                                         DeviceRack(
-                                                                            track = trk,
+                                                                            track = rackTrack,
                                                                             wavetablePreview = wavetablePreview,
                                                                             language = settings.language,
                                                                             isResourceDropTarget = isDroppingOnDeviceRack,
@@ -7485,7 +7522,14 @@ fun DawWorkspaceScreen(
                                                                                     }
                                                                                 }
                                                                             },
-                                                                            onParameterChange = { slotIdx, paramId, value ->
+                                                                            onParameterChange = param@{ slotIdx, paramId, value ->
+                                                                                if (rackChannelId != null) {
+                                                                                    engine.setBusDeviceParameter(project, rackChannelId, slotIdx, paramId, value)
+                                                                                    commitRackDevices(rackDevices.map { d ->
+                                                                                        if (d.slotIndex != slotIdx) d else d.copy(parameters = d.parameters.map { pm -> if (pm.id == paramId) pm.copy(value = value) else pm })
+                                                                                    }, "Bus param")
+                                                                                    return@param
+                                                                                }
                                                                                 val targetDev = trk.devices.firstOrNull { it.slotIndex == slotIdx }
                                                                                 val isWavetablePreset = (paramId == 27 && targetDev?.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP)
                                                                                 val isBuiltinInstPreset = (paramId == 0 && targetDev?.backend == DeviceBackend.BUILTIN_INSTRUMENT)
@@ -7537,22 +7581,53 @@ fun DawWorkspaceScreen(
                                                                                     engine.syncVocalTrackLyrics(next, safeTrackIdx, debounceMs = 480L)
                                                                                 }
                                                                             },
-                                                                            onToggleDeviceBypass = { slotIdx ->
+                                                                            onToggleDeviceBypass = bypass@{ slotIdx ->
+                                                                                if (rackChannelId != null) {
+                                                                                    val dev = rackDevices.firstOrNull { it.slotIndex == slotIdx } ?: return@bypass
+                                                                                    commitRackDevices(rackDevices.map { if (it.slotIndex == slotIdx) it.copy(bypassed = !dev.bypassed) else it }, "Bus bypass")
+                                                                                    if (!dev.bypassed) engine.setBusDeviceBypass(project, rackChannelId, slotIdx, true) else engine.setBusDeviceBypass(project, rackChannelId, slotIdx, false)
+                                                                                    return@bypass
+                                                                                }
                                                                                 toggleDeviceBypassOnTrack(safeTrackIdx, slotIdx)
                                                                             },
-                                                                            onSetDevicesBypassed = { slots, bypassed ->
+                                                                            onSetDevicesBypassed = batch@{ slots, bypassed ->
+                                                                                if (rackChannelId != null) {
+                                                                                    commitRackDevices(rackDevices.map { if (it.slotIndex in slots) it.copy(bypassed = bypassed) else it }, "Bus bypass")
+                                                                                    slots.forEach { slot -> engine.setBusDeviceBypass(project, rackChannelId, slot, bypassed) }
+                                                                                    return@batch
+                                                                                }
                                                                                 setDevicesBypassedOnTrack(safeTrackIdx, slots, bypassed)
                                                                             },
-                                                                            onAddBuiltinFx = { pluginId ->
+                                                                            onAddBuiltinFx = addfx@{ pluginId ->
+                                                                                if (rackChannelId != null) {
+                                                                                    if (rackDevices.size >= 8) return@addfx
+                                                                                    commitRackDevices(rackDevices + DemoProjectFactory.createBuiltinFxDevice(nextRackSlot(), pluginId), "Add FX")
+                                                                                    return@addfx
+                                                                                }
                                                                                 addBuiltinFxToTrack(safeTrackIdx, pluginId)
                                                                             },
-                                                                            onRemoveDevice = { slotIdx ->
+                                                                            onRemoveDevice = rmv@{ slotIdx ->
+                                                                                if (rackChannelId != null) {
+                                                                                    commitRackDevices(rackDevices.filterNot { it.slotIndex == slotIdx }, "Remove device")
+                                                                                    return@rmv
+                                                                                }
                                                                                 removeDeviceFromTrack(safeTrackIdx, slotIdx)
                                                                             },
-                                                                            onRemoveDevicesBatch = { slots ->
+                                                                            onRemoveDevicesBatch = rmvBatch@{ slots ->
+                                                                                if (rackChannelId != null) {
+                                                                                    commitRackDevices(rackDevices.filterNot { it.slotIndex in slots }, "Remove devices")
+                                                                                    return@rmvBatch
+                                                                                }
                                                                                 removeDevicesBatchFromTrack(safeTrackIdx, slots)
                                                                             },
-                                                                            onReorderFx = { fromFx, toFx ->
+                                                                            onReorderFx = reorder@{ fromFx, toFx ->
+                                                                                if (rackChannelId != null) {
+                                                                                    val fx = rackDevices.sortedBy { it.slotIndex }
+                                                                                    if (fromFx !in fx.indices || toFx !in fx.indices) return@reorder
+                                                                                    val moved = fx.toMutableList().apply { add(toFx, removeAt(fromFx)) }
+                                                                                    commitRackDevices(moved.mapIndexed { i, d -> d.copy(slotIndex = i) }, "Reorder FX")
+                                                                                    return@reorder
+                                                                                }
                                                                                 reorderFxOnTrack(safeTrackIdx, fromFx, toFx)
                                                                             },
                                                                             onAddAapClick = {
