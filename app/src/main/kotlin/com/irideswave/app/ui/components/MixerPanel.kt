@@ -389,7 +389,8 @@ private fun MixerFader(
     ) {
         Canvas(Modifier.fillMaxSize()) {
             val trackW = 6.dp.toPx()
-            val cx = size.width / 2f
+            val scaleW = 13.dp.toPx()
+            val cx = scaleW + (size.width - scaleW) / 2f
             val capH = 18.dp.toPx()
             val capW = (size.width - 20.dp.toPx()).coerceIn(18.dp.toPx(), 32.dp.toPx())
             val inset = capH / 2f + 2.dp.toPx()
@@ -407,10 +408,10 @@ private fun MixerFader(
             listOf(3f, 0f, -6f, -12f, -18f, -24f, -36f, -48f, -60f).forEach { db ->
                 val ty = pos(db)
                 val unity = db == 0f
-                val len = if (unity) 9.dp.toPx() else 5.dp.toPx()
+                val len = if (unity) 11.dp.toPx() else 7.dp.toPx()
                 drawLine(
-                    if (unity) p.textSecondary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.6f),
-                    Offset(0f, ty), Offset(len, ty),
+                    if (unity) p.textSecondary.copy(alpha = 0.95f) else p.textSecondary.copy(alpha = 0.45f),
+                    Offset(scaleW - len, ty), Offset(scaleW - 1.dp.toPx(), ty),
                     strokeWidth = if (unity) 1.2.dp.toPx() else 1.dp.toPx()
                 )
             }
@@ -512,14 +513,14 @@ private fun ChannelStrip(
                 when {
                     selected -> strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f)
                     strip.kind == StripKind.TRACK -> p.bgPanel
-                    else -> p.bgElevated.copy(alpha = if (p.isLight) 0.5f else 0.4f)
+                    else -> p.bgElevated.copy(alpha = if (p.isLight) 0.42f else 0.32f)
                 }
             )
             .then(
                 when {
-                    selected -> Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape)
+                    selected -> Modifier.glassBorder(shape).then(Modifier.border(0.9.dp, strip.color.copy(alpha = 0.55f), shape))
                     strip.kind == StripKind.TRACK -> Modifier.glassBorder(shape)
-                    else -> Modifier.border(0.9.dp, strip.color.copy(alpha = 0.30f), shape)
+                    else -> Modifier.glassBorder(shape).then(Modifier.border(0.9.dp, strip.color.copy(alpha = 0.18f), shape))
                 }
             )
             .padding(horizontal = 6.dp, vertical = 6.dp)
@@ -630,19 +631,16 @@ private fun ChannelStrip(
             }
             Spacer(Modifier.height(2.dp))
         }
-        Row(
-            Modifier.fillMaxWidth().height(faderHeight),
-            horizontalArrangement = Arrangement.Center,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
+        Box(Modifier.fillMaxWidth().height(faderHeight)) {
+            // The fader alone is centred in the strip; the meter overlaps at the right edge so it can
+            // never push the fader off-centre.
             MixerFader(
                 value = strip.volume, accent = strip.color,
                 onLive = { v -> liveGain = v; previewGain(if (isMaster) null else id, v) },
                 onRelease = { v -> onEdit(if (isMaster) project.copy(masterVolume = v) else withVolume(project, id, v), label) },
-                modifier = Modifier.width(46.dp).fillMaxHeight().clipToBounds()
+                modifier = Modifier.align(Alignment.Center).width(56.dp).fillMaxHeight().clipToBounds()
             )
-            Spacer(Modifier.width(6.dp))
-            MixerMeter(meters, strip.meter, Modifier.width(18.dp).fillMaxHeight())
+            MixerMeter(meters, strip.meter, Modifier.align(Alignment.CenterEnd).width(16.dp).fillMaxHeight())
         }
         Spacer(Modifier.height(2.dp))
         Row(Modifier.fillMaxWidth().height(22.dp), verticalAlignment = Alignment.CenterVertically) {
