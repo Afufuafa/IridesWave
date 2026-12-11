@@ -36,6 +36,7 @@ import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
@@ -788,7 +789,7 @@ private fun ChannelSettingsDialog(
     val containerShape = StudioRoundedShape(20.dp)
     Dialog(onDismissRequest = { close() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Column(
-            Modifier.widthIn(max = 560.dp).fillMaxWidth(0.9f).heightIn(max = 640.dp)
+            Modifier.widthIn(max = 560.dp).fillMaxWidth(0.9f).heightIn(max = 720.dp)
                 .clip(containerShape).background(p.bgElevated).glassBorder(containerShape)
         ) {
             // ---- header: which channel this window belongs to ----
@@ -810,229 +811,240 @@ private fun ChannelSettingsDialog(
             Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
 
             // ---- body: grouped panels ----
-            Column(
-                Modifier.weight(1f, fill = false).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                // 1) channel: name and input trim
-                if (!isMaster) {
-                    SettingsPanel(s.mixerSectionChannel, strip.color) {
-                        if (isBus) {
-                            SettingsCaption(s.mixerName)
-                            OutlinedTextField(
-                                value = name, onValueChange = { name = it }, singleLine = true,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                                keyboardActions = KeyboardActions(onDone = { commitName() }),
-                                shape = StudioRoundedShape(10.dp),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary,
-                                    focusedBorderColor = p.accentPrimary, unfocusedBorderColor = p.borderSubtle,
-                                    focusedContainerColor = p.bgPanel, unfocusedContainerColor = p.bgPanel
-                                ),
-                                modifier = Modifier.fillMaxWidth()
-                            )
+            val bodyScroll = rememberScrollState()
+            Box(Modifier.weight(1f, fill = false)) {
+                Column(
+                    Modifier.verticalScroll(bodyScroll).padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    // 1) channel: name and input trim
+                    if (!isMaster) {
+                        SettingsPanel(s.mixerSectionChannel, strip.color) {
+                            if (isBus) {
+                                SettingsCaption(s.mixerName)
+                                OutlinedTextField(
+                                    value = name, onValueChange = { name = it }, singleLine = true,
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(onDone = { commitName() }),
+                                    shape = StudioRoundedShape(10.dp),
+                                    colors = OutlinedTextFieldDefaults.colors(
+                                        focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary,
+                                        focusedBorderColor = p.accentPrimary, unfocusedBorderColor = p.borderSubtle,
+                                        focusedContainerColor = p.bgPanel, unfocusedContainerColor = p.bgPanel
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            SettingsCaption("${s.mixerTrim}  ${dbLabel(strip.route.trim)}")
+                            var trim by remember(strip.route.trim) { mutableFloatStateOf(strip.route.trim) }
+                            StudioHorizontalSlider(trim, 0f..4f, strip.color, { trim = it },
+                                { if (trim != strip.route.trim) onEdit(withRoute(project, id) { r -> r.copy(trim = trim) }, label) },
+                                Modifier.fillMaxWidth())
                         }
-                        SettingsCaption("${s.mixerTrim}  ${dbLabel(strip.route.trim)}")
-                        var trim by remember(strip.route.trim) { mutableFloatStateOf(strip.route.trim) }
-                        StudioHorizontalSlider(trim, 0f..4f, strip.color, { trim = it },
-                            { if (trim != strip.route.trim) onEdit(withRoute(project, id) { r -> r.copy(trim = trim) }, label) },
-                            Modifier.fillMaxWidth())
                     }
-                }
 
-                // 2) routing: output target and sends
-                if (!isMaster) {
-                    val outputs = listOf<Pair<String, () -> Unit>>(s.mixerMaster to { onEdit(withRoute(project, id) { it.copy(output = null) }, label) }) +
-                        buses.filter { target -> routeIsValid(project, id) { r -> r.copy(output = target.id) } }
-                            .map { target -> target.name to { onEdit(withRoute(project, id) { r -> r.copy(output = target.id) }, label) } }
+                    // 2) routing: output target and sends
+                    if (!isMaster) {
+                        val outputs = listOf<Pair<String, () -> Unit>>(s.mixerMaster to { onEdit(withRoute(project, id) { it.copy(output = null) }, label) }) +
+                            buses.filter { target -> routeIsValid(project, id) { r -> r.copy(output = target.id) } }
+                                .map { target -> target.name to { onEdit(withRoute(project, id) { r -> r.copy(output = target.id) }, label) } }
+                        SettingsPanel(
+                            s.mixerSectionRouting, strip.color,
+                            trailing = {
+                                MixMenu(s.mixerAddSend, choices = buses
+                                    .filter { t -> t.id != id && strip.route.sends.none { it.busId == t.id } && routeIsValid(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) } }
+                                    .map { t -> t.name to { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) }, label) } })
+                            }
+                        ) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                SettingsCaption(s.mixerOutput)
+                                Spacer(Modifier.weight(1f))
+                                MixMenu("→ " + (buses.firstOrNull { it.id == strip.route.output }?.name ?: s.mixerMaster), active = strip.route.output != null, choices = outputs)
+                            }
+                            if (strip.route.sends.isEmpty()) SettingsCaption(s.mixerEmptyList)
+                            strip.route.sends.forEachIndexed { i, send ->
+                                if (i > 0) SettingsItemDivider()
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(buses.firstOrNull { it.id == send.busId }?.name ?: "?", color = p.textPrimary, fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    MixPill(if (send.preFader) s.mixerPre else s.mixerPost) { toggleSend(i) }
+                                    Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted,
+                                        modifier = Modifier.size(18.dp).clickable { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends - send) }, label) })
+                                }
+                                SettingsCaption("${s.mixerSendLevel}  ${dbLabel(send.level)}")
+                                var level by remember(send.level) { mutableFloatStateOf(send.level) }
+                                StudioHorizontalSlider(level, 0f..1f, strip.color, { level = it }, { if (level != send.level) setSend(i, level) }, Modifier.fillMaxWidth())
+                                SettingsCaption("${s.mixerSendPan}  ${panLabel(send.pan)}")
+                                var sendPan by remember(send.pan) { mutableFloatStateOf(send.pan) }
+                                StudioHorizontalSlider(sendPan, -1f..1f, strip.color, { sendPan = it }, { if (sendPan != send.pan) setSendPan(i, sendPan) }, Modifier.fillMaxWidth())
+                            }
+                        }
+                    }
+
+                    // 3) inserts
                     SettingsPanel(
-                        s.mixerSectionRouting, strip.color,
+                        s.mixerInserts, strip.color,
                         trailing = {
-                            MixMenu(s.mixerAddSend, choices = buses
-                                .filter { t -> t.id != id && strip.route.sends.none { it.busId == t.id } && routeIsValid(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) } }
-                                .map { t -> t.name to { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends + MixSend(t.id, .5f)) }, label) } })
+                            if (insertRoom(project, strip) > 0) {
+                                MixMenu(s.mixerAddInsert, choices = builtinFx.map { pid ->
+                                    val dev = DemoProjectFactory.createBuiltinFxDevice(strip.inserts.size, pid)
+                                    dev.displayName to { onEdit(withInserts(project, strip, strip.inserts + dev), label) }
+                                })
+                            }
                         }
                     ) {
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            SettingsCaption(s.mixerOutput)
-                            Spacer(Modifier.weight(1f))
-                            MixMenu("→ " + (buses.firstOrNull { it.id == strip.route.output }?.name ?: s.mixerMaster), active = strip.route.output != null, choices = outputs)
-                        }
-                        if (strip.route.sends.isEmpty()) SettingsCaption(s.mixerEmptyList)
-                        strip.route.sends.forEachIndexed { i, send ->
+                        if (strip.inserts.isEmpty()) SettingsCaption(s.mixerEmptyList)
+                        strip.inserts.forEachIndexed { i, dev ->
                             if (i > 0) SettingsItemDivider()
                             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text(buses.firstOrNull { it.id == send.busId }?.name ?: "?", color = p.textPrimary, fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                MixPill(if (send.preFader) s.mixerPre else s.mixerPost) { toggleSend(i) }
+                                Text(dev.displayName, color = if (dev.bypassed) p.textMuted else p.textPrimary, fontSize = 11.sp,
+                                    maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                MixPill(if (dev.bypassed) s.mixerEnable else s.mixerBypass, active = dev.bypassed) {
+                                    onEdit(withInserts(project, strip, strip.inserts.mapIndexed { j, d -> if (j == i) d.copy(bypassed = !d.bypassed) else d }), label)
+                                }
+                                if (isBus) MixPill(s.mixerParams, active = paramsFor == dev.slotIndex) {
+                                    paramsFor = if (paramsFor == dev.slotIndex) null else dev.slotIndex
+                                }
+                                if (i > 0) MixPill("↑") { onEdit(withInserts(project, strip, strip.inserts.toMutableList().apply { add(i - 1, removeAt(i)) }), label) }
                                 Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted,
-                                    modifier = Modifier.size(18.dp).clickable { onEdit(withRoute(project, id) { r -> r.copy(sends = r.sends - send) }, label) })
+                                    modifier = Modifier.size(18.dp).clickable { onEdit(withInserts(project, strip, strip.inserts.filterIndexed { j, _ -> j != i }), label) })
                             }
-                            SettingsCaption("${s.mixerSendLevel}  ${dbLabel(send.level)}")
-                            var level by remember(send.level) { mutableFloatStateOf(send.level) }
-                            StudioHorizontalSlider(level, 0f..1f, strip.color, { level = it }, { if (level != send.level) setSend(i, level) }, Modifier.fillMaxWidth())
-                            SettingsCaption("${s.mixerSendPan}  ${panLabel(send.pan)}")
-                            var sendPan by remember(send.pan) { mutableFloatStateOf(send.pan) }
-                            StudioHorizontalSlider(sendPan, -1f..1f, strip.color, { sendPan = it }, { if (sendPan != send.pan) setSendPan(i, sendPan) }, Modifier.fillMaxWidth())
-                        }
-                    }
-                }
-
-                // 3) inserts
-                SettingsPanel(
-                    s.mixerInserts, strip.color,
-                    trailing = {
-                        if (insertRoom(project, strip) > 0) {
-                            MixMenu(s.mixerAddInsert, choices = builtinFx.map { pid ->
-                                val dev = DemoProjectFactory.createBuiltinFxDevice(strip.inserts.size, pid)
-                                dev.displayName to { onEdit(withInserts(project, strip, strip.inserts + dev), label) }
-                            })
-                        }
-                    }
-                ) {
-                    if (strip.inserts.isEmpty()) SettingsCaption(s.mixerEmptyList)
-                    strip.inserts.forEachIndexed { i, dev ->
-                        if (i > 0) SettingsItemDivider()
-                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Text(dev.displayName, color = if (dev.bypassed) p.textMuted else p.textPrimary, fontSize = 11.sp,
-                                maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                            MixPill(if (dev.bypassed) s.mixerEnable else s.mixerBypass, active = dev.bypassed) {
-                                onEdit(withInserts(project, strip, strip.inserts.mapIndexed { j, d -> if (j == i) d.copy(bypassed = !d.bypassed) else d }), label)
-                            }
-                            if (isBus) MixPill(s.mixerParams, active = paramsFor == dev.slotIndex) {
-                                paramsFor = if (paramsFor == dev.slotIndex) null else dev.slotIndex
-                            }
-                            if (i > 0) MixPill("↑") { onEdit(withInserts(project, strip, strip.inserts.toMutableList().apply { add(i - 1, removeAt(i)) }), label) }
-                            Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted,
-                                modifier = Modifier.size(18.dp).clickable { onEdit(withInserts(project, strip, strip.inserts.filterIndexed { j, _ -> j != i }), label) })
-                        }
-                        if (isBus && paramsFor == dev.slotIndex) {
-                            dev.parameters.forEach { pm ->
-                                var pv by remember(dev.slotIndex, pm.id, pm.value) { mutableFloatStateOf(pm.value) }
-                                SettingsCaption(pm.name + if (pm.unit.isBlank()) "" else " · ${pm.unit}")
-                                StudioHorizontalSlider(pv, pm.minValue..pm.maxValue, strip.color, { v ->
-                                    pv = v
-                                    onBusParam(id, dev.slotIndex, pm.id, v)
-                                }, {
-                                    if (pv != pm.value) onEdit(withBus(project, id) { b ->
-                                        b.copy(devices = b.devices.map { d ->
-                                            if (d.slotIndex == dev.slotIndex) d.copy(parameters = d.parameters.map { q -> if (q.id == pm.id) q.copy(value = pv) else q }) else d
-                                        })
-                                    }, label)
-                                }, Modifier.fillMaxWidth())
-                            }
-                        }
-                    }
-                }
-
-                // 4) sidechain: detectors that drive this channel, and (buses) compressors driven from others
-                if (!isMaster) {
-                    SettingsPanel(s.mixerSectionSidechain, p.accentAmber) {
-                        SettingsSubHeader(s.mixerSidechain)
-                        if (strip.route.detectors.isEmpty()) SettingsCaption(s.mixerEmptyList)
-                        strip.route.detectors.forEachIndexed { i, det ->
-                            val target = buses.firstOrNull { it.id == det.busId }
-                            if (i > 0) SettingsItemDivider()
-                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                Text("${target?.name ?: "?"} · ${target?.devices?.firstOrNull { it.slotIndex == det.slot }?.displayName ?: "?"}",
-                                    color = p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                MixPill(if (det.preFader) s.mixerPre else s.mixerPost) { toggleDetector(i) }
-                                Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted,
-                                    modifier = Modifier.size(18.dp).clickable { onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors - det) }, label) })
-                            }
-                            SettingsCaption("${s.mixerSendLevel}  ${dbLabel(det.gain)}")
-                            var detGain by remember(det.gain) { mutableFloatStateOf(det.gain) }
-                            StudioHorizontalSlider(detGain, 0f..4f, strip.color, { detGain = it },
-                                { if (detGain != det.gain) setDetector(i, detGain) }, Modifier.fillMaxWidth())
-                        }
-                        MixMenu(s.mixerAddDetector, choices = buses
-                            .flatMap { b -> b.devices.filter { it.backend == DeviceBackend.BUILTIN_FX && it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }.map { b to it } }
-                            .filter { (b, d) -> b.id != id && strip.route.detectors.none { it.busId == b.id && it.slot == d.slotIndex } }
-                            .map { (b, d) ->
-                                val add = DetectorSend(b.id, d.slotIndex)
-                                "${b.name} · ${d.displayName}" to {
-                                    if (routeIsValid(project, id) { r -> r.copy(detectors = r.detectors + add) }) onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors + add) }, label)
-                                }
-                            })
-                        if (isBus) {
-                            SettingsItemDivider()
-                            SettingsSubHeader(s.mixerSidechainDrives)
-                            val allChannels = project.tracks.map { Triple(it.trackUid, it.name, it.mixRoute) } +
-                                project.mixBuses.map { Triple(it.id, it.name, it.route) }
-                            val busComps = strip.inserts.filter { it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }
-                            if (busComps.isEmpty()) SettingsCaption(s.mixerNoChannels)
-                            busComps.forEach { comp ->
-                                val slot = comp.slotIndex
-                                var listening by remember(slot) { mutableStateOf(false) }
-                                var gr by remember(slot) { mutableFloatStateOf(0f) }
-                                LaunchedEffect(slot) { while (true) { gr = pollGainReduction(id, slot) ?: 0f; delay(60) } }
-                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(comp.displayName, color = p.textPrimary, fontSize = 11.sp, maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
-                                    Text("%.1f".format(gr), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp, modifier = Modifier.width(34.dp))
-                                    MixPill("${s.mixerPre}/${s.mixerPost} · ${s.mixerListen}", active = listening) {
-                                        listening = !listening
-                                        onDetectorListen(id, slot, listening)
-                                    }
-                                }
-                                Box(Modifier.fillMaxWidth().height(5.dp).clip(StudioRoundedShape(3.dp)).background(p.bgDeepest)) {
-                                    Box(Modifier.fillMaxHeight().fillMaxWidth((-gr / 24f).coerceIn(0f, 1f)).background(p.accentAmber))
-                                }
-                                allChannels.filter { (_, _, r) -> r.detectors.any { it.busId == id && it.slot == slot } }
-                                    .forEach { (srcId, srcName, route) ->
-                                        val det = route.detectors.first { it.busId == id && it.slot == slot }
-                                        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                            Text(srcName, color = p.textPrimary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
-                                            var gain by remember(det.gain) { mutableFloatStateOf(det.gain) }
-                                            StudioHorizontalSlider(gain, 0f..4f, strip.color, { gain = it }, {
-                                                if (gain != det.gain) onEdit(withRoute(project, srcId) { r ->
-                                                    r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(gain = gain) else d })
-                                                }, label)
-                                            }, Modifier.weight(1f))
-                                            MixPill(if (det.preFader) s.mixerPre else s.mixerPost) {
-                                                onEdit(withRoute(project, srcId) { r ->
-                                                    r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(preFader = !d.preFader) else d })
-                                                }, label)
-                                            }
-                                            Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable {
-                                                onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors.filterNot { it.busId == id && it.slot == slot }) }, label)
+                            if (isBus && paramsFor == dev.slotIndex) {
+                                dev.parameters.forEach { pm ->
+                                    var pv by remember(dev.slotIndex, pm.id, pm.value) { mutableFloatStateOf(pm.value) }
+                                    SettingsCaption(pm.name + if (pm.unit.isBlank()) "" else " · ${pm.unit}")
+                                    StudioHorizontalSlider(pv, pm.minValue..pm.maxValue, strip.color, { v ->
+                                        pv = v
+                                        onBusParam(id, dev.slotIndex, pm.id, v)
+                                    }, {
+                                        if (pv != pm.value) onEdit(withBus(project, id) { b ->
+                                            b.copy(devices = b.devices.map { d ->
+                                                if (d.slotIndex == dev.slotIndex) d.copy(parameters = d.parameters.map { q -> if (q.id == pm.id) q.copy(value = pv) else q }) else d
                                             })
+                                        }, label)
+                                    }, Modifier.fillMaxWidth())
+                                }
+                            }
+                        }
+                    }
+
+                    // 4) sidechain: detectors that drive this channel, and (buses) compressors driven from others
+                    if (!isMaster) {
+                        SettingsPanel(s.mixerSectionSidechain, p.accentAmber) {
+                            SettingsSubHeader(s.mixerSidechain)
+                            if (strip.route.detectors.isEmpty()) SettingsCaption(s.mixerEmptyList)
+                            strip.route.detectors.forEachIndexed { i, det ->
+                                val target = buses.firstOrNull { it.id == det.busId }
+                                if (i > 0) SettingsItemDivider()
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text("${target?.name ?: "?"} · ${target?.devices?.firstOrNull { it.slotIndex == det.slot }?.displayName ?: "?"}",
+                                        color = p.textPrimary, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                    MixPill(if (det.preFader) s.mixerPre else s.mixerPost) { toggleDetector(i) }
+                                    Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted,
+                                        modifier = Modifier.size(18.dp).clickable { onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors - det) }, label) })
+                                }
+                                SettingsCaption("${s.mixerSendLevel}  ${dbLabel(det.gain)}")
+                                var detGain by remember(det.gain) { mutableFloatStateOf(det.gain) }
+                                StudioHorizontalSlider(detGain, 0f..4f, strip.color, { detGain = it },
+                                    { if (detGain != det.gain) setDetector(i, detGain) }, Modifier.fillMaxWidth())
+                            }
+                            MixMenu(s.mixerAddDetector, choices = buses
+                                .flatMap { b -> b.devices.filter { it.backend == DeviceBackend.BUILTIN_FX && it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }.map { b to it } }
+                                .filter { (b, d) -> b.id != id && strip.route.detectors.none { it.busId == b.id && it.slot == d.slotIndex } }
+                                .map { (b, d) ->
+                                    val add = DetectorSend(b.id, d.slotIndex)
+                                    "${b.name} · ${d.displayName}" to {
+                                        if (routeIsValid(project, id) { r -> r.copy(detectors = r.detectors + add) }) onEdit(withRoute(project, id) { r -> r.copy(detectors = r.detectors + add) }, label)
+                                    }
+                                })
+                            if (isBus) {
+                                SettingsItemDivider()
+                                SettingsSubHeader(s.mixerSidechainDrives)
+                                val allChannels = project.tracks.map { Triple(it.trackUid, it.name, it.mixRoute) } +
+                                    project.mixBuses.map { Triple(it.id, it.name, it.route) }
+                                val busComps = strip.inserts.filter { it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID }
+                                if (busComps.isEmpty()) SettingsCaption(s.mixerNoChannels)
+                                busComps.forEach { comp ->
+                                    val slot = comp.slotIndex
+                                    var listening by remember(slot) { mutableStateOf(false) }
+                                    var gr by remember(slot) { mutableFloatStateOf(0f) }
+                                    LaunchedEffect(slot) { while (true) { gr = pollGainReduction(id, slot) ?: 0f; delay(60) } }
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(comp.displayName, color = p.textPrimary, fontSize = 11.sp, maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        Text("%.1f".format(gr), color = p.textMuted, fontFamily = FontFamily.Monospace, fontSize = 9.sp, modifier = Modifier.width(34.dp))
+                                        MixPill("${s.mixerPre}/${s.mixerPost} · ${s.mixerListen}", active = listening) {
+                                            listening = !listening
+                                            onDetectorListen(id, slot, listening)
                                         }
                                     }
-                                MixMenu(s.mixerAddDetector, choices = allChannels
-                                    .filter { (srcId, _, r) -> srcId != id && r.detectors.none { it.busId == id && it.slot == slot } && routeIsValid(project, srcId) { r -> r.copy(detectors = r.detectors + DetectorSend(id, slot)) } }
-                                    .map { (srcId, srcName, _) -> srcName to {
-                                        onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors + DetectorSend(id, slot)) }, label)
-                                    } })
+                                    Box(Modifier.fillMaxWidth().height(5.dp).clip(StudioRoundedShape(3.dp)).background(p.bgDeepest)) {
+                                        Box(Modifier.fillMaxHeight().fillMaxWidth((-gr / 24f).coerceIn(0f, 1f)).background(p.accentAmber))
+                                    }
+                                    allChannels.filter { (_, _, r) -> r.detectors.any { it.busId == id && it.slot == slot } }
+                                        .forEach { (srcId, srcName, route) ->
+                                            val det = route.detectors.first { it.busId == id && it.slot == slot }
+                                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(srcName, color = p.textPrimary, fontSize = 10.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.width(84.dp))
+                                                var gain by remember(det.gain) { mutableFloatStateOf(det.gain) }
+                                                StudioHorizontalSlider(gain, 0f..4f, strip.color, { gain = it }, {
+                                                    if (gain != det.gain) onEdit(withRoute(project, srcId) { r ->
+                                                        r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(gain = gain) else d })
+                                                    }, label)
+                                                }, Modifier.weight(1f))
+                                                MixPill(if (det.preFader) s.mixerPre else s.mixerPost) {
+                                                    onEdit(withRoute(project, srcId) { r ->
+                                                        r.copy(detectors = r.detectors.map { d -> if (d.busId == id && d.slot == slot) d.copy(preFader = !d.preFader) else d })
+                                                    }, label)
+                                                }
+                                                Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted, modifier = Modifier.size(18.dp).clickable {
+                                                    onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors.filterNot { it.busId == id && it.slot == slot }) }, label)
+                                                })
+                                            }
+                                        }
+                                    MixMenu(s.mixerAddDetector, choices = allChannels
+                                        .filter { (srcId, _, r) -> srcId != id && r.detectors.none { it.busId == id && it.slot == slot } && routeIsValid(project, srcId) { r -> r.copy(detectors = r.detectors + DetectorSend(id, slot)) } }
+                                        .map { (srcId, srcName, _) -> srcName to {
+                                            onEdit(withRoute(project, srcId) { r -> r.copy(detectors = r.detectors + DetectorSend(id, slot)) }, label)
+                                        } })
+                                }
+                            }
+                        }
+                    }
+
+                    // 5) fixed instruments and plugins (read only here)
+                    if (strip.kind == StripKind.TRACK) {
+                        val fixed = project.tracks.firstOrNull { it.trackUid == id }?.devices.orEmpty().filter { it.backend != DeviceBackend.BUILTIN_FX }
+                        if (fixed.isNotEmpty()) {
+                            SettingsPanel(s.mixerFixedDevices, p.textSecondary) {
+                                fixed.forEachIndexed { i, dev ->
+                                    if (i > 0) SettingsItemDivider()
+                                    Text(dev.displayName, color = p.textMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                }
+                            }
+                        }
+                    }
+
+                    // 6) danger zone: remove the bus
+                    if (isBus) {
+                        SettingsPanel(s.mixerSectionDanger, p.accentArm) {
+                            MixPill(s.mixerRemoveBus) {
+                                onEdit(project.copy(
+                                    mixBuses = buses.filterNot { it.id == id }.map { it.copy(route = MixerRouting.withoutTarget(it.route, id)) },
+                                    tracks = project.tracks.map { it.copy(mixRoute = MixerRouting.withoutTarget(it.mixRoute, id)) }
+                                ), "Remove ${strip.name}")
+                                onDismiss()
                             }
                         }
                     }
                 }
 
-                // 5) fixed instruments and plugins (read only here)
-                if (strip.kind == StripKind.TRACK) {
-                    val fixed = project.tracks.firstOrNull { it.trackUid == id }?.devices.orEmpty().filter { it.backend != DeviceBackend.BUILTIN_FX }
-                    if (fixed.isNotEmpty()) {
-                        SettingsPanel(s.mixerFixedDevices, p.textSecondary) {
-                            fixed.forEachIndexed { i, dev ->
-                                if (i > 0) SettingsItemDivider()
-                                Text(dev.displayName, color = p.textMuted, fontSize = 11.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            }
-                        }
-                    }
-                }
-
-                // 6) danger zone: remove the bus
-                if (isBus) {
-                    SettingsPanel(s.mixerSectionDanger, p.accentArm) {
-                        MixPill(s.mixerRemoveBus) {
-                            onEdit(project.copy(
-                                mixBuses = buses.filterNot { it.id == id }.map { it.copy(route = MixerRouting.withoutTarget(it.route, id)) },
-                                tracks = project.tracks.map { it.copy(mixRoute = MixerRouting.withoutTarget(it.mixRoute, id)) }
-                            ), "Remove ${strip.name}")
-                            onDismiss()
-                        }
-                    }
+                // Fade the clipped edge so a half-visible panel reads as "more below" instead of broken.
+                if (bodyScroll.value < bodyScroll.maxValue) {
+                    Box(
+                        Modifier.align(Alignment.BottomCenter).fillMaxWidth().height(26.dp)
+                            .background(Brush.verticalGradient(listOf(Color.Transparent, p.bgElevated)))
+                    )
                 }
             }
 
