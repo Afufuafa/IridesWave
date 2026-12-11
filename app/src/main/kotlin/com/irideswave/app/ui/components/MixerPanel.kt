@@ -1183,6 +1183,9 @@ internal fun MixerPanel(
     onBusParam: (String, Int, Int, Float) -> Unit = { _, _, _, _ -> },
     pollGainReduction: (String, Int) -> Float? = { _, _ -> null },
     onDetectorListen: (String, Int, Boolean) -> Unit = { _, _, _ -> },
+    /** Hoisted so the workspace can mirror the mixer selection (e.g. into the device rack). */
+    selectedStripId: String? = null,
+    onSelectStrip: (String?) -> Unit = {},
     modifier: Modifier = Modifier,
     headerActions: @Composable RowScope.() -> Unit = {}
 ) {
@@ -1195,7 +1198,6 @@ internal fun MixerPanel(
         while (panelActive) { meters.value = latestPoll(); delay(40) }
         meters.value = FloatArray(0)
     }
-    var selected by remember { mutableStateOf<String?>(null) }
     var settingsFor by remember { mutableStateOf<String?>(null) }
 
     // Native meter slots follow the same topological order the engine compiled from this snapshot.
@@ -1239,7 +1241,7 @@ internal fun MixerPanel(
         val base = if (kind == MixBusKind.GROUP) s.mixerKindGroup else s.mixerKindReturn
         val bus = MixBus(UUID.randomUUID().toString(), "$base ${project.mixBuses.count { it.kind == kind } + 1}", kind)
         onEdit(project.copy(mixBuses = project.mixBuses + bus), "Add $base")
-        selected = bus.id
+        onSelectStrip(bus.id)
     }
 
     val containerShape = p.roundedShape(18.dp)
@@ -1275,17 +1277,17 @@ internal fun MixerPanel(
                         horizontalArrangement = Arrangement.spacedBy(uiSpacing(6.dp))
                     ) {
                         items(strips, key = { it.id }) { strip ->
-                            ChannelStrip(project, strip, meters, stripHeight, selected == strip.id, previewGain, previewPan, previewSend, onEdit,
+                            ChannelStrip(project, strip, meters, stripHeight, selectedStripId == strip.id, previewGain, previewPan, previewSend, onEdit,
                                 onBusParam, pollGainReduction, onDetectorListen,
-                                onSelect = { selected = if (selected == strip.id) null else strip.id },
+                                onSelect = { onSelectStrip(if (selectedStripId == strip.id) null else strip.id) },
                                 onOpenSettings = { settingsFor = strip.id })
                         }
                     }
                 }
                 Spacer(Modifier.width(uiSpacing(6.dp)))
-                ChannelStrip(project, master, meters, stripHeight, selected == master.id, previewGain, previewPan, previewSend, onEdit,
+                ChannelStrip(project, master, meters, stripHeight, selectedStripId == master.id, previewGain, previewPan, previewSend, onEdit,
                     onBusParam, pollGainReduction, onDetectorListen,
-                    onSelect = { selected = if (selected == master.id) null else master.id },
+                    onSelect = { onSelectStrip(if (selectedStripId == master.id) null else master.id) },
                     onOpenSettings = { settingsFor = master.id })
                 Spacer(Modifier.width(uiSpacing(8.dp)))
             }

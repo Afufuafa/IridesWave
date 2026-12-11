@@ -241,6 +241,9 @@ fun DawWorkspaceScreen(
     // Work Time Creative Log counter (ticks while in Studio without falsely flagging unsaved edits)
     var sessionWorkSeconds by remember { mutableLongStateOf(0L) }
 
+    // Mixer strip selection is hoisted here so clicking a strip also selects that track for the
+    // device rack and piano roll, instead of the mixer keeping its own private selection.
+    var mixerSelectedStripId by remember { mutableStateOf<String?>(null) }
     var selectedTrackIndex by remember {
         mutableIntStateOf(3.coerceAtMost((initialProject.tracks.size - 1).coerceAtLeast(0)))
     }
@@ -7927,6 +7930,12 @@ fun DawWorkspaceScreen(
                                                             onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
                                                             pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
                                                             onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
+                                                            selectedStripId = mixerSelectedStripId,
+                                                            onSelectStrip = { stripId ->
+                                                                mixerSelectedStripId = stripId
+                                                                val idx = project.tracks.indexOfFirst { it.trackUid == stripId }
+                                                                if (idx >= 0) selectedTrackIndex = idx
+                                                            },
                                                             headerActions = { classicViewSwitch() },
                                                             onEdit = { next, label ->
                                                                 if (engine.syncMixGraph(next)) {
@@ -8029,6 +8038,12 @@ fun DawWorkspaceScreen(
                                                             onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
                                                             pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
                                                             onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
+                                                            selectedStripId = mixerSelectedStripId,
+                                                            onSelectStrip = { stripId ->
+                                                                mixerSelectedStripId = stripId
+                                                                val idx = project.tracks.indexOfFirst { it.trackUid == stripId }
+                                                                if (idx >= 0) selectedTrackIndex = idx
+                                                            },
                                                             headerActions = { classicViewSwitch() },
                                                             onEdit = { next, label ->
                                                                 if (engine.syncMixGraph(next)) {
