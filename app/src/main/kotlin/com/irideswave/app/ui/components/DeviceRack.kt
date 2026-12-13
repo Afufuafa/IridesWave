@@ -237,13 +237,13 @@ fun DeviceRack(
                         isRealSoundFont -> {
                             val b = inst.parameters.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
                             val pr = inst.parameters.firstOrNull { it.id == 1 }?.value?.toInt() ?: 0
-                            val progName = SoundFontCatalog.findByBankProgram(b, pr).displayName(language)
-                            // An imported bank must name itself, otherwise the rack looks like the
-                            // bundled GeneralUser GS bank is still loaded.
+                            // An imported bank names itself from its own phdr table, otherwise the
+                            // rack looks like the bundled GeneralUser GS bank is still loaded.
                             if (inst.sourcePath.isNotBlank()) {
-                                java.io.File(inst.sourcePath).nameWithoutExtension + " · " + progName
+                                val own = com.irideswave.model.SoundFontFileReader.nameFor(inst.sourcePath, b, pr)
+                                java.io.File(inst.sourcePath).nameWithoutExtension + " · " + (own ?: "GM $pr")
                             } else {
-                                progName
+                                SoundFontCatalog.findByBankProgram(b, pr).displayName(language)
                             }
                         }
                         inst.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP || inst.backend == DeviceBackend.BUILTIN_INSTRUMENT ->

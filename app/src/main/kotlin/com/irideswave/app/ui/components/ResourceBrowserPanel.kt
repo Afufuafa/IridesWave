@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -263,20 +264,20 @@ fun ResourceBrowserPanel(
             )
         }
 
-        // 1b. User-imported SoundFont2 banks: one folder per file, full curated program list.
+        // 1b. User-imported SoundFont2 banks: one folder per file, listing THAT file's own presets.
         importedSoundFonts.forEach { font ->
-            SoundFontCatalog.allPresets.forEach { sf ->
-                val id = "sf2imp_${font.path.hashCode()}_${sf.bank}_${sf.program}"
+            font.presets.forEachIndexed { index, preset ->
+                val id = "sf2imp_${font.path.hashCode()}_${preset.bank}_${preset.program}_$index"
                 list.add(
                     ResourceItem(
                         id = id,
-                        name = sf.displayName(lang),
-                        subtitle = "${font.displayName} · SF2",
+                        name = preset.name,
+                        subtitle = "${font.displayName} · ${if (preset.bank >= 128) "鼓组" else "音色"} ${preset.program}",
                         category = ResourceCategory.INSTRUMENTS,
-                        accentHex = col(id, sf.accentHex),
+                        accentHex = col(id, if (preset.bank >= 128) 0xFFC8929A else 0xFFCBB590),
                         builtinInstrumentId = DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID,
-                        soundFontBank = sf.bank,
-                        soundFontProgram = sf.program,
+                        soundFontBank = preset.bank,
+                        soundFontProgram = preset.program,
                         soundFontPath = font.path
                     )
                 )
@@ -1206,8 +1207,8 @@ fun ResourceBrowserPanel(
                                 isRootBank = true,
                                 onToggle = { toggleGroupExpanded("grp_sf2_import") }
                             )
-                            // Pinned entry, mirroring the DiffSinger hub CTA inside the vocal folder.
-                            Row(
+                            // Pinned entry, mirroring the DiffSinger hub CTA; only while the folder is open.
+                            if ("grp_sf2_import" in expandedGroups) Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)
@@ -1266,9 +1267,18 @@ fun ResourceBrowserPanel(
                                     )
                                 }
                                 if (fExpanded) {
-                                    items(SoundFontCatalog.allPresets, key = { "${fKey}_${it.id}" }) { sf ->
-                                        val itemId = "sf2imp_${font.path.hashCode()}_${sf.bank}_${sf.program}"
-                                        val item = itemById[itemId] ?: return@items
+                                    if (font.presets.isEmpty()) {
+                                        item(key = "empty_$fKey") {
+                                            Text(
+                                                if (isZhUi) "这个音源里没有可用的预设" else "No presets found in this bank",
+                                                color = p.textMuted, fontSize = 10.sp,
+                                                modifier = Modifier.padding(start = 28.dp, top = 2.dp)
+                                            )
+                                        }
+                                    }
+                                    itemsIndexed(font.presets, key = { i, it -> "${fKey}_${it.bank}_${it.program}_$i" }) { index, sf ->
+                                        val itemId = "sf2imp_${font.path.hashCode()}_${sf.bank}_${sf.program}_$index"
+                                        val item = itemById[itemId] ?: return@itemsIndexed
                                         IndentedResourceItem(
                                             item = item,
                                             indentDp = 18,

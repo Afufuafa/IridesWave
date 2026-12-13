@@ -27,6 +27,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.irideswave.model.SoundFontFileReader
+import com.irideswave.model.SoundFontPresetInfo
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import java.io.File
@@ -37,7 +39,9 @@ data class ImportedSoundFont(
     val displayName: String,
     val path: String,
     val sizeBytes: Long,
-    val modifiedMs: Long
+    val modifiedMs: Long,
+    /** Presets declared by this file (its own patches, not the bundled catalog). */
+    val presets: List<SoundFontPresetInfo> = emptyList()
 )
 
 /**
@@ -61,7 +65,8 @@ object SoundFontStore {
                     displayName = f.nameWithoutExtension,
                     path = f.absolutePath,
                     sizeBytes = f.length(),
-                    modifiedMs = f.lastModified()
+                    modifiedMs = f.lastModified(),
+                    presets = SoundFontFileReader.readPresets(f)
                 )
             }
     }.getOrDefault(emptyList())
@@ -210,7 +215,7 @@ fun SoundFontManagerDialog(
                                 Text(font.displayName, color = p.textPrimary, fontSize = 12.sp, fontWeight = FontWeight.Medium,
                                     maxLines = 1, overflow = TextOverflow.Ellipsis)
                                 Text(
-                                    "${SoundFontStore.formatSize(font.sizeBytes)} · GM 128 presets",
+                                    "${SoundFontStore.formatSize(font.sizeBytes)} · ${font.presets.size} presets",
                                     color = p.textMuted, fontSize = 9.sp, fontFamily = FontFamily.Monospace, maxLines = 1
                                 )
                             }
