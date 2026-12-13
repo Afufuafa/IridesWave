@@ -146,9 +146,19 @@ fun SoundFontDeviceCard(
     val curBank = paramById(0)?.value?.toInt() ?: 0
     val curProg = paramById(1)?.value?.toInt() ?: 0
     val currentSpec = remember(curBank, curProg) { SoundFontCatalog.findByBankProgram(curBank, curProg) }
+    // A user-imported bank browses its own preset table; the bundled catalog only drives GeneralUser GS.
+    val importedPresets = remember(device.sourcePath) {
+        if (device.sourcePath.isNotBlank()) com.irideswave.model.SoundFontFileReader.presetsFor(device.sourcePath) else emptyList()
+    }
+    val usingImported = importedPresets.isNotEmpty()
+    val importedIdx = remember(importedPresets, curBank, curProg) {
+        importedPresets.indexOfFirst { it.bank == curBank && it.program == curProg }
+    }
+    val importedSfName = if (usingImported) importedPresets.getOrNull(importedIdx)?.name else null
     val all = SoundFontCatalog.allPresets
-    val curIdx = remember(currentSpec) { all.indexOfFirst { it.id == currentSpec.id }.coerceAtLeast(0) }
-    val accent = Color(currentSpec.accentHex)
+    val curIdx = if (usingImported) importedIdx.coerceAtLeast(0) else remember(currentSpec) { all.indexOfFirst { it.id == currentSpec.id }.coerceAtLeast(0) }
+    val total = if (usingImported) importedPresets.size else all.size
+    val accent = if (usingImported) Color(0xFFCBB590) else Color(currentSpec.accentHex)
     val cardShape = StudioRoundedShape(16.dp)
     val isZh = language == AppLanguage.ZH_CN
 
@@ -174,7 +184,7 @@ fun SoundFontDeviceCard(
                 DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
                 Icon(Icons.Default.LibraryMusic, null, tint = accent, modifier = Modifier.size(14.dp))
                 Text(
-                    text = if (isZh) "真实采样音源" else "Real Sampler",
+                    text = if (usingImported) java.io.File(device.sourcePath).nameWithoutExtension else if (isZh) "真实采样音源" else "Real Sampler",
                     color = p.textPrimary,
                     fontSize = 11.5.sp,
                     fontWeight = FontWeight.SemiBold
@@ -190,16 +200,28 @@ fun SoundFontDeviceCard(
             }
 
             UnifiedPresetHeaderBar(
-                presetName = currentSpec.displayName(language),
-                badgeText = "${curIdx + 1}/${all.size}",
+                presetName = importedSfName ?: currentSpec.displayName(language),
+                badgeText = "${curIdx + 1}/$total",
                 accent = accent,
                 onPrev = {
-                    val prev = all[(curIdx - 1 + all.size) % all.size]
-                    onSelectSoundFontPreset(prev)
+                    if (usingImported) {
+                        val prev = importedPresets[(curIdx - 1 + total) % total]
+                        onParamChange(0, prev.bank.toFloat())
+                        onParamChange(1, prev.program.toFloat())
+                    } else {
+                        val prev = all[(curIdx - 1 + all.size) % all.size]
+                        onSelectSoundFontPreset(prev)
+                    }
                 },
                 onNext = {
-                    val next = all[(curIdx + 1) % all.size]
-                    onSelectSoundFontPreset(next)
+                    if (usingImported) {
+                        val next = importedPresets[(curIdx + 1) % total]
+                        onParamChange(0, next.bank.toFloat())
+                        onParamChange(1, next.program.toFloat())
+                    } else {
+                        val next = all[(curIdx + 1) % all.size]
+                        onSelectSoundFontPreset(next)
+                    }
                 },
                 onOpenMenu = onOpenPresetBrowser
             )
@@ -244,7 +266,8 @@ fun SoundFontDeviceCard(
                 verticalArrangement = Arrangement.spacedBy(5.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                val quickNotes = if (currentSpec.isDrumKit) {
+                val isDrumKitNow = if (usingImported) curBank >= 128 else currentSpec.isDrumKit
+    val quickNotes = if (isDrumKitNow) {
                     listOf("Kick" to 36, "Snare" to 38, "Hat" to 42, "Crash" to 49)
                 } else if (currentSpec.program in 32..39) {
                     listOf("C2" to 36, "E2" to 40, "G2" to 43, "C3" to 48)

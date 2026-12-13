@@ -172,6 +172,8 @@ fun BottomPianoSheet(
     previewLoadingPresetKey: String? = null,
     onSelectSynthPreset: (SynthPresetSpec) -> Unit = {},
     onSelectSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
+    /** Steps inside a user-imported .sf2 bank without leaving it (bank, program). */
+    onSelectImportedSoundFontPreset: (Int, Int) -> Unit = { _, _ -> },
     onPreviewSynthPreset: (SynthPresetSpec) -> Unit = {},
     onPreviewSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
     aapPresets: List<AapHostManager.AapPresetInfo> = emptyList(),
@@ -245,6 +247,24 @@ fun BottomPianoSheet(
         activeInstrumentDevice?.backend == DeviceBackend.REMOTE_LAN_BRIDGE
     val isVocal = activeInstrumentDevice?.backend == DeviceBackend.OPENUTAU_VOCAL
 
+    // Imported banks name their own presets; the bundled catalog only applies to GeneralUser GS.
+    val importedSfName = remember(activeInstrumentDevice, isRealSoundFont) {
+        val dev = activeInstrumentDevice
+        if (isRealSoundFont && dev != null && dev.sourcePath.isNotBlank()) {
+            val b = dev.parameters.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
+            val pr = dev.parameters.firstOrNull { it.id == 1 }?.value?.toInt() ?: 0
+            com.irideswave.model.SoundFontFileReader.nameFor(dev.sourcePath, b, pr)
+        } else null
+    }
+    val importedSfPresets = remember(activeInstrumentDevice, isRealSoundFont) {
+        val path = activeInstrumentDevice?.sourcePath.orEmpty()
+        if (isRealSoundFont && path.isNotBlank()) com.irideswave.model.SoundFontFileReader.presetsFor(path) else emptyList()
+    }
+    val importedSfIdx = remember(importedSfPresets, activeInstrumentDevice) {
+        val b = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
+        val pr = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 1 }?.value?.toInt() ?: 0
+        importedSfPresets.indexOfFirst { it.bank == b && it.program == pr }
+    }
     val currentSfSpec = remember(activeInstrumentDevice, isRealSoundFont) {
         if (isRealSoundFont) {
             val b = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
@@ -274,7 +294,7 @@ fun BottomPianoSheet(
             }
         }
         (isExternalPlugin || isVocal) && activeInstrumentDevice != null -> activeInstrumentDevice.displayName
-        currentSfSpec != null -> currentSfSpec.displayName(language)
+        currentSfSpec != null -> importedSfName ?: currentSfSpec.displayName(language)
         currentSynthSpec != null -> currentSynthSpec.displayName(language)
         else -> activeInstrumentDevice?.displayName ?: activeTrackName
     }
@@ -657,6 +677,10 @@ fun BottomPianoSheet(
                                         }
                                         onSelectAapPreset(prev.index)
                                     }
+                                    importedSfPresets.isNotEmpty() && importedSfIdx >= 0 -> {
+                                        val target = importedSfPresets[(importedSfIdx - 1 + importedSfPresets.size) % importedSfPresets.size]
+                                        onSelectImportedSoundFontPreset(target.bank, target.program)
+                                    }
                                     currentSfSpec != null -> {
                                         val all = SoundFontCatalog.allPresets
                                         val idx = all.indexOfFirst { it.id == currentSfSpec.id }.coerceAtLeast(0)
@@ -717,6 +741,10 @@ fun BottomPianoSheet(
                                             aapPresets[(curPos + 1) % aapPresets.size]
                                         }
                                         onSelectAapPreset(next.index)
+                                    }
+                                    importedSfPresets.isNotEmpty() && importedSfIdx >= 0 -> {
+                                        val target = importedSfPresets[(importedSfIdx + 1) % importedSfPresets.size]
+                                        onSelectImportedSoundFontPreset(target.bank, target.program)
                                     }
                                     currentSfSpec != null -> {
                                         val all = SoundFontCatalog.allPresets

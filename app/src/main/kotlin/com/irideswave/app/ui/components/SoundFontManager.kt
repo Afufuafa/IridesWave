@@ -14,6 +14,8 @@ import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -271,5 +273,90 @@ private fun SecondaryPill(label: String, icon: androidx.compose.ui.graphics.vect
     ) {
         Icon(icon, null, tint = accent, modifier = Modifier.size(14.dp))
         Text(label, color = p.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+    }
+}
+
+/** Preset picker for one imported .sf2: lists the file's own presets instead of the bundled catalog. */
+@Composable
+fun ImportedSoundFontPresetDialog(
+    bankName: String,
+    presets: List<SoundFontPresetInfo>,
+    activeBank: Int,
+    activeProgram: Int,
+    isZh: Boolean,
+    onSelect: (SoundFontPresetInfo) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(20.dp)
+    var search by remember { mutableStateOf("") }
+    val filtered = remember(presets, search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) presets else presets.filter { it.name.lowercase().contains(q) || it.program.toString() == q }
+    }
+    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        Column(
+            Modifier.widthIn(max = 560.dp).fillMaxWidth(0.92f).heightIn(max = 620.dp)
+                .clip(shape).background(p.bgElevated).glassBorder(shape)
+        ) {
+            Row(
+                Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 14.dp, bottom = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(Icons.Default.MusicNote, null, tint = p.accentPlay, modifier = Modifier.size(18.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(bankName, color = p.textPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        if (isZh) "${presets.size} 个预设 · 来自导入的 .sf2" else "${presets.size} presets · from the imported .sf2",
+                        color = p.textMuted, fontSize = 9.5.sp, maxLines = 1
+                    )
+                }
+                Box(Modifier.size(30.dp).clip(StudioRoundedShape(15.dp)).clickable { onDismiss() }, contentAlignment = Alignment.Center) {
+                    Icon(Icons.Default.Close, null, tint = p.textMuted, modifier = Modifier.size(17.dp))
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+            OutlinedTextField(
+                value = search,
+                onValueChange = { search = it },
+                singleLine = true,
+                placeholder = { Text(if (isZh) "搜索预设" else "Search presets", color = p.textMuted, fontSize = 11.sp) },
+                shape = StudioRoundedShape(10.dp),
+                colors = OutlinedTextFieldDefaults.colors(
+                    focusedTextColor = p.textPrimary, unfocusedTextColor = p.textPrimary,
+                    focusedBorderColor = p.accentPlay, unfocusedBorderColor = p.borderSubtle,
+                    focusedContainerColor = p.bgPanel, unfocusedContainerColor = p.bgPanel
+                ),
+                modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp)
+            )
+            LazyColumn(
+                Modifier.fillMaxWidth().weight(1f),
+                contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                items(filtered, key = { "${it.bank}_${it.program}_${it.name}" }) { preset ->
+                    val active = preset.bank == activeBank && preset.program == activeProgram
+                    Row(
+                        Modifier.fillMaxWidth().clip(StudioRoundedShape(10.dp))
+                            .background(if (active) p.accentPlay.copy(alpha = 0.18f) else p.bgDeepest.copy(alpha = 0.30f))
+                            .clickable { onSelect(preset); onDismiss() }
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Text(
+                            if (preset.bank >= 128) (if (isZh) "鼓组" else "DRUM") else "GM",
+                            color = if (preset.bank >= 128) p.accentAmber else p.accentSecondary,
+                            fontSize = 8.5.sp, fontWeight = FontWeight.Bold, modifier = Modifier.width(30.dp)
+                        )
+                        Text(preset.name, color = p.textPrimary, fontSize = 11.5.sp, maxLines = 1,
+                            overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                        Text("${preset.bank}/${preset.program}", color = p.textMuted, fontSize = 9.sp,
+                            fontFamily = FontFamily.Monospace)
+                    }
+                }
+            }
+        }
     }
 }

@@ -2259,6 +2259,38 @@ fun DawWorkspaceScreen(
         engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
     }
 
+    /** Re-selects a program inside the track's existing imported bank (keeps its .sf2 path). */
+    fun applySoundFontParamsOnTrack(targetTrackIdx: Int, bank: Int, program: Int) {
+        val cur = latestProject
+        val track = cur.tracks.getOrNull(targetTrackIdx) ?: return
+        val dev = track.devices.firstOrNull {
+            it.isInstrument && it.pluginId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID
+        } ?: return
+        val presetName = if (dev.sourcePath.isNotBlank()) {
+            com.irideswave.model.SoundFontFileReader.nameFor(dev.sourcePath, bank, program)
+        } else {
+            SoundFontCatalog.findByBankProgram(bank, program).let {
+                if (settings.language == AppLanguage.ZH_CN) it.zhName else it.enName
+            }
+        } ?: "GM $program"
+        val updated = cur.copy(tracks = cur.tracks.map { t ->
+            if (t.index != targetTrackIdx) t else t.copy(devices = t.devices.map { d ->
+                if (d.slotIndex != dev.slotIndex) d else d.copy(
+                    displayName = if (d.sourcePath.isNotBlank()) "${java.io.File(d.sourcePath).nameWithoutExtension} · $presetName" else presetName,
+                    parameters = d.parameters.map { pm ->
+                        when (pm.id) {
+                            0 -> pm.copy(value = bank.toFloat())
+                            1 -> pm.copy(value = program.toFloat())
+                            else -> pm
+                        }
+                    }
+                )
+            })
+        })
+        commitProject(updated, fullEngineReload = false, label = presetName)
+        engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+    }
+
     /**
      * Installs a preset of a user-imported .sf2. Uses the same device factory as the bundled bank so
      * the only difference is sourcePath, which the engine resolves to its own native bank slot.
@@ -2725,7 +2757,8 @@ fun DawWorkspaceScreen(
                         slotIndex = 0,
                         bank = item.soundFontBank ?: 0,
                         program = item.soundFontProgram ?: 0,
-                        displayName = item.name
+                        displayName = item.name,
+                        sourcePath = item.soundFontPath ?: ""
                     )
                 } else {
                     DemoProjectFactory.createBuiltinInstrumentDevice(0, instId, 0)
@@ -7532,6 +7565,7 @@ fun DawWorkspaceScreen(
                                                                             previewLoadingPresetKey = previewLoadingInstrumentId,
                                                                             onSelectSynthPreset = { spec -> applySynthPresetOnTrack(safeTrackIdx, spec) },
                                                                             onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(safeTrackIdx, spec) },
+                                                                             onSelectImportedSoundFontPreset = { bank, program -> applySoundFontParamsOnTrack(safeTrackIdx, bank, program) },
                                                                             onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
                                                                             onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
                                                                             vocalVoicebanks = vocalVoicebanks,
@@ -8649,6 +8683,7 @@ fun DawWorkspaceScreen(
                                             previewLoadingPresetKey = previewLoadingInstrumentId,
                                             onSelectSynthPreset = { spec -> applySynthPresetOnTrack(pianoTargetTrack.index, spec) },
                                             onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(pianoTargetTrack.index, spec) },
+                                                            onSelectImportedSoundFontPreset = { bank, program -> applySoundFontParamsOnTrack(pianoTargetTrack.index, bank, program) },
                                             onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
                                             onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
                                             aapPresets = pianoAapPresets,
