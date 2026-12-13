@@ -2259,6 +2259,20 @@ fun DawWorkspaceScreen(
         engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
     }
 
+    /** Auditions one preset of an imported bank through the preview device (nothing is committed). */
+    fun previewImportedSoundFontPreset(path: String, bank: Int, program: Int) {
+        if (path.isBlank() || !java.io.File(path).isFile) return
+        val name = com.irideswave.model.SoundFontFileReader.nameFor(path, bank, program) ?: "GM $program"
+        val dev = DemoProjectFactory.createSoundFontDevice(
+            slotIndex = 0,
+            bank = bank,
+            program = program,
+            displayName = "${java.io.File(path).nameWithoutExtension} · $name",
+            sourcePath = path
+        )
+        togglePreviewDeviceKey("sf2imp_${path.hashCode()}_${bank}_$program", dev, name, 0L)
+    }
+
     /** Re-selects a program inside the track's existing imported bank (keeps its .sf2 path). */
     fun applySoundFontParamsOnTrack(targetTrackIdx: Int, bank: Int, program: Int) {
         val cur = latestProject
@@ -7566,6 +7580,7 @@ fun DawWorkspaceScreen(
                                                                             onSelectSynthPreset = { spec -> applySynthPresetOnTrack(safeTrackIdx, spec) },
                                                                             onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(safeTrackIdx, spec) },
                                                                              onSelectImportedSoundFontPreset = { bank, program -> applySoundFontParamsOnTrack(safeTrackIdx, bank, program) },
+                                                                             onPreviewImportedSoundFontPreset = { path, bank, program -> previewImportedSoundFontPreset(path, bank, program) },
                                                                             onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
                                                                             onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
                                                                             vocalVoicebanks = vocalVoicebanks,
@@ -8683,7 +8698,9 @@ fun DawWorkspaceScreen(
                                             previewLoadingPresetKey = previewLoadingInstrumentId,
                                             onSelectSynthPreset = { spec -> applySynthPresetOnTrack(pianoTargetTrack.index, spec) },
                                             onSelectSoundFontPreset = { spec -> applySoundFontPresetOnTrack(pianoTargetTrack.index, spec) },
-                                                            onSelectImportedSoundFontPreset = { bank, program -> applySoundFontParamsOnTrack(pianoTargetTrack.index, bank, program) },
+                                            onSelectImportedSoundFontPreset = { bank, program -> applySoundFontParamsOnTrack(pianoTargetTrack.index, bank, program) },
+                                            onPreviewImportedSoundFontPreset = { path, bank, program -> previewImportedSoundFontPreset(path, bank, program) },
+                                            importedSoundFonts = importedSoundFonts,
                                             onPreviewSynthPreset = { spec -> togglePreviewSynthPreset(spec) },
                                             onPreviewSoundFontPreset = { spec -> togglePreviewSoundFontPreset(spec) },
                                             aapPresets = pianoAapPresets,

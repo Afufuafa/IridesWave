@@ -86,6 +86,8 @@ fun DeviceRack(
     onSelectSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
     /** Re-selects a program inside the track's imported .sf2 (keeps the file). */
     onSelectImportedSoundFontPreset: (Int, Int) -> Unit = { _, _ -> },
+    /** Auditions a preset of an imported bank (path, bank, program). */
+    onPreviewImportedSoundFontPreset: (String, Int, Int) -> Unit = { _, _, _ -> },
     onPreviewSynthPreset: (SynthPresetSpec) -> Unit = {},
     onPreviewSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
     vocalVoicebanks: List<OpenUtauVoicebank> = emptyList(),
@@ -964,28 +966,24 @@ fun DeviceRack(
         val importedPresets = if (instrumentDevice.sourcePath.isNotBlank()) {
             com.irideswave.model.SoundFontFileReader.presetsFor(instrumentDevice.sourcePath)
         } else emptyList()
-        if (importedPresets.isNotEmpty()) {
-            ImportedSoundFontPresetDialog(
-                bankName = java.io.File(instrumentDevice.sourcePath).nameWithoutExtension,
-                presets = importedPresets,
-                activeBank = curBank,
-                activeProgram = curProg,
-                isZh = language == AppLanguage.ZH_CN,
-                onSelect = { preset -> onSelectImportedSoundFontPreset(preset.bank, preset.program) },
-                onDismiss = { showSoundFontPresetBrowser = false }
-            )
-        } else {
-            val activeSf = SoundFontCatalog.findByBankProgram(curBank, curProg)
-            SoundFontPresetBrowserDialog(
-                language = language,
-                activePresetId = activeSf.id,
-                previewPlayingPresetKey = previewPlayingPresetKey,
-                previewLoadingPresetKey = previewLoadingPresetKey,
-                onPreviewPreset = onPreviewSoundFontPreset,
-                onSelectPreset = onSelectSoundFontPreset,
-                onDismiss = { showSoundFontPresetBrowser = false }
-            )
-        }
+        val activeSf = SoundFontCatalog.findByBankProgram(curBank, curProg)
+        SoundFontPresetBrowserDialog(
+            language = language,
+            activePresetId = activeSf.id,
+            previewPlayingPresetKey = previewPlayingPresetKey,
+            previewLoadingPresetKey = previewLoadingPresetKey,
+            onPreviewPreset = onPreviewSoundFontPreset,
+            onSelectPreset = onSelectSoundFontPreset,
+            onDismiss = { showSoundFontPresetBrowser = false },
+            importedBankName = if (importedPresets.isNotEmpty()) java.io.File(instrumentDevice.sourcePath).nameWithoutExtension else null,
+            importedPresets = importedPresets,
+            activeImportedBank = curBank,
+            activeImportedProgram = curProg,
+            onSelectImportedPreset = { preset -> onSelectImportedSoundFontPreset(preset.bank, preset.program) },
+            onPreviewImportedPreset = if (importedPresets.isNotEmpty()) {
+                { preset -> onPreviewImportedSoundFontPreset(instrumentDevice.sourcePath, preset.bank, preset.program) }
+            } else null
+        )
     }
 
     activeAapPresetBrowserSlot?.let { browserSlot ->

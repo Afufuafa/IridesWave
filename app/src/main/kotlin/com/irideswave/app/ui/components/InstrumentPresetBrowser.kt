@@ -566,10 +566,18 @@ fun SoundFontPresetBrowserDialog(
     previewLoadingPresetKey: String?,
     onPreviewPreset: (SoundFontPresetSpec) -> Unit,
     onSelectPreset: (SoundFontPresetSpec) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    /** When set, the dialog lists these (a user-imported .sf2) instead of the bundled catalog. */
+    importedBankName: String? = null,
+    importedPresets: List<com.irideswave.model.SoundFontPresetInfo> = emptyList(),
+    activeImportedBank: Int = -1,
+    activeImportedProgram: Int = -1,
+    onSelectImportedPreset: (com.irideswave.model.SoundFontPresetInfo) -> Unit = {},
+    onPreviewImportedPreset: ((com.irideswave.model.SoundFontPresetInfo) -> Unit)? = null
 ) {
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
+    val usingImported = importedPresets.isNotEmpty()
     var selectedCat by remember { mutableStateOf<SoundFontCategory?>(null) }
     var search by remember { mutableStateOf("") }
 
@@ -580,12 +588,16 @@ fun SoundFontPresetBrowserDialog(
                 (q.isEmpty() || spec.zhName.lowercase().contains(q) || spec.enName.lowercase().contains(q))
         }
     }
+    val importedFiltered = remember(importedPresets, search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) importedPresets
+        else importedPresets.filter { it.name.lowercase().contains(q) || it.program.toString() == q }
+    }
 
     Dialog(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
-        // Dialog windows do not inherit the studio's scaled density — rescale so presets follow uiScale.
         ScaledUiOverlay {
         val shape = StudioRoundedShape(22.dp)
         Column(
@@ -609,15 +621,28 @@ fun SoundFontPresetBrowserDialog(
                     Icon(Icons.Default.LibraryMusic, null, tint = p.accentPlay, modifier = Modifier.size(18.dp))
                     Column {
                         Text(
-                            text = if (isZh) "真实采样音源库 · GeneralUser GS（${SoundFontCatalog.allPresets.size} 款真实乐器）"
-                            else "Real Sampled SoundFont Bank · GeneralUser GS (${SoundFontCatalog.allPresets.size})",
+                            text = if (usingImported) {
+                                val count = importedPresets.size
+                                if (isZh) "${importedBankName ?: "SoundFont"}（$count 个预设）" else "${importedBankName ?: "SoundFont"} ($count presets)"
+                            } else if (isZh) {
+                                "真实采样音源库 · GeneralUser GS（${SoundFontCatalog.allPresets.size} 款真实乐器）"
+                            } else {
+                                "Real Sampled SoundFont Bank · GeneralUser GS (${SoundFontCatalog.allPresets.size})"
+                            },
                             color = p.textPrimary,
                             fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = if (isZh) "真实多采样录音 · TinySoundFont (MIT) + GeneralUser GS v2.0.3"
-                            else "Multi-sampled acoustic recordings · TinySoundFont (MIT) + GeneralUser GS v2.0.3",
+                            text = if (usingImported) {
+                                if (isZh) "导入的 SoundFont2 音源 · 预设来自该文件本身" else "Imported SoundFont2 bank · presets read from the file"
+                            } else if (isZh) {
+                                "真实多采样录音 · TinySoundFont (MIT) + GeneralUser GS v2.0.3"
+                            } else {
+                                "Multi-sampled acoustic recordings · TinySoundFont (MIT) + GeneralUser GS v2.0.3"
+                            },
                             color = p.textMuted,
                             fontSize = 9.5.sp
                         )
@@ -648,7 +673,13 @@ fun SoundFontPresetBrowserDialog(
                     decorationBox = { inner ->
                         if (search.isEmpty()) {
                             Text(
-                                if (isZh) "搜索真实采样乐器（如 钢琴、民谣吉他、小提琴、长笛、萨克斯、架子鼓…）" else "Search real sampled instruments...",
+                                if (usingImported) {
+                                    if (isZh) "搜索该音源里的预设（名称或音色号）" else "Search presets in this bank..."
+                                } else if (isZh) {
+                                    "搜索真实采样乐器（如 钢琴、民谣吉他、小提琴、长笛、萨克斯、架子鼓…）"
+                                } else {
+                                    "Search real sampled instruments..."
+                                },
                                 color = p.textMuted,
                                 fontSize = 11.5.sp
                             )
@@ -664,42 +695,44 @@ fun SoundFontPresetBrowserDialog(
                 }
             }
 
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
-            ) {
-                val allSel = selectedCat == null
-                Box(
+            if (!usingImported) {
+                Row(
                     modifier = Modifier
-                        .clip(StudioRoundedShape(10.dp))
-                        .background(if (allSel) p.accentPlay else p.bgPanel)
-                        .clickable { selectedCat = null }
-                        .padding(horizontal = 10.dp, vertical = 5.dp)
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    Text(
-                        if (isZh) "全部 (${SoundFontCatalog.allPresets.size})" else "All (${SoundFontCatalog.allPresets.size})",
-                        color = if (allSel) p.onAccent else p.textSecondary,
-                        fontSize = 10.5.sp,
-                        fontWeight = if (allSel) FontWeight.SemiBold else FontWeight.Normal
-                    )
-                }
-                SoundFontCategory.entries.forEach { cat ->
-                    val sel = selectedCat == cat
+                    val allSel = selectedCat == null
                     Box(
                         modifier = Modifier
                             .clip(StudioRoundedShape(10.dp))
-                            .background(if (sel) p.accentPlay else p.bgPanel)
-                            .clickable { selectedCat = cat }
+                            .background(if (allSel) p.accentPlay else p.bgPanel)
+                            .clickable { selectedCat = null }
                             .padding(horizontal = 10.dp, vertical = 5.dp)
                     ) {
                         Text(
-                            soundFontCategoryLabel(cat, isZh),
-                            color = if (sel) p.onAccent else p.textSecondary,
+                            if (isZh) "全部 (${SoundFontCatalog.allPresets.size})" else "All (${SoundFontCatalog.allPresets.size})",
+                            color = if (allSel) p.onAccent else p.textSecondary,
                             fontSize = 10.5.sp,
-                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal
+                            fontWeight = if (allSel) FontWeight.SemiBold else FontWeight.Normal
                         )
+                    }
+                    SoundFontCategory.entries.forEach { cat ->
+                        val sel = selectedCat == cat
+                        Box(
+                            modifier = Modifier
+                                .clip(StudioRoundedShape(10.dp))
+                                .background(if (sel) p.accentPlay else p.bgPanel)
+                                .clickable { selectedCat = cat }
+                                .padding(horizontal = 10.dp, vertical = 5.dp)
+                        ) {
+                            Text(
+                                soundFontCategoryLabel(cat, isZh),
+                                color = if (sel) p.onAccent else p.textSecondary,
+                                fontSize = 10.5.sp,
+                                fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal
+                            )
+                        }
                     }
                 }
             }
@@ -710,73 +743,115 @@ fun SoundFontPresetBrowserDialog(
                 horizontalArrangement = Arrangement.spacedBy(8.dp),
                 verticalArrangement = Arrangement.spacedBy(7.dp)
             ) {
-                items(filtered, key = { it.id }) { spec ->
-                    val active = spec.id == activePresetId
-                    val accent = Color(spec.accentHex)
-                    val pKey = "sf2_${spec.id}"
-                    val playing = previewPlayingPresetKey == pKey
-                    val loading = previewLoadingPresetKey == pKey
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(StudioRoundedShape(12.dp))
-                            .background(if (active) accent.copy(alpha = 0.20f) else p.bgPanel)
-                            .border(
-                                width = if (active) 1.2.dp else 0.6.dp,
-                                color = if (active) accent else p.borderHairline,
-                                shape = StudioRoundedShape(12.dp)
-                            )
-                            .clickable {
-                                onSelectPreset(spec)
-                                onDismiss()
-                            }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(CircleShape)
-                                .background(if (playing) p.accentPlay else accent.copy(alpha = 0.18f))
-                                .clickable { onPreviewPreset(spec) },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            if (loading) {
-                                CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = accent)
+                if (usingImported) {
+                    items(importedFiltered, key = { "${it.bank}_${it.program}_${it.name}" }) { preset ->
+                        Sf2PresetCard(
+                            name = preset.name,
+                            detail = if (preset.bank >= 128) {
+                                if (isZh) "鼓组 · Bank ${preset.bank} / Program ${preset.program}" else "Drum kit · Bank ${preset.bank} / Program ${preset.program}"
                             } else {
-                                Icon(
-                                    imageVector = if (playing) Icons.Default.Stop else Icons.Default.PlayArrow,
-                                    contentDescription = null,
-                                    tint = if (playing) p.onAccent else accent,
-                                    modifier = Modifier.size(15.dp)
-                                )
-                            }
-                        }
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = spec.displayName(language),
-                                color = p.textPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Text(
-                                text = "${soundFontCategoryLabel(spec.category, isZh)} · GM ${if (spec.isDrumKit) "Kit ${spec.program}" else "#${spec.program + 1}"}",
-                                color = p.textMuted,
-                                fontSize = 9.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                        }
-                        if (active) {
-                            Icon(Icons.Default.Check, null, tint = accent, modifier = Modifier.size(15.dp))
-                        }
+                                "GM · Bank ${preset.bank} / Program ${preset.program}"
+                            },
+                            accent = if (preset.bank >= 128) p.accentAmber else p.accentPlay,
+                            active = preset.bank == activeImportedBank && preset.program == activeImportedProgram,
+                            playing = false,
+                            loading = false,
+                            previewEnabled = onPreviewImportedPreset != null,
+                            onPreview = { onPreviewImportedPreset?.invoke(preset) },
+                            onSelect = { onSelectImportedPreset(preset); onDismiss() }
+                        )
+                    }
+                } else {
+                    items(filtered, key = { it.id }) { spec ->
+                        val pKey = "sf2_${spec.id}"
+                        Sf2PresetCard(
+                            name = spec.displayName(language),
+                            detail = "${soundFontCategoryLabel(spec.category, isZh)} · GM ${if (spec.isDrumKit) "Kit ${spec.program}" else "#${spec.program + 1}"}",
+                            accent = Color(spec.accentHex),
+                            active = spec.id == activePresetId,
+                            playing = previewPlayingPresetKey == pKey,
+                            loading = previewLoadingPresetKey == pKey,
+                            previewEnabled = true,
+                            onPreview = { onPreviewPreset(spec) },
+                            onSelect = { onSelectPreset(spec); onDismiss() }
+                        )
                     }
                 }
             }
         }
+        }
+    }
+}
+
+/** One preset row shared by the bundled bank and imported banks so both windows look identical. */
+@Composable
+private fun Sf2PresetCard(
+    name: String,
+    detail: String,
+    accent: Color,
+    active: Boolean,
+    playing: Boolean,
+    loading: Boolean,
+    previewEnabled: Boolean,
+    onPreview: () -> Unit,
+    onSelect: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(StudioRoundedShape(12.dp))
+            .background(if (active) accent.copy(alpha = 0.20f) else p.bgPanel)
+            .border(
+                width = if (active) 1.2.dp else 0.6.dp,
+                color = if (active) accent else p.borderHairline,
+                shape = StudioRoundedShape(12.dp)
+            )
+            .clickable { onSelect() }
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        if (previewEnabled) {
+            Box(
+                modifier = Modifier
+                    .size(26.dp)
+                    .clip(CircleShape)
+                    .background(if (playing) p.accentPlay else accent.copy(alpha = 0.18f))
+                    .clickable { onPreview() },
+                contentAlignment = Alignment.Center
+            ) {
+                if (loading) {
+                    CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.6.dp, color = accent)
+                } else {
+                    Icon(
+                        imageVector = if (playing) Icons.Default.Stop else Icons.Default.PlayArrow,
+                        contentDescription = null,
+                        tint = if (playing) p.onAccent else accent,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
+            }
+        }
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = name,
+                color = p.textPrimary,
+                fontSize = 11.5.sp,
+                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = detail,
+                color = p.textMuted,
+                fontSize = 9.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (active) {
+            Icon(Icons.Default.Check, null, tint = accent, modifier = Modifier.size(15.dp))
         }
     }
 }

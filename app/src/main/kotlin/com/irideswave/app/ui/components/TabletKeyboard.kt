@@ -174,6 +174,10 @@ fun BottomPianoSheet(
     onSelectSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
     /** Steps inside a user-imported .sf2 bank without leaving it (bank, program). */
     onSelectImportedSoundFontPreset: (Int, Int) -> Unit = { _, _ -> },
+    /** Auditions a preset of an imported bank (path, bank, program). */
+    onPreviewImportedSoundFontPreset: (String, Int, Int) -> Unit = { _, _, _ -> },
+    /** Imported .sf2 banks, listed in the instrument menu so they can be picked here too. */
+    importedSoundFonts: List<ImportedSoundFont> = emptyList(),
     onPreviewSynthPreset: (SynthPresetSpec) -> Unit = {},
     onPreviewSoundFontPreset: (SoundFontPresetSpec) -> Unit = {},
     aapPresets: List<AapHostManager.AapPresetInfo> = emptyList(),
@@ -230,6 +234,7 @@ fun BottomPianoSheet(
     var showInstMenu by remember { mutableStateOf(false) }
     var showSynthBrowser by remember { mutableStateOf(false) }
     var showSoundFontBrowser by remember { mutableStateOf(false) }
+    var browserImportedFont by remember { mutableStateOf<ImportedSoundFont?>(null) }
     var showAapPresetBrowser by remember { mutableStateOf(false) }
     val latestOnPresetDialogOpenChange by rememberUpdatedState(onPresetDialogOpenChange)
     LaunchedEffect(showSynthBrowser, showSoundFontBrowser, showAapPresetBrowser) {
@@ -847,6 +852,40 @@ fun BottomPianoSheet(
                             leadingIcon = { Icon(Icons.Default.LibraryMusic, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
                             onClick = { showInstMenu = false; showSoundFontBrowser = true }
                         )
+                        if (importedSoundFonts.isNotEmpty()) {
+                            HorizontalDivider(color = p.borderHairline)
+                            Row(
+                                modifier = Modifier.fillMaxWidth().widthIn(min = 220.dp).padding(horizontal = 12.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    if (isZh) "导入的音源" else "Imported banks",
+                                    color = p.textMuted, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold
+                                )
+                            }
+                            importedSoundFonts.forEach { font ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            "${font.displayName} (${font.presets.size})",
+                                            color = p.accentPlay,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.MusicNote, null, tint = p.accentPlay, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        showInstMenu = false
+                                        browserImportedFont = font
+                                        showSoundFontBrowser = true
+                                    }
+                                )
+                            }
+                            HorizontalDivider(color = p.borderHairline)
+                        }
                         DropdownMenuItem(
                             text = {
                                 Text(
@@ -1259,6 +1298,10 @@ fun BottomPianoSheet(
     }
 
     if (showSoundFontBrowser) {
+        val sfPath = activeInstrumentDevice?.sourcePath.orEmpty()
+        val activeFont = browserImportedFont ?: importedSoundFonts.firstOrNull { it.path == sfPath && it.presets.isNotEmpty() }
+        val sfBankNow = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 0 }?.value?.toInt() ?: -1
+        val sfProgNow = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 1 }?.value?.toInt() ?: -1
         SoundFontPresetBrowserDialog(
             language = language,
             activePresetId = currentSfSpec?.id ?: "",
@@ -1266,7 +1309,18 @@ fun BottomPianoSheet(
             previewLoadingPresetKey = previewLoadingPresetKey,
             onPreviewPreset = onPreviewSoundFontPreset,
             onSelectPreset = onSelectSoundFontPreset,
-            onDismiss = { showSoundFontBrowser = false }
+            onDismiss = { showSoundFontBrowser = false; browserImportedFont = null },
+            importedBankName = activeFont?.displayName,
+            importedPresets = activeFont?.presets.orEmpty(),
+            activeImportedBank = sfBankNow,
+            activeImportedProgram = sfProgNow,
+            onSelectImportedPreset = { preset ->
+                browserImportedFont = null
+                onSelectImportedSoundFontPreset(preset.bank, preset.program)
+            },
+            onPreviewImportedPreset = if (activeFont != null) {
+                { preset -> onPreviewImportedSoundFontPreset(activeFont.path, preset.bank, preset.program) }
+            } else null
         )
     }
 
