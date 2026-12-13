@@ -2,6 +2,11 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev25] - 2026-12-13
+### 导入音源的鼓组修正
+- 乐器库里导入音源的音色行把 bank 一起传下去（此前只传 program，导入库的鼓组会被当成旋律音色载入）；载入时 bank/program 同时写入设备参数 0/1。
+- 版本号升级至 `0.5.0dev25`（`versionCode = 77`），APK 已重建（102.6 MB）。
+
 ## [0.5.0dev24] - 2026-12-13
 ### SoundFont2 音源导入（完整）
 - **原生多库池**：`SoundFontBankPool` 从单库改成 16 槽位（0 = 内置 GeneralUser GS，1–15 = 导入音源），新增 `loadBankAt/isSlotLoaded/cloneBankAt`；`SoundFontNode` 增加隐藏参数 6「Bank Slot」，切换槽位时释放旧克隆并重新克隆，槽位未注册时自动回退内置库，不会静音。

@@ -126,7 +126,7 @@ fun ResourceBrowserPanel(
     onSavePluginNote: (noteKey: String, note: String) -> Unit = { _, _ -> },
     onImportSoundFont: () -> Unit = {},
     onDeleteSoundFont: (ImportedSoundFont) -> Unit = {},
-    onApplyImportedSoundFont: (ImportedSoundFont, Int) -> Unit = { _, _ -> },
+    onApplyImportedSoundFont: (ImportedSoundFont, Int, Int) -> Unit = { _, _, _ -> },
     doubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
     previewPlayingProjectFileName: String? = null,
     previewLoadingProjectFileName: String? = null,
@@ -1215,7 +1215,7 @@ fun ResourceBrowserPanel(
                                                     name = if (isZhUi) sf.zhName else sf.enName,
                                                     subtitle = "${font.displayName} · SF2",
                                                     accent = Color(sf.accentHex),
-                                                    onClick = { onApplyImportedSoundFont(font, sf.program) }
+                                                    onClick = { onApplyImportedSoundFont(font, sf.bank, sf.program) }
                                                 )
                                             }
                                         }
