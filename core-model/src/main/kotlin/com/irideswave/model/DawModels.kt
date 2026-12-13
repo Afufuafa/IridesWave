@@ -1452,6 +1452,8 @@ data class ResourceItem(
     val builtinInstrumentId: String? = null,
     val soundFontBank: Int? = null,
     val soundFontProgram: Int? = null,
+    /** Set for presets of a user-imported .sf2 file; null means the bundled GeneralUser GS bank. */
+    val soundFontPath: String? = null,
     val fxPluginId: String? = null,
     val fxDelayAmount: Float? = null,
     val fxReverbAmount: Float? = null,

@@ -250,6 +250,16 @@ fun DawWorkspaceScreen(
     // Root-space strip geometry reported by the mixer, used to drop library items on a channel.
     val mixerStripHits = remember { HashMap<String, MixerStripHit>() }
     var mixerDropStripId by remember { mutableStateOf<String?>(null) }
+    // User-imported SoundFont2 banks: the folder on disk is the library, rescanned after every edit.
+    var importedSoundFonts by remember { mutableStateOf(SoundFontStore.scan(context)) }
+    val soundFontImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            SoundFontStore.import(context, uri)
+            importedSoundFonts = SoundFontStore.scan(context)
+        }
+    }
     var selectedTrackIndex by remember {
         mutableIntStateOf(3.coerceAtMost((initialProject.tracks.size - 1).coerceAtLeast(0)))
     }
@@ -2246,6 +2256,40 @@ fun DawWorkspaceScreen(
         )
         commitProject(updated, fullEngineReload = false, label = spec.displayName(settings.language))
         engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
+    }
+
+    /** Loads a preset of a user-imported .sf2 as the track instrument (device carries the file path). */
+    fun applyImportedSoundFont(font: ImportedSoundFont, program: Int) {
+        val cur = latestProject
+        val track = cur.tracks.getOrNull(selectedTrackIndex)?.takeIf { it.isMidiTrack }
+            ?: cur.tracks.firstOrNull { it.isMidiTrack } ?: return
+        val presetName = SoundFontCatalog.allPresets.firstOrNull { it.program == program }?.let {
+            if (settings.language == AppLanguage.ZH_CN) it.zhName else it.enName
+        } ?: "Program $program"
+        val dev = DeviceModel(
+            slotIndex = 0,
+            pluginId = DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID,
+            displayName = "${font.displayName} · $presetName",
+            isInstrument = true,
+            backend = DeviceBackend.BUILTIN_INSTRUMENT,
+            sourcePath = font.path,
+            parameters = DemoProjectFactory.defaultParamsForPlugin(DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID, 0).map { pm ->
+                when (pm.id) {
+                    0 -> pm.copy(value = 0f)
+                    1 -> pm.copy(value = program.toFloat())
+                    else -> pm
+                }
+            }
+        )
+        val updated = cur.copy(tracks = cur.tracks.map { t ->
+            if (t.index != track.index) t else {
+                val fx = t.devices.filterNot { it.isInstrument || it.slotIndex == 0 }
+                t.copy(devices = sortDevicesBySlot(listOf(dev) + fx))
+            }
+        })
+        commitProject(updated, fullEngineReload = false, label = font.displayName)
+        engine.syncTrackDevicesInPlace(updated, track.index)
+        statusBanner = strings.resourceAppliedToast(font.displayName, track.name)
     }
 
     fun applySoundFontPresetOnTrack(targetTrackIdx: Int, spec: SoundFontPresetSpec) {
@@ -6184,7 +6228,11 @@ fun DawWorkspaceScreen(
                                                                     connectedLanServer = connectedLanServer,
                                                                     vocalVoicebanks = vocalVoicebanks,
                                                                     importedAudioFiles = importedAudioFiles,
+                                                                    importedSoundFonts = importedSoundFonts,
                                                                     pluginNotes = settings.pluginNotes,
+                                                                    onImportSoundFont = { soundFontImportLauncher.launch(arrayOf("*/*")) },
+                                                                    onDeleteSoundFont = { f -> SoundFontStore.delete(f.path); importedSoundFonts = SoundFontStore.scan(context) },
+                                                                    onApplyImportedSoundFont = { f, program -> applyImportedSoundFont(f, program) },
                                                                     onSavePluginNote = { noteKey, noteText ->
                                                                         val nextNotes = settings.pluginNotes.toMutableMap()
                                                                         if (noteText.isBlank()) nextNotes.remove(noteKey) else nextNotes[noteKey] = noteText.trim()
@@ -8308,7 +8356,11 @@ fun DawWorkspaceScreen(
                                             connectedLanServer = connectedLanServer,
                                             vocalVoicebanks = vocalVoicebanks,
                                             importedAudioFiles = importedAudioFiles,
+                                            importedSoundFonts = importedSoundFonts,
                                             pluginNotes = settings.pluginNotes,
+                                            onImportSoundFont = { soundFontImportLauncher.launch(arrayOf("*/*")) },
+                                            onDeleteSoundFont = { f -> SoundFontStore.delete(f.path); importedSoundFonts = SoundFontStore.scan(context) },
+                                            onApplyImportedSoundFont = { f, program -> applyImportedSoundFont(f, program) },
                                             onSavePluginNote = { noteKey, noteText ->
                                                 val nextNotes = settings.pluginNotes.toMutableMap()
                                                 if (noteText.isBlank()) nextNotes.remove(noteKey) else nextNotes[noteKey] = noteText.trim()

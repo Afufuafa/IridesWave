@@ -348,6 +348,21 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeLoadSoundFontBank(JNIEnv* env
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeLoadSoundFontBankAt(JNIEnv* env, jobject, jint slot, jstring sf2Path) {
+    if (!sf2Path) return JNI_FALSE;
+    const char* chars = env->GetStringUTFChars(sf2Path, nullptr);
+    if (!chars) return JNI_FALSE;
+    std::string path(chars);
+    env->ReleaseStringUTFChars(sf2Path, chars);
+    return SoundFontBankPool::loadBankAt(static_cast<int>(slot), path) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeIsSoundFontBankLoadedAt(JNIEnv*, jobject, jint slot) {
+    return SoundFontBankPool::isSlotLoaded(static_cast<int>(slot)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeUnloadSoundFontBankIfUnused(JNIEnv*, jobject) {
     return SoundFontBankPool::unloadIfUnused() ? JNI_TRUE : JNI_FALSE;
 }

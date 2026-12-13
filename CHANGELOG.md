@@ -2,6 +2,15 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev24] - 2026-12-13
+### SoundFont2 音源导入（完整）
+- **原生多库池**：`SoundFontBankPool` 从单库改成 16 槽位（0 = 内置 GeneralUser GS，1–15 = 导入音源），新增 `loadBankAt/isSlotLoaded/cloneBankAt`；`SoundFontNode` 增加隐藏参数 6「Bank Slot」，切换槽位时释放旧克隆并重新克隆，槽位未注册时自动回退内置库，不会静音。
+- **引擎按路径选库**：`IridesAudioEngine.ensureSoundFontBankForPath(path)` 按文件路径分配槽位并加载，挂载 SoundFont 乐器时把槽位写入参数 6；`ensureDefaultSoundFontLoaded` 改为检查 0 号槽，避免导入库掩盖内置库状态。
+- **设备携带文件路径**：导入音源创建的设备写 `sourcePath = .sf2 路径`（已随工程序列化），随工程保存/重开仍然指向同一文件。
+- **乐器库分级显示**：乐器分类顶部新增「导入的 SoundFont 音源」根组（带数量与「管理」按钮），每个导入文件是一个子文件夹（显示体积），展开列出该音源的可选音色；音色行沿用列表样式并可一键载入到当前 MIDI 轨道。
+- **音源管理窗口**接入乐器库：导入（系统文件选择器）、删除（二次确认）、空态引导，窗口设计沿用 OpenUTAU 声库管理器 / 神经网络模型管理器。
+- 版本号升级至 `0.5.0dev24`（`versionCode = 76`），已产出 arm64-v8a Release APK（102.6 MB）。
+
 ## [0.5.0dev23] - 2026-12-13
 ### SoundFont2 音源导入（第一部分：导入与音源管理窗口）
 - 新增 `SoundFontStore`：扫描 / 导入 / 删除 `filesDir/soundfonts/*.sf2`。导入走系统文件选择器，复制进音源目录并做 RIFF/sfbk 头校验，非法文件自动删除；同名文件自动加序号前缀，不会覆盖内置 GeneralUser GS。

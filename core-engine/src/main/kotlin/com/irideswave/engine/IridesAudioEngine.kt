@@ -98,6 +98,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private val decodeLocks = ConcurrentHashMap<String, Any>()
     @Volatile
     private var defaultSf2Loaded = false
+    // User-imported .sf2 banks live in slots 1..15 of the native pool, keyed by their file path.
+    private val soundFontSlots = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private var nextSoundFontSlot = 1
 
     /**
      * Lazily extracts bundled GeneralUser-GS.sf2 once to app filesDir and loads it into the
@@ -105,9 +108,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
      * Saves ~65–95 MB RAM on sessions that don't use SoundFont instruments.
      */
     fun ensureDefaultSoundFontLoaded(): Boolean {
-        if (defaultSf2Loaded && nativeIsSoundFontBankLoaded()) return true
+        if (defaultSf2Loaded && nativeIsSoundFontBankLoadedAt(0)) return true
         synchronized(this) {
-            if (defaultSf2Loaded && nativeIsSoundFontBankLoaded()) return true
+            if (defaultSf2Loaded && nativeIsSoundFontBankLoadedAt(0)) return true
             val ok = runCatching {
                 val sfDir = File(appContext.filesDir, "soundfonts").apply { mkdirs() }
                 val target = File(sfDir, "GeneralUser-GS.sf2")
@@ -123,9 +126,46 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 }
                 nativeLoadSoundFontBank(target.absolutePath)
             }.getOrDefault(false)
-            defaultSf2Loaded = ok && nativeIsSoundFontBankLoaded()
+            defaultSf2Loaded = ok && nativeIsSoundFontBankLoadedAt(0)
             return defaultSf2Loaded
         }
+    }
+
+    /** Slot for [path], allocating the next free one (1..15). Slot 0 is the bundled bank. */
+    private fun soundFontSlotFor(path: String): Int = synchronized(soundFontSlots) {
+        soundFontSlots.getOrPut(path) {
+            val slot = nextSoundFontSlot
+            nextSoundFontSlot = if (nextSoundFontSlot >= 15) 1 else nextSoundFontSlot + 1
+            slot
+        }
+    }
+
+    /**
+     * Makes sure [path] is loaded into its native slot and returns that slot. Blank/missing paths
+     * fall back to the bundled bank (slot 0), so a deleted import never silences a track.
+     */
+    fun ensureSoundFontBankForPath(path: String?): Int {
+        if (path.isNullOrBlank() || !File(path).isFile) {
+            ensureDefaultSoundFontLoaded()
+            return 0
+        }
+        if (defaultSf2Loaded && path == bundledSoundFontPath) return 0
+        val slot = soundFontSlotFor(path)
+        if (nativeIsSoundFontBankLoadedAt(slot)) return slot
+        return if (nativeLoadSoundFontBankAt(slot, path)) {
+            if (slot != 0) SoundFontBankPoolHelper.onImportedLoaded()
+            slot
+        } else {
+            ensureDefaultSoundFontLoaded()
+            0
+        }
+    }
+
+    private val bundledSoundFontPath: String
+        get() = File(File(appContext.filesDir, "soundfonts"), "GeneralUser-GS.sf2").absolutePath
+
+    private object SoundFontBankPoolHelper {
+        fun onImportedLoaded() = Unit
     }
 
     fun releaseUnusedSoundFontIfIdle() {
@@ -964,15 +1004,19 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                     DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID -> 6
                     DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID -> 7
                     DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID -> 8
-                    DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID -> {
-                        ensureDefaultSoundFontLoaded()
-                        9
-                    }
+                    DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID -> 9
                     else -> 0
                 }
                 nativeAttachBuiltinInstrument(handle, trackIdx, slotIdx, instType)
                 dev.parameters.forEach { p ->
                     nativeSetDeviceParam(handle, trackIdx, slotIdx, p.id, p.value)
+                }
+                if (dev.backend == DeviceBackend.BUILTIN_INSTRUMENT &&
+                    dev.pluginId == DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID
+                ) {
+                    // Hidden parameter 6 selects which .sf2 bank the node clones from.
+                    val sfSlot = ensureSoundFontBankForPath(dev.sourcePath)
+                    nativeSetDeviceParam(handle, trackIdx, slotIdx, 6, sfSlot.toFloat())
                 }
             }
             DeviceBackend.BUILTIN_FX -> {
@@ -3388,6 +3432,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeAttachBuiltinWavetable(handle: Long, trackIndex: Int, deviceSlot: Int, preset: Int)
     private external fun nativeAttachBuiltinInstrument(handle: Long, trackIndex: Int, deviceSlot: Int, instType: Int)
     private external fun nativeLoadSoundFontBank(sf2Path: String): Boolean
+    private external fun nativeLoadSoundFontBankAt(slot: Int, sf2Path: String): Boolean
+    private external fun nativeIsSoundFontBankLoadedAt(slot: Int): Boolean
     private external fun nativeUnloadSoundFontBankIfUnused(): Boolean
     private external fun nativeIsSoundFontBankLoaded(): Boolean
     private external fun nativePurgeAllocator()

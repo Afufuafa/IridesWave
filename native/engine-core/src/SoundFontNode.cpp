@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <map>
 #include <mutex>
 #if defined(__ANDROID__)
 #include <malloc.h>
@@ -29,8 +30,9 @@ namespace irideswave {
 
 namespace {
 std::mutex g_sf2Mutex;
-tsf* g_sharedBank = nullptr;
-std::string g_sharedBankPath;
+// Slot 0 is the bundled GeneralUser GS bank; 1..SoundFontBankPool::kMaxSlots-1 hold user imports.
+std::map<int, tsf*> g_banks;
+std::map<int, std::string> g_bankPaths;
 int32_t g_liveCloneCount = 0;
 
 void purgeNativeHeapIfSupported() noexcept {
@@ -41,38 +43,58 @@ void purgeNativeHeapIfSupported() noexcept {
 } // namespace
 
 bool SoundFontBankPool::loadDefaultBank(const std::string& sf2FilePath) {
-    if (sf2FilePath.empty()) return false;
+    return loadBankAt(0, sf2FilePath);
+}
+
+bool SoundFontBankPool::loadBankAt(int slot, const std::string& sf2FilePath) {
+    if (sf2FilePath.empty() || slot < 0 || slot >= kMaxSlots) return false;
     std::lock_guard<std::mutex> lock(g_sf2Mutex);
-    if (g_sharedBank != nullptr && g_sharedBankPath == sf2FilePath) {
-        return true;
+    auto existing = g_banks.find(slot);
+    if (existing != g_banks.end()) {
+        // A slot is bound to one file for the whole session: replacing it would free samples that
+        // live tsf copies still point at.
+        return g_bankPaths.find(slot) != g_bankPaths.end() && g_bankPaths[slot] == sf2FilePath;
     }
     tsf* loaded = tsf_load_filename(sf2FilePath.c_str());
     if (!loaded) {
         return false;
     }
-    if (g_sharedBank == nullptr) {
-        g_sharedBank = loaded;
-        g_sharedBankPath = sf2FilePath;
-    } else {
-        tsf_close(loaded);
-    }
+    g_banks[slot] = loaded;
+    g_bankPaths[slot] = sf2FilePath;
     return true;
 }
 
 bool SoundFontBankPool::isLoaded() noexcept {
     std::lock_guard<std::mutex> lock(g_sf2Mutex);
-    return g_sharedBank != nullptr;
+    return !g_banks.empty();
+}
+
+bool SoundFontBankPool::isSlotLoaded(int slot) noexcept {
+    std::lock_guard<std::mutex> lock(g_sf2Mutex);
+    return g_banks.find(slot) != g_banks.end();
 }
 
 std::string SoundFontBankPool::loadedPath() {
     std::lock_guard<std::mutex> lock(g_sf2Mutex);
-    return g_sharedBankPath;
+    auto it = g_bankPaths.find(0);
+    return it == g_bankPaths.end() ? std::string() : it->second;
+}
+
+std::string SoundFontBankPool::slotPath(int slot) {
+    std::lock_guard<std::mutex> lock(g_sf2Mutex);
+    auto it = g_bankPaths.find(slot);
+    return it == g_bankPaths.end() ? std::string() : it->second;
 }
 
 tsf* SoundFontBankPool::cloneDefaultBank() noexcept {
+    return cloneBankAt(0);
+}
+
+tsf* SoundFontBankPool::cloneBankAt(int slot) noexcept {
     std::lock_guard<std::mutex> lock(g_sf2Mutex);
-    if (!g_sharedBank) return nullptr;
-    tsf* copy = tsf_copy(g_sharedBank);
+    auto it = g_banks.find(slot);
+    if (it == g_banks.end() || it->second == nullptr) return nullptr;
+    tsf* copy = tsf_copy(it->second);
     if (copy) {
         ++g_liveCloneCount;
     }
@@ -90,12 +112,14 @@ void SoundFontBankPool::releaseClone(tsf* clone) noexcept {
 
 bool SoundFontBankPool::unloadIfUnused() noexcept {
     std::lock_guard<std::mutex> lock(g_sf2Mutex);
-    if (g_liveCloneCount > 0 || g_sharedBank == nullptr) {
+    if (g_liveCloneCount > 0 || g_banks.empty()) {
         return false;
     }
-    tsf_close(g_sharedBank);
-    g_sharedBank = nullptr;
-    g_sharedBankPath.clear();
+    for (auto& entry : g_banks) {
+        if (entry.second) tsf_close(entry.second);
+    }
+    g_banks.clear();
+    g_bankPaths.clear();
     purgeNativeHeapIfSupported();
     return true;
 }
@@ -117,8 +141,21 @@ SoundFontNode::~SoundFontNode() {
 }
 
 void SoundFontNode::ensureInstance() noexcept {
-    if (inst_) return;
-    inst_ = SoundFontBankPool::cloneDefaultBank();
+    const int32_t wantSlot = std::clamp(static_cast<int32_t>(std::lround(bankSlot_.load(std::memory_order_relaxed))),
+                                        0, SoundFontBankPool::kMaxSlots - 1);
+    if (inst_ && wantSlot == appliedSlot_) return;
+    if (inst_) {
+        SoundFontBankPool::releaseClone(inst_);
+        inst_ = nullptr;
+    }
+    appliedSlot_ = wantSlot;
+    inst_ = SoundFontBankPool::cloneBankAt(wantSlot);
+    if (!inst_ && wantSlot != 0) {
+        // The imported bank is not registered (yet): fall back to the bundled bank so the track
+        // still makes sound instead of going silent.
+        appliedSlot_ = 0;
+        inst_ = SoundFontBankPool::cloneBankAt(0);
+    }
     if (inst_) {
         tsf_set_output(inst_, TSF_STEREO_INTERLEAVED, static_cast<int>(sampleRate_), -2.0f);
         tsf_set_max_voices(inst_, 64);
@@ -181,10 +218,8 @@ void SoundFontNode::reset() noexcept {
 }
 
 void SoundFontNode::process(StereoBufferView& audio, const ProcessContext& ctx) noexcept {
-    if (!inst_) {
-        ensureInstance();
-        if (!inst_) return;
-    }
+    ensureInstance();
+    if (!inst_) return;
     applyPresetIfChanged();
 
     const int32_t numFrames = audio.numFrames;
@@ -302,6 +337,7 @@ ParameterDescriptor SoundFontNode::getParameterDescriptor(int32_t index) const {
         case 2: return {2, "Bright", "SF2", 0.0f, 1.0f, 0.84f, "%"};
         case 3: return {3, "Attack", "SF2", 0.0f, 1.0f, 0.0f, "s"};
         case 4: return {4, "Width", "SF2", 0.0f, 1.0f, 0.55f, "%"};
+        case 6: return {6, "Bank Slot", "SF2", 0.0f, static_cast<float>(SoundFontBankPool::kMaxSlots - 1), 0.0f, ""};
         default: return {5, "Gain", "SF2", 0.0f, 1.0f, 0.78f, "%"};
     }
 }
@@ -314,6 +350,7 @@ void SoundFontNode::setParameter(int32_t paramId, float value) noexcept {
         case 3: attack_.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed); break;
         case 4: width_.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed); break;
         case 5: gain_.store(std::clamp(value, 0.0f, 1.0f), std::memory_order_relaxed); break;
+        case 6: bankSlot_.store(std::clamp(std::round(value), 0.0f, static_cast<float>(SoundFontBankPool::kMaxSlots - 1)), std::memory_order_relaxed); break;
         default: break;
     }
 }

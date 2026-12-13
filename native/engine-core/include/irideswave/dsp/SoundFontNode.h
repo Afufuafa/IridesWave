@@ -18,11 +18,17 @@ namespace irideswave {
 class SoundFontBankPool {
 public:
     static bool loadDefaultBank(const std::string& sf2FilePath);
+    /** Loads a user-imported .sf2 into [slot] (1..kMaxSlots-1). Slot 0 is the bundled bank. */
+    static bool loadBankAt(int slot, const std::string& sf2FilePath);
     static bool isLoaded() noexcept;
+    static bool isSlotLoaded(int slot) noexcept;
     static std::string loadedPath();
+    static std::string slotPath(int slot);
     static tsf* cloneDefaultBank() noexcept;
+    static tsf* cloneBankAt(int slot) noexcept;
     static void releaseClone(tsf* clone) noexcept;
     static bool unloadIfUnused() noexcept;
+    static constexpr int kMaxSlots = 16;
 };
 
 /**
@@ -34,6 +40,7 @@ public:
  *   3 = Attack (0..1 optional swell envelope; 0 = natural instant transient)
  *   4 = Width (0..1 stereo M/S width; 0.5 = natural stereo)
  *   5 = Gain (0..1 output presence trim)
+ *   6 = Bank Slot (0 = bundled GeneralUser GS, 1..15 = user-imported .sf2 files; hidden from the UI)
  */
 class SoundFontNode final : public AudioNode {
 public:
@@ -48,7 +55,7 @@ public:
     void reset() noexcept override;
     IRIDES_RT_SAFE void process(StereoBufferView& audio, const ProcessContext& ctx) noexcept override;
 
-    int32_t getParameterCount() const noexcept override { return 6; }
+    int32_t getParameterCount() const noexcept override { return 7; }
     ParameterDescriptor getParameterDescriptor(int32_t index) const override;
     IRIDES_RT_SAFE void setParameter(int32_t paramId, float value) noexcept override;
     IRIDES_RT_SAFE float getParameter(int32_t paramId) const noexcept override;
@@ -68,9 +75,11 @@ private:
     std::atomic<float> attack_{0.0f};
     std::atomic<float> width_{0.55f};
     std::atomic<float> gain_{0.78f};
+    std::atomic<float> bankSlot_{0.0f};
 
     int32_t appliedBank_ = -1;
     int32_t appliedProgram_ = -1;
+    int32_t appliedSlot_ = -1;
 
     float lpStateL_ = 0.0f;
     float lpStateR_ = 0.0f;
