@@ -237,7 +237,14 @@ fun DeviceRack(
                         isRealSoundFont -> {
                             val b = inst.parameters.firstOrNull { it.id == 0 }?.value?.toInt() ?: 0
                             val pr = inst.parameters.firstOrNull { it.id == 1 }?.value?.toInt() ?: 0
-                            SoundFontCatalog.findByBankProgram(b, pr).displayName(language)
+                            val progName = SoundFontCatalog.findByBankProgram(b, pr).displayName(language)
+                            // An imported bank must name itself, otherwise the rack looks like the
+                            // bundled GeneralUser GS bank is still loaded.
+                            if (inst.sourcePath.isNotBlank()) {
+                                java.io.File(inst.sourcePath).nameWithoutExtension + " · " + progName
+                            } else {
+                                progName
+                            }
                         }
                         inst.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP || inst.backend == DeviceBackend.BUILTIN_INSTRUMENT ->
                             matchedSynthPreset.displayName(language)

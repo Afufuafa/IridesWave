@@ -2220,7 +2220,8 @@ fun DawWorkspaceScreen(
                     slotIndex = 0,
                     bank = item.soundFontBank ?: 0,
                     program = item.soundFontProgram ?: 0,
-                    displayName = item.name
+                    displayName = item.name,
+                    sourcePath = item.soundFontPath ?: ""
                 )
             }
             else -> {
@@ -2258,28 +2259,23 @@ fun DawWorkspaceScreen(
         engine.syncTrackDevicesInPlace(updated, targetTrackIdx)
     }
 
-    /** Loads a preset of a user-imported .sf2 as the track instrument (device carries the file path). */
+    /**
+     * Installs a preset of a user-imported .sf2. Uses the same device factory as the bundled bank so
+     * the only difference is sourcePath, which the engine resolves to its own native bank slot.
+     */
     fun applyImportedSoundFont(font: ImportedSoundFont, bank: Int, program: Int) {
         val cur = latestProject
         val track = cur.tracks.getOrNull(selectedTrackIndex)?.takeIf { it.isMidiTrack }
             ?: cur.tracks.firstOrNull { it.isMidiTrack } ?: return
-        val presetName = SoundFontCatalog.allPresets.firstOrNull { it.program == program }?.let {
+        val presetName = SoundFontCatalog.allPresets.firstOrNull { it.program == program && it.bank == bank }?.let {
             if (settings.language == AppLanguage.ZH_CN) it.zhName else it.enName
-        } ?: "Program $program"
-        val dev = DeviceModel(
+        } ?: "GM $program"
+        val dev = DemoProjectFactory.createSoundFontDevice(
             slotIndex = 0,
-            pluginId = DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID,
+            bank = bank,
+            program = program,
             displayName = "${font.displayName} · $presetName",
-            isInstrument = true,
-            backend = DeviceBackend.BUILTIN_INSTRUMENT,
-            sourcePath = font.path,
-            parameters = DemoProjectFactory.defaultParamsForPlugin(DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID, 0).map { pm ->
-                when (pm.id) {
-                    0 -> pm.copy(value = bank.toFloat())
-                    1 -> pm.copy(value = program.toFloat())
-                    else -> pm
-                }
-            }
+            sourcePath = font.path
         )
         val updated = cur.copy(tracks = cur.tracks.map { t ->
             if (t.index != track.index) t else {
@@ -2289,7 +2285,8 @@ fun DawWorkspaceScreen(
         })
         commitProject(updated, fullEngineReload = false, label = font.displayName)
         engine.syncTrackDevicesInPlace(updated, track.index)
-        statusBanner = strings.resourceAppliedToast(font.displayName, track.name)
+        selectedTrackIndex = track.index
+        statusBanner = strings.resourceAppliedToast("${font.displayName} · $presetName", track.name)
     }
 
     fun applySoundFontPresetOnTrack(targetTrackIdx: Int, spec: SoundFontPresetSpec) {
@@ -3132,7 +3129,8 @@ fun DawWorkspaceScreen(
                     slotIndex = 0,
                     bank = item.soundFontBank ?: 0,
                     program = item.soundFontProgram ?: 0,
-                    displayName = item.name
+                    displayName = item.name,
+                    sourcePath = item.soundFontPath ?: ""
                 )
             } else {
                 DemoProjectFactory.createBuiltinInstrumentDevice(0, instId, 0)

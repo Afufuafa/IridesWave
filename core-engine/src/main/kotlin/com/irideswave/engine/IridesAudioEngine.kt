@@ -1016,6 +1016,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 ) {
                     // Hidden parameter 6 selects which .sf2 bank the node clones from.
                     val sfSlot = ensureSoundFontBankForPath(dev.sourcePath)
+                    android.util.Log.d("Sf2Import", "attach track=$trackIdx slot=$slotIdx bankSlot=$sfSlot path=${dev.sourcePath}")
                     nativeSetDeviceParam(handle, trackIdx, slotIdx, 6, sfSlot.toFloat())
                 }
             }

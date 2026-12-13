@@ -230,7 +230,7 @@ fun ResourceBrowserPanel(
     // Build all non-project resource items with per-item custom colors applied
     val allItems = remember(
         s, discoveredAapPlugins, discoveredClapPlugins, discoveredLanPlugins,
-        vocalVoicebanks, importedAudioFiles, resourceCustomColors
+        vocalVoicebanks, importedAudioFiles, resourceCustomColors, importedSoundFonts
     ) {
         val list = mutableListOf<ResourceItem>()
         val lang = if (isZhUi) AppLanguage.ZH_CN else AppLanguage.EN
@@ -261,6 +261,26 @@ fun ResourceBrowserPanel(
                     builtinInstrumentId = if (sp.enginePluginId == DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID) null else sp.enginePluginId
                 )
             )
+        }
+
+        // 1b. User-imported SoundFont2 banks: one folder per file, full curated program list.
+        importedSoundFonts.forEach { font ->
+            SoundFontCatalog.allPresets.forEach { sf ->
+                val id = "sf2imp_${font.path.hashCode()}_${sf.bank}_${sf.program}"
+                list.add(
+                    ResourceItem(
+                        id = id,
+                        name = sf.displayName(lang),
+                        subtitle = "${font.displayName} · SF2",
+                        category = ResourceCategory.INSTRUMENTS,
+                        accentHex = col(id, sf.accentHex),
+                        builtinInstrumentId = DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID,
+                        soundFontBank = sf.bank,
+                        soundFontProgram = sf.program,
+                        soundFontPath = font.path
+                    )
+                )
+            }
         }
 
         // 2. Real Multi-Sampled SoundFont2 Bank Group (78 acoustic instruments)
@@ -1174,61 +1194,51 @@ fun ResourceBrowserPanel(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        // Layer Group 0: user-imported SoundFont2 banks, one folder per file
+                        // Layer Group 0: user-imported SoundFont2 banks (pinned entry + one folder per file)
                         item(key = "hdr_grp_sf2_import") {
                             var sfManagerOpen by remember { mutableStateOf(false) }
-                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                Row(
-                                    Modifier.fillMaxWidth().padding(end = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                                ) {
-                                    Box(Modifier.weight(1f)) {
-                                        InstrumentLayerGroupHeader(
-                                            title = if (isZhUi) "导入的 SoundFont 音源" else "Imported SoundFonts",
-                                            badge = "SF2 · ${importedSoundFonts.size}",
-                                            accent = p.accentPrimary,
-                                            expanded = "grp_sf2_import" in expandedGroups,
-                                            indentLevel = 0,
-                                            isRootBank = true,
-                                            onToggle = { toggleGroupExpanded("grp_sf2_import") }
-                                        )
-                                    }
-                                    SecondaryTextButton(if (isZhUi) "管理" else "Manage") { sfManagerOpen = true }
+                            InstrumentLayerGroupHeader(
+                                title = if (isZhUi) "导入的 SoundFont 音源" else "Imported SoundFonts",
+                                badge = "SF2 · ${importedSoundFonts.size}",
+                                accent = p.accentPrimary,
+                                expanded = "grp_sf2_import" in expandedGroups,
+                                indentLevel = 0,
+                                isRootBank = true,
+                                onToggle = { toggleGroupExpanded("grp_sf2_import") }
+                            )
+                            // Pinned entry, mirroring the DiffSinger hub CTA inside the vocal folder.
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)
+                                    .clip(StudioRoundedShape(10.dp))
+                                    .background(p.accentPrimary.copy(alpha = 0.18f))
+                                    .clickable { sfManagerOpen = true }
+                                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        text = if (isZhUi) "SoundFont 音源库 · 导入 / 管理" else "SoundFont Library · Import & Manage",
+                                        color = p.accentPrimary,
+                                        fontSize = 10.5.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = if (isZhUi) "导入 .sf2 后按文件夹列在下方，可试听与载入" else "Import .sf2 files; they list as folders below",
+                                        color = p.textMuted,
+                                        fontSize = 9.sp
+                                    )
                                 }
-                                if ("grp_sf2_import" in expandedGroups) {
-                                    importedSoundFonts.forEach { font ->
-                                        val fKey = "sub_sf2imp_${font.id.hashCode()}"
-                                        val fExpanded = fKey in expandedGroups
-                                        InstrumentLayerGroupHeader(
-                                            title = font.displayName,
-                                            badge = SoundFontStore.formatSize(font.sizeBytes),
-                                            accent = p.accentSecondary,
-                                            expanded = fExpanded,
-                                            indentLevel = 1,
-                                            isRootBank = false,
-                                            onToggle = { toggleGroupExpanded(fKey) }
-                                        )
-                                        if (fExpanded) {
-                                            SoundFontCatalog.featuredBrowserPresets.forEach { sf ->
-                                                ImportedSf2PresetRow(
-                                                    name = if (isZhUi) sf.zhName else sf.enName,
-                                                    subtitle = "${font.displayName} · SF2",
-                                                    accent = Color(sf.accentHex),
-                                                    onClick = { onApplyImportedSoundFont(font, sf.bank, sf.program) }
-                                                )
-                                            }
-                                        }
-                                    }
-                                    if (importedSoundFonts.isEmpty()) {
-                                        Text(
-                                            if (isZhUi) "还没有导入音源，点右上角「管理」导入 .sf2"
-                                            else "No imported banks yet - tap Manage to import a .sf2",
-                                            color = p.textMuted, fontSize = 10.sp,
-                                            modifier = Modifier.padding(start = 10.dp, top = 2.dp)
-                                        )
-                                    }
-                                }
+                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = p.accentPrimary, modifier = Modifier.size(15.dp))
+                            }
+                            if ("grp_sf2_import" in expandedGroups && importedSoundFonts.isEmpty()) {
+                                Text(
+                                    if (isZhUi) "还没有导入音源，点上方入口导入 .sf2" else "No imported banks yet - use the entry above",
+                                    color = p.textMuted, fontSize = 10.sp,
+                                    modifier = Modifier.padding(start = 10.dp, top = 2.dp)
+                                )
                             }
                             if (sfManagerOpen) {
                                 SoundFontManagerDialog(
@@ -1238,6 +1248,66 @@ fun ResourceBrowserPanel(
                                     onDelete = onDeleteSoundFont,
                                     onDismiss = { sfManagerOpen = false }
                                 )
+                            }
+                        }
+                        if ("grp_sf2_import" in expandedGroups) {
+                            importedSoundFonts.forEach { font ->
+                                val fKey = "sub_sf2imp_${font.id.hashCode()}"
+                                val fExpanded = fKey in expandedGroups
+                                item(key = "hdr_$fKey") {
+                                    InstrumentLayerGroupHeader(
+                                        title = font.displayName,
+                                        badge = SoundFontStore.formatSize(font.sizeBytes),
+                                        accent = p.accentSecondary,
+                                        expanded = fExpanded,
+                                        indentLevel = 1,
+                                        isRootBank = false,
+                                        onToggle = { toggleGroupExpanded(fKey) }
+                                    )
+                                }
+                                if (fExpanded) {
+                                    items(SoundFontCatalog.allPresets, key = { "${fKey}_${it.id}" }) { sf ->
+                                        val itemId = "sf2imp_${font.path.hashCode()}_${sf.bank}_${sf.program}"
+                                        val item = itemById[itemId] ?: return@items
+                                        IndentedResourceItem(
+                                            item = item,
+                                            indentDp = 18,
+                                            barColor = Color(item.accentHex),
+                                            userNote = item.resolveUserNote(pluginNotes),
+                                            isFavorite = item.id in resourceFavorites,
+                                            showCheckbox = selectionMode || item.id in activeCheckedIds,
+                                            isChecked = item.id in activeCheckedIds,
+                                            isAudioItem = false,
+                                            canPreview = true,
+                                            isPreviewPlaying = previewPlayingInstrumentId == item.id,
+                                            isPreviewLoading = previewLoadingInstrumentId == item.id,
+                                            previewProgress = previewSampleProgress,
+                                            previewPositionMs = previewSamplePositionMs,
+                                            previewDurationMs = previewSampleDurationMs,
+                                            onSeekPreview = onSeekSamplePreview,
+                                            doubleTapAction = doubleTapAction,
+                                                    onToggleChecked = {
+                                                        checkedItemIds = if (item.id in checkedItemIds) checkedItemIds - item.id else checkedItemIds + item.id
+                                                    },
+                                                    onToggleFavorite = { onToggleFavorite(item.id) },
+                                                    onChangeColor = { colorPickerTarget = Triple(item.id, item.name, resourceCustomColors[item.id]) },
+                                                    onTogglePreview = { onTogglePreviewInstrument(item) },
+                                                    onMoveAudioToFolder = {},
+                                                    onRenameAudio = {},
+                                                    onDeleteAudio = {},
+                                                    onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
+                                                    onApplyToTrack = { onQuickApplyItem(item) },
+                                                    onCreateTrackWith = { onCreateTrackWithItem(item) },
+                                                    onDragStart = { rootPos ->
+                                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                                        onDragStart(item, rootPos)
+                                                    },
+                                                    onDragMove = onDragMove,
+                                                    onDragEnd = onDragEnd,
+                                                    onDragCancel = onDragCancel
+                                        )
+                                    }
+                                }
                             }
                         }
                         // Layer Group 1: GeneralUser GS SF2
@@ -3486,36 +3556,4 @@ private fun InstrumentLayerGroupHeader(
             )
         }
     }
-}
-
-/** Compact row for a preset of a user-imported .sf2 bank (imported folders are rendered inline). */
-@Composable
-private fun ImportedSf2PresetRow(name: String, subtitle: String, accent: Color, onClick: () -> Unit) {
-    val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(8.dp)
-    Row(
-        Modifier.fillMaxWidth().padding(start = 26.dp).clip(shape)
-            .background(p.bgCanvas.copy(alpha = 0.35f)).clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
-    ) {
-        Box(Modifier.size(width = 3.dp, height = 18.dp).clip(StudioRoundedShape(2.dp)).background(accent))
-        Column(Modifier.weight(1f)) {
-            Text(name, color = p.textPrimary, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Text(subtitle, color = p.textMuted, fontSize = 8.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-        }
-    }
-}
-
-/** Small text action used next to a layer-group header. */
-@Composable
-private fun SecondaryTextButton(label: String, onClick: () -> Unit) {
-    val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(11.dp)
-    Box(
-        Modifier.height(24.dp).clip(shape).background(p.bgSurface.copy(alpha = 0.8f))
-            .clickable(onClick = onClick).padding(horizontal = 9.dp),
-        contentAlignment = Alignment.Center
-    ) { Text(label, color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium, maxLines = 1) }
 }

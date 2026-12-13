@@ -225,16 +225,25 @@ object DemoProjectFactory {
         slotIndex: Int,
         bank: Int = 0,
         program: Int = 0,
-        displayName: String? = null
+        displayName: String? = null,
+        /** Set for a user-imported .sf2 so the engine clones that file instead of the bundled bank. */
+        sourcePath: String = ""
     ): DeviceModel {
+        // The bundled bank snaps to a curated catalog entry; an imported bank must keep the exact
+        // bank/program the user picked, otherwise every import plays the built-in preset.
         val spec = SoundFontCatalog.findByBankProgram(bank, program)
+        val imported = sourcePath.isNotEmpty()
         return DeviceModel(
             slotIndex = slotIndex,
             pluginId = BUILTIN_SOUNDFONT_PLUGIN_ID,
             displayName = displayName ?: spec.enName,
             isInstrument = true,
             backend = DeviceBackend.BUILTIN_INSTRUMENT,
-            parameters = defaultSoundFontParams(bank = spec.bank, program = spec.program)
+            sourcePath = sourcePath,
+            parameters = defaultSoundFontParams(
+                bank = if (imported) bank else spec.bank,
+                program = if (imported) program else spec.program
+            )
         )
     }
 
