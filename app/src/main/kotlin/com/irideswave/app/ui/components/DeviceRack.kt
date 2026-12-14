@@ -982,7 +982,8 @@ fun DeviceRack(
             onSelectImportedPreset = { preset -> onSelectImportedSoundFontPreset(preset.bank, preset.program) },
             onPreviewImportedPreset = if (importedPresets.isNotEmpty()) {
                 { preset -> onPreviewImportedSoundFontPreset(instrumentDevice.sourcePath, preset.bank, preset.program) }
-            } else null
+            } else null,
+            importedPath = instrumentDevice.sourcePath
         )
     }
 

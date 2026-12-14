@@ -235,6 +235,9 @@ fun BottomPianoSheet(
     var showSynthBrowser by remember { mutableStateOf(false) }
     var showSoundFontBrowser by remember { mutableStateOf(false) }
     var browserImportedFont by remember { mutableStateOf<ImportedSoundFont?>(null) }
+    // Distinguishes "browse the bundled bank" from "browse an imported bank" even when the current
+    // instrument is an imported one: tapping the bundled entry must always show GeneralUser GS.
+    var browserFromBuiltin by remember { mutableStateOf(false) }
     var showAapPresetBrowser by remember { mutableStateOf(false) }
     val latestOnPresetDialogOpenChange by rememberUpdatedState(onPresetDialogOpenChange)
     LaunchedEffect(showSynthBrowser, showSoundFontBrowser, showAapPresetBrowser) {
@@ -850,7 +853,20 @@ fun BottomPianoSheet(
                                 )
                             },
                             leadingIcon = { Icon(Icons.Default.LibraryMusic, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
-                            onClick = { showInstMenu = false; showSoundFontBrowser = true }
+                            onClick = { showInstMenu = false; browserImportedFont = null; browserFromBuiltin = true; showSoundFontBrowser = true }
+                        )
+
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (isZh) "IridesWave 合成器预设 (${SynthPresetCatalog.allPresets.size} 款音色)" else "IridesWave Synth Presets (${SynthPresetCatalog.allPresets.size})",
+                                    color = p.accentPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold
+                                )
+                            },
+                            leadingIcon = { Icon(Icons.Default.Waves, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            onClick = { showInstMenu = false; browserImportedFont = null; browserFromBuiltin = false; showSynthBrowser = true }
                         )
                         if (importedSoundFonts.isNotEmpty()) {
                             HorizontalDivider(color = p.borderHairline)
@@ -880,24 +896,12 @@ fun BottomPianoSheet(
                                     onClick = {
                                         showInstMenu = false
                                         browserImportedFont = font
+                                        browserFromBuiltin = false
                                         showSoundFontBrowser = true
                                     }
                                 )
                             }
-                            HorizontalDivider(color = p.borderHairline)
                         }
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (isZh) "IridesWave 合成器预设 (${SynthPresetCatalog.allPresets.size} 款音色)" else "IridesWave Synth Presets (${SynthPresetCatalog.allPresets.size})",
-                                    color = p.accentPrimary,
-                                    fontSize = 12.sp,
-                                    fontWeight = FontWeight.SemiBold
-                                )
-                            },
-                            leadingIcon = { Icon(Icons.Default.Waves, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
-                            onClick = { showInstMenu = false; showSynthBrowser = true }
-                        )
                     }
                 }
 
@@ -1299,7 +1303,8 @@ fun BottomPianoSheet(
 
     if (showSoundFontBrowser) {
         val sfPath = activeInstrumentDevice?.sourcePath.orEmpty()
-        val activeFont = browserImportedFont ?: importedSoundFonts.firstOrNull { it.path == sfPath && it.presets.isNotEmpty() }
+        val activeFont = if (browserFromBuiltin) null
+            else browserImportedFont ?: importedSoundFonts.firstOrNull { it.path == sfPath && it.presets.isNotEmpty() }
         val sfBankNow = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 0 }?.value?.toInt() ?: -1
         val sfProgNow = activeInstrumentDevice?.parameters?.firstOrNull { it.id == 1 }?.value?.toInt() ?: -1
         SoundFontPresetBrowserDialog(
@@ -1309,7 +1314,7 @@ fun BottomPianoSheet(
             previewLoadingPresetKey = previewLoadingPresetKey,
             onPreviewPreset = onPreviewSoundFontPreset,
             onSelectPreset = onSelectSoundFontPreset,
-            onDismiss = { showSoundFontBrowser = false; browserImportedFont = null },
+            onDismiss = { showSoundFontBrowser = false; browserImportedFont = null; browserFromBuiltin = false },
             importedBankName = activeFont?.displayName,
             importedPresets = activeFont?.presets.orEmpty(),
             activeImportedBank = sfBankNow,
@@ -1320,7 +1325,8 @@ fun BottomPianoSheet(
             },
             onPreviewImportedPreset = if (activeFont != null) {
                 { preset -> onPreviewImportedSoundFontPreset(activeFont.path, preset.bank, preset.program) }
-            } else null
+            } else null,
+            importedPath = activeFont?.path.orEmpty()
         )
     }
 

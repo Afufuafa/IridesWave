@@ -1198,6 +1198,7 @@ fun ResourceBrowserPanel(
                         // Layer Group 0: user-imported SoundFont2 banks (pinned entry + one folder per file)
                         item(key = "hdr_grp_sf2_import") {
                             var sfManagerOpen by remember { mutableStateOf(false) }
+                            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             InstrumentLayerGroupHeader(
                                 title = if (isZhUi) "导入的 SoundFont 音源" else "Imported SoundFonts",
                                 badge = "SF2 · ${importedSoundFonts.size}",
@@ -1213,7 +1214,7 @@ fun ResourceBrowserPanel(
                                     .fillMaxWidth()
                                     .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)
                                     .clip(StudioRoundedShape(10.dp))
-                                    .background(p.accentPrimary.copy(alpha = 0.18f))
+                                    .background(p.accentPrimary.copy(alpha = 0.20f))
                                     .clickable { sfManagerOpen = true }
                                     .padding(horizontal = 10.dp, vertical = 7.dp),
                                 verticalAlignment = Alignment.CenterVertically,
@@ -1240,6 +1241,7 @@ fun ResourceBrowserPanel(
                                     color = p.textMuted, fontSize = 10.sp,
                                     modifier = Modifier.padding(start = 10.dp, top = 2.dp)
                                 )
+                            }
                             }
                             if (sfManagerOpen) {
                                 SoundFontManagerDialog(
@@ -1400,7 +1402,6 @@ fun ResourceBrowserPanel(
 
                         // Layer Group 2: IridesWave Synth
                         item(key = "hdr_grp_irides_synth") {
-                            Spacer(Modifier.height(2.dp))
                             InstrumentLayerGroupHeader(
                                 title = s.synthTitle,
                                 badge = "${if (isZhUi) "合成" else "Synth"} · $synthCount",

@@ -573,7 +573,8 @@ fun SoundFontPresetBrowserDialog(
     activeImportedBank: Int = -1,
     activeImportedProgram: Int = -1,
     onSelectImportedPreset: (com.irideswave.model.SoundFontPresetInfo) -> Unit = {},
-    onPreviewImportedPreset: ((com.irideswave.model.SoundFontPresetInfo) -> Unit)? = null
+    onPreviewImportedPreset: ((com.irideswave.model.SoundFontPresetInfo) -> Unit)? = null,
+    importedPath: String = ""
 ) {
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
@@ -745,6 +746,7 @@ fun SoundFontPresetBrowserDialog(
             ) {
                 if (usingImported) {
                     items(importedFiltered, key = { "${it.bank}_${it.program}_${it.name}" }) { preset ->
+                        val impKey = "sf2imp_${importedPath.hashCode()}_${preset.bank}_${preset.program}"
                         Sf2PresetCard(
                             name = preset.name,
                             detail = if (preset.bank >= 128) {
@@ -754,8 +756,8 @@ fun SoundFontPresetBrowserDialog(
                             },
                             accent = if (preset.bank >= 128) p.accentAmber else p.accentPlay,
                             active = preset.bank == activeImportedBank && preset.program == activeImportedProgram,
-                            playing = false,
-                            loading = false,
+                            playing = previewPlayingPresetKey == impKey,
+                            loading = previewLoadingPresetKey == impKey,
                             previewEnabled = onPreviewImportedPreset != null,
                             onPreview = { onPreviewImportedPreset?.invoke(preset) },
                             onSelect = { onSelectImportedPreset(preset); onDismiss() }
