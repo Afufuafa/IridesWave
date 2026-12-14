@@ -2512,16 +2512,17 @@ fun PianoRollEditor(
                                                         commitNotesWithAutoExpand(updated.sortedBy { it.startBeat }, latestClip)
                                                     }
                                                     3 -> {
-                                                        val orig = origNotesMap.values.firstOrNull()
-                                                        if (orig != null) {
-                                                            val rawDur = orig.durationBeats + (accumX / beatPx).toDouble()
-                                                            val newDur = snapDuration(rawDur, (512.0 - orig.startBeat).coerceAtLeast(0.0625))
-                                                            lastResizedDur = newDur
-                                                            commitNotesWithAutoExpand(
-                                                                latestClip.notes.map { if (it.id == orig.id) it.copy(durationBeats = newDur) else it },
-                                                                latestClip
+                                                        val deltaBeats = (accumX / beatPx).toDouble()
+                                                        val updated = latestClip.notes.map { n ->
+                                                            val orig = origNotesMap[n.id] ?: return@map n
+                                                            val newDur = snapDuration(
+                                                                orig.durationBeats + deltaBeats,
+                                                                (512.0 - orig.startBeat).coerceAtLeast(0.0625)
                                                             )
+                                                            lastResizedDur = newDur
+                                                            n.copy(durationBeats = newDur)
                                                         }
+                                                        commitNotesWithAutoExpand(updated, latestClip)
                                                     }
                                                     4 -> {
                                                         val curRow = floor(curPos.y / rowPx).toInt().coerceIn(0, pitches.lastIndex)
@@ -2570,8 +2571,9 @@ fun PianoRollEditor(
                                                         notesCallback(updated)
                                                     }
                                                     6 -> {
-                                                        val orig = origNotesMap.values.firstOrNull()
-                                                        if (orig != null) {
+                                                        val deltaBeats = (accumX / beatPx).toDouble()
+                                                        val updated = latestClip.notes.map { n ->
+                                                            val orig = origNotesMap[n.id] ?: return@map n
                                                             val origEnd = orig.startBeat + orig.durationBeats
                                                             val minDur = if (currentSnapEnabled && currentGridSnap.beats > 0.0) {
                                                                 min(currentGridSnap.beats, origEnd.coerceAtLeast(0.0625))
@@ -2579,17 +2581,13 @@ fun PianoRollEditor(
                                                                 0.0625
                                                             }.coerceAtLeast(0.0625)
                                                             val maxStart = (origEnd - minDur).coerceAtLeast(0.0)
-                                                            val rawStart = (orig.startBeat + (accumX / beatPx).toDouble()).coerceIn(0.0, maxStart)
+                                                            val rawStart = (orig.startBeat + deltaBeats).coerceIn(0.0, maxStart)
                                                             val newStart = snapRelBeat(rawStart, maxStart).coerceIn(0.0, maxStart)
                                                             val newDur = (origEnd - newStart).coerceAtLeast(0.0625)
                                                             lastResizedDur = newDur
-                                                            commitNotesWithAutoExpand(
-                                                                latestClip.notes.map {
-                                                                    if (it.id == orig.id) it.copy(startBeat = newStart, durationBeats = newDur) else it
-                                                                }.sortedBy { it.startBeat },
-                                                                latestClip
-                                                            )
+                                                            n.copy(startBeat = newStart, durationBeats = newDur)
                                                         }
+                                                        commitNotesWithAutoExpand(updated.sortedBy { it.startBeat }, latestClip)
                                                     }
                                                 }
                                             }
@@ -2870,10 +2868,12 @@ fun PianoRollEditor(
                                                             val rightEdgePx = ((c0.startBeat + hitNote.startBeat + hitNote.durationBeats) * beatPx).toFloat()
                                                             val noteWidthPx = (rightEdgePx - leftEdgePx).coerceAtLeast(1f)
                                                             val edgeHitPx = min(18.dp.toPx(), noteWidthPx * 0.34f)
+                                                            // Edge drag resizes the whole selection, so the handle zone must be
+                                                            // honoured for multi-note selections as well as a single note.
                                                             dragMode = when {
                                                                 modeNow == PianoRollMode.VELOCITY -> 5
-                                                                targetIds.size == 1 && (rightEdgePx - downPos.x) <= edgeHitPx -> 3
-                                                                targetIds.size == 1 && (downPos.x - leftEdgePx) <= edgeHitPx -> 6
+                                                                (rightEdgePx - downPos.x) <= edgeHitPx -> 3
+                                                                (downPos.x - leftEdgePx) <= edgeHitPx -> 6
                                                                 else -> 2
                                                             }
                                                             if (!checkpointPushed) {
