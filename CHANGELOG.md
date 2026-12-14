@@ -2,6 +2,15 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev36] - 2026-12-14
+### AI 编曲助手补齐混音台与导入音源接口
+- **动作新增**：`create_bus` / `update_bus` / `delete_bus`、`set_track_route`（输出、trim、发送增删改）、`set_sidechain`（目标总线槽位 + 源轨道/总线）、`add_bus_fx` / `set_bus_device_params` / `toggle_bus_device_bypass` / `remove_bus_device`、`create_track`（midi/audio/vocal）、`set_soundfont`（按 SF2_IMPORT 列表选择的导入音源保留 `.sf2` 路径）。
+- **上下文新增**：`MIX:` 总线段落（id/名称/推子/声像/静音/独奏/trim/输出/sends/detectors/FX），`TRK` 行补充 `trim/out/sends/det`，`SF2_IMPORT:` 列出导入音源名、预设数与示例预设。
+- **安全校验**：所有总线/路由/侧链改动走 `MixerRouting.orderedBuses` 检测，成环即整条动作跳过并写入 `skip ... cycle` 说明；总线解析同时接受 id 与名称。
+- **展示**：`presentAiAction` 补齐 11 个新动作的分类/图标/摘要。
+- **文档**：新增 `docs/AI_INTERFACE_SPEC.md`（协议分层、上下文格式、动作清单、校验规则、新增动作流程）；`docs/UI_DESIGN_GUIDELINES.md` 增补混音台、通道设置、资源库乐器分组、音源管理/预设窗口、浮层钢琴菜单、交互一致性六节规范。
+- 新增 `DawAiMixerProtocolTest`（6 个用例），72 个模型测试全绿。版本号 `0.5.0dev36`（versionCode 88），已装到平板。
+
 ## [0.5.0dev35] - 2026-12-14
 ### 钢琴卷帘多选音符边缘拖拽
 - 多选音符后从任意选中音符的左右边缘拖拽，不再是整体移动：右边缘拖拽按同一节奏量拉长/缩短所有选中音符（各自按自己的起始拍限制上限），左边缘拖拽同步移动所有选中音符的起点并保持各自的尾端（同样受最短时值约束）。

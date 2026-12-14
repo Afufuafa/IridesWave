@@ -88,3 +88,45 @@
 
 - 所有面向用户的文案统一经 `LocalStrings.current`（`Strings.kt`）提供中英双语支持。
 - 固定产品术语：AI 助手统一称 **Irides 编曲助手 / Irides Assistant**；音频时间拉伸统一称 **FlexSync**。
+
+---
+
+## 7. 混音台面板与通道条（0.5.0dev13–dev22 定稿）
+
+- **根容器**：`p.roundedShape(18.dp)` + `clip` + `background(p.bgPanel)` + `glassBorder(shape)`，与编曲窗一致；工具栏下方只用 `0.5.dp` `p.borderHairline` 分隔，禁止任何亮色实线。
+- **通道条**：轨道/编组/返回宽 `134.dp`、主输出 `142.dp`，圆角 `StudioRoundedShape(12.dp)`。未选中一律用中性卡底 `p.bgCanvas.copy(alpha = if (p.isLight) 0.7f else 0.55f)`；只有选中才上色 `strip.color.copy(alpha = 0.14f/0.13f)` 并加 `0.9.dp` 彩色描边。编组/返回/主输出只用**顶部 2 dp 强调线**标识身份，禁止常驻填充高亮（选中高光必须再次点击即可取消）。
+- **面板内分区**：`StripSection` / `SettingsPanel` 统一为 `bgDeepest.copy(alpha = 0.30f..0.32f)` 底 + `StudioRoundedShape(8..12.dp)` + 标题栏 + `0.5.dp borderHairline` 分隔线。**注意**：`copy(alpha = 0.6f)` 是覆盖而非相乘，会把调色板发丝线画成近白实线，分隔线一律直接用 `p.borderHairline` 或 `Brush.horizontalGradient(Transparent, borderHairline, Transparent)`。
+- **控件甲板**：增益/声像旋钮 + M/S + 推子 + dB 读数放在同一块 `bgDeepest 0.32f` 底板里，与上方插入/发送面板同款。旋钮 = 标题（7sp）+ 34dp 盘体 + 读数（8.5sp）；推子刻度与 0 dB 参考线必须走**同一套 dB 映射**（`-60..+3.52 dB` 线性映射到行程），0 dB 用 `accentPrimary`，数字档位 ≥5 档，读数字号 9.5sp 且行高 ≥24dp。
+- **选中同步**：混音台选中状态提升到工作区；点音轨通道条即选中该轨道；选中总线/主输出时设备机架展示并编辑其插入链，且编曲窗改选轨道后机架回落。
+
+## 8. 通道设置窗口（0.5.0dev16–dev18 定稿）
+
+- 自定义 `Dialog`：`widthIn(max = 560.dp).fillMaxWidth(0.9f).heightIn(max = 720.dp)`，标题栏 = 通道色条 + 名称 + 类型标签 + 右上关闭；底部固定「完成」胶囊。
+- 内容按用途分区，每个分区一个 `SettingsPanel`：**通道**（名称/输入增益）→ **路由与发送** → **插入效果** → **侧链**（检测源 + 驱动本通道压缩器）→ **乐器与插件** → **危险操作**。添加类操作放分区标题栏右侧，空列表显示占位文案「还没有内容」。
+- 内容超出可视区时，底部加 `26.dp` 由透明到 `bgElevated` 的渐变遮罩，且只在还能继续滚动时出现。
+
+## 9. 资源库 · 乐器分类（0.5.0dev28–dev34 定稿）
+
+- 四个根分组顺序固定：**导入的 SoundFont 音源 → 真实采样音源库 · GeneralUser GS → 波表合成器 → OpenUtau 歌声合成引擎**。根分组间距必须完全一致：列表 `verticalArrangement = spacedBy(4.dp)`，组 item 内不允许再额外加 `Spacer`（历史 bug：波表组多一个 `Spacer(2.dp)`，导致它与上一组间距多 4 px）。
+- 组标题统一用 `InstrumentLayerGroupHeader`（`indentLevel` 0 = 根，1 = 子）。**一个 LazyList item 里输出多个组件时必须用 `Column` 包起来**，否则会叠压、间距异常。
+- **置顶入口**统一规范（SoundFont 音源库、DiffSinger 神经声库同为该样式）：`padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)` + `StudioRoundedShape(10.dp)` + `accent.copy(alpha = 0.20f)` 底 + 主标题 10.5sp Bold 强调色 + 副标题 9sp `textMuted` + 右侧 15dp 图标。入口**只在所在文件夹展开时显示**，折叠即隐藏。
+- 列表行统一用 `IndentedResourceItem`（试听、收藏、备注、改色、拖拽、单击/双击行为完全一致）；禁止为某类资源另写简化行。
+- 导入音源文件夹层级：根「导入的 SoundFont 音源」→ 每个 `.sf2` 一个子文件夹（badge 显示体积）→ **该文件自身的预设**（名称 + `音色/鼓组 + program` 副标题）。预设必须来自 SF2 `pdta/phdr`，严禁套用内置 GeneralUser GS 目录的名字或数量。
+
+## 10. 音源管理 / 预设浏览窗口
+
+- 管理窗口沿用 OpenUTAU 声库管理器 / 神经网络模型管理器的设计：强调色图标 + 标题 + 数量副标题 + 关闭按钮 + `0.5.dp` 分隔线 + 胶囊主操作（导入 .sf2）+ 列表卡片（色条、名称、体积/预设数、删除）+ 空态引导 + 删除二次确认。
+- 预设窗口内置与导入**同一个窗口、同一种卡片**：`SoundFontPresetBrowserDialog` + 共享 `Sf2PresetCard`（名称 / 副标题 / 试听圆钮 / 当前项打勾高亮）。导入模式：标题为 `音源名（N 个预设）`，副标题注明预设来自该文件，隐藏分类栏，搜索提示同步改为该音源的预设搜索。
+- 试听按钮状态必须由稳定的预览 key 驱动：内置 = `sf2_<presetId>`，导入 = `sf2imp_<pathHash>_<bank>_<program>`；`playing = true` 显示暂停图标，加载中显示进度圈。预览只走预览设备，绝不写入工程。
+
+## 11. 浮层钢琴的乐器菜单
+
+- 排序固定：**真实采样音源库 → IridesWave 合成器预设 → 导入的音源**（导入分组带分隔线 + 小标题）。导入音源不能夹在内置采样与合成器之间。
+- 「真实采样音源库」入口必须恒定打开内置目录，即使当前轨道正在使用导入音源（用显式来源标记区分，不能凭当前设备推断）；导入入口恒定打开对应音源。
+- 菜单内点导入音源 → 走统一预设窗口；左右箭头在同一 `.sf2` 内循环并保留该文件路径；机架卡片标题显示 `<文件名> · <该文件自己的预设名>`。
+
+## 12. 交互与文案一致性
+
+- 试听、应用、删除等操作的行为在所有资源类别中保持一致；试听只在预览设备上发声。
+- 导入类操作走系统文件选择器；非法文件（非 RIFF/sfbk）必须拒绝且不留在列表；同名自动加序号，不覆盖内置库。
+- 所有用户可见文案接入 `Strings.kt` 双语表，禁止在 Composable 里散落硬编码中文分支。

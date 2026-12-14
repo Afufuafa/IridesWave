@@ -70,6 +70,8 @@ import com.irideswave.model.AiThinkingMode
 import com.irideswave.model.AiUsageStats
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.DawAiAction
+import com.irideswave.model.MixBusKind
+import com.irideswave.model.TrackType
 import com.irideswave.model.DawAiPlan
 import com.irideswave.model.DawProjectModel
 import com.irideswave.model.DefaultAiSkills
@@ -2067,6 +2069,96 @@ private fun presentAiAction(act: DawAiAction, isZh: Boolean): AiActionPresentati
         icon = Icons.Default.Delete,
         tintKey = 4,
         summary = if (isZh) "删除轨 #${act.trackIndex}" else "Delete Track#${act.trackIndex}"
+    )
+    is DawAiAction.CreateBus -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus",
+        icon = Icons.Default.LibraryMusic,
+        tintKey = 2,
+        summary = if (isZh) "新建${if (act.kind == MixBusKind.GROUP) "编组" else "返回"}总线「${act.name ?: "自动命名"}」"
+        else "Create ${act.kind.name.lowercase()} bus '${act.name ?: "auto"}'"
+    )
+    is DawAiAction.UpdateBus -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus",
+        icon = Icons.Default.Tune,
+        tintKey = 2,
+        summary = if (isZh) "调整总线「${act.busName ?: act.busId ?: "?"}」" + listOfNotNull(
+            act.newName?.let { " → $it" }, act.volume?.let { " v=$it" }, act.pan?.let { " pan=$it" },
+            act.trim?.let { " trim=$it" }, act.muted?.let { if (it) " 静音" else " 取消静音" },
+            act.solo?.let { if (it) " 独奏" else " 取消独奏" }, act.outputBusId?.let { " out=$it" }
+        ).joinToString("")
+        else "Update bus '${act.busName ?: act.busId ?: "?"}'"
+    )
+    is DawAiAction.DeleteBus -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus",
+        icon = Icons.Default.Delete,
+        tintKey = 4,
+        summary = if (isZh) "删除总线「${act.busName ?: act.busId ?: "?"}」" else "Delete bus '${act.busName ?: act.busId ?: "?"}'"
+    )
+    is DawAiAction.SetTrackRouting -> AiActionPresentation(
+        categoryLabel = if (isZh) "路由" else "Routing",
+        icon = Icons.Default.CallSplit,
+        tintKey = 2,
+        summary = buildString {
+            append(if (isZh) "轨 #${act.trackIndex}" else "Track#${act.trackIndex}")
+            act.outputBusId?.let { append(" → out=$it") }
+            if (act.outputToMaster) append(" → master")
+            act.trim?.let { append(" trim=$it") }
+            act.sendBusId?.let { b ->
+                append(if (act.removeSend) " -send $b" else " send $b")
+                act.sendLevel?.let { append("=$it") }
+            }
+        }
+    )
+    is DawAiAction.SetSidechain -> AiActionPresentation(
+        categoryLabel = if (isZh) "侧链" else "Sidechain",
+        icon = Icons.Default.Tune,
+        tintKey = 2,
+        summary = if (isZh) {
+            (if (act.remove) "移除" else "设置") + "侧链 →「${act.targetBusName ?: act.targetBusId ?: "?"}」槽 ${act.slot} ← " +
+                (act.sourceBusId?.let { "总线 $it" } ?: "轨 #${act.sourceTrackIndex}")
+        } else "Sidechain -> '${act.targetBusName ?: act.targetBusId ?: "?"}' slot ${act.slot}"
+    )
+    is DawAiAction.AddBusFx -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus FX",
+        icon = Icons.Default.Equalizer,
+        tintKey = 2,
+        summary = if (isZh) "总线「${act.busName ?: act.busId ?: "?"}」+ 效果 ${act.fxKey.uppercase()}"
+        else "Bus '${act.busName ?: act.busId ?: "?"}' + FX ${act.fxKey.uppercase()}"
+    )
+    is DawAiAction.SetBusDeviceParameters -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus FX",
+        icon = Icons.Default.Tune,
+        tintKey = 2,
+        summary = if (isZh) "总线「${act.busName ?: act.busId ?: "?"}」槽 ${act.deviceSlot} 调 ${act.parameters.size} 项参数"
+        else "Bus '${act.busName ?: act.busId ?: "?"}' slot ${act.deviceSlot}: ${act.parameters.size} params"
+    )
+    is DawAiAction.ToggleBusDeviceBypass -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus FX",
+        icon = Icons.Default.Tune,
+        tintKey = 2,
+        summary = if (isZh) "总线「${act.busName ?: act.busId ?: "?"}」槽 ${act.deviceSlot} ${if (act.bypassed) "旁通" else "启用"}"
+        else "Bus '${act.busName ?: act.busId ?: "?"}' slot ${act.deviceSlot} ${if (act.bypassed) "bypass" else "enable"}"
+    )
+    is DawAiAction.RemoveBusDevice -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音总线" else "Bus FX",
+        icon = Icons.Default.Delete,
+        tintKey = 4,
+        summary = if (isZh) "总线「${act.busName ?: act.busId ?: "?"}」删除槽 ${act.deviceSlot}"
+        else "Bus '${act.busName ?: act.busId ?: "?"}' remove slot ${act.deviceSlot}"
+    )
+    is DawAiAction.CreateTrack -> AiActionPresentation(
+        categoryLabel = if (isZh) "新建轨道" else "New Track",
+        icon = Icons.Default.Add,
+        tintKey = 0,
+        summary = if (isZh) "新建${when (act.trackType) { TrackType.AUDIO -> "音频"; TrackType.VOCAL -> "人声"; else -> "MIDI" }}轨「${act.name ?: "自动命名"}」"
+        else "New ${act.trackType.name.lowercase()} track '${act.name ?: "auto"}'"
+    )
+    is DawAiAction.SetSoundFont -> AiActionPresentation(
+        categoryLabel = if (isZh) "音色" else "Sound",
+        icon = Icons.Default.LibraryMusic,
+        tintKey = 1,
+        summary = if (isZh) "轨 #${act.trackIndex} 换 SoundFont 音色：${act.fontName ?: "GeneralUser GS"} ${act.bank}/${act.program}"
+        else "Track#${act.trackIndex} SoundFont: ${act.fontName ?: "GeneralUser GS"} ${act.bank}/${act.program}"
     )
     is DawAiAction.RemoveDevice -> AiActionPresentation(
         categoryLabel = if (isZh) "移除" else "Remove",

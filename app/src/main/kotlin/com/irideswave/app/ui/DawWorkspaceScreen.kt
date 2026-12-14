@@ -252,6 +252,10 @@ fun DawWorkspaceScreen(
     var mixerDropStripId by remember { mutableStateOf<String?>(null) }
     // User-imported SoundFont2 banks: the folder on disk is the library, rescanned after every edit.
     var importedSoundFonts by remember { mutableStateOf(SoundFontStore.scan(context)) }
+    // Compact view handed to the AI layer (name + path + the bank's own presets).
+    val aiSoundFontBanks = remember(importedSoundFonts) {
+        importedSoundFonts.map { AiSoundFontBank(name = it.displayName, path = it.path, presets = it.presets) }
+    }
     val soundFontImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -5418,7 +5422,8 @@ fun DawWorkspaceScreen(
                                             selectedClipId = selClipSnapshot,
                                             playheadBeat = telSnap.beatPosition,
                                             userPrompt = effectivePrompt,
-                                            liveState = liveStateSnapshot
+                                            liveState = liveStateSnapshot,
+                                            importedSoundFonts = aiSoundFontBanks
                                         )
                                         // Project Context Delta Elision: avoid re-sending identical project dump on follow-up turns!
                                         val ctxHash = rawCtxSnapshot.hashCode()
@@ -5751,7 +5756,8 @@ fun DawWorkspaceScreen(
                                                     discoveredAapPlugins = discoveredAap,
                                                     discoveredLanPlugins = discoveredLanPlugins,
                                                     preferredVocalVoicebankId = aiSelectedVocalVoicebankId,
-                                                    maxTrackLimit = effectiveMaxTrackCount()
+                                                    maxTrackLimit = effectiveMaxTrackCount(),
+                                                    importedSoundFonts = aiSoundFontBanks
                                                 )
                                                 val forceFullReload = needsFull || res.requiresFullReload
                                                 commitProject(

@@ -2689,7 +2689,7 @@ class DawModelsTest {
 
     @Test
     fun aapDeviceAndNewSettingsRoundtripInSerializer() {
-        assertEquals("0.5.0dev35", ProjectSerializer.APP_VERSION_TAG)
+        assertEquals("0.5.0dev36", ProjectSerializer.APP_VERSION_TAG)
 
         val aapDev = DeviceModel(
             slotIndex = 0,
