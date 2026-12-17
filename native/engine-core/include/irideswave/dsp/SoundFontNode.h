@@ -28,7 +28,10 @@ public:
     static tsf* cloneBankAt(int slot) noexcept;
     static void releaseClone(tsf* clone) noexcept;
     static bool unloadIfUnused() noexcept;
-    static constexpr int kMaxSlots = 16;
+    /** Frees a slot whose banks are no longer cloned by any node (used by the LRU evictor). */
+    static bool unloadBankAt(int slot) noexcept;
+    static bool isSlotInUse(int slot) noexcept;
+    static constexpr int kMaxSlots = 64;
 };
 
 /**

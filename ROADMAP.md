@@ -35,6 +35,8 @@ IridesWave 已打通从音频内核、乐器/效果器、插件宿主、歌声�
 
 ### Phase 2：`0.5.x` 真正混音架构与独立 Mixer 视图
 
+> 0.5.0 发布前审查与 P0/P1/P2 收尾清单见 [docs/V0.5_RELEASE_PLAN.md](docs/V0.5_RELEASE_PLAN.md)。
+
 **目标**：从“逻辑分组联动”升级为“真正的音频总线路由与专业混音工作流”。
 
 1. **真正的音频混音总线（Audio Mixing Buses & Routing）**

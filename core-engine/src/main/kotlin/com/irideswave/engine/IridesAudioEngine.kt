@@ -99,8 +99,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     @Volatile
     private var defaultSf2Loaded = false
     // User-imported .sf2 banks live in slots 1..15 of the native pool, keyed by their file path.
-    private val soundFontSlots = java.util.concurrent.ConcurrentHashMap<String, Int>()
-    private var nextSoundFontSlot = 1
+    // Access-order map so the oldest untouched imported bank is the first eviction candidate.
+    private val soundFontSlots = java.util.LinkedHashMap<String, Int>(16, 0.75f, true)
+    private val kMaxSoundFontSlots = 64
 
     /**
      * Lazily extracts bundled GeneralUser-GS.sf2 once to app filesDir and loads it into the
@@ -131,13 +132,29 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         }
     }
 
-    /** Slot for [path], allocating the next free one (1..15). Slot 0 is the bundled bank. */
+    /**
+     * Slot for [path]. Slots 1..63 hold user banks; newest use is kept at the tail (access order).
+     * When every slot is taken by a loaded or mapped bank, the least recently used bank whose slot
+     * has no live node clone is evicted and its slot reused. Returns 0 when nothing can be freed.
+     */
     private fun soundFontSlotFor(path: String): Int = synchronized(soundFontSlots) {
-        soundFontSlots.getOrPut(path) {
-            val slot = nextSoundFontSlot
-            nextSoundFontSlot = if (nextSoundFontSlot >= 15) 1 else nextSoundFontSlot + 1
-            slot
+        soundFontSlots[path]?.let { return it }
+        val mapped = soundFontSlots.values.toSet()
+        var free = (1 until kMaxSoundFontSlots).firstOrNull { it !in mapped && !nativeIsSoundFontBankLoadedAt(it) }
+        if (free == null) {
+            val it = soundFontSlots.entries.iterator()
+            while (it.hasNext()) {
+                val e = it.next()
+                if (nativeUnloadSoundFontBankAt(e.value)) {
+                    it.remove()
+                    free = e.value
+                    break
+                }
+            }
         }
+        val slot = free ?: 0
+        if (slot != 0) soundFontSlots[path] = slot
+        slot
     }
 
     /**
@@ -151,9 +168,12 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         }
         if (defaultSf2Loaded && path == bundledSoundFontPath) return 0
         val slot = soundFontSlotFor(path)
+        if (slot == 0) {
+            ensureDefaultSoundFontLoaded()
+            return 0
+        }
         if (nativeIsSoundFontBankLoadedAt(slot)) return slot
         return if (nativeLoadSoundFontBankAt(slot, path)) {
-            if (slot != 0) SoundFontBankPoolHelper.onImportedLoaded()
             slot
         } else {
             ensureDefaultSoundFontLoaded()
@@ -163,10 +183,6 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
 
     private val bundledSoundFontPath: String
         get() = File(File(appContext.filesDir, "soundfonts"), "GeneralUser-GS.sf2").absolutePath
-
-    private object SoundFontBankPoolHelper {
-        fun onImportedLoaded() = Unit
-    }
 
     fun releaseUnusedSoundFontIfIdle() {
         synchronized(this) {
@@ -3435,6 +3451,7 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private external fun nativeLoadSoundFontBank(sf2Path: String): Boolean
     private external fun nativeLoadSoundFontBankAt(slot: Int, sf2Path: String): Boolean
     private external fun nativeIsSoundFontBankLoadedAt(slot: Int): Boolean
+    private external fun nativeUnloadSoundFontBankAt(slot: Int): Boolean
     private external fun nativeUnloadSoundFontBankIfUnused(): Boolean
     private external fun nativeIsSoundFontBankLoaded(): Boolean
     private external fun nativePurgeAllocator()

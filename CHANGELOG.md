@@ -2,6 +2,14 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev37] - 2026-12-17
+### 0.5.0 收尾启动（P0）
+- 新增 `docs/V0.5_RELEASE_PLAN.md`：审查结论 + P0/P1/P2 清单与收尾顺序，并在 ROADMAP 的 0.5.x 段落挂链。
+- **SF2 内存模型第一批**：原生槽位 16 → 64；池内按槽位统计 tsf 克隆引用（`g_slotClones`/`g_cloneSlot`），新增 `unloadBankAt(slot)` 与 `isSlotInUse(slot)`；Kotlin 分配器改为 1..63 扫描 + 访问序 LRU（`LinkedHashMap(accessOrder=true)`），槽满时淘汰无克隆引用的最久未用音源并复用其槽位，仍无可用槽才回退内置库。
+- 应用内更新日志补齐 dev22 / dev28 / dev32 / dev36 合并条目（此前最新只到 dev21）。
+- 仍未开始：混音自动化 UI + AI 动作、旧 GROUP 轨死代码清理、UI 组件化统一、发布签名/R8/单 ABI、AI 混音轻量同步与 metering。
+- 版本号升级至 `0.5.0dev37`（`versionCode = 89`）；模型测试与原生套件均通过，平板离线未做装机验证。
+
 ## [0.5.0dev36] - 2026-12-14
 ### AI 编曲助手补齐混音台与导入音源接口
 - **动作新增**：`create_bus` / `update_bus` / `delete_bus`、`set_track_route`（输出、trim、发送增删改）、`set_sidechain`（目标总线槽位 + 源轨道/总线）、`add_bus_fx` / `set_bus_device_params` / `toggle_bus_device_bypass` / `remove_bus_device`、`create_track`（midi/audio/vocal）、`set_soundfont`（按 SF2_IMPORT 列表选择的导入音源保留 `.sf2` 路径）。

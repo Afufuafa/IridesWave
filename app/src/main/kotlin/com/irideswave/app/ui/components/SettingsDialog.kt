@@ -3513,6 +3513,38 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev36",
+                                                notes = if (isZh) {
+                                                    "AI 编曲助手混音台与导入音源接口：① 新增 create_bus/update_bus/delete_bus、set_track_route（输出、输入增益、发送增删改）、set_sidechain（目标总线槽位 + 源轨道或总线）、add_bus_fx/set_bus_device_params/toggle_bus_device_bypass/remove_bus_device；② 新增 create_track（midi/audio/vocal）与 set_soundfont（从 SF2_IMPORT 选导入音源时保留 .sf2 路径）；③ 上下文新增 MIX 总线段落、TRK 行的 trim/out/sends/det 与 SF2_IMPORT 段落；④ 所有路由/侧链改动都经 MixerRouting 检测，成环即跳过并说明；⑤ 新增 docs/AI_INTERFACE_SPEC.md，UI 设计规范扩到 12 节。"
+                                                } else {
+                                                    "AI mixer and imported-SoundFont protocol: 1) Adds create_bus/update_bus/delete_bus, set_track_route (output, trim, send add/update/remove), set_sidechain (target bus slot + track or bus source), add_bus_fx/set_bus_device_params/toggle_bus_device_bypass/remove_bus_device. 2) Adds create_track (midi/audio/vocal) and set_soundfont, which keeps the .sf2 path when the font comes from SF2_IMPORT. 3) The context gains a MIX bus section, per-track trim/out/sends/det fields and an SF2_IMPORT list. 4) Every routing/sidechain edit is validated through MixerRouting, so cycles are skipped with an explanation. 5) Adds docs/AI_INTERFACE_SPEC.md and extends the UI guidelines to 12 sections."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev32",
+                                                notes = if (isZh) {
+                                                    "导入音源适配机架与浮层钢琴：① 机架卡片标题显示导入文件名，预设选择器浏览该文件自己的预设表（名称 · 当前/总数），左右箭头在文件内切 bank/program 并保留路径；② 浮层钢琴乐器菜单新增「导入的音源」分组（移到合成器预设之后），点开进入统一预设窗口；③ 预设窗口内置与导入共用同一套卡片与搜索框（共享 Sf2PresetCard），导入模式隐藏分类栏并标注预设来自该文件；④ 新增导入预设试听预览，不写入工程；⑤ 试听按钮按稳定 key 切换暂停图标；⑥ 修复点内置真实采样入口时误开导入窗口的问题；⑦ 统一库内导入音源根组的布局与四个文件夹间距。"
+                                                } else {
+                                                    "Imported banks in the rack and floating piano: 1) The rack card titles the imported file and its selector browses the file's own preset table (name + index/total), with arrows stepping inside the file while keeping its path. 2) The piano instrument menu lists a new Imported banks section after the synth presets and opens the unified preset window. 3) Built-in and imported banks share one preset window and one card component (Sf2PresetCard); the imported mode hides the category row and notes that presets come from the file. 4) Adds imported preset audition that never commits to the project. 5) The audition button switches to a pause icon via a stable key. 6) Fixes the built-in entry opening the imported window. 7) Unifies the imported root group layout and the four folder gaps in the library."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev28",
+                                                notes = if (isZh) {
+                                                    "导入音源列出自己的预设：① 新增 SoundFontFileReader 解析 .sf2 的 RIFF pdta/phdr 表（按块大小跳过采样数据），读出该文件自己的预设名/bank/program，带路径与修改时间缓存；② 乐器库导入音源文件夹、机架卡片标题、管理窗口预设数量全部改用文件自身数据，不再套用内置 GeneralUser GS 目录；③ 管理窗口显示真实预设数；④ 置顶「SoundFont 音源库 · 导入/管理」入口改为横幅样式并跟随文件夹折叠；⑤ 载入轨道的设备携带 .sf2 路径，引擎按路径分配原生库槽位。"
+                                                } else {
+                                                    "Imported banks list their own presets: 1) A new SoundFontFileReader parses the RIFF pdta/phdr table (skipping sample chunks by size) and reads the file's own preset names, banks and programs, cached by path and modification time. 2) Library folders, the rack card title and the manager's preset count all use the file's own data instead of the bundled GeneralUser GS catalog. 3) The manager shows the real preset count. 4) The pinned SoundFont Library entry becomes a banner and follows the folder collapse state. 5) Devices loaded onto tracks carry the .sf2 path and the engine allocates a native bank slot per path."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev22",
+                                                notes = if (isZh) {
+                                                    "机架目标回退与导入音源收尾：① 选中总线通道条后若在编曲窗改选别的轨道，机架回到该轨道而不再粘在总线上；② 机架选中总线/主输出时展示其插入链；③ 通道条加宽（134/142 dp）避免名称截断；④ 钢琴卷帘多选音符时从任意选中音符边缘拖拽可按同一节奏量拉伸整组；⑤ 修复切库时 bank/program 被内置目录改写导致导入音源仍播内置音色的问题。"
+                                                } else {
+                                                    "Rack target fallback and imported-SoundFont polish: 1) After selecting a bus strip, choosing another track in the arrangement brings the rack back to that track instead of leaving it on the bus. 2) Selecting a bus or master strip shows its insert chain in the rack. 3) Strips widen (134/142 dp) so names are no longer truncated. 4) Edge-dragging any selected note in the piano roll resizes the whole selection by the same beat delta. 5) Fixes bank/program being rewritten by the bundled catalog so imported banks no longer play the built-in patches."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev21",
                                                 notes = if (isZh) {
                                                     "设备机架与通道联动：① 选中编组、返回或主输出通道条后，下方设备机架直接显示并编辑该总线的插入链——参数、旁通、加效果、删除与排序都会写回总线，而不是写到轨道上；② 混音台的选中状态提升到工作区，点音轨通道条即选中该轨道，机架与钢琴卷帘跟随；③ 资源库可以把效果拖到通道条上（编组/返回/主输出自动取最小空闲槽位，上限 8），乐器与采样只落在音轨；④ 通道条加宽到 134 dp，通道名不再被截断。"

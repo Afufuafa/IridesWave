@@ -33,6 +33,8 @@ std::mutex g_sf2Mutex;
 // Slot 0 is the bundled GeneralUser GS bank; 1..SoundFontBankPool::kMaxSlots-1 hold user imports.
 std::map<int, tsf*> g_banks;
 std::map<int, std::string> g_bankPaths;
+std::map<int, int> g_slotClones;   // live tsf clones per slot
+std::map<tsf*, int> g_cloneSlot;   // clone -> slot, so releaseClone can decrement
 int32_t g_liveCloneCount = 0;
 
 void purgeNativeHeapIfSupported() noexcept {
@@ -97,6 +99,8 @@ tsf* SoundFontBankPool::cloneBankAt(int slot) noexcept {
     tsf* copy = tsf_copy(it->second);
     if (copy) {
         ++g_liveCloneCount;
+        ++g_slotClones[slot];
+        g_cloneSlot[copy] = slot;
     }
     return copy;
 }
@@ -104,10 +108,37 @@ tsf* SoundFontBankPool::cloneBankAt(int slot) noexcept {
 void SoundFontBankPool::releaseClone(tsf* clone) noexcept {
     if (!clone) return;
     std::lock_guard<std::mutex> lock(g_sf2Mutex);
+    auto slotIt = g_cloneSlot.find(clone);
+    if (slotIt != g_cloneSlot.end()) {
+        auto countIt = g_slotClones.find(slotIt->second);
+        if (countIt != g_slotClones.end() && countIt->second > 0) --countIt->second;
+        g_cloneSlot.erase(slotIt);
+    }
     tsf_close(clone);
     if (g_liveCloneCount > 0) {
         --g_liveCloneCount;
     }
+}
+
+bool SoundFontBankPool::isSlotInUse(int slot) noexcept {
+    std::lock_guard<std::mutex> lock(g_sf2Mutex);
+    auto it = g_slotClones.find(slot);
+    return it != g_slotClones.end() && it->second > 0;
+}
+
+bool SoundFontBankPool::unloadBankAt(int slot) noexcept {
+    std::lock_guard<std::mutex> lock(g_sf2Mutex);
+    if (slot <= 0 || slot >= kMaxSlots) return false;  // slot 0 is the bundled bank
+    auto clones = g_slotClones.find(slot);
+    if (clones != g_slotClones.end() && clones->second > 0) return false;
+    auto bank = g_banks.find(slot);
+    if (bank == g_banks.end() || bank->second == nullptr) return false;
+    tsf_close(bank->second);
+    g_banks.erase(bank);
+    g_bankPaths.erase(slot);
+    g_slotClones.erase(slot);
+    purgeNativeHeapIfSupported();
+    return true;
 }
 
 bool SoundFontBankPool::unloadIfUnused() noexcept {
@@ -120,6 +151,8 @@ bool SoundFontBankPool::unloadIfUnused() noexcept {
     }
     g_banks.clear();
     g_bankPaths.clear();
+    g_slotClones.clear();
+    g_cloneSlot.clear();
     purgeNativeHeapIfSupported();
     return true;
 }

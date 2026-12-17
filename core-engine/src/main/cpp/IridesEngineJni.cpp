@@ -363,6 +363,11 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeIsSoundFontBankLoadedAt(JNIEn
 }
 
 JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeUnloadSoundFontBankAt(JNIEnv*, jobject, jint slot) {
+    return SoundFontBankPool::unloadBankAt(static_cast<int>(slot)) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeUnloadSoundFontBankIfUnused(JNIEnv*, jobject) {
     return SoundFontBankPool::unloadIfUnused() ? JNI_TRUE : JNI_FALSE;
 }
