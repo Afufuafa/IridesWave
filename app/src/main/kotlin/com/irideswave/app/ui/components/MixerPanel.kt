@@ -169,7 +169,7 @@ private val builtinFx: List<String> = with(DemoProjectFactory) {
 }
 
 @Composable
-private fun MixPill(text: String, active: Boolean = false, onClick: () -> Unit) {
+internal fun MixPill(text: String, active: Boolean = false, onClick: () -> Unit) {
     val p = LocalStudioPalette.current
     val shape = StudioRoundedShape(13.dp)
     Box(
@@ -977,6 +977,22 @@ private fun ChannelSettingsDialog(
                                 var sendPan by remember(send.pan) { mutableFloatStateOf(send.pan) }
                                 StudioHorizontalSlider(sendPan, -1f..1f, strip.color, { sendPan = it }, { if (sendPan != send.pan) setSendPan(i, sendPan) }, Modifier.fillMaxWidth())
                             }
+                        }
+                    }
+
+                    // 2b) automation: fader / pan / per-send lanes (tracks and buses; the master has no MixRoute)
+                    if (!isMaster) {
+                        SettingsPanel(
+                            if (s.cancel == "取消") "自动化" else "Automation", strip.color
+                        ) {
+                            MixAutomationPanel(
+                                project = project,
+                                route = strip.route,
+                                accent = strip.color,
+                                onChange = { next ->
+                                    onEdit(withRoute(project, id) { r -> r.copy(lanes = next.lanes) }, label)
+                                }
+                            )
                         }
                     }
 

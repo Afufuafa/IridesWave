@@ -2,6 +2,18 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev38] - 2026-12-18
+### 0.5.0 P0 收尾
+- **混音自动化**：通道设置新增「自动化」面板（推子/声像/发送曲线，点击加点、拖动移动、长按删除、启用切换、清除、120dp 时间线画布）；AI 新增 `set_mix_automation` / `clear_mix_automation`；`CTX` 的 TRK/MIX 行输出 `auto=[...]`。
+- **SF2 内存模型第二批**：按进程堆 1/8（64–512 MB）作为字节预算，分配新槽前按 LRU 淘汰无克隆引用的音源；`soundFontPoolStatus()` / `soundFontPoolBudgetBytes()`；管理窗口显示「已载入 N · 占用 X / 预算 Y」；载入失败记录 `lastSoundFontFallbackPath` 并提示回退。
+- **AI 混合编辑轻量同步**：混音/自动化类动作不再 `fullReload`，工作区调用 `syncMixGraph`（控制值原地更新，拓扑变化才重建，失败回退 `loadProject`）。
+- **AI 看表能力**：`DawAiLiveWorkspaceState` 增加 `masterPeakL/R` 与 `busGainReduction`，`LIVE` 行输出 `peak=` / `gr=`。
+- **UI 共享组件**：新增 `UiKit.kt`（`PinnedEntryBanner` / `ManagerDialogFrame` / `SettingRow`）；SoundFont 库入口与 DiffSinger 入口改用 `PinnedEntryBanner`，SoundFont 管理窗口改用 `ManagerDialogFrame`。
+- **遗留清理**：去掉 `onAddTrack` 里不可达的 `TrackType.GROUP` 分支（编组入口直接创建总线）。
+- **发布工程化**：Release 仅保留 `arm64-v8a`（去掉 x86_64 与 universal APK），R8 与资源收缩保持；签名仍按 keystore 配置优先、缺省 debug。
+- 文档：`docs/V0.5_RELEASE_PLAN.md` 状态更新；`docs/AI_INTERFACE_SPEC.md` 增补自动化动作与 meter 字段；`docs/UI_DESIGN_GUIDELINES.md` 增至 15 节。
+- 版本号 `0.5.0dev38`（versionCode 90）。
+
 ## [0.5.0dev37] - 2026-12-17
 ### 0.5.0 收尾启动（P0）
 - 新增 `docs/V0.5_RELEASE_PLAN.md`：审查结论 + P0/P1/P2 清单与收尾顺序，并在 ROADMAP 的 0.5.x 段落挂链。

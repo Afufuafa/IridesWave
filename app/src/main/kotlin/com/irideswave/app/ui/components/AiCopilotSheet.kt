@@ -2160,6 +2160,25 @@ private fun presentAiAction(act: DawAiAction, isZh: Boolean): AiActionPresentati
         summary = if (isZh) "轨 #${act.trackIndex} 换 SoundFont 音色：${act.fontName ?: "GeneralUser GS"} ${act.bank}/${act.program}"
         else "Track#${act.trackIndex} SoundFont: ${act.fontName ?: "GeneralUser GS"} ${act.bank}/${act.program}"
     )
+    is DawAiAction.SetMixAutomation -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音自动化" else "Automation",
+        icon = Icons.Default.Timeline,
+        tintKey = 2,
+        summary = if (isZh) {
+            "自动化 ${act.parameter.name} ${act.points.size} 点 → " + (act.busName ?: act.busId ?: "轨 #${act.trackIndex}") +
+                (act.sendBusId?.let { " (send $it)" } ?: "") + (if (act.enabled) "" else " [停用]")
+        } else {
+            "Automation ${act.parameter.name} ${act.points.size} pts -> " + (act.busName ?: act.busId ?: "Track#${act.trackIndex}") +
+                (act.sendBusId?.let { " (send $it)" } ?: "") + (if (act.enabled) "" else " [off]")
+        }
+    )
+    is DawAiAction.ClearMixAutomation -> AiActionPresentation(
+        categoryLabel = if (isZh) "混音自动化" else "Automation",
+        icon = Icons.Default.Delete,
+        tintKey = 4,
+        summary = if (isZh) "清除自动化 " + (act.parameter?.name ?: "全部") + " → " + (act.busName ?: act.busId ?: "轨 #${act.trackIndex}")
+        else "Clear automation ${act.parameter?.name ?: "all"} -> ${act.busName ?: act.busId ?: "Track#${act.trackIndex}"}"
+    )
     is DawAiAction.RemoveDevice -> AiActionPresentation(
         categoryLabel = if (isZh) "移除" else "Remove",
         icon = Icons.Default.Delete,

@@ -256,6 +256,15 @@ fun DawWorkspaceScreen(
     val aiSoundFontBanks = remember(importedSoundFonts) {
         importedSoundFonts.map { AiSoundFontBank(name = it.displayName, path = it.path, presets = it.presets) }
     }
+    val soundFontPoolSnapshot = remember(project, importedSoundFonts) {
+        val (loaded, bytes) = engine.soundFontPoolStatus()
+        SoundFontPoolInfo(
+            loaded = loaded,
+            bytes = bytes,
+            budgetBytes = engine.soundFontPoolBudgetBytes(),
+            warning = engine.lastSoundFontFallbackPath?.let { java.io.File(it).name }
+        )
+    }
     val soundFontImportLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
@@ -5400,6 +5409,14 @@ fun DawWorkspaceScreen(
                                         val liveStateSnapshot = DawAiLiveWorkspaceState(
                                             isPlaying = telSnap.playing,
                                             cpuLoadPercent = telSnap.cpuLoadPercent,
+                                            masterPeakL = telSnap.masterPeakL,
+                                            masterPeakR = telSnap.masterPeakR,
+                                            busGainReduction = projSnapshot.mixBuses.mapNotNull { b ->
+                                                val slot = b.devices.firstOrNull {
+                                                    it.pluginId == DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID
+                                                }?.slotIndex ?: return@mapNotNull null
+                                                engine.readBusGainReductionDb(b.id, slot)?.let { "${b.name}:${"%.1f".format(it)}dB" }
+                                            }.joinToString(",").ifBlank { null },
                                             checkedTrackIndices = checkedTrackIndices,
                                             checkedClipKeys = checkedClipKeys,
                                             activeBottomTab = activeBottomTab.name,
@@ -5783,6 +5800,11 @@ fun DawWorkspaceScreen(
                                                         )
                                                     }
                                                     engine.syncAllTrackMixers(res.updatedProject)
+                                                    // Light path for mixer-only AI edits: syncMixGraph applies control
+                                                    // changes in place and rebuilds the graph only when topology moved.
+                                                    if (!engine.syncMixGraph(res.updatedProject)) {
+                                                        engine.loadProject(res.updatedProject)
+                                                    }
                                                     res.modifiedTrackIndices.forEach { tIdx ->
                                                         val updatedTrack = res.updatedProject.tracks.getOrNull(tIdx)
                                                         val prevTrack = baseProject.tracks.getOrNull(tIdx)
@@ -6283,6 +6305,7 @@ fun DawWorkspaceScreen(
                                                                     pluginNotes = settings.pluginNotes,
                                                                     onImportSoundFont = { soundFontImportLauncher.launch(arrayOf("*/*")) },
                                                                     onDeleteSoundFont = { f -> SoundFontStore.delete(f.path); importedSoundFonts = SoundFontStore.scan(context) },
+                                                soundFontPool = soundFontPoolSnapshot,
                                                                     onApplyImportedSoundFont = { f, bank, program -> applyImportedSoundFont(f, bank, program) },
                                                                     onSavePluginNote = { noteKey, noteText ->
                                                                         val nextNotes = settings.pluginNotes.toMutableMap()
@@ -7167,6 +7190,7 @@ fun DawWorkspaceScreen(
                                                                         settings = settings,
                                                                         existingTrackColors = project.tracks.map { it.colorHex }
                                                                     )
+                                                                    // TrackType.GROUP is handled above by creating a bus; only real track kinds reach this when.
                                                                     val newTrack = when (trackType) {
                                                                         TrackType.MIDI -> DemoProjectFactory.createNewWavetableTrack(
                                                                             index = nextIdx,
@@ -7188,10 +7212,11 @@ fun DawWorkspaceScreen(
                                                                                 voicebank = defaultVb
                                                                             )
                                                                         }
-                                                                        TrackType.GROUP -> DemoProjectFactory.createNewGroupTrack(
+                                                                        else -> DemoProjectFactory.createNewWavetableTrack(
                                                                             index = nextIdx,
-                                                                            name = "Group ${project.tracks.count { it.isGroupTrack } + 1}",
-                                                                            colorHex = color
+                                                                            name = "${strings.newTrackPrefix} ${nextIdx + 1}",
+                                                                            colorHex = color,
+                                                                            presetIndex = nextIdx % 5
                                                                         )
                                                                     }
                                                                     val engineIdx = engine.addTrack(newTrack)
@@ -8413,6 +8438,7 @@ fun DawWorkspaceScreen(
                                             pluginNotes = settings.pluginNotes,
                                             onImportSoundFont = { soundFontImportLauncher.launch(arrayOf("*/*")) },
                                             onDeleteSoundFont = { f -> SoundFontStore.delete(f.path); importedSoundFonts = SoundFontStore.scan(context) },
+                                                soundFontPool = soundFontPoolSnapshot,
                                             onApplyImportedSoundFont = { f, bank, program -> applyImportedSoundFont(f, bank, program) },
                                             onSavePluginNote = { noteKey, noteText ->
                                                 val nextNotes = settings.pluginNotes.toMutableMap()

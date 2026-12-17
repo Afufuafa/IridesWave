@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev38",
+                                                notes = if (isZh) {
+                                                    "0.5.0 P0 收尾：① 混音自动化——通道设置新增「自动化」面板（推子/声像/发送曲线，点击加点、拖动移动、长按删除、启用切换、清除），AI 新增 set_mix_automation / clear_mix_automation，上下文输出 auto 摘要；② SF2 内存池按字节预算（进程堆 1/8，64–512 MB）+ LRU 淘汰，管理窗口显示已载入数量与占用/预算，载入失败会提示回退内置库；③ AI 混音/自动化编辑改走 syncMixGraph 轻量路径，AI 可读主输出峰值 peak 与总线增益衰减 gr；④ 混音/AI 动作卡片补展示；⑤ 新增 UiKit 共享组件（置顶入口横幅、管理器弹窗框架、设置行），SoundFont 库入口与 DiffSinger 入口、SoundFont 管理窗口已迁移；⑥ 去掉不可达的旧编组轨创建分支；⑦ Release 仅构建 arm64-v8a，R8 与资源收缩保持。"
+                                                } else {
+                                                    "0.5.0 P0 wrap-up: 1) Mixer automation - a new Automation panel in channel settings (fader/pan/send curves; tap to add, drag to move, long-press to delete, enable toggle, clear); AI actions set_mix_automation / clear_mix_automation and an auto summary in the context. 2) SF2 pool with a byte budget (1/8 of the process heap, 64-512 MB) and LRU eviction; the manager shows loaded count, usage and budget, and warns when a bank falls back to the bundled one. 3) Mixer/automation AI edits use the syncMixGraph light path; AI can read master peak and bus gain reduction (peak/gr in LIVE). 4) Action cards show the new actions. 5) Shared UiKit components (pinned entry banner, manager dialog frame, setting row); SoundFont/DiffSinger pinned entries and the SoundFont manager now use them. 6) Removed the unreachable legacy group-track creation branch. 7) Release builds arm64-v8a only; R8 and resource shrinking stay on."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev36",
                                                 notes = if (isZh) {
                                                     "AI 编曲助手混音台与导入音源接口：① 新增 create_bus/update_bus/delete_bus、set_track_route（输出、输入增益、发送增删改）、set_sidechain（目标总线槽位 + 源轨道或总线）、add_bus_fx/set_bus_device_params/toggle_bus_device_bypass/remove_bus_device；② 新增 create_track（midi/audio/vocal）与 set_soundfont（从 SF2_IMPORT 选导入音源时保留 .sf2 路径）；③ 上下文新增 MIX 总线段落、TRK 行的 trim/out/sends/det 与 SF2_IMPORT 段落；④ 所有路由/侧链改动都经 MixerRouting 检测，成环即跳过并说明；⑤ 新增 docs/AI_INTERFACE_SPEC.md，UI 设计规范扩到 12 节。"

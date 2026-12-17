@@ -130,3 +130,22 @@
 - 试听、应用、删除等操作的行为在所有资源类别中保持一致；试听只在预览设备上发声。
 - 导入类操作走系统文件选择器；非法文件（非 RIFF/sfbk）必须拒绝且不留在列表；同名自动加序号，不覆盖内置库。
 - 所有用户可见文案接入 `Strings.kt` 双语表，禁止在 Composable 里散落硬编码中文分支。
+
+## 13. 混音自动化面板（0.5.0dev38）
+
+- 位置：通道设置窗口内「路由与发送」之后、「插入效果」之前的独立 `SettingsPanel(自动化)`；轨道与总线可用，主输出没有 `MixRoute` 故不显示。
+- 参数切换用 `MixPill` 胶囊（推子 / 声像 / 发送），发送参数追加发送目标总线胶囊；无发送时给出提示文案。
+- 画布高度 120dp、圆角 `StudioRoundedShape(10.dp)`、底色 `bgDeepest 0.55`；4 拍网格 + 中线；曲线用强调色 2dp 折线，点半径 4.5dp，选中点 7dp 环；停用曲线改用 `textMuted`；无点显示虚线中线。
+- 手势：**点空白加点**（1/4 拍对齐，与已有同拍点合并）、**长按点删除**、**拖动点移动**（不得越过相邻点，保持 0.0625 拍最小间距）；下方一行「启用/停用」「清除此参数」与提示文案「点空白加点 · 拖动移动 · 长按删除」。
+- 所有改动经 `onChange(MixRoute)` 回传，调用方必须继续走 `MixerRouting.orderedBuses` 校验，不得绕过。
+
+## 14. 共享 UI 组件（`UiKit.kt`，0.5.0dev38）
+
+- `PinnedEntryBanner(title, subtitle, accent, icon, onClick)`：库内所有「置顶入口」的唯一实现（padding 10/2/2/4、圆角 10dp、强调色 20% 底、标题 10.5sp Bold、副标题 9sp muted、图标 15dp）。新增入口一律复用它，禁止再手写 Row。
+- `ManagerDialogFrame(title, subtitle, icon, accent, onDismiss, content)`：资源管理器弹窗的统一框架（520dp/620dp、图标+标题+副标题+关闭、0.5dp 分隔线、content 为 `ColumnScope`）。新管理器必须使用它。
+- `SettingRow(title, caption?, control)`：设置面板内的统一行（左标题 11sp Medium + 副标题 9sp muted，右控件，间距 8dp）。设置项迁移时使用。
+
+## 15. 发布包约束（0.5.0dev38）
+
+- Release 仅构建 `arm64-v8a`（不产 x86_64 与 universal APK）；R8 + 资源收缩保持开启。
+- 签名优先级：`keystore.properties` / `IRIDES_KEYSTORE_*` 环境变量 → release 签名；缺省回退 debug 签名。切换签名会导致覆盖安装失败，必须先备份工程再卸载重装。

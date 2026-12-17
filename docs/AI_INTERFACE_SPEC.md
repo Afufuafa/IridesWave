@@ -22,7 +22,7 @@
 
 ```
 CTX:bpm=120 sig=4/4 scale=C_MAJOR pos=0.0 loop=0..32
-LIVE:play=OFF bar=1.1 metro=OFF masterVol=0.90 cpu=3% ...      （可选，实时工作区状态）
+LIVE:play=OFF bar=1.1 metro=OFF masterVol=0.90 cpu=3% ... peak=-12.3/-12.1 gr=[Drums:-3.2dB]  （可选，实时工作区状态；peak 为主输出峰值 dBFS，gr 为总线压缩器增益衰减）
 MIX:
 bus#<busId> <name>[G v=0.90 p=0.0 trim=1.00 out=master] sends=[<busId>:<level><pre|post>[:p<pan>]] det=[<busId>#<slot>@<gain>] fx=[s<slot>:<pluginShort>[ (off)]]
 SF2_IMPORT:
@@ -57,7 +57,16 @@ SEL_PARAMS(#i): … （选中轨设备参数）
 | `toggle_bus_device_bypass` | `bus`，`slot`，`bypassed` | 旁通/启用总线设备 | — |
 | `remove_bus_device` | `bus`，`slot` | 删除总线设备 | — |
 
-### 3.3 轨道与导入音源
+### 3.3 混音自动化（dev38）
+
+| type | 主要字段 | 语义 | 校验 |
+|---|---|---|---|
+| `set_mix_automation` | `trackIndex` 或 `bus`/`busId`，`parameter` = `fader`(默认)/`pan`/`send`，`sendBus`，`points`（`[[beat,value],...]` 或 `[{b,v},...]`），`enabled` | 替换该通道指定参数（+发送）的整条自动化曲线；曲线在首个点之前回退为手动值 | 点按拍升序去重；`MixLane.valid`：时值唯一递增、值域 fader 0..1.5 / pan -1..1 / send 0..1；整条候选工程再过 `MixerRouting.orderedBuses` |
+| `clear_mix_automation` | `trackIndex` 或 `bus`/`busId`，`parameter` = `fader`/`pan`/`send`/`all`(默认)，`sendBus` | 删除匹配的自动化曲线；参数省略即全部删除 | 无变化则跳过 |
+
+`CTX` 的 `TRK` / `MIX` 行在存在自动化时追加 `auto=[FADER:n, PAN:n, SEND:<busId>:n]`，停用的曲线带 `x` 后缀（如 `FADER:3x`）。
+
+### 3.4 轨道与导入音源
 
 | type | 主要字段 | 语义 |
 |---|---|---|

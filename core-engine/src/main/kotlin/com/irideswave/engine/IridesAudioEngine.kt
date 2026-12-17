@@ -102,6 +102,16 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     // Access-order map so the oldest untouched imported bank is the first eviction candidate.
     private val soundFontSlots = java.util.LinkedHashMap<String, Int>(16, 0.75f, true)
     private val kMaxSoundFontSlots = 64
+    /** Approximate resident size of each loaded bank slot (the pool keeps the whole .sf2 in memory). */
+    private val soundFontSlotBytes = HashMap<Int, Long>()
+    /** Soft budget derived from the process heap; eviction starts once loaded banks exceed it. */
+    private val soundFontBudgetBytes: Long by lazy {
+        (Runtime.getRuntime().maxMemory() / 8).coerceIn(64L * 1024 * 1024, 512L * 1024 * 1024)
+    }
+    /** Path of the last imported bank that could not be loaded and fell back to the bundled slot. */
+    @Volatile
+    var lastSoundFontFallbackPath: String? = null
+        private set
 
     /**
      * Lazily extracts bundled GeneralUser-GS.sf2 once to app filesDir and loads it into the
@@ -139,14 +149,26 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
      */
     private fun soundFontSlotFor(path: String): Int = synchronized(soundFontSlots) {
         soundFontSlots[path]?.let { return it }
+        val need = File(path).length().coerceAtLeast(0L)
+        // 1) Evict least-recently-used banks (nothing cloned by a live node) until the new bank fits.
+        val lru = soundFontSlots.entries.iterator()
+        while (lru.hasNext() && soundFontSlotBytes.values.sum() + need > soundFontBudgetBytes) {
+            val e = lru.next()
+            if (nativeUnloadSoundFontBankAt(e.value)) {
+                lru.remove()
+                soundFontSlotBytes.remove(e.value)
+            }
+        }
+        // 2) Take the first slot not mapped and not loaded, else recycle an evicted slot.
         val mapped = soundFontSlots.values.toSet()
         var free = (1 until kMaxSoundFontSlots).firstOrNull { it !in mapped && !nativeIsSoundFontBankLoadedAt(it) }
         if (free == null) {
-            val it = soundFontSlots.entries.iterator()
-            while (it.hasNext()) {
-                val e = it.next()
+            val lru2 = soundFontSlots.entries.iterator()
+            while (lru2.hasNext()) {
+                val e = lru2.next()
                 if (nativeUnloadSoundFontBankAt(e.value)) {
-                    it.remove()
+                    lru2.remove()
+                    soundFontSlotBytes.remove(e.value)
                     free = e.value
                     break
                 }
@@ -156,6 +178,14 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         if (slot != 0) soundFontSlots[path] = slot
         slot
     }
+
+    /** (banks currently resident, bytes they occupy) for the SoundFont manager UI. */
+    fun soundFontPoolStatus(): Pair<Int, Long> = synchronized(soundFontSlots) {
+        val loaded = soundFontSlots.values.count { slot -> slot != 0 && nativeIsSoundFontBankLoadedAt(slot) }
+        loaded to soundFontSlotBytes.values.sum()
+    }
+
+    fun soundFontPoolBudgetBytes(): Long = soundFontBudgetBytes
 
     /**
      * Makes sure [path] is loaded into its native slot and returns that slot. Blank/missing paths
@@ -169,13 +199,20 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         if (defaultSf2Loaded && path == bundledSoundFontPath) return 0
         val slot = soundFontSlotFor(path)
         if (slot == 0) {
+            lastSoundFontFallbackPath = path
             ensureDefaultSoundFontLoaded()
             return 0
         }
-        if (nativeIsSoundFontBankLoadedAt(slot)) return slot
+        if (nativeIsSoundFontBankLoadedAt(slot)) {
+            soundFontSlotBytes[slot] = File(path).length().coerceAtLeast(0L)
+            return slot
+        }
         return if (nativeLoadSoundFontBankAt(slot, path)) {
+            soundFontSlotBytes[slot] = File(path).length().coerceAtLeast(0L)
+            lastSoundFontFallbackPath = null
             slot
         } else {
+            lastSoundFontFallbackPath = path
             ensureDefaultSoundFontLoaded()
             0
         }

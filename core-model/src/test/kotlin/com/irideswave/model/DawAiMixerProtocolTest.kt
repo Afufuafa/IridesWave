@@ -29,7 +29,8 @@ class DawAiMixerProtocolTest {
         assertEquals(0.4f, send.level, 1e-3f)
         assertEquals(-0.5f, send.pan, 1e-3f)
         assertTrue(send.preFader)
-        assertTrue(res.requiresFullReload)
+        // Mixer edits ride the light sync path (syncMixGraph decides control-only vs rebuild).
+        assertFalse(res.requiresFullReload)
     }
 
     @Test fun cycleIsRejected() {
@@ -109,5 +110,39 @@ class DawAiMixerProtocolTest {
         val p = plan("""{"summary":"x","explanation":"y","actions":[{"type":"update_bus","bus":"Missing","volume":0.5}]}""")!!
         val res = DawAiCommandExecutor.applyPlan(starter, p, DawSettingsModel(), 0, null)
         assertEquals(starter.mixBuses, res.updatedProject.mixBuses)
+    }
+
+    @Test fun mixAutomationSetAndClear() {
+        val starter = DemoProjectFactory.createStarterSession()
+        val p = plan("""{"summary":"a","explanation":"x","actions":[
+            {"type":"create_bus","name":"Drums"},
+            {"type":"set_mix_automation","bus":"Drums","parameter":"fader","points":[[0,0.5],[8,1.0]]},
+            {"type":"set_mix_automation","trackIndex":0,"parameter":"pan","points":[[0,-0.5],[16,0.5]]}
+        ]}""")!!
+        val res = DawAiCommandExecutor.applyPlan(starter, p, DawSettingsModel(), 0, null)
+        val busLane = res.updatedProject.mixBuses.single().route.lanes.single()
+        assertEquals(MixParameter.FADER, busLane.parameter)
+        assertEquals(2, busLane.points.size)
+        assertEquals(0.5f, busLane.points[0].value, 1e-3f)
+        val trackLane = res.updatedProject.tracks[0].mixRoute.lanes.single()
+        assertEquals(MixParameter.PAN, trackLane.parameter)
+        assertEquals(-0.5f, trackLane.points[0].value, 1e-3f)
+
+        val ctx = DawAiContextBuilder.buildPromptContext(res.updatedProject, 0, null, 0.0)
+        assertTrue(ctx.contains("auto=[FADER:2]"))
+        assertTrue(ctx.contains("auto=[PAN:2]"))
+
+        val p2 = plan("""{"summary":"a","explanation":"x","actions":[{"type":"clear_mix_automation","trackIndex":0,"parameter":"pan"}]}""")!!
+        val res2 = DawAiCommandExecutor.applyPlan(res.updatedProject, p2, DawSettingsModel(), 0, null)
+        assertTrue(res2.updatedProject.tracks[0].mixRoute.lanes.isEmpty())
+        assertTrue(res2.updatedProject.mixBuses.single().route.lanes.isNotEmpty())
+    }
+
+    @Test fun mixAutomationRejectsInvalidPoints() {
+        val starter = DemoProjectFactory.createStarterSession()
+        val p = plan("""{"summary":"a","explanation":"x","actions":[{"type":"set_mix_automation","trackIndex":0,"parameter":"fader","points":[[0,2.5]]}]}""")!!
+        val res = DawAiCommandExecutor.applyPlan(starter, p, DawSettingsModel(), 0, null)
+        assertTrue(res.updatedProject.tracks[0].mixRoute.lanes.isEmpty())
+        assertTrue(res.appliedDescriptions.any { it.contains("invalid points") })
     }
 }

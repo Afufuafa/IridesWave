@@ -127,6 +127,7 @@ fun ResourceBrowserPanel(
     onSavePluginNote: (noteKey: String, note: String) -> Unit = { _, _ -> },
     onImportSoundFont: () -> Unit = {},
     onDeleteSoundFont: (ImportedSoundFont) -> Unit = {},
+    soundFontPool: SoundFontPoolInfo? = null,
     onApplyImportedSoundFont: (ImportedSoundFont, Int, Int) -> Unit = { _, _, _ -> },
     doubleTapAction: ClipDoubleTapAction = ClipDoubleTapAction.TOGGLE_SELECT,
     previewPlayingProjectFileName: String? = null,
@@ -1208,33 +1209,13 @@ fun ResourceBrowserPanel(
                                 isRootBank = true,
                                 onToggle = { toggleGroupExpanded("grp_sf2_import") }
                             )
-                            // Pinned entry, mirroring the DiffSinger hub CTA; only while the folder is open.
-                            if ("grp_sf2_import" in expandedGroups) Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)
-                                    .clip(StudioRoundedShape(10.dp))
-                                    .background(p.accentPrimary.copy(alpha = 0.20f))
-                                    .clickable { sfManagerOpen = true }
-                                    .padding(horizontal = 10.dp, vertical = 7.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (isZhUi) "SoundFont 音源库 · 导入 / 管理" else "SoundFont Library · Import & Manage",
-                                        color = p.accentPrimary,
-                                        fontSize = 10.5.sp,
-                                        fontWeight = FontWeight.Bold
-                                    )
-                                    Text(
-                                        text = if (isZhUi) "导入 .sf2 后按文件夹列在下方，可试听与载入" else "Import .sf2 files; they list as folders below",
-                                        color = p.textMuted,
-                                        fontSize = 9.sp
-                                    )
-                                }
-                                Icon(Icons.Default.PlayArrow, contentDescription = null, tint = p.accentPrimary, modifier = Modifier.size(15.dp))
-                            }
+                            // Pinned entry (shared PinnedEntryBanner); only while the folder is open.
+                            if ("grp_sf2_import" in expandedGroups) PinnedEntryBanner(
+                                title = if (isZhUi) "SoundFont 音源库 · 导入 / 管理" else "SoundFont Library · Import & Manage",
+                                subtitle = if (isZhUi) "导入 .sf2 后按文件夹列在下方，可试听与载入" else "Import .sf2 files; they list as folders below",
+                                accent = p.accentPrimary,
+                                icon = Icons.Default.PlayArrow
+                            ) { sfManagerOpen = true }
                             if ("grp_sf2_import" in expandedGroups && importedSoundFonts.isEmpty()) {
                                 Text(
                                     if (isZhUi) "还没有导入音源，点上方入口导入 .sf2" else "No imported banks yet - use the entry above",
@@ -1249,7 +1230,8 @@ fun ResourceBrowserPanel(
                                     isZh = isZhUi,
                                     onImport = onImportSoundFont,
                                     onDelete = onDeleteSoundFont,
-                                    onDismiss = { sfManagerOpen = false }
+                                    onDismiss = { sfManagerOpen = false },
+                                    pool = soundFontPool
                                 )
                             }
                         }
@@ -1493,32 +1475,12 @@ fun ResourceBrowserPanel(
                         }
                         if ("grp_openutau_vocal" in expandedGroups) {
                             item(key = "vocal_diffsinger_hub_cta") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 4.dp)
-                                        .clip(StudioRoundedShape(10.dp))
-                                        .background(Color(0xFFA596C4L).copy(alpha = 0.20f))
-                                        .clickable { onOpenDiffSingerHub() }
-                                        .padding(horizontal = 10.dp, vertical = 7.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.SpaceBetween
-                                ) {
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = if (isZhUi) "下载开源 DiffSinger 神经声库 / 声码器" else "Download Open-Source DiffSinger Banks",
-                                            color = Color(0xFFD492B4L),
-                                            fontSize = 10.5.sp,
-                                            fontWeight = FontWeight.Bold
-                                        )
-                                        Text(
-                                            text = if (isZhUi) "真人生唱 ONNX 管线 · 支持 .zip / .oudep 导入" else "Real neural ONNX singing · .zip / .oudep",
-                                            color = p.textMuted,
-                                            fontSize = 9.sp
-                                        )
-                                    }
-                                    Icon(Icons.Default.CloudDownload, contentDescription = null, tint = Color(0xFFD492B4L), modifier = Modifier.size(15.dp))
-                                }
+                                PinnedEntryBanner(
+                                    title = if (isZhUi) "下载开源 DiffSinger 神经声库 / 声码器" else "Download Open-Source DiffSinger Banks",
+                                    subtitle = if (isZhUi) "真人生唱 ONNX 管线 · 支持 .zip / .oudep 导入" else "Real neural ONNX singing · .zip / .oudep",
+                                    accent = Color(0xFFD492B4L),
+                                    icon = Icons.Default.CloudDownload
+                                ) { onOpenDiffSingerHub() }
                             }
                             items(vocalItems, key = { it.id }) { item ->
                                 IndentedResourceItem(

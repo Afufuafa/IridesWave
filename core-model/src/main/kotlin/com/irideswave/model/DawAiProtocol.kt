@@ -362,6 +362,26 @@ sealed interface DawAiAction {
         val bank: Int = 0,
         val program: Int = 0
     ) : DawAiAction
+
+    /** Replaces one automation lane on a track or bus (FADER / PAN / SEND). */
+    data class SetMixAutomation(
+        val trackIndex: Int = -1,
+        val busId: String? = null,
+        val busName: String? = null,
+        val parameter: MixParameter = MixParameter.FADER,
+        val sendBusId: String? = null,
+        val points: List<MixPoint> = emptyList(),
+        val enabled: Boolean = true
+    ) : DawAiAction
+
+    /** Removes automation lanes on a track or bus; parameter null clears every lane. */
+    data class ClearMixAutomation(
+        val trackIndex: Int = -1,
+        val busId: String? = null,
+        val busName: String? = null,
+        val parameter: MixParameter? = null,
+        val sendBusId: String? = null
+    ) : DawAiAction
 }
 
 data class AiAskOption(
@@ -401,7 +421,10 @@ data class DawAiLiveWorkspaceState(
     val remoteBridgeHost: String? = null,
     val remoteVocalEnabled: Boolean = false,
     val remotePluginCount: Int = 0,
-    val preferredVocalVoicebankId: String? = null
+    val preferredVocalVoicebankId: String? = null,
+    val masterPeakL: Float = 0f,
+    val masterPeakR: Float = 0f,
+    val busGainReduction: String? = null
 )
 
 data class DawAiApplyResult(
@@ -491,6 +514,9 @@ object DawAiContextBuilder {
             append("metro=${if (project.metronomeEnabled) "ON" else "OFF"} ")
             append("masterVol=${"%.2f".format(java.util.Locale.US, project.masterVolume)} ")
             append("cpu=${liveState.cpuLoadPercent.toInt().coerceIn(0, 100)}% ")
+            val dbL = if (liveState.masterPeakL <= 0.0005f) "-inf" else "%.1f".format(java.util.Locale.US, 20.0 * kotlin.math.log10(liveState.masterPeakL.toDouble()))
+            val dbR = if (liveState.masterPeakR <= 0.0005f) "-inf" else "%.1f".format(java.util.Locale.US, 20.0 * kotlin.math.log10(liveState.masterPeakR.toDouble()))
+
             append("loop=${if (project.loopEnabled) "ON" else "OFF"} ")
             append("dock=${if (liveState.showBottomDock) "OPEN" else "CLOSED"} ")
             append("tab=${liveState.activeBottomTab} ")
@@ -517,9 +543,19 @@ object DawAiContextBuilder {
             if (!liveState.preferredVocalVoicebankId.isNullOrBlank()) {
                 append(" prefVocal=${liveState.preferredVocalVoicebankId}")
             }
+            append(" peak=$dbL/$dbR")
+            if (!liveState.busGainReduction.isNullOrBlank()) append(" gr=[${liveState.busGainReduction}]")
             appendLine()
         }
 
+        fun laneSummary(r: MixRoute): String = r.lanes.joinToString(",") { l ->
+            val key = when (l.parameter) {
+                MixParameter.FADER -> "FADER"
+                MixParameter.PAN -> "PAN"
+                MixParameter.SEND -> "SEND:${l.sendBusId}"
+            }
+            "$key:${l.points.size}${if (l.enabled) "" else "x"}"
+        }
         if (project.mixBuses.isNotEmpty()) {
             appendLine("MIX:")
             project.mixBuses.forEach { b ->
@@ -532,7 +568,7 @@ object DawAiContextBuilder {
                 val busDets = b.route.detectors.joinToString(",") { d -> "${d.busId}#${d.slot}@${"%.2f".format(java.util.Locale.US, d.gain)}" }
                 appendLine(
                     "bus#${b.id} ${b.name}[${b.kind.name.first()} v=${"%.2f".format(java.util.Locale.US, b.volume)} p=${"%.1f".format(java.util.Locale.US, b.pan)}${if (b.muted) " mute" else ""}${if (b.solo) " solo" else ""} trim=${"%.2f".format(java.util.Locale.US, b.route.trim)} out=${b.route.output ?: "master"}] " +
-                        "sends=[$busSends] det=[$busDets] fx=[$busDevs]"
+                        "sends=[$busSends] det=[$busDets] fx=[$busDevs]" + (if (b.route.lanes.isNotEmpty()) " auto=[${laneSummary(b.route)}]" else "")
                 )
             }
         }
@@ -563,7 +599,8 @@ object DawAiContextBuilder {
             appendLine(
                 "$sel#${t.index} ${t.name}[${t.trackType.name.first()} v=${"%.2f".format(java.util.Locale.US, t.volume)} p=${"%.1f".format(java.util.Locale.US, t.pan)} trim=${"%.2f".format(java.util.Locale.US, route.trim)} out=${route.output ?: "master"}] d=[$devs] c=[$clipInfo]" +
                     (if (trackSends.isNotEmpty()) " sends=[$trackSends]" else "") +
-                    (if (trackDets.isNotEmpty()) " det=[$trackDets]" else "")
+                    (if (trackDets.isNotEmpty()) " det=[$trackDets]" else "") +
+                    (if (route.lanes.isNotEmpty()) " auto=[${laneSummary(route)}]" else "")
             )
         }
 
@@ -946,6 +983,7 @@ Actions (full create/edit/delete DAW control):
 24.set_bus_device_params:{"type":"set_bus_device_params","bus":"Drums","slot":0,"params":[{"id":8,"norm":0.45}]} | toggle_bus_device_bypass:{"type":"toggle_bus_device_bypass","bus":"Drums","slot":0,"bypassed":true} | remove_bus_device:{"type":"remove_bus_device","bus":"Drums","slot":0}
 25.create_track:{"type":"create_track","trackType":"midi"|"audio"|"vocal","name":"Keys","instrument":"real-piano","presetIndex":0} (type=audio/vocal creates an empty track of that kind; instrument key follows the same list as create_midi_track.)
 26.set_soundfont:{"type":"set_soundfont","trackIndex":0,"font":"Arachno_SoundFont_Version_1.0"|"builtin","bank":0,"program":33} (font matches an entry in CTX SF2_IMPORT; omit font or use "builtin" for GeneralUser GS. Selecting from an imported font keeps its .sf2 file bound to the track.)
+27.set_mix_automation:{"type":"set_mix_automation","trackIndex":0,"parameter":"fader"|"pan"|"send","sendBus":"Reverb","points":[[0,0.8],[16,0.5],[32,0.8]],"enabled":true} (Also accepts "bus":"Drums" instead of trackIndex. One lane per parameter (+sendBus for send); the new points replace that lane. Before the first point the manual value wins; values: fader 0..1.5, pan -1..1, send 0..1; ascending unique beats.) | clear_mix_automation:{"type":"clear_mix_automation","trackIndex":0,"parameter":"fader"|"pan"|"send"|"all","sendBus":"Reverb"} (Omit parameter or use "all" to clear every lane; "bus" works instead of trackIndex.)
 MIXING WORKFLOW: build submixes with create_bus (e.g. "Drums" group, "Reverb" return), route tracks with set_track_route (output = bus name) and add sends the same way; key compressors with set_sidechain; add bus inserts with add_bus_fx. Always re-read CTX MIX after creating buses before referring to them. Changes are rejected if they would create a routing cycle.
 $generatorSection$studioResourcesSection$skillSection
 Pure theory/feedback Q -> "actions":[] with clear diagnostic guidance. Respect BPM, meter, scale & existing chords.
@@ -1188,6 +1226,39 @@ Pure theory/feedback Q -> "actions":[] with clear diagnostic guidance. Respect B
                     fontName = ((m["font"] ?: m["bankName"]) as? String)?.trim()?.ifBlank { null },
                     bank = m["bank"].asInt(0).coerceIn(0, 128),
                     program = m["program"].asInt(0).coerceIn(0, 127)
+                )
+            }
+            "set_mix_automation" -> {
+                val paramRaw = ((m["parameter"] ?: m["param"]) as? String)?.trim()?.lowercase()
+                val param = when (paramRaw) {
+                    "pan" -> MixParameter.PAN
+                    "send", "sendlevel" -> MixParameter.SEND
+                    else -> MixParameter.FADER
+                }
+                DawAiAction.SetMixAutomation(
+                    trackIndex = m["trackIndex"].asInt(-1),
+                    busId = (m["busId"] as? String)?.trim()?.ifBlank { null },
+                    busName = ((m["bus"] ?: m["busName"]) as? String)?.trim()?.ifBlank { null },
+                    parameter = param,
+                    sendBusId = ((m["sendBus"] ?: m["sendTo"]) as? String)?.trim()?.ifBlank { null },
+                    points = parseMixPoints(m["points"]),
+                    enabled = (m["enabled"] as? Boolean) ?: true
+                )
+            }
+            "clear_mix_automation" -> {
+                val paramRaw = ((m["parameter"] ?: m["param"]) as? String)?.trim()?.lowercase()
+                val param = when (paramRaw) {
+                    null, "", "all", "any" -> null
+                    "pan" -> MixParameter.PAN
+                    "send", "sendlevel" -> MixParameter.SEND
+                    else -> MixParameter.FADER
+                }
+                DawAiAction.ClearMixAutomation(
+                    trackIndex = m["trackIndex"].asInt(-1),
+                    busId = (m["busId"] as? String)?.trim()?.ifBlank { null },
+                    busName = ((m["bus"] ?: m["busName"]) as? String)?.trim()?.ifBlank { null },
+                    parameter = param,
+                    sendBusId = ((m["sendBus"] ?: m["sendTo"]) as? String)?.trim()?.ifBlank { null }
                 )
             }
             "modify_clip_notes", "transform_notes", "set_vocal_lyrics" -> {
@@ -1439,6 +1510,26 @@ Pure theory/feedback Q -> "actions":[] with clear diagnostic guidance. Respect B
             }
         }
         return out
+    }
+
+    private fun parseMixPoints(raw: Any?): List<MixPoint> {
+        val list = raw as? List<*> ?: return emptyList()
+        val out = ArrayList<MixPoint>()
+        for (item in list) {
+            when (item) {
+                is List<*> -> {
+                    val b = (item.getOrNull(0) as? Number)?.toDouble() ?: continue
+                    val v = (item.getOrNull(1) as? Number)?.toFloat() ?: continue
+                    if (b.isFinite() && b >= 0.0 && v.isFinite()) out.add(MixPoint(b, v))
+                }
+                is Map<*, *> -> {
+                    val b = ((item["b"] ?: item["beat"]) as? Number)?.toDouble() ?: continue
+                    val v = ((item["v"] ?: item["value"]) as? Number)?.toFloat() ?: continue
+                    if (b.isFinite() && b >= 0.0 && v.isFinite()) out.add(MixPoint(b, v))
+                }
+            }
+        }
+        return out.sortedBy { it.beat }.distinctBy { it.beat }
     }
 
     private fun parseParams(raw: Any?): List<AiParamSpec> {
@@ -2193,7 +2284,6 @@ object DawAiCommandExecutor {
                         ?: (if (kind == MixBusKind.GROUP) "Group ${count + 1}" else "Return ${count + 1}")
                     val bus = MixBus("bus_${System.nanoTime()}", name, kind)
                     cur = cur.copy(mixBuses = cur.mixBuses + bus)
-                    fullReload = true
                     descriptions.add("+ Bus ${bus.name}")
                 }
 
@@ -2224,7 +2314,6 @@ object DawAiCommandExecutor {
                         continue
                     }
                     cur = candidate
-                    fullReload = true
                     descriptions.add("Bus ${next.name}")
                 }
 
@@ -2234,7 +2323,6 @@ object DawAiCommandExecutor {
                         mixBuses = cur.mixBuses.filterNot { it.id == bus.id }.map { it.copy(route = MixerRouting.withoutTarget(it.route, bus.id)) },
                         tracks = cur.tracks.map { it.copy(mixRoute = MixerRouting.withoutTarget(it.mixRoute, bus.id)) }
                     )
-                    fullReload = true
                     descriptions.add("- Bus ${bus.name}")
                 }
 
@@ -2276,7 +2364,6 @@ object DawAiCommandExecutor {
                     }
                     cur = candidate
                     modifiedTracks.add(trkIdx)
-                    fullReload = true
                     descriptions.add("Route ${trk.name}")
                 }
 
@@ -2302,7 +2389,6 @@ object DawAiCommandExecutor {
                             continue
                         }
                         cur = candidate
-                        fullReload = true
                         descriptions.add("Sidechain ${source.name} -> ${targetBus.name}")
                     } else {
                         val trkIdx = resolveTrackIndex(cur, action.sourceTrackIndex, selectedTrackIndex, requireMidi = false) ?: continue
@@ -2325,7 +2411,6 @@ object DawAiCommandExecutor {
                         }
                         cur = candidate
                         modifiedTracks.add(trkIdx)
-                        fullReload = true
                         descriptions.add("Sidechain ${trk.name} -> ${targetBus.name}")
                     }
                 }
@@ -2344,7 +2429,6 @@ object DawAiCommandExecutor {
                         (bus.devices + newFx).sortedBy { it.slotIndex }
                     }
                     cur = cur.copy(mixBuses = cur.mixBuses.map { if (it.id == bus.id) it.copy(devices = updated) else it })
-                    fullReload = true
                     descriptions.add("+ FX ${action.fxKey.uppercase()} -> ${bus.name}")
                 }
 
@@ -2354,7 +2438,6 @@ object DawAiCommandExecutor {
                         if (d.slotIndex == action.deviceSlot) applyParamsToDevice(d, action.parameters) else d
                     }
                     cur = cur.copy(mixBuses = cur.mixBuses.map { if (it.id == bus.id) it.copy(devices = updated) else it })
-                    fullReload = true
                     descriptions.add("Params ${bus.name} s${action.deviceSlot}")
                 }
 
@@ -2364,7 +2447,6 @@ object DawAiCommandExecutor {
                         if (d.slotIndex == action.deviceSlot) d.copy(bypassed = action.bypassed) else d
                     }
                     cur = cur.copy(mixBuses = cur.mixBuses.map { if (it.id == bus.id) it.copy(devices = updated) else it })
-                    fullReload = true
                     descriptions.add("Bypass ${bus.name} s${action.deviceSlot}=${action.bypassed}")
                 }
 
@@ -2372,7 +2454,6 @@ object DawAiCommandExecutor {
                     val bus = findBus(cur, action.busId, action.busName) ?: continue
                     val updated = bus.devices.filterNot { it.slotIndex == action.deviceSlot }
                     cur = cur.copy(mixBuses = cur.mixBuses.map { if (it.id == bus.id) it.copy(devices = updated) else it })
-                    fullReload = true
                     descriptions.add("- Device ${bus.name} s${action.deviceSlot}")
                 }
 
@@ -2452,6 +2533,64 @@ object DawAiCommandExecutor {
                     modifiedTracks.add(trkIdx)
                     fullReload = true
                     descriptions.add("SoundFont ${trk.name} = ${dev.displayName}")
+                }
+
+                is DawAiAction.SetMixAutomation -> {
+                    val bus = if (action.busId != null || action.busName != null) findBus(cur, action.busId, action.busName) else null
+                    val trkIdx = if (bus == null) resolveTrackIndex(cur, action.trackIndex, selectedTrackIndex, requireMidi = false) else null
+                    if (bus == null && trkIdx == null) continue
+                    val route = if (bus != null) bus.route else cur.tracks[trkIdx!!].mixRoute
+                    val sendId = if (action.parameter == MixParameter.SEND) {
+                        val ref = action.sendBusId ?: continue
+                        route.sends.firstOrNull { it.busId == ref }?.busId
+                            ?: route.sends.firstOrNull { s -> cur.mixBuses.firstOrNull { it.id == s.busId }?.name.equals(ref, true) }?.busId
+                            ?: continue
+                    } else null
+                    val lane = MixLane(action.parameter, sendId, action.points.sortedBy { it.beat }, action.enabled)
+                    if (!lane.valid(route.sends.map { it.busId }.toSet())) {
+                        descriptions.add("skip automation: invalid points")
+                        continue
+                    }
+                    val nextRoute = route.copy(
+                        lanes = route.lanes.filterNot { it.parameter == action.parameter && it.sendBusId == sendId } + lane
+                    )
+                    val candidate = if (bus != null) {
+                        cur.copy(mixBuses = cur.mixBuses.map { if (it.id == bus.id) it.copy(route = nextRoute) else it })
+                    } else {
+                        cur.copy(tracks = cur.tracks.map { if (it.index == trkIdx) it.copy(mixRoute = nextRoute) else it })
+                    }
+                    if (MixerRouting.orderedBuses(candidate.mixBuses, candidate.tracks.map { it.mixRoute }) == null) {
+                        descriptions.add("skip automation: invalid routing")
+                        continue
+                    }
+                    cur = candidate
+                    if (trkIdx != null) modifiedTracks.add(trkIdx)
+                    descriptions.add("Automation ${action.parameter.name} -> ${bus?.name ?: cur.tracks[trkIdx!!].name}")
+                }
+
+                is DawAiAction.ClearMixAutomation -> {
+                    val bus = if (action.busId != null || action.busName != null) findBus(cur, action.busId, action.busName) else null
+                    val trkIdx = if (bus == null) resolveTrackIndex(cur, action.trackIndex, selectedTrackIndex, requireMidi = false) else null
+                    if (bus == null && trkIdx == null) continue
+                    val route = if (bus != null) bus.route else cur.tracks[trkIdx!!].mixRoute
+                    val sendId = if (action.parameter == MixParameter.SEND && action.sendBusId != null) {
+                        route.sends.firstOrNull { it.busId == action.sendBusId }?.busId
+                            ?: route.sends.firstOrNull { s -> cur.mixBuses.firstOrNull { it.id == s.busId }?.name.equals(action.sendBusId, true) }?.busId
+                    } else null
+                    val nextRoute = route.copy(
+                        lanes = route.lanes.filterNot { l ->
+                            (action.parameter == null || l.parameter == action.parameter) &&
+                                (action.sendBusId == null || l.sendBusId == sendId)
+                        }
+                    )
+                    if (nextRoute == route) continue
+                    cur = if (bus != null) {
+                        cur.copy(mixBuses = cur.mixBuses.map { if (it.id == bus.id) it.copy(route = nextRoute) else it })
+                    } else {
+                        cur.copy(tracks = cur.tracks.map { if (it.index == trkIdx) it.copy(mixRoute = nextRoute) else it })
+                    }
+                    if (trkIdx != null) modifiedTracks.add(trkIdx)
+                    descriptions.add("Automation cleared -> ${bus?.name ?: cur.tracks[trkIdx!!].name}")
                 }
 
                 is DawAiAction.GenerateChords -> {

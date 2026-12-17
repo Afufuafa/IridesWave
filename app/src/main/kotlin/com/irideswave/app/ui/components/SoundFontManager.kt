@@ -36,6 +36,14 @@ import com.irideswave.app.ui.theme.StudioRoundedShape
 import java.io.File
 
 /** One .sf2 file the user imported. The folder on disk is the library, so there is nothing to persist. */
+/** Memory-pool snapshot handed to the SoundFont manager (filled from the audio engine). */
+data class SoundFontPoolInfo(
+    val loaded: Int = 0,
+    val bytes: Long = 0L,
+    val budgetBytes: Long = 0L,
+    val warning: String? = null
+)
+
 data class ImportedSoundFont(
     val id: String,
     val displayName: String,
@@ -128,39 +136,31 @@ fun SoundFontManagerDialog(
     isZh: Boolean,
     onImport: () -> Unit,
     onDelete: (ImportedSoundFont) -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    pool: SoundFontPoolInfo? = null
 ) {
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(20.dp)
     var pendingDelete by remember { mutableStateOf<ImportedSoundFont?>(null) }
-    Dialog(onDismissRequest = onDismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Column(
-            Modifier.widthIn(max = 520.dp).fillMaxWidth(0.9f).heightIn(max = 620.dp)
-                .clip(shape).background(p.bgElevated).glassBorder(shape)
-        ) {
-            Row(
-                Modifier.fillMaxWidth().padding(start = 16.dp, end = 10.dp, top = 14.dp, bottom = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
-            ) {
-                Icon(Icons.Default.MusicNote, null, tint = p.accentPlay, modifier = Modifier.size(20.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        if (isZh) "SoundFont 音源管理" else "SoundFont Library",
-                        color = p.textPrimary, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
-                    )
-                    Text(
-                        if (isZh) "${fonts.size} 个音源 · 导入后可在乐器库按文件夹展开"
-                        else "${fonts.size} bank(s) · imported banks appear as folders in the instrument library",
-                        color = p.textMuted, fontSize = 9.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Box(
-                    Modifier.size(30.dp).clip(StudioRoundedShape(15.dp)).clickable { onDismiss() },
-                    contentAlignment = Alignment.Center
-                ) { Icon(Icons.Default.Close, null, tint = p.textMuted, modifier = Modifier.size(17.dp)) }
+    val subtitleText = buildString {
+        append(if (isZh) "${fonts.size} 个音源 · 导入后可在乐器库按文件夹展开" else "${fonts.size} bank(s) · imported banks appear as folders in the instrument library")
+        if (pool != null && pool.budgetBytes > 0L) {
+            append("\n")
+            append(
+                if (isZh) "已载入 ${pool.loaded} 个音源 · 占用 ${SoundFontStore.formatSize(pool.bytes)} / 预算 ${SoundFontStore.formatSize(pool.budgetBytes)}"
+                else "Loaded ${pool.loaded} bank(s) · ${SoundFontStore.formatSize(pool.bytes)} of ${SoundFontStore.formatSize(pool.budgetBytes)} budget"
+            )
+            pool.warning?.let { w ->
+                append(if (isZh) " · 「$w」内存不足，已回退内置库" else " · '$w' fell back to the bundled bank (out of budget)")
             }
-            Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+        }
+    }
+    ManagerDialogFrame(
+        title = if (isZh) "SoundFont 音源管理" else "SoundFont Library",
+        subtitle = subtitleText,
+        icon = Icons.Default.MusicNote,
+        accent = p.accentPlay,
+        onDismiss = onDismiss
+    ) {
             Row(
                 Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -256,7 +256,6 @@ fun SoundFontManagerDialog(
                     }
                 )
             }
-        }
     }
 }
 
