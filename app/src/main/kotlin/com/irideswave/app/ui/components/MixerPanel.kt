@@ -860,7 +860,8 @@ private fun ChannelSettingsDialog(
     project: DawProjectModel, strip: Strip, onDismiss: () -> Unit, onEdit: (DawProjectModel, String) -> Unit,
     onBusParam: (String, Int, Int, Float) -> Unit,
     pollGainReduction: (String, Int) -> Float?,
-    onDetectorListen: (String, Int, Boolean) -> Unit
+    onDetectorListen: (String, Int, Boolean) -> Unit,
+    onOpenAutomation: () -> Unit = {}
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
@@ -980,19 +981,39 @@ private fun ChannelSettingsDialog(
                         }
                     }
 
-                    // 2b) automation: fader / pan / per-send lanes (tracks and buses; the master has no MixRoute)
+                    // 2b) automation summary: curves are edited on the timeline Automation tab
                     if (!isMaster) {
+                        val isZhDlg = s.cancel == "取消"
                         SettingsPanel(
-                            if (s.cancel == "取消") "自动化" else "Automation", strip.color
+                            if (isZhDlg) "自动化" else "Automation", strip.color,
+                            trailing = {
+                                MixPill(if (isZhDlg) "在自动化面板编辑 →" else "Edit on timeline →") { onOpenAutomation() }
+                            }
                         ) {
-                            MixAutomationPanel(
-                                project = project,
-                                route = strip.route,
-                                accent = strip.color,
-                                onChange = { next ->
-                                    onEdit(withRoute(project, id) { r -> r.copy(lanes = next.lanes) }, label)
+                            val lanes = strip.route.lanes
+                            if (lanes.isEmpty()) {
+                                SettingsCaption(if (isZhDlg) "还没有自动化曲线；在底部「自动化」面板按时间线绘制（推子/声像/发送）" else "No automation yet; draw lanes on the timeline in the bottom Automation tab")
+                            } else {
+                                lanes.forEach { lane ->
+                                    val laneName = when (lane.parameter) {
+                                        MixParameter.FADER -> if (isZhDlg) "推子" else "Fader"
+                                        MixParameter.PAN -> if (isZhDlg) "声像" else "Pan"
+                                        MixParameter.SEND -> (if (isZhDlg) "发送 → " else "Send → ") +
+                                            (buses.firstOrNull { it.id == lane.sendBusId }?.name ?: "?")
+                                    }
+                                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                        Text(laneName, color = p.textPrimary, fontSize = 11.sp, fontWeight = FontWeight.Medium,
+                                            maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
+                                        MixPill(if (lane.enabled) (if (isZhDlg) "启用" else "On") else (if (isZhDlg) "停用" else "Off"), active = lane.enabled) {
+                                            onEdit(withRoute(project, id) { r -> r.copy(lanes = r.lanes.map { l -> if (l == lane) l.copy(enabled = !l.enabled) else l }) }, label)
+                                        }
+                                        Icon(Icons.Default.Close, s.mixerRemove, tint = p.textMuted,
+                                            modifier = Modifier.size(18.dp).clickable {
+                                                onEdit(withRoute(project, id) { r -> r.copy(lanes = r.lanes.filterNot { it == lane }) }, label)
+                                            })
+                                    }
                                 }
-                            )
+                            }
                         }
                     }
 
@@ -1215,6 +1236,8 @@ internal fun MixerPanel(
     onBusParam: (String, Int, Int, Float) -> Unit = { _, _, _, _ -> },
     pollGainReduction: (String, Int) -> Float? = { _, _ -> null },
     onDetectorListen: (String, Int, Boolean) -> Unit = { _, _, _ -> },
+    /** Jumps to the timeline Automation panel (curves are edited there, not in this dialog). */
+    onOpenAutomation: () -> Unit = {},
     /** Hoisted so the workspace can mirror the mixer selection (e.g. into the device rack). */
     selectedStripId: String? = null,
     onSelectStrip: (String?) -> Unit = {},
@@ -1336,7 +1359,7 @@ internal fun MixerPanel(
     }
     settingsFor?.let { id ->
         (strips + master).firstOrNull { it.id == id }?.let {
-            ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit, onBusParam, pollGainReduction, onDetectorListen)
+            ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit, onBusParam, pollGainReduction, onDetectorListen, onOpenAutomation)
         }
     }
 }

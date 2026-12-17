@@ -106,7 +106,8 @@ private enum class AppScreen {
 
 private enum class BottomDetailTab {
     DEVICE_CHAIN,
-    PIANO_ROLL
+    PIANO_ROLL,
+    AUTOMATION
 }
 
 private sealed class RenameTarget {
@@ -5953,6 +5954,7 @@ fun DawWorkspaceScreen(
                                                 val tabLabel = when (activeBottomTab) {
                                                     BottomDetailTab.DEVICE_CHAIN -> if (isZhCtx) "效果器/乐器链" else "Device Chain"
                                                     BottomDetailTab.PIANO_ROLL -> if (isZhCtx) "钢琴窗/音频编辑" else "Piano Roll / Audio"
+                                                    BottomDetailTab.AUTOMATION -> if (isZhCtx) "自动化" else "Automation"
                                                 }
                                                 list.add(
                                                     if (isZhCtx) "工作区与设置：底栏${if (settings.layout.showBottomDock) tabLabel else "收起"} · 音符网格 ${settings.defaultGridSnap.label} · 片段吸附 ${settings.clipGridSnap.label}"
@@ -6263,6 +6265,7 @@ fun DawWorkspaceScreen(
                                             } else when (activeBottomTab) {
                                                 BottomDetailTab.DEVICE_CHAIN -> settings.layout.deviceRackPanelRatio
                                                 BottomDetailTab.PIANO_ROLL -> settings.layout.pianoRollPanelRatio
+                                                BottomDetailTab.AUTOMATION -> settings.layout.pianoRollPanelRatio
                                             }
                                         }.coerceIn(0.15f, 1.0f)
                                         val bottomRatio = (draggingBottomRatio ?: savedRatioForActiveTab).coerceIn(0.15f, 1.0f)
@@ -7449,6 +7452,10 @@ fun DawWorkspaceScreen(
                                                                     bottomPanelRatio = clamped,
                                                                     pianoRollPanelRatio = clamped
                                                                 )
+                                                                BottomDetailTab.AUTOMATION -> settings.layout.copy(
+                                                                    bottomPanelRatio = clamped,
+                                                                    pianoRollPanelRatio = clamped
+                                                                )
                                                             }
                                                             updateSettings(settings.copy(layout = updatedLayout))
                                                         }
@@ -7520,6 +7527,16 @@ fun DawWorkspaceScreen(
                                                                         active = effTab == BottomDetailTab.PIANO_ROLL,
                                                                         accent = p.accentPrimary,
                                                                         onClick = { activeBottomTab = BottomDetailTab.PIANO_ROLL }
+                                                                    )
+
+                                                                    DockTabButton(
+                                                                        icon = { fg ->
+                                                                            Icon(Icons.Default.ShowChart, null, tint = fg, modifier = Modifier.size(14.dp))
+                                                                        },
+                                                                        label = if (settings.language == AppLanguage.ZH_CN) "自动化" else "Automation",
+                                                                        active = effTab == BottomDetailTab.AUTOMATION,
+                                                                        accent = p.accentAmber,
+                                                                        onClick = { activeBottomTab = BottomDetailTab.AUTOMATION }
                                                                     )
                                                                 }
 
@@ -7834,6 +7851,20 @@ fun DawWorkspaceScreen(
                                                                             modifier = Modifier.onGloballyPositioned { coords ->
                                                                                 deviceRackBounds = coords.boundsInRoot()
                                                                             }
+                                                                        )
+                                                                    }
+
+                                                                    BottomDetailTab.AUTOMATION -> {
+                                                                        AutomationTimelinePanel(
+                                                                            project = project,
+                                                                            track = trk,
+                                                                            playheadBeat = { smoothPlayheadState.value },
+                                                                            onEdit = { next, label ->
+                                                                                commitProject(next, label = label)
+                                                                                engine.syncMixGraph(next)
+                                                                                engine.syncTrackDevicesInPlace(next, trk.index)
+                                                                            },
+                                                                            modifier = Modifier.fillMaxSize()
                                                                         )
                                                                     }
 
@@ -8170,6 +8201,10 @@ fun DawWorkspaceScreen(
                                                             onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
                                                             pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
                                                             onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
+                                                            onOpenAutomation = {
+                                                                updateSettings(settings.copy(layout = settings.layout.copy(showBottomDock = true)))
+                                                                activeBottomTab = BottomDetailTab.AUTOMATION
+                                                            },
                                                             onStripHit = { hit -> mixerStripHits[hit.id] = hit },
                                                             dropStripId = mixerDropStripId,
                                                             selectedStripId = mixerSelectedStripId,
@@ -8281,6 +8316,10 @@ fun DawWorkspaceScreen(
                                                             onBusParam = { busId, slot, pid, v -> engine.setBusDeviceParameter(project, busId, slot, pid, v) },
                                                             pollGainReduction = { busId, slot -> engine.readBusGainReductionDb(busId, slot) },
                                                             onDetectorListen = { busId, slot, on -> engine.setDetectorListen(project, busId, slot, on) },
+                                                            onOpenAutomation = {
+                                                                updateSettings(settings.copy(layout = settings.layout.copy(showBottomDock = true)))
+                                                                activeBottomTab = BottomDetailTab.AUTOMATION
+                                                            },
                                                             onStripHit = { hit -> mixerStripHits[hit.id] = hit },
                                                             dropStripId = mixerDropStripId,
                                                             selectedStripId = mixerSelectedStripId,

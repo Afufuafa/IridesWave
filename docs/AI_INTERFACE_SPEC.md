@@ -64,6 +64,8 @@ SEL_PARAMS(#i): … （选中轨设备参数）
 | `set_mix_automation` | `trackIndex` 或 `bus`/`busId`，`parameter` = `fader`(默认)/`pan`/`send`，`sendBus`，`points`（`[[beat,value],...]` 或 `[{b,v},...]`），`enabled` | 替换该通道指定参数（+发送）的整条自动化曲线；曲线在首个点之前回退为手动值 | 点按拍升序去重；`MixLane.valid`：时值唯一递增、值域 fader 0..1.5 / pan -1..1 / send 0..1；整条候选工程再过 `MixerRouting.orderedBuses` |
 | `clear_mix_automation` | `trackIndex` 或 `bus`/`busId`，`parameter` = `fader`/`pan`/`send`/`all`(默认)，`sendBus` | 删除匹配的自动化曲线；参数省略即全部删除 | 无变化则跳过 |
 
+自动化曲线在 UI 上由底部「自动化」标签页的时间线泳道编辑（0.5.0dev39 起；通道设置窗口只显示摘要）。
+
 `CTX` 的 `TRK` / `MIX` 行在存在自动化时追加 `auto=[FADER:n, PAN:n, SEND:<busId>:n]`，停用的曲线带 `x` 后缀（如 `FADER:3x`）。
 
 ### 3.4 轨道与导入音源

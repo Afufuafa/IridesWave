@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev39",
+                                                notes = if (isZh) {
+                                                    "① 轨道/总线自动化改到时间线：底部停靠栏新增「自动化」标签页，绝对拍时间轴、片段/循环区背景、播放头、1/8 吸附，点模式（点空白加点、拖动移动、长按删除）与手绘模式（连续写入），右上启用/停用/清除；通道设置窗口只保留摘要与「在自动化面板编辑」入口。② SF2 管理窗口的内存行移到窗口底部栏，改为显示真实运行内存（进程 PSS）与已载入音源数，不再把音源包体积当成占用内存。③ 内置真实采样预设去掉每个名称前重复的「真实」前缀。"
+                                                } else {
+                                                    "1) Track/bus automation now lives on the timeline: a new Automation tab in the bottom dock with an absolute-beat ruler, clip/loop backgrounds, playhead and 1/8 snap; point mode (tap to add, drag to move, long-press to delete) and freehand mode, plus enable/clear at the top right. Channel settings now only show a summary and an Edit on timeline entry. 2) The SoundFont manager memory line moved to the bottom bar and now reports real runtime memory (process PSS) and the loaded bank count instead of summing bank files. 3) Bundled SF2 presets no longer repeat a 真实 prefix in every name."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev38",
                                                 notes = if (isZh) {
                                                     "0.5.0 P0 收尾：① 混音自动化——通道设置新增「自动化」面板（推子/声像/发送曲线，点击加点、拖动移动、长按删除、启用切换、清除），AI 新增 set_mix_automation / clear_mix_automation，上下文输出 auto 摘要；② SF2 内存池按字节预算（进程堆 1/8，64–512 MB）+ LRU 淘汰，管理窗口显示已载入数量与占用/预算，载入失败会提示回退内置库；③ AI 混音/自动化编辑改走 syncMixGraph 轻量路径，AI 可读主输出峰值 peak 与总线增益衰减 gr；④ 混音/AI 动作卡片补展示；⑤ 新增 UiKit 共享组件（置顶入口横幅、管理器弹窗框架、设置行），SoundFont 库入口与 DiffSinger 入口、SoundFont 管理窗口已迁移；⑥ 去掉不可达的旧编组轨创建分支；⑦ Release 仅构建 arm64-v8a，R8 与资源收缩保持。"

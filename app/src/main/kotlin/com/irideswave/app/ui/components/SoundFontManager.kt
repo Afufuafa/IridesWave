@@ -31,6 +31,8 @@ import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.irideswave.model.SoundFontFileReader
 import com.irideswave.model.SoundFontPresetInfo
+import android.os.Debug
+import androidx.compose.runtime.LaunchedEffect
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import java.io.File
@@ -141,18 +143,19 @@ fun SoundFontManagerDialog(
 ) {
     val p = LocalStudioPalette.current
     var pendingDelete by remember { mutableStateOf<ImportedSoundFont?>(null) }
+    // Real process memory (PSS), polled while the manager is open; the pool byte sum is only the
+    // bank estimate, which lives in the bottom bar as a fallback when PSS is unavailable.
+    var runtimeMemoryKb by remember { mutableStateOf(0L) }
+    LaunchedEffect(Unit) {
+        while (true) {
+            val info = Debug.MemoryInfo()
+            Debug.getMemoryInfo(info)
+            runtimeMemoryKb = info.totalPss.toLong()
+            kotlinx.coroutines.delay(600)
+        }
+    }
     val subtitleText = buildString {
         append(if (isZh) "${fonts.size} 个音源 · 导入后可在乐器库按文件夹展开" else "${fonts.size} bank(s) · imported banks appear as folders in the instrument library")
-        if (pool != null && pool.budgetBytes > 0L) {
-            append("\n")
-            append(
-                if (isZh) "已载入 ${pool.loaded} 个音源 · 占用 ${SoundFontStore.formatSize(pool.bytes)} / 预算 ${SoundFontStore.formatSize(pool.budgetBytes)}"
-                else "Loaded ${pool.loaded} bank(s) · ${SoundFontStore.formatSize(pool.bytes)} of ${SoundFontStore.formatSize(pool.budgetBytes)} budget"
-            )
-            pool.warning?.let { w ->
-                append(if (isZh) " · 「$w」内存不足，已回退内置库" else " · '$w' fell back to the bundled bank (out of budget)")
-            }
-        }
     }
     ManagerDialogFrame(
         title = if (isZh) "SoundFont 音源管理" else "SoundFont Library",
@@ -228,6 +231,28 @@ fun SoundFontManagerDialog(
                             ) { Icon(Icons.Default.Delete, null, tint = p.textMuted, modifier = Modifier.size(16.dp)) }
                         }
                     }
+                }
+            }
+            Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+            Row(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Text(
+                    text = if (isZh) {
+                        "已载入 ${pool?.loaded ?: 0} 个音源 · 运行内存 ${SoundFontStore.formatSize(runtimeMemoryKb * 1024L)}"
+                    } else {
+                        "Loaded ${pool?.loaded ?: 0} bank(s) · runtime memory ${SoundFontStore.formatSize(runtimeMemoryKb * 1024L)}"
+                    },
+                    color = p.textMuted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
+                )
+                pool?.warning?.let { w ->
+                    Text(
+                        if (isZh) "「$w」内存不足，已回退内置库" else "'$w' fell back to the bundled bank",
+                        color = p.accentAmber, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
+                    )
                 }
             }
             pendingDelete?.let { target ->
