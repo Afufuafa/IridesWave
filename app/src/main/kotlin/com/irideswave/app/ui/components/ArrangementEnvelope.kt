@@ -151,6 +151,36 @@ private fun withDeviceLane(track: TrackModel, slot: Int, paramId: Int, points: L
 }
 
 /** Clip envelope parameters that are clip-intrinsic. Device parameters (filter/morph) moved to track automation. */
+private val clipBaseEnvelopeParams: List<EnvelopeParamType> = listOf(
+    EnvelopeParamType.PITCH_BEND, EnvelopeParamType.CLIP_GAIN, EnvelopeParamType.PAN,
+    EnvelopeParamType.SEND_DELAY, EnvelopeParamType.SEND_REVERB
+)
+private val legacyDeviceEnvelopeParams: Set<EnvelopeParamType> = setOf(
+    EnvelopeParamType.FILTER_CUTOFF, EnvelopeParamType.FILTER_RESO, EnvelopeParamType.WAVETABLE_MORPH
+)
+
+/**
+ * Clip-envelope parameters that make sense for [track]:
+ *  - clip-intrinsic ones always;
+ *  - filter cutoff/resonance and wavetable morph only when the track has a wavetable synth
+ *    (its device exposes Cutoff / OSC1 Morph) — a sampled SF2 track has no wavetable morph;
+ *  - any legacy lane that already exists on the track's clips stays listed (visible/deletable)
+ *    even when the current instrument would not offer it.
+ *  - vocal parameters are added for vocal tracks.
+ */
+internal fun clipEnvelopeParamsFor(track: TrackModel?): List<EnvelopeParamType> {
+    val hasWavetable = track?.devices?.any { d ->
+        d.parameters.any { it.name.equals("OSC1 Morph", true) || it.name.equals("Cutoff", true) }
+    } == true
+    val legacy = track?.clips?.flatMap { c -> c.envelopes.map { it.param } }?.toSet().orEmpty()
+    val result = ArrayList<EnvelopeParamType>()
+    if (track?.isVocalTrack == true) result += vocalOnlyClipParams
+    result += clipBaseEnvelopeParams
+    if (hasWavetable) result += listOf(EnvelopeParamType.FILTER_CUTOFF, EnvelopeParamType.FILTER_RESO, EnvelopeParamType.WAVETABLE_MORPH)
+    legacy.filter { it !in result }.forEach { result += it }
+    return result
+}
+
 internal val clipIntrinsicEnvelopeParams: List<EnvelopeParamType> = listOf(
     EnvelopeParamType.PITCH_BEND, EnvelopeParamType.CLIP_GAIN, EnvelopeParamType.PAN,
     EnvelopeParamType.FILTER_CUTOFF, EnvelopeParamType.FILTER_RESO, EnvelopeParamType.WAVETABLE_MORPH,
@@ -521,7 +551,7 @@ internal fun ArrangementEnvelopeBar(
                 selectedTrack?.mixRoute?.lanes?.any { it.parameter == MixParameter.SEND && it.sendBusId == send.busId && it.points.isNotEmpty() } == true
             ))
         }
-        (clipIntrinsicEnvelopeParams + (if (isVocal) EnvelopeParamType.entries.filter { it in vocalOnlyClipParams } else emptyList())).forEach { cp ->
+        clipEnvelopeParamsFor(selectedTrack).forEach { cp ->
             add(EnvParamChoice(
                 "clip:${cp.name}", s.envParamName(cp), clipTitle,
                 hasPoints = selectedTrack?.clips?.any { c -> c.envelopes.any { it.param == cp && it.points.isNotEmpty() } } == true,

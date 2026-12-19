@@ -179,6 +179,8 @@ fun PianoRollEditor(
     onAuditionChordDown: ((List<Int>) -> Unit)? = null,
     onAuditionChordUp: ((List<Int>) -> Unit)? = null,
     isMultiTouchSuppressed: () -> Boolean = { false },
+    /** Clip-envelope parameters applicable to the current track (contextual; see clipEnvelopeParamsFor). */
+    envelopeAllowedParams: List<EnvelopeParamType> = clipIntrinsicEnvelopeParams,
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -230,7 +232,7 @@ fun PianoRollEditor(
         }
     }
     LaunchedEffect(isVocalTrack, selectedEnvParam, bottomLaneEnvParam) {
-        val allowed = clipIntrinsicEnvelopeParams + if (isVocalTrack) vocalOnlyEnvParams else emptySet()
+        val allowed = envelopeAllowedParams + if (isVocalTrack) vocalOnlyEnvParams else emptySet()
         if (selectedEnvParam !in allowed) {
             selectedEnvParam = if (isVocalTrack) EnvelopeParamType.VOCAL_DYNAMICS else EnvelopeParamType.CLIP_GAIN
         }
@@ -3567,9 +3569,9 @@ fun PianoRollEditor(
                             EnvelopeParamType.VOCAL_VIBRATO,
                             EnvelopeParamType.VOCAL_VIB_RATE,
                             EnvelopeParamType.PITCH_BEND
-                        ) + clipIntrinsicEnvelopeParams.filterNot { it == EnvelopeParamType.PITCH_BEND }
+                        ) + envelopeAllowedParams.filterNot { it == EnvelopeParamType.PITCH_BEND || it in vocalOnlyEnvParams }
                     } else {
-                        clipIntrinsicEnvelopeParams
+                        envelopeAllowedParams.filterNot { it in vocalOnlyEnvParams }
                     }
                     EnvelopeParamBar(
                         paramLabel = s.envParamName(selectedEnvParam),

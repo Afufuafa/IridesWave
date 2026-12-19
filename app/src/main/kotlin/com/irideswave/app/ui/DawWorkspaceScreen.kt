@@ -7937,6 +7937,7 @@ fun DawWorkspaceScreen(
                                                                         } else {
                                                                             PianoRollEditor(
                                                                                 activeTrackIndex = safeTrackIdx,
+                                                                                envelopeAllowedParams = clipEnvelopeParamsFor(trk),
                                                                                 clip = selectedClip?.takeUnless { it.isAudioClip },
                                                                                 sameTrackOtherClips = sameTrackOtherClips,
                                                                                 trackColorHex = trk.colorHex,

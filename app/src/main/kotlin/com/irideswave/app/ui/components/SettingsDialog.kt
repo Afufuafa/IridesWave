@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev45",
+                                                notes = if (isZh) {
+                                                    "片段包络参数按轨道过滤：滤波截止 / 滤波共振 / 波表形态只在轨道装有波表合成器（设备含 Cutoff / OSC1 Morph）时列出；SF2 采样音源轨道不再出现「波表形态」等无关参数；旧工程里已有的滤波类包络仍会列出以便查看与删除；人声轨照常带歌声参数。"
+                                                } else {
+                                                    "Clip envelope parameters are now filtered per track: filter cutoff, resonance and wavetable morph only appear when the track has a wavetable synth (device exposes Cutoff / OSC1 Morph); sampled SF2 tracks no longer list wavetable morph and friends; legacy filter envelopes already present on a track stay listed so they remain visible and deletable; vocal tracks still get the vocal parameters."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev44",
                                                 notes = if (isZh) {
                                                     "自动化调整：① 控制点与手绘恢复为两种模式，切换按钮改为图标（Timeline 控制点 / Gesture 手绘，无文字）；② 每条轨道各自记住自己的自动化参数，不同轨道可同时显示不同参数的曲线，底部参数栏显示/编辑当前选中轨道的参数；③ 滤波截止、滤波共振、波表形态恢复到片段自动化参数列表（设备参数段仍然保留）。"
