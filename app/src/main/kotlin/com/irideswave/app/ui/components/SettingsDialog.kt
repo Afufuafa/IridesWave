@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev56",
+                                                notes = if (isZh) {
+                                                    "可停靠工作区面板现在可以最小化折叠到只显示标签栏：点标签栏右端的折叠图标（展开/折叠），面板内容收起、只保留标签栏；相邻面板自动占满剩余空间。"
+                                                } else {
+                                                    "Dockable workspace panes can now be minimized to just their tab strip: tap the collapse icon at the right end of the tab strip to hide the pane content (only the tabs remain), and the neighbouring pane fills the freed space."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev55",
                                                 notes = if (isZh) {
                                                     "钢琴卷帘底部参数框（非包络模式）的参数下拉现在除片段参数外也列出设备参数：选中后可直接在底部车道绘制/拖动设备参数自动化（与编曲窗同一份 deviceLanes），标签与数值提示显示设备参数名和百分比。"

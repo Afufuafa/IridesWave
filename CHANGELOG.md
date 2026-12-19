@@ -2,6 +2,13 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev56] - 2026-12-20
+### 可停靠工作区面板最小化折叠（仅显示标签栏）
+- `DockingWorkspace` 新增 `collapsedStrips`（按 DockNode 路径记录的折叠状态）；`DockNodeView`/`DockTabGroupView` 新增 `collapsedPaths`/`onToggleCollapse`/`collapsed` 参数并层层传递。
+- 标签栏右端（插件动作之后）新增折叠/展开图标按钮（`ExpandLess` / `ExpandMore`，contentDescription「折叠到标签栏 / 展开面板」）。
+- 折叠时：`DockTabGroupView` 隐藏内容 Box（只留 `DockHeaderBar` 标签栏）；在父级分割（`DockNodeView` 的 `DockNode.Split`）里该子面板不再用 `weight`，而固定为标题栏高度 `HEADER_HEIGHT_DP.dp`（纵向分割）或 44.dp 宽（横向分割），相邻面板自动占满剩余空间。
+- 版本号 `0.5.0dev56`（versionCode 108）。
+
 ## [0.5.0dev55] - 2026-12-20
 ### 钢琴卷帘底部参数框加入设备参数
 - 底部参数/力度车道（非包络模式）的参数下拉在上下文片段参数之后追加「设备参数」条目（`deviceParamChoices`，含 `●` 已画标记）；选中后底部车道显示并编辑该设备车道在 clip 窗口里的点（与编曲窗、包络模式同一份 `deviceLanes`）。

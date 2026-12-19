@@ -36,6 +36,8 @@ import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.DragIndicator
+import androidx.compose.material.icons.filled.ExpandLess
+import androidx.compose.material.icons.filled.ExpandMore
 import androidx.compose.material.icons.filled.FolderOpen
 import androidx.compose.material.icons.filled.Fullscreen
 import androidx.compose.material.icons.filled.GridOn
@@ -345,6 +347,9 @@ fun DockingWorkspace(
 
     var dragState by remember { mutableStateOf<DockDragPayload?>(null) }
     var maximizedPanel by remember { mutableStateOf<DockPanelId?>(null) }
+    // Panes minimized to just their tab strip ("minimize/collapse"): keyed by the dock-tree path of
+    // the TabGroup. Cleared per path; stale entries are harmless (a path only matches a TabGroup).
+    val collapsedStrips = remember { mutableStateMapOf<String, Boolean>() }
     var hostOrigin by remember { mutableStateOf(Offset.Zero) }
     var hostSize by remember { mutableStateOf(IntSize.Zero) }
 
@@ -816,6 +821,8 @@ fun DockingWorkspace(
             DockNodeView(
                 node = snapshot.root,
                 path = "",
+                collapsedPaths = collapsedStrips.keys.toSet(),
+                onToggleCollapse = { pth -> if (collapsedStrips.containsKey(pth)) collapsedStrips.remove(pth) else collapsedStrips[pth] = true },
                 movers = movers,
                 activeByPath = localActiveByGroup,
                 titleOf = titleOf,
@@ -1097,7 +1104,10 @@ private fun DockNodeView(
     onRegisterChips: (String, List<TabChipBoundsInfo>) -> Unit,
     onRegisterGutter: (String, DockSplitAxis, Rect) -> Unit,
     accent: Color,
-    secondary: Color
+    secondary: Color,
+    /** TabGroup paths that are collapsed to only their tab strip. */
+    collapsedPaths: Set<String> = emptySet(),
+    onToggleCollapse: (String) -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
     when (node) {
@@ -1128,7 +1138,9 @@ private fun DockNodeView(
             onRegisterStripBounds = onRegisterStripBounds,
             onRegisterChips = onRegisterChips,
             accent = accent,
-            secondary = secondary
+            secondary = secondary,
+            collapsed = collapsedPaths.contains(path),
+            onToggleCollapse = { onToggleCollapse(path) }
         )
 
         is DockNode.PluginPane -> {
@@ -1265,6 +1277,10 @@ private fun DockNodeView(
             var containerSpan by remember(path) { mutableFloatStateOf(1f) }
             val horizontal = node.axis == DockSplitAxis.HORIZONTAL
             val firstWeight = DockTreeOps.clampRatio(previewRatio)
+        val firstChildPath = DockTreeOps.childPath(path, 0)
+        val secondChildPath = DockTreeOps.childPath(path, 1)
+        val firstCollapsed = collapsedPaths.contains(firstChildPath) && node.first is DockNode.TabGroup
+        val secondCollapsed = collapsedPaths.contains(secondChildPath) && node.second is DockNode.TabGroup
 
             Box(
                 modifier = Modifier
@@ -1273,14 +1289,14 @@ private fun DockNodeView(
             ) {
                 if (horizontal) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        Box(modifier = Modifier.weight(firstWeight).fillMaxHeight()) {
+                        Box(modifier = if (firstCollapsed) Modifier.width(44.dp).fillMaxHeight() else Modifier.weight(firstWeight).fillMaxHeight()) {
                             DockNodeView(
                                 node.first, DockTreeOps.childPath(path, 0), movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
-                                accent, secondary
+                                accent, secondary, collapsedPaths, onToggleCollapse
                             )
                         }
                         DockGutter(
@@ -1293,27 +1309,27 @@ private fun DockNodeView(
                             onRegistered = { rect -> onRegisterGutter(path, node.axis, rect) },
                             accent = secondary
                         )
-                        Box(modifier = Modifier.weight(1f - firstWeight).fillMaxHeight()) {
+                        Box(modifier = if (secondCollapsed) Modifier.width(44.dp).fillMaxHeight() else Modifier.weight(1f - firstWeight).fillMaxHeight()) {
                             DockNodeView(
                                 node.second, DockTreeOps.childPath(path, 1), movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
-                                accent, secondary
+                                accent, secondary, collapsedPaths, onToggleCollapse
                             )
                         }
                     }
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {
-                        Box(modifier = Modifier.weight(firstWeight).fillMaxWidth()) {
+                        Box(modifier = if (firstCollapsed) Modifier.height(HEADER_HEIGHT_DP.dp).fillMaxWidth() else Modifier.weight(firstWeight).fillMaxWidth()) {
                             DockNodeView(
                                 node.first, DockTreeOps.childPath(path, 0), movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
-                                accent, secondary
+                                accent, secondary, collapsedPaths, onToggleCollapse
                             )
                         }
                         DockGutter(
@@ -1326,14 +1342,14 @@ private fun DockNodeView(
                             onRegistered = { rect -> onRegisterGutter(path, node.axis, rect) },
                             accent = secondary
                         )
-                        Box(modifier = Modifier.weight(1f - firstWeight).fillMaxWidth()) {
+                        Box(modifier = if (secondCollapsed) Modifier.height(HEADER_HEIGHT_DP.dp).fillMaxWidth() else Modifier.weight(1f - firstWeight).fillMaxWidth()) {
                             DockNodeView(
                                 node.second, DockTreeOps.childPath(path, 1), movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
-                                accent, secondary
+                                accent, secondary, collapsedPaths, onToggleCollapse
                             )
                         }
                     }
@@ -1414,7 +1430,9 @@ private fun DockTabGroupView(
     onRegisterStripBounds: (String, Rect) -> Unit,
     onRegisterChips: (String, List<TabChipBoundsInfo>) -> Unit,
     accent: Color,
-    secondary: Color
+    secondary: Color,
+    collapsed: Boolean = false,
+    onToggleCollapse: () -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
     val shape = StudioRoundedShape(12.dp)
@@ -1605,6 +1623,17 @@ private fun DockTabGroupView(
             if (activePlugin != null) {
                 pluginHeaderActions(activePlugin)
             }
+            // Minimize the whole pane to just this tab strip; tap again to expand.
+            Icon(
+                imageVector = if (collapsed) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
+                contentDescription = if (collapsed) "展开面板" else "折叠到标签栏",
+                tint = p.textMuted,
+                modifier = Modifier
+                    .size(20.dp)
+                    .clip(StudioRoundedShape(6.dp))
+                    .clickable { onToggleCollapse() }
+                    .padding(4.dp)
+            )
             // NOTE: the per-pane "float this panel" button was removed by request
             // (free-window detaching is still available by dragging the tab out).
         }
@@ -1634,7 +1663,7 @@ private fun DockTabGroupView(
             }
         }
         val activeIsSurfaceSafe = effectiveActive != DockPanelId.DEVICE_RACK && effectiveActive != DockPanelId.BOTTOM_DOCK
-        Box(
+        if (!collapsed) Box(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
