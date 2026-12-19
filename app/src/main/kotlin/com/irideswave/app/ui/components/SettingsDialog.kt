@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev47",
+                                                notes = if (isZh) {
+                                                    "轨道自动化的拖点数值提示改为与钢琴卷帘片段自动化完全同款的浮层（圆角 10、bgElevated 94%、glassBorder、内边距 10/4、accentPlay 等宽 11sp 粗体，视口右上角 10dp），不再是自绘的指针旁黑色小条。"
+                                                } else {
+                                                    "The arrangement automation drag value hint now uses exactly the same chip as clip automation in the piano roll (10dp radius, bgElevated at 94%, glassBorder, 10/4 padding, accentPlay monospace 11sp bold, top-right of the viewport with 10dp padding) instead of the custom dark strip drawn next to the pointer."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev46",
                                                 notes = if (isZh) {
                                                     "设备自动化休眠恢复 + 绘制对齐：① 设备参数自动化绑定设备身份（pluginId+包名+路径，另存参数名/设备名）：换设备或移除设备时旧曲线进入休眠（保留、不求值、不套到新设备），同一设备重新加载到该槽位时自动恢复；参数菜单末尾列出「未连接的自动化」可逐条删除。② 轨道自动化绘制与片段自动化一致：0/50/100% 参考细线、第一个点之前虚线（手动/基准值）并竖线连到首点、末点之后实线延续、节点深色外圈+白芯。③ 拖动点时在指针旁显示参数数值浮层（音量 dB、声像 L/R、发送 %、片段参数与钢琴卷帘同格式、设备 %）。"

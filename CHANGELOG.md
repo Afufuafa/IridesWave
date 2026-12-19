@@ -2,6 +2,13 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev47] - 2026-12-20
+### 拖动数值提示与钢琴卷帘完全同款
+- 轨道自动化的拖点数值 HUD 从自绘的指针旁黑色小条改为**钢琴卷帘包络同款浮层**：`StudioRoundedShape(10.dp)` + `p.bgElevated.copy(alpha = 0.94f)` 底 + `glassBorder` + 内边距(10,4) + `p.accentPlay` 等宽 11sp Bold 文本，位置在视口右上角 padding 10dp（按横向滚动量对齐，与钢琴卷帘 `Alignment.TopEnd` 一致）。
+- overlay 增参 `viewportScrollXPx/viewportWidthPx`，由 ArrangementView 传入；HUD 画在 Canvas 外的 Compose Box 中（不再用 nativeCanvas）。
+- 新增 `docs/AUTOMATION_FEEDBACK_RECORDING.md`：参数反馈（旋钮跟随自动化）与 Touch/Latch/Write 录制规划，标注未实现。
+- 版本号 `0.5.0dev47`（versionCode 99）。
+
 ## [0.5.0dev46] - 2026-12-20
 ### 设备自动化休眠恢复 + 轨道自动化绘制对齐片段自动化 + 数值 HUD
 - **设备自动化绑定设备身份**：`DeviceParamLane` 增加 `deviceKey`（pluginId|packageName|sourcePath）、`paramName`、`deviceName`。轨道自动化换设备/移除设备时曲线不再套到新设备上——`matchesDevice(track)` 不匹配的车道变成**休眠**（保留在工程中、不求值、不绘制）；同一设备（相同 deviceKey）重新加载到该槽位时自动重新生效（并按 `paramName` 校验参数 id 未变）。回放循环加设备/参数名校验。

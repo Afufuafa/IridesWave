@@ -18,6 +18,10 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -226,6 +230,9 @@ internal fun ArrangementEnvelopeOverlay(
     onClipEnvelopes: (Int, String, List<ClipEnvelopeLane>) -> Unit,
     onDeviceLanes: (Int, List<DeviceParamLane>) -> Unit = { _, _ -> },
     isSuppressed: () -> Boolean = { false },
+    /** Horizontal scroll offset and viewport width of the timeline (for the viewport-anchored HUD). */
+    viewportScrollXPx: Float = 0f,
+    viewportWidthPx: Float = 0f,
     /** Called when the user taps a clip's title bar in automation mode (selects that clip). */
     onSelectClip: (Int, String) -> Unit = { _, _ -> },
     /** Track row height in dp, used to exclude the clip title bar from the automation band. */
@@ -275,6 +282,8 @@ internal fun ArrangementEnvelopeOverlay(
     // Value HUD while dragging a point (same look as the clip-automation hint in the piano roll).
     var hudText by remember { mutableStateOf<String?>(null) }
     var hudAt by remember { mutableStateOf(Offset.Zero) }
+    var badgeW by remember { mutableStateOf(0) }
+    val padPxHud = with(density) { 10.dp.toPx() }
 
     val trackByIndex = remember(visibleTracks, project) { visibleTracks.associateBy { it.index } }
     val trackByIndexLatest by rememberUpdatedState(trackByIndex)
@@ -283,8 +292,9 @@ internal fun ArrangementEnvelopeOverlay(
     val onClipLatest by rememberUpdatedState(onClipEnvelopes)
     val onDeviceLatest by rememberUpdatedState(onDeviceLanes)
 
+    Box(modifier) {
     Canvas(
-        modifier
+        Modifier.matchParentSize()
             .pointerInput(ui, beatPx, rowPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
@@ -544,20 +554,20 @@ internal fun ArrangementEnvelopeOverlay(
             drawLine(grid.copy(alpha = 0.35f), Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
             b += step
         }
+        }
         hudText?.let { text ->
-            val paint = android.graphics.Paint().apply {
-                color = android.graphics.Color.WHITE
-                textSize = 11.sp.toPx()
-                isAntiAlias = true
-                typeface = android.graphics.Typeface.MONOSPACE
+            Box(
+                Modifier
+                    .align(Alignment.TopStart)
+                    .offset { IntOffset((viewportScrollXPx + viewportWidthPx - badgeW - padPxHud).toInt().coerceAtLeast(padPxHud.toInt()), padPxHud.toInt()) }
+                    .onSizeChanged { badgeW = it.width }
+                    .clip(StudioRoundedShape(10.dp))
+                    .background(p.bgElevated.copy(alpha = 0.94f))
+                    .glassBorder(StudioRoundedShape(10.dp))
+                    .padding(horizontal = 10.dp, vertical = 4.dp)
+            ) {
+                Text(text, color = p.accentPlay, fontFamily = FontFamily.Monospace, fontSize = 11.sp, fontWeight = FontWeight.Bold)
             }
-            val bw = paint.measureText(text) + 20.dp.toPx()
-            val bh = 24.dp.toPx()
-            val hx = (hudAt.x + 14.dp.toPx()).coerceIn(2f, (w - bw - 2f).coerceAtLeast(2f))
-            val hy = (hudAt.y - bh - 10.dp.toPx()).coerceIn(2f, (h - bh - 2f).coerceAtLeast(2f))
-            drawRoundRect(Color(0xF01B1D24), Offset(hx, hy), Size(bw, bh), CornerRadius(8.dp.toPx()))
-            drawRoundRect(p.accentPlay, Offset(hx, hy), Size(bw, bh), CornerRadius(8.dp.toPx()), style = Stroke(1.dp.toPx()))
-            drawContext.canvas.nativeCanvas.drawText(text, hx + 10.dp.toPx(), hy + bh * 0.68f, paint)
         }
     }
 }

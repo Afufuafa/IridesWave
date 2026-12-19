@@ -1619,6 +1619,8 @@ fun ArrangementView(
                                 isSuppressed = isMultiTouchSuppressed,
                                 onSelectClip = onSelectClip,
                                 trackHeightDp = clampedTrackHeightDp,
+                                viewportScrollXPx = horizontalScroll.value.toFloat(),
+                                viewportWidthPx = timelineViewportWidthPx.toFloat(),
                                 modifier = Modifier.matchParentSize()
                             )
                         }
