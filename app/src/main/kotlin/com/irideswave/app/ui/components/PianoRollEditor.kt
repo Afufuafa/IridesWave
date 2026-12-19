@@ -220,6 +220,8 @@ fun PianoRollEditor(
     var envParamMenuOpen by remember { mutableStateOf(false) }
     var bottomLaneEnvParam by remember { mutableStateOf<EnvelopeParamType?>(null) }
     var bottomLaneMenuOpen by remember { mutableStateOf(false) }
+    // Bottom lane can also show a track device-parameter lane (slot, paramId) for the clip window.
+    var bottomDevice by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var activeBottomEnvHud by remember { mutableStateOf<Float?>(null) }
 
     val vocalOnlyEnvParams = remember {
@@ -877,10 +879,10 @@ fun PianoRollEditor(
         )
     }
 
-    fun updateEnvelopePoints(param: EnvelopeParamType, nextPoints: List<EnvelopePoint>) {
+    fun updateEnvelopePoints(param: EnvelopeParamType, nextPoints: List<EnvelopePoint>, devOverride: Pair<Int, Int>? = selectedDevice) {
         val c = latestClip
         val sorted = nextPoints.sortedBy { it.beat }
-        val dev = selectedDevice
+        val dev = devOverride
         if (dev != null) {
             onDeviceLanePoints(dev.first, dev.second, sorted.map { MixPoint(c.startBeat + it.beat, it.value.coerceIn(0f, 1f)) })
             return
@@ -3652,11 +3654,18 @@ fun PianoRollEditor(
 
                     // Resizable Velocity & Vocal Expression Lane (VEL + Vocal Dynamics/Breath/Gender/Tension/Vibrato/VibRate/Pitch)
                     val bottomEnvParamNow by rememberUpdatedState(bottomLaneEnvParam)
-                    val bottomEnvPoints = remember(clip.envelopes, bottomLaneEnvParam) {
-                        bottomLaneEnvParam?.let { pType ->
+                    val bottomEnvPoints = remember(clip.envelopes, bottomLaneEnvParam, bottomDevice, deviceLanes) {
+                        val dev = bottomDevice
+                        if (dev != null && bottomLaneEnvParam != null) {
+                            deviceLanes.firstOrNull { it.slotIndex == dev.first && it.paramId == dev.second }?.points.orEmpty()
+                                .filter { it.beat >= clip.startBeat - 1e-6 && it.beat <= clip.endBeat + 1e-6 }
+                                .map { EnvelopePoint(it.beat - clip.startBeat, it.value) }
+                        } else bottomLaneEnvParam?.let { pType ->
                             clip.envelopes.firstOrNull { it.param == pType }?.points?.sortedBy { it.beat }.orEmpty()
                         }.orEmpty()
                     }
+                    val latestBottomEnvPoints by rememberUpdatedState(bottomEnvPoints)
+                    val bottomDeviceLabel = bottomDevice?.let { d -> deviceParamChoices.firstOrNull { it.id == "dev:${d.first}:${d.second}" }?.label }
                     val vocalLaneColor = Color(0xFFD492B4L)
                     val laneAccentColor = when {
                         bottomLaneEnvParam == null -> clipColor
@@ -3683,7 +3692,7 @@ fun PianoRollEditor(
                                 horizontalArrangement = Arrangement.spacedBy(1.dp)
                             ) {
                                 Text(
-                                    text = shortBottomLaneLabel(bottomLaneEnvParam),
+                                    text = bottomDeviceLabel ?: shortBottomLaneLabel(bottomLaneEnvParam),
                                     color = if (bottomLaneEnvParam != null) laneAccentColor else p.textSecondary,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 8.5.sp,
@@ -3743,8 +3752,37 @@ fun PianoRollEditor(
                                         },
                                         onClick = {
                                             bottomLaneEnvParam = opt
+            if (opt != null) bottomDevice = null
                                             bottomLaneMenuOpen = false
                                             onInfoHint(if (opt == null) s.velocityLane else s.envParamName(opt))
+                                        }
+                                    )
+                                }
+                                // Device parameter lanes (same deviceLanes data the arrangement edits).
+                                deviceParamChoices.forEach { dc ->
+                                    val sel = bottomLaneEnvParam != null && bottomDevice?.let { "dev:${it.first}:${it.second}" } == dc.id
+                                    DropdownMenuItem(
+                                        text = {
+                                            Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                                Text(
+                                                    text = dc.label,
+                                                    color = if (sel) p.accentPlay else p.textPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = if (sel) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                                if (dc.hasPoints) Text("●", color = p.accentPlay, fontSize = 8.sp)
+                                            }
+                                        },
+                                        onClick = {
+                                            val parts = dc.id.removePrefix("dev:").split(":")
+                                            val slot = parts.getOrNull(0)?.toIntOrNull()
+                                            val pid = parts.getOrNull(1)?.toIntOrNull()
+                                            if (slot != null && pid != null) {
+                                                bottomLaneEnvParam = EnvelopeParamType.CLIP_GAIN
+                                                bottomDevice = slot to pid
+                                            }
+                                            bottomLaneMenuOpen = false
+                                            onInfoHint(dc.label)
                                         }
                                     )
                                 }
@@ -3762,7 +3800,7 @@ fun PianoRollEditor(
                                         onClick = {
                                             bottomLaneEnvParam?.let { param ->
                                                 editStartCb()
-                                                updateEnvelopePoints(param, emptyList())
+                                                updateEnvelopePoints(param, emptyList(), bottomDevice)
                                             }
                                             bottomLaneMenuOpen = false
                                         }
@@ -3803,10 +3841,7 @@ fun PianoRollEditor(
                                                 if (param != null) {
                                                     val c0 = latestClip
                                                     val envDefaultVal = defaultEnvValue(param)
-                                                    val pointsSnapshotBeforeGesture: List<EnvelopePoint> =
-                                                        (c0.envelopes.firstOrNull { it.param == param }?.points ?: emptyList())
-                                                            .sortedBy { it.beat }
-                                                            .toList()
+                                                    val pointsSnapshotBeforeGesture: List<EnvelopePoint> = latestBottomEnvPoints.sortedBy { it.beat }.toList()
                                                     val strokeSamples = mutableMapOf<Int, Float>()
                                                     var drawStarted = false
                                                     var hadGestureCommitted = false
@@ -3830,7 +3865,7 @@ fun PianoRollEditor(
                                                                 if (!isMultiTouch) {
                                                                     isMultiTouch = true
                                                                     if (hadGestureCommitted) {
-                                                                        updateEnvelopePoints(param, pointsSnapshotBeforeGesture)
+                                                                        updateEnvelopePoints(param, pointsSnapshotBeforeGesture, bottomDevice)
                                                                         hadGestureCommitted = false
                                                                     }
                                                                     strokeSamples.clear()
@@ -3887,7 +3922,7 @@ fun PianoRollEditor(
                                                                 lastBottomBeat = qBeat
                                                                 lastBottomVal = nv
                                                                 hadGestureCommitted = true
-                                                                updateEnvelopePoints(param, bottomWorking)
+                                                                updateEnvelopePoints(param, bottomWorking, bottomDevice)
                                                                 activeBottomEnvHud = nv
                                                             }
                                                         }
@@ -4091,7 +4126,7 @@ fun PianoRollEditor(
                                             .padding(horizontal = 7.dp, vertical = 2.dp)
                                     ) {
                                         Text(
-                                            text = "${s.envParamName(param)} ${formatEnvValueLabel(param, v)}",
+                                            text = "${bottomDeviceLabel ?: s.envParamName(param)} ${if (bottomDevice != null) "${(v * 100).toInt()}%" else formatEnvValueLabel(param, v)}",
                                             color = laneAccentColor,
                                             fontFamily = FontFamily.Monospace,
                                             fontSize = 9.5.sp,

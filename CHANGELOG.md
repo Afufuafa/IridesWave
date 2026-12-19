@@ -2,6 +2,12 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev55] - 2026-12-20
+### 钢琴卷帘底部参数框加入设备参数
+- 底部参数/力度车道（非包络模式）的参数下拉在上下文片段参数之后追加「设备参数」条目（`deviceParamChoices`，含 `●` 已画标记）；选中后底部车道显示并编辑该设备车道在 clip 窗口里的点（与编曲窗、包络模式同一份 `deviceLanes`）。
+- 新增 `bottomDevice` 状态：`bottomEnvPoints` 在设备模式下从设备车道取点（clip 相对拍）；底部手势快照改 `latestBottomEnvPoints`；三个 `updateEnvelopePoints(param, …)` 调用传入 `devOverride = bottomDevice`（函数新增该参数，默认 `selectedDevice`）；菜单选片段参数时清空 `bottomDevice`；底部标签与 HUD 显示设备参数名，HUD 值为 `%`。
+- 版本号 `0.5.0dev55`（versionCode 107）。
+
 ## [0.5.0dev54] - 2026-12-20
 ### 修复：自动化拖点越界时循环到轨道另一端
 - 原因：拖拽时用“手指当前所在的行”重新计算 bandTop/bandBottom，手指越过轨道上/下界后 `t` 按另一行（或相邻轨道）重新取值 → 点跳到本轨道另一端/邻轨。

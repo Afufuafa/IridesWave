@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev55",
+                                                notes = if (isZh) {
+                                                    "钢琴卷帘底部参数框（非包络模式）的参数下拉现在除片段参数外也列出设备参数：选中后可直接在底部车道绘制/拖动设备参数自动化（与编曲窗同一份 deviceLanes），标签与数值提示显示设备参数名和百分比。"
+                                                } else {
+                                                    "The piano roll bottom parameter lane selector (non-envelope modes) now also lists device parameters: selecting one lets you draw and drag device-parameter automation in the bottom lane (the same deviceLanes the arrangement edits), with the lane label and value HUD showing the device parameter name and percentage."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev54",
                                                 notes = if (isZh) {
                                                     "修复轨道自动化拖点越界时点循环到另一端：拖拽值现在按手势开始所在轨道的范围 clamp（手指越过上界停在上限、越过下界停在下限），不再按手指下方的行重新计算。"
