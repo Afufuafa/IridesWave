@@ -2,6 +2,13 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev49] - 2026-12-20
+### 设备自动化开关移到参数栏（图标）
+- 移除设备参数下拉菜单里的「设备自动化开关」条目；改为底部共享参数栏**「清除」按钮左侧**的图标按钮（`PowerSettingsNew`，25×22 圆角 11 的 IconToolButton，启用时 accentPlay、停用时 textMuted；contentDescription = 停用/启用此设备自动化）。
+- 仅在当前参数为设备参数、该设备车道匹配当前槽位且已有至少一个点时显示。
+- `EnvelopeParamBar` 新增可选 `toggle: EnvelopeBarToggle?` 参数（enabled / contentDescription / onToggle），钢琴卷帘侧不传则不显示。
+- 版本号 `0.5.0dev49`（versionCode 101）。
+
 ## [0.5.0dev48] - 2026-12-20
 ### 设备参数自动化：AI 动作 + 启用开关
 - 新增 AI 动作 `set_device_automation`：`{"type":"set_device_automation","trackIndex":0,"slotIndex":0,"paramId":11,"points":[[0,0.2],[16,0.8]],"enabled":true}` —— 按轨道、设备槽位与参数 id 写/清（空 points 即清除）设备参数自动化车道；写入时带 deviceKey（pluginId|packageName|sourcePath）、paramName、deviceName；经过 `MixerRouting.orderedBuses` 校验；上下文 TRK 行追加 `devauto=[s<slot>:<paramId>:<n>[x]]`；系统提示词加入该动作说明；AI 动作卡片补展示分支。

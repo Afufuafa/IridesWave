@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev49",
+                                                notes = if (isZh) {
+                                                    "设备自动化开关挪到参数栏：不再藏在参数下拉菜单末尾，改为底部参数栏「清除」左侧的电源图标按钮（启用 accentPlay / 停用灰色），仅当选中设备参数且已有自动化点时显示。"
+                                                } else {
+                                                    "The device automation switch moved out of the parameter dropdown to an icon button (PowerSettingsNew) left of the Clear button in the bottom parameter bar; accentPlay when enabled, muted when disabled, shown only when a device parameter with points is selected."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev48",
                                                 notes = if (isZh) {
                                                     "设备参数自动化补全：① AI 新增 set_device_automation 动作，可按轨道/槽位/参数 id 写入或清除设备参数自动化（带设备身份与参数名，经过混音路由校验），上下文输出 devauto 摘要，动作卡片有展示；② 设备参数菜单末尾新增设备自动化开关（停用/启用此设备自动化）。"

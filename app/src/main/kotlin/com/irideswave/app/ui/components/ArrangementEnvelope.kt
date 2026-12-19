@@ -668,17 +668,6 @@ internal fun ArrangementEnvelopeBar(
                 ))
             }
         }
-        selectedTrack?.let { st3 ->
-            val cl = st3.mixRoute.deviceLanes.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId && it.matchesDevice(st3) && it.points.isNotEmpty() }
-            if (ui.scope == ArrEnvelopeScope.DEVICE && cl != null) {
-                add(EnvParamChoice(
-                    "toggle-device-lane",
-                    if (cl.enabled) (if (isZh) "停用此设备自动化" else "Disable this automation") else (if (isZh) "启用此设备自动化" else "Enable this automation"),
-                    if (isZh) "设备自动化开关" else "Device automation switch",
-                    hasPoints = cl.enabled
-                ))
-            }
-        }
     }
     val currentId = when (ui.scope) {
         ArrEnvelopeScope.CHANNEL -> if (ui.mixParam == MixParameter.SEND) "mix:SEND:${ui.sendBusId}" else "mix:${ui.mixParam.name}"
@@ -695,6 +684,11 @@ internal fun ArrangementEnvelopeBar(
         ArrEnvelopeScope.DEVICE -> selectedTrack?.mixRoute?.deviceLanes?.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId && it.matchesDevice(selectedTrack) }?.points?.size ?: 0
     }
 
+    val toggleLane = if (ui.scope == ArrEnvelopeScope.DEVICE) {
+        selectedTrack?.mixRoute?.deviceLanes?.firstOrNull {
+            it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId && it.matchesDevice(selectedTrack) && it.points.isNotEmpty()
+        }
+    } else null
     EnvelopeParamBar(
         paramLabel = currentLabel,
         choices = choices,
@@ -705,13 +699,6 @@ internal fun ArrangementEnvelopeBar(
                     rest == "FADER" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.FADER, sendBusId = null))
                     rest == "PAN" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.PAN, sendBusId = null))
                     rest.startsWith("SEND:") -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.SEND, sendBusId = rest.removePrefix("SEND:")))
-                }
-            } else if (c.id == "toggle-device-lane") {
-                val st = selectedTrack
-                if (st != null) {
-                    onDeviceLanes(st.index, st.mixRoute.deviceLanes.map { l ->
-                        if (l.slotIndex == ui.deviceSlot && l.paramId == ui.deviceParamId && l.matchesDevice(st)) l.copy(enabled = !l.enabled) else l
-                    })
                 }
             } else if (c.id.startsWith("dormant:")) {
                 val rest = c.id.removePrefix("dormant:")
@@ -737,6 +724,20 @@ internal fun ArrangementEnvelopeBar(
         onFreehandChange = { onUiChange(ui.copy(freehand = it)) },
         gridLabel = "1/8",
         pointCount = pointCount,
+        toggle = toggleLane?.let { lane ->
+            EnvelopeBarToggle(
+                enabled = lane.enabled,
+                contentDescription = if (lane.enabled) (if (isZh) "停用此设备自动化" else "Disable this device automation") else (if (isZh) "启用此设备自动化" else "Enable this device automation"),
+                onToggle = {
+                    val st = selectedTrack
+                    if (st != null) {
+                        onDeviceLanes(st.index, st.mixRoute.deviceLanes.map { l ->
+                            if (l.slotIndex == ui.deviceSlot && l.paramId == ui.deviceParamId && l.matchesDevice(st)) l.copy(enabled = !l.enabled) else l
+                        })
+                    }
+                }
+            )
+        },
         onClear = {
             val trk = selectedTrack ?: return@EnvelopeParamBar
             if (ui.scope == ArrEnvelopeScope.CHANNEL) {

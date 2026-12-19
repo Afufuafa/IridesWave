@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.Gesture
+import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.ShowChart
 import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material3.DropdownMenuItem
@@ -39,6 +40,13 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
+
+/** Optional icon toggle rendered left of the Clear button (device automation enable/disable). */
+data class EnvelopeBarToggle(
+    val enabled: Boolean,
+    val contentDescription: String,
+    val onToggle: () -> Unit
+)
 
 /** One entry of the unified envelope parameter menu. */
 data class EnvParamChoice(
@@ -64,6 +72,7 @@ internal fun EnvelopeParamBar(
     gridLabel: String,
     pointCount: Int,
     onClear: (() -> Unit)?,
+    toggle: EnvelopeBarToggle? = null,
     onInfoHint: (String) -> Unit,
     modifier: Modifier = Modifier,
     iconLeadingWidth: Dp = 46.dp
@@ -173,6 +182,19 @@ internal fun EnvelopeParamBar(
                 )
 
                 Spacer(Modifier.weight(1f))
+
+                if (toggle != null) {
+                    IconToolButton(
+                        active = toggle.enabled,
+                        activeColor = p.accentPlay,
+                        width = 25.dp,
+                        height = 22.dp,
+                        cornerRadius = 11.dp,
+                        onClick = toggle.onToggle
+                    ) { fg ->
+                        Icon(Icons.Default.PowerSettingsNew, contentDescription = toggle.contentDescription, tint = fg, modifier = Modifier.size(13.dp))
+                    }
+                }
 
                 if (pointCount > 0 && onClear != null) {
                     Box(
