@@ -1,5 +1,8 @@
 package com.irideswave.app.ui.components
 
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.StrokeJoin
+
 import android.os.SystemClock
 
 import androidx.compose.foundation.Canvas
@@ -40,6 +43,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
@@ -52,6 +56,7 @@ import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.ClipEnvelopeLane
 import com.irideswave.model.DawProjectModel
+import com.irideswave.model.DeviceModel
 import com.irideswave.model.DeviceParamLane
 import com.irideswave.model.EnvelopeParamType
 import com.irideswave.model.EnvelopePoint
@@ -144,10 +149,26 @@ private fun withClipLane(clip: MidiClipModel, param: EnvelopeParamType, points: 
     else others + ClipEnvelopeLane(param, points.sortedBy { it.beat }.distinctBy { it.beat })
 }
 
+/** Identity of a device instance for automation lanes: plugin + package + local path. */
+internal fun DeviceModel.laneDeviceKey(): String = "$pluginId|$packageName|$sourcePath"
+
+/** True when this lane belongs to the device currently loaded in its slot (a legacy lane without a
+ *  key falls back to plain slot+param matching). Dormant lanes are kept but not evaluated. */
+internal fun DeviceParamLane.matchesDevice(track: TrackModel): Boolean {
+    if (deviceKey.isEmpty()) return true
+    return track.devices.any { it.slotIndex == slotIndex && it.laneDeviceKey() == deviceKey }
+}
+
 private fun withDeviceLane(track: TrackModel, slot: Int, paramId: Int, points: List<MixPoint>): List<DeviceParamLane> {
-    val others = track.mixRoute.deviceLanes.filterNot { it.slotIndex == slot && it.paramId == paramId }
-    return if (points.isEmpty()) others
-    else others + DeviceParamLane(slot, paramId, points.sortedBy { it.beat }.distinctBy { it.beat }.map { MixPoint(it.beat, it.value.coerceIn(0f, 1f)) }, true)
+    val others = track.mixRoute.deviceLanes.filterNot { it.slotIndex == slot && it.paramId == paramId && it.matchesDevice(track) }
+    if (points.isEmpty()) return others
+    val dev = track.devices.firstOrNull { it.slotIndex == slot }
+    val pm = dev?.parameters?.firstOrNull { it.id == paramId }
+    return others + DeviceParamLane(
+        slot, paramId,
+        points.sortedBy { it.beat }.distinctBy { it.beat }.map { MixPoint(it.beat, it.value.coerceIn(0f, 1f)) },
+        true, dev?.laneDeviceKey().orEmpty(), pm?.name.orEmpty(), dev?.displayName.orEmpty()
+    )
 }
 
 /** Clip envelope parameters that are clip-intrinsic. Device parameters (filter/morph) moved to track automation. */
@@ -230,6 +251,16 @@ internal fun ArrangementEnvelopeOverlay(
     val visibleTracksLatest by rememberUpdatedState(visibleTracks)
     val suppressedLatest by rememberUpdatedState(isSuppressed)
     val onSelectClipLatest by rememberUpdatedState(onSelectClip)
+    val hudStrings = LocalStrings.current
+    val isZhHud = hudStrings.cancel == "取消"
+    fun hudFor(tgt: ArrEnvelopeTarget, v: Float): String = when (tgt.scope) {
+        ArrEnvelopeScope.CHANNEL -> {
+            val lbl = if (tgt.mixParam == MixParameter.SEND) (if (isZhHud) "发送" else "Send") else arrMixLabel(tgt.mixParam, isZhHud)
+            "$lbl ${formatMixValue(tgt.mixParam, v)}"
+        }
+        ArrEnvelopeScope.CLIP -> "${hudStrings.envParamName(tgt.clipParam)} ${arrClipValueText(tgt.clipParam, v)}"
+        ArrEnvelopeScope.DEVICE -> "${(v * 100).toInt()}%"
+    }
 
     // Draft while a drag/freehand stroke is in flight; null otherwise. Points live in the lane's
     // own coordinate space (channel lanes: absolute beats, clip envelopes: clip-relative beats).
@@ -241,6 +272,9 @@ internal fun ArrangementEnvelopeOverlay(
     var lastMultiTouchEndMs by remember { mutableStateOf(0L) }
     var lastPointTapIndex by remember { mutableStateOf(-1) }
     var lastPointTapMs by remember { mutableStateOf(0L) }
+    // Value HUD while dragging a point (same look as the clip-automation hint in the piano roll).
+    var hudText by remember { mutableStateOf<String?>(null) }
+    var hudAt by remember { mutableStateOf(Offset.Zero) }
 
     val trackByIndex = remember(visibleTracks, project) { visibleTracks.associateBy { it.index } }
     val trackByIndexLatest by rememberUpdatedState(trackByIndex)
@@ -283,7 +317,7 @@ internal fun ArrangementEnvelopeOverlay(
                     val basePoints: List<MixPoint> = when (tgt0.scope) {
                         ArrEnvelopeScope.CHANNEL -> trk0.mixRoute.lanes.firstOrNull { it.parameter == tgt0.mixParam && it.sendBusId == sendKey }?.points.orEmpty()
                         ArrEnvelopeScope.CLIP -> clipTarget?.envelopes?.firstOrNull { it.param == tgt0.clipParam }?.points.orEmpty().map { MixPoint(it.beat, it.value) }
-                        ArrEnvelopeScope.DEVICE -> trk0.mixRoute.deviceLanes.firstOrNull { it.slotIndex == tgt0.deviceSlot && it.paramId == tgt0.deviceParamId }?.points.orEmpty()
+                        ArrEnvelopeScope.DEVICE -> trk0.mixRoute.deviceLanes.firstOrNull { it.slotIndex == tgt0.deviceSlot && it.paramId == tgt0.deviceParamId && it.matchesDevice(trk0) }?.points.orEmpty()
                     }
                     fun hitIndexOf(pos: Offset): Int = basePoints.indices.minByOrNull { i ->
                         abs((xOffset + basePoints[i].beat) * beatPx - pos.x) + abs(yOfArrValue(basePoints[i].value, bandTop0, bandBottom0, laneRange) - pos.y)
@@ -311,6 +345,7 @@ internal fun ArrangementEnvelopeOverlay(
                         val event = awaitPointerEvent()
                         val pressed = event.changes.filter { it.pressed }
                         if (pressed.isEmpty()) {
+                            hudText = null
                             if (!hadTwoFinger && !suppressedGesture) {
                                 if (!moved) {
                                     val dur = SystemClock.uptimeMillis() - downMs
@@ -342,6 +377,7 @@ internal fun ArrangementEnvelopeOverlay(
                             if (!hadTwoFinger) {
                                 hadTwoFinger = true
                                 lastMultiTouchEndMs = SystemClock.uptimeMillis()
+                                hudText = null
                                 draftTrack = -1; draftClip = null; draftPoints = emptyList()
                             }
                             // Two-finger drag scrolls the track list vertically; the timeline's own
@@ -400,6 +436,8 @@ internal fun ArrangementEnvelopeOverlay(
                             val nb = relBeat.coerceIn(lo, maxOf(lo, hi))
                             working = basePoints.toMutableList().also { it[hitIdx] = MixPoint(nb, arrValueAt(t, laneRange)) }
                         }
+                        hudText = hudFor(tgt0, arrValueAt(t, laneRange))
+                        hudAt = Offset(pos.x, pos.y)
                         draftTrack = trk0.index
                         draftClip = clipTarget?.id
                         draftPoints = working
@@ -412,6 +450,8 @@ internal fun ArrangementEnvelopeOverlay(
         val h = size.height
         val grid = p.borderHairline
         val totalRows = visibleTracks.size
+        // Reference 0/50/100 % hairlines, a dashed manual-value guide before the first point and a
+        // solid continuation after the last point — the same look as clip automation in the piano roll.
         for (i in 0 until totalRows) {
             val rowTop = i * rowPx - originY
             if (rowTop + rowPx < -4f || rowTop > h + 4f) continue
@@ -422,75 +462,76 @@ internal fun ArrangementEnvelopeOverlay(
             val bandTop = bandTopOf(rowTop)
             val bandBottom = bandBottomOf(rowTop)
             if (bandBottom <= bandTop) continue
-            // Automation curves use the same accent as the clip automation curves in the piano roll
-            // (vocal params keep their rose accent); the track colour was too faint on the clip rows.
-            val color = if (tgt.scope == ArrEnvelopeScope.CLIP && tgt.clipParam in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
-            if (trk.index == trk.index && false) { /* placeholder to keep structure clear */ }
-            if (tgt.scope == ArrEnvelopeScope.DEVICE) {
-                val lane = trk.mixRoute.deviceLanes.firstOrNull { it.slotIndex == tgt.deviceSlot && it.paramId == tgt.deviceParamId }
-                val pts: List<MixPoint> = if (draftTrack == trk.index && draftClip == null) draftPoints else lane?.points.orEmpty()
-                val laneColor = if (lane?.enabled == false) p.textMuted else color
-                drawRoundRect(color.copy(alpha = 0.06f), Offset(0f, bandTop), Size(w, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
+            val curveCol = if (tgt.scope == ArrEnvelopeScope.CLIP && tgt.clipParam in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
+            val valueRange = if (tgt.scope == ArrEnvelopeScope.CHANNEL) mixRange else 0f..1f
+            fun vy(v: Float) = yOfArrValue(v, bandTop, bandBottom, valueRange)
+            for (ref in listOf(0f, 0.5f, 1f)) {
+                drawLine(curveCol.copy(alpha = if (ref == 0.5f) 0.24f else 0.14f), Offset(0f, vy(ref)), Offset(w, vy(ref)), strokeWidth = 1.dp.toPx())
+            }
+            fun drawLane(ptsIn: List<MixPoint>, base: Float, x0: Float, x1: Float, col: Color) {
+                if (x1 <= x0) return
+                val pts = ptsIn.sortedBy { it.beat }
+                val baseY = vy(base)
                 if (pts.isEmpty()) {
-                    val mid = (bandTop + bandBottom) / 2f
-                    drawLine(laneColor.copy(alpha = 0.5f), Offset(0f, mid), Offset(w, mid), strokeWidth = 1.5f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
-                } else {
-                    val path = Path()
-                    path.moveTo(pts.first().beat.toFloat() * beatPx, yOfArrValue(pts.first().value, bandTop, bandBottom, 0f..1f))
-                    pts.forEach { pt -> path.lineTo(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f)) }
-                    path.lineTo(w, yOfArrValue(pts.last().value, bandTop, bandBottom, 0f..1f))
-                    drawPath(path, laneColor, style = Stroke(width = 2.dp.toPx()))
-                    pts.forEach { pt ->
-                        val c = Offset(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f))
-                        drawCircle(laneColor, 4.dp.toPx(), c)
-                        drawCircle(p.bgCanvas, 2.dp.toPx(), c)
-                    }
+                    drawLine(col.copy(alpha = 0.42f), Offset(x0, baseY), Offset(x1, baseY), strokeWidth = 1.5.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f)))
+                    return
                 }
-            } else if (tgt.scope == ArrEnvelopeScope.CHANNEL) {
-                val lane = trk.mixRoute.lanes.firstOrNull { it.parameter == tgt.mixParam && it.sendBusId == sendKey }
-                val pts: List<MixPoint> = if (draftTrack == trk.index && draftClip == null) draftPoints else lane?.points.orEmpty()
-                val laneColor = if (lane?.enabled == false) p.textMuted else color
-                // a thin band along the row so the user sees which track the curve belongs to
-                drawRoundRect(color.copy(alpha = 0.06f), Offset(0f, bandTop), Size(w, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
-                if (pts.isEmpty()) {
-                    val mid = (bandTop + bandBottom) / 2f
-                    drawLine(laneColor.copy(alpha = 0.5f), Offset(0f, mid), Offset(w, mid), strokeWidth = 1.5f,
-                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
-                } else {
-                    val path = Path()
-                    path.moveTo(0f, yOfArrValue(pts.first().value, bandTop, bandBottom, mixRange))
-                    pts.forEach { pt -> path.lineTo(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, mixRange)) }
-                    path.lineTo(w, yOfArrValue(pts.last().value, bandTop, bandBottom, mixRange))
-                    drawPath(path, laneColor, style = Stroke(width = 2.dp.toPx()))
-                    pts.forEach { pt ->
-                        val c = Offset(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, mixRange))
-                        drawCircle(laneColor, 4.dp.toPx(), c)
-                        drawCircle(p.bgCanvas, 2.dp.toPx(), c)
-                    }
+                val firstX = (pts.first().beat.toFloat() * beatPx).coerceIn(x0, x1)
+                if (firstX > x0 + 0.5f) {
+                    drawLine(col.copy(alpha = 0.42f), Offset(x0, baseY), Offset(firstX, baseY), strokeWidth = 1.5.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 5f)))
                 }
-            } else {
-                trk.clips.forEach { clip ->
-                    val x1 = clip.startBeat.toFloat() * beatPx
-                    val x2 = clip.endBeat.toFloat() * beatPx
-                    if (x2 <= 0f || x1 >= w) return@forEach
-                    val lane = clip.envelopes.firstOrNull { it.param == tgt.clipParam }
-                    val rawPts: List<MixPoint> =
-                        if (draftTrack == trk.index && draftClip == clip.id) draftPoints
-                        else lane?.points.orEmpty().map { MixPoint(clip.startBeat + it.beat, it.value) }
-                    val drawColor = color.copy(alpha = 0.9f)
-                    drawRoundRect(color.copy(alpha = 0.07f), Offset(x1, bandTop), Size(x2 - x1, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
-                    if (rawPts.isEmpty()) continue
-                    val pts = rawPts.map { MixPoint(it.beat + if (draftTrack == trk.index && draftClip == clip.id) clip.startBeat else 0.0, it.value) }
-                    val path = Path()
-                    path.moveTo(x1, yOfArrValue(pts.first().value, bandTop, bandBottom, 0f..1f))
-                    pts.forEach { pt -> path.lineTo(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f)) }
-                    path.lineTo(x2, yOfArrValue(pts.last().value, bandTop, bandBottom, 0f..1f))
-                    drawPath(path, drawColor, style = Stroke(width = 2.dp.toPx()))
-                    pts.forEach { pt ->
-                        val c = Offset(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f))
-                        drawCircle(drawColor, 4.dp.toPx(), c)
-                        drawCircle(p.bgCanvas, 2.dp.toPx(), c)
+                val path = Path()
+                if (firstX > x0 + 0.5f) {
+                    path.moveTo(firstX, baseY)
+                    path.lineTo(firstX, vy(pts.first().value))
+                } else {
+                    path.moveTo(firstX, vy(pts.first().value))
+                }
+                pts.forEach { pt -> path.lineTo((pt.beat.toFloat() * beatPx).coerceIn(x0, x1), vy(pt.value)) }
+                path.lineTo(x1, vy(pts.last().value))
+                drawPath(path, col, style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+                pts.forEach { pt ->
+                    val c = Offset((pt.beat.toFloat() * beatPx).coerceIn(x0, x1), vy(pt.value))
+                    drawCircle(Color(0xFF14161D), 5.5.dp.toPx(), c)
+                    drawCircle(col, 4.dp.toPx(), c)
+                    drawCircle(Color.White, 1.6.dp.toPx(), c)
+                }
+            }
+            when (tgt.scope) {
+                ArrEnvelopeScope.CHANNEL -> {
+                    val lane = trk.mixRoute.lanes.firstOrNull { it.parameter == tgt.mixParam && it.sendBusId == sendKey }
+                    val pts = if (draftTrack == trk.index && draftClip == null) draftPoints else lane?.points.orEmpty()
+                    val base = when (tgt.mixParam) {
+                        MixParameter.FADER -> trk.volume
+                        MixParameter.PAN -> trk.pan
+                        MixParameter.SEND -> trk.mixRoute.sends.firstOrNull { it.busId == sendKey }?.level ?: 0f
+                    }
+                    drawRoundRect(curveCol.copy(alpha = 0.06f), Offset(0f, bandTop), Size(w, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
+                    drawLane(pts, base, 0f, w, if (lane?.enabled == false) p.textMuted else curveCol)
+                }
+                ArrEnvelopeScope.DEVICE -> {
+                    val lane = trk.mixRoute.deviceLanes.firstOrNull { it.slotIndex == tgt.deviceSlot && it.paramId == tgt.deviceParamId && it.matchesDevice(trk) }
+                    val pts = if (draftTrack == trk.index && draftClip == null) draftPoints else lane?.points.orEmpty()
+                    val dev = trk.devices.firstOrNull { it.slotIndex == tgt.deviceSlot }
+                    val base = dev?.parameters?.firstOrNull { it.id == tgt.deviceParamId }?.normalized() ?: 0.5f
+                    drawRoundRect(curveCol.copy(alpha = 0.06f), Offset(0f, bandTop), Size(w, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
+                    drawLane(pts, base, 0f, w, if (lane?.enabled == false) p.textMuted else curveCol)
+                }
+                ArrEnvelopeScope.CLIP -> {
+                    trk.clips.forEach { clip ->
+                        val x0 = (clip.startBeat * beatPx).toFloat()
+                        val x1 = (clip.endBeat * beatPx).toFloat()
+                        if (x1 <= 0f || x0 >= w) return@forEach
+                        val lane = clip.envelopes.firstOrNull { it.param == tgt.clipParam }
+                        val pts: List<MixPoint> = if (draftTrack == trk.index && draftClip == clip.id) {
+                            draftPoints.map { MixPoint(clip.startBeat + it.beat, it.value) }
+                        } else {
+                            lane?.points.orEmpty().map { MixPoint(clip.startBeat + it.beat, it.value) }
+                        }
+                        drawRoundRect(curveCol.copy(alpha = 0.07f), Offset(x0, bandTop), Size(x1 - x0, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
+                        drawLane(pts, 0.5f, x0, x1, curveCol.copy(alpha = 0.9f))
                     }
                 }
             }
@@ -503,7 +544,41 @@ internal fun ArrangementEnvelopeOverlay(
             drawLine(grid.copy(alpha = 0.35f), Offset(x, 0f), Offset(x, h), strokeWidth = 1f)
             b += step
         }
+        hudText?.let { text ->
+            val paint = android.graphics.Paint().apply {
+                color = android.graphics.Color.WHITE
+                textSize = 11.sp.toPx()
+                isAntiAlias = true
+                typeface = android.graphics.Typeface.MONOSPACE
+            }
+            val bw = paint.measureText(text) + 20.dp.toPx()
+            val bh = 24.dp.toPx()
+            val hx = (hudAt.x + 14.dp.toPx()).coerceIn(2f, (w - bw - 2f).coerceAtLeast(2f))
+            val hy = (hudAt.y - bh - 10.dp.toPx()).coerceIn(2f, (h - bh - 2f).coerceAtLeast(2f))
+            drawRoundRect(Color(0xF01B1D24), Offset(hx, hy), Size(bw, bh), CornerRadius(8.dp.toPx()))
+            drawRoundRect(p.accentPlay, Offset(hx, hy), Size(bw, bh), CornerRadius(8.dp.toPx()), style = Stroke(1.dp.toPx()))
+            drawContext.canvas.nativeCanvas.drawText(text, hx + 10.dp.toPx(), hy + bh * 0.68f, paint)
+        }
     }
+}
+
+private fun arrClipValueText(param: EnvelopeParamType, v: Float): String = when (param) {
+    EnvelopeParamType.PITCH_BEND -> {
+        val st = (v - 0.5f) * 24f
+        if (st >= 0f) "+%.1f st".format(st) else "%.1f st".format(st)
+    }
+    EnvelopeParamType.CLIP_GAIN -> "${(v * 200f).toInt()}%"
+    EnvelopeParamType.PAN -> {
+        val p100 = ((v * 2f - 1f) * 100f).toInt()
+        when {
+            p100 < -1 -> "L${-p100}"
+            p100 > 1 -> "R$p100"
+            else -> "C"
+        }
+    }
+    EnvelopeParamType.VOCAL_VIB_RATE -> "%.1f Hz".format(3.5f + v * 4.0f)
+    EnvelopeParamType.VOCAL_DYNAMICS -> "${((0.15f + 1.5f * v) * 100f).toInt()}%"
+    else -> "${(v * 100).toInt()}%"
 }
 
 private fun yOfArrValue(value: Float, bandTop: Float, bandBottom: Float, range: ClosedFloatingPointRange<Float>): Float {
@@ -566,7 +641,20 @@ internal fun ArrangementEnvelopeBar(
             dev.parameters.take(64).forEach { pm ->
                 add(EnvParamChoice(
                     "dev:${dev.slotIndex}:${pm.id}", pm.name, section,
-                    hasPoints = selectedTrack?.mixRoute?.deviceLanes?.any { it.slotIndex == dev.slotIndex && it.paramId == pm.id && it.points.isNotEmpty() } == true
+                    hasPoints = selectedTrack?.mixRoute?.deviceLanes?.any { it.slotIndex == dev.slotIndex && it.paramId == pm.id && it.points.isNotEmpty() && it.matchesDevice(selectedTrack) } == true
+                ))
+            }
+        }
+        val st = selectedTrack
+        if (st != null) {
+            st.mixRoute.deviceLanes.filter { !it.matchesDevice(st) }.forEach { dl ->
+                val name = dl.deviceName.ifBlank { if (isZh) "未知设备" else "Unknown device" }
+                val pn = dl.paramName.ifBlank { "#${dl.paramId}" }
+                add(EnvParamChoice(
+                    "dormant:${dl.slotIndex}:${dl.paramId}:${dl.deviceKey}",
+                    if (isZh) "未连接 · $name · $pn（点按删除）" else "Offline · $name · $pn (tap to delete)",
+                    if (isZh) "未连接的自动化" else "Offline automation",
+                    hasPoints = dl.points.isNotEmpty()
                 ))
             }
         }
@@ -583,7 +671,7 @@ internal fun ArrangementEnvelopeBar(
     val pointCount = when (ui.scope) {
         ArrEnvelopeScope.CHANNEL -> activeLane?.points?.size ?: 0
         ArrEnvelopeScope.CLIP -> clipLaneCount
-        ArrEnvelopeScope.DEVICE -> selectedTrack?.mixRoute?.deviceLanes?.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId }?.points?.size ?: 0
+        ArrEnvelopeScope.DEVICE -> selectedTrack?.mixRoute?.deviceLanes?.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId && it.matchesDevice(selectedTrack) }?.points?.size ?: 0
     }
 
     EnvelopeParamBar(
@@ -596,6 +684,16 @@ internal fun ArrangementEnvelopeBar(
                     rest == "FADER" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.FADER, sendBusId = null))
                     rest == "PAN" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.PAN, sendBusId = null))
                     rest.startsWith("SEND:") -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.SEND, sendBusId = rest.removePrefix("SEND:")))
+                }
+            } else if (c.id.startsWith("dormant:")) {
+                val rest = c.id.removePrefix("dormant:")
+                val slot = rest.substringBefore(":").toIntOrNull()
+                val afterSlot = rest.substringAfter(":", "")
+                val pid = afterSlot.substringBefore(":").toIntOrNull()
+                val key = afterSlot.substringAfter(":", "")
+                val st = selectedTrack
+                if (st != null && slot != null && pid != null) {
+                    onDeviceLanes(st.index, st.mixRoute.deviceLanes.filterNot { it.slotIndex == slot && it.paramId == pid && it.deviceKey == key })
                 }
             } else if (c.id.startsWith("dev:")) {
                 val parts = c.id.removePrefix("dev:").split(":")
@@ -632,4 +730,21 @@ internal fun ArrangementEnvelopeBar(
         onInfoHint = onInfoHint,
         iconLeadingWidth = 46.dp
     )
+}
+
+
+private fun formatMixValue(parameter: MixParameter, value: Float): String = when (parameter) {
+    MixParameter.FADER -> {
+        val db = if (value <= 0.001f) null else 20.0 * kotlin.math.log10(value.toDouble())
+        if (db == null) "-∞" else "%+.1f dB".format(db)
+    }
+    MixParameter.PAN -> {
+        val v = (value * 100).roundToInt()
+        when {
+            v == 0 -> "C"
+            v < 0 -> "L${-v}"
+            else -> "R$v"
+        }
+    }
+    MixParameter.SEND -> "${(value * 100).roundToInt()}%"
 }

@@ -17,7 +17,7 @@ data class ProjectDecodeReport(
 object ProjectSerializer {
 
     const val CURRENT_SCHEMA_VERSION = 8
-    const val APP_VERSION_TAG = "0.5.0dev45"
+    const val APP_VERSION_TAG = "0.5.0dev46"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
@@ -303,7 +303,7 @@ object ProjectSerializer {
         "lanes" to r.lanes.map { l -> mapOf("param" to l.parameter.name,"send" to l.sendBusId,"read" to l.enabled,"points" to l.points.map { listOf(it.beat,it.value) }) },
         "detectors" to r.detectors.map { mapOf("busId" to it.busId,"slot" to it.slot,"gain" to it.gain,"pre" to it.preFader) },
         "sends" to r.sends.map { mapOf("busId" to it.busId, "level" to it.level, "preFader" to it.preFader, "pan" to it.pan) },
-        "deviceLanes" to r.deviceLanes.map { l -> mapOf("slot" to l.slotIndex, "param" to l.paramId, "read" to l.enabled, "points" to l.points.map { listOf(it.beat, it.value) }) }))
+        "deviceLanes" to r.deviceLanes.map { l -> mapOf("slot" to l.slotIndex, "param" to l.paramId, "read" to l.enabled, "key" to l.deviceKey, "pname" to l.paramName, "dname" to l.deviceName, "points" to l.points.map { listOf(it.beat, it.value) }) }))
 
     private fun decodeRoute(raw: Any?): MixRoute {
         val r = raw as? Map<*, *> ?: return MixRoute()
@@ -322,7 +322,7 @@ object ProjectSerializer {
             val l = item as Map<*, *>
             DeviceParamLane(l["slot"].asInt(-1), l["param"].asInt(-1), (l["points"] as? List<*>).orEmpty().map { pair ->
                 val pt = pair as List<*>; MixPoint((pt[0] as Number).toDouble(), (pt[1] as Number).toFloat())
-            }, l["read"].asBool(true))
+            }, l["read"].asBool(true), (l["key"] as? String).orEmpty(), (l["pname"] as? String).orEmpty(), (l["dname"] as? String).orEmpty())
         })
     }
 

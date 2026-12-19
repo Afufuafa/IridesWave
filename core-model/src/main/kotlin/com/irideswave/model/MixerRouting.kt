@@ -15,7 +15,15 @@ data class DeviceParamLane(
     val slotIndex: Int,
     val paramId: Int,
     val points: List<MixPoint> = emptyList(),
-    val enabled: Boolean = true
+    val enabled: Boolean = true,
+    /** Identity of the device this lane belongs to (pluginId|packageName|sourcePath). A lane whose
+     *  device no longer occupies [slotIndex] is dormant: kept in the project, not evaluated, and
+     *  automatically re-attached when the same device is loaded into that slot again. */
+    val deviceKey: String = "",
+    /** Parameter name snapshot — a safety check against param ids that change across plugin versions. */
+    val paramName: String = "",
+    /** Device display name snapshot for the dormant-lane UI. */
+    val deviceName: String = ""
 ) {
     fun sample(beat: Double): Float? {
         if (!enabled || points.isEmpty() || !beat.isFinite()) return null
@@ -47,7 +55,7 @@ object MixerRouting {
         if (ids.size != buses.size || ids.any { it.isBlank() }) return null
         val byId = buses.associateBy { it.id }
         fun destinations(r: MixRoute) = listOfNotNull(r.output) + r.sends.map { it.busId } + r.detectors.map { it.busId }
-        fun valid(r: MixRoute) = r.deviceLanes.distinctBy { it.slotIndex to it.paramId }.size == r.deviceLanes.size &&
+        fun valid(r: MixRoute) = r.deviceLanes.distinctBy { Triple(it.slotIndex, it.deviceKey, it.paramId) }.size == r.deviceLanes.size &&
             r.deviceLanes.all { dl -> dl.slotIndex in 0..7 && dl.points.size <= 4096 && dl.points.all { it.beat.isFinite() && it.beat >= 0.0 && it.value in 0f..1f } && dl.points.zipWithNext().all { (a, b) -> b.beat > a.beat } } &&
             r.trim.isFinite() && r.trim in 0f..4f &&
             r.lanes.distinctBy { it.parameter to it.sendBusId }.size == r.lanes.size && r.lanes.all { it.valid(r.sends.map { s -> s.busId }.toSet()) } &&

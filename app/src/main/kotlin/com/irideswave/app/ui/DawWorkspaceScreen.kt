@@ -523,6 +523,9 @@ fun DawWorkspaceScreen(
                         val prev = deviceLaneApplied[key]
                         if (prev == null || kotlin.math.abs(prev - v) > 0.0005f) {
                             val dev = t.devices.firstOrNull { it.slotIndex == lane.slotIndex } ?: return@forEach
+                            // Dormant lanes (device replaced) never apply to the new device in that slot.
+                            if (lane.deviceKey.isNotEmpty() && dev.laneDeviceKey() != lane.deviceKey) return@forEach
+                            if (lane.paramName.isNotEmpty() && dev.parameters.firstOrNull { it.id == lane.paramId }?.name != lane.paramName) return@forEach
                             val pm = dev.parameters.firstOrNull { it.id == lane.paramId } ?: return@forEach
                             val actual = pm.minValue + v * (pm.maxValue - pm.minValue)
                             engine.setDeviceParameterWithGroups(project, t.index, lane.slotIndex, lane.paramId, actual)

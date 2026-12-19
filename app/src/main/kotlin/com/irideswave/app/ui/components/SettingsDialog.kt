@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev46",
+                                                notes = if (isZh) {
+                                                    "设备自动化休眠恢复 + 绘制对齐：① 设备参数自动化绑定设备身份（pluginId+包名+路径，另存参数名/设备名）：换设备或移除设备时旧曲线进入休眠（保留、不求值、不套到新设备），同一设备重新加载到该槽位时自动恢复；参数菜单末尾列出「未连接的自动化」可逐条删除。② 轨道自动化绘制与片段自动化一致：0/50/100% 参考细线、第一个点之前虚线（手动/基准值）并竖线连到首点、末点之后实线延续、节点深色外圈+白芯。③ 拖动点时在指针旁显示参数数值浮层（音量 dB、声像 L/R、发送 %、片段参数与钢琴卷帘同格式、设备 %）。"
+                                                } else {
+                                                    "Dormant device automation + drawing parity: 1) Device-parameter lanes now carry device identity (pluginId+package+path plus param/device name): when the device in the slot changes or is removed the old curve goes dormant (kept, not evaluated, not applied to the new device) and re-attaches automatically when the same device returns to that slot; a section at the end of the parameter menu lists offline lanes with tap-to-delete. 2) Arrangement automation drawing now matches clip automation: 0/50/100% hairlines, dashed guide before the first point at the manual/base value with a vertical link to the first node, a solid continuation after the last point, and dark-ring white-core nodes. 3) While dragging a point a floating value HUD appears next to the pointer (volume dB, pan L/R, send %, clip params formatted like the piano roll, device %)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev45",
                                                 notes = if (isZh) {
                                                     "片段包络参数按轨道过滤：滤波截止 / 滤波共振 / 波表形态只在轨道装有波表合成器（设备含 Cutoff / OSC1 Morph）时列出；SF2 采样音源轨道不再出现「波表形态」等无关参数；旧工程里已有的滤波类包络仍会列出以便查看与删除；人声轨照常带歌声参数。"
