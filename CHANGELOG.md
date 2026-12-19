@@ -2,6 +2,12 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev53] - 2026-12-20
+### 力度车道可全折叠 + 编曲窗自动化图层被裁剪
+- 钢琴卷帘底部参数/力度车道最小高度从 28dp 改为 **0dp**（`safeVelHeightDp`、拖拽、提交三处 `coerceIn(0f,180f)`），拖到 0 即完全折叠，保留拖拽分隔条，拖回即恢复（高度仍由设置记忆）。
+- 编曲窗自动化 overlay 的 `Box` 加 `clipToBounds()`：此前 Canvas 未裁剪，滚动到视口外的轨道的曲线/0-50-100% 参考线/主题色底带会画到时间轴标尺与编曲窗工具栏之上；现在只裁剪在泳道视口内。
+- 版本号 `0.5.0dev53`（versionCode 105）。
+
 ## [0.5.0dev52] - 2026-12-20
 ### 修复：旧设备车道换设备继承 + 钢琴卷帘底部参数菜单未跟随上下文
 - `DeviceParamLane.deviceKey` 为空的旧车道（dev46 之前保存的）此前 `matchesDevice` 返回 true 会套到任意设备上。现在 `matchesDevice` 对空 key 一律 false；`MixerRouting.migrateLegacyDeviceLanes` 在载入（`migrateGroupTracks` 结尾）把空 key 车道一次性绑定到当时该槽位的设备（填 deviceKey/paramName/deviceName）；槽位当时没有设备则写入不匹配的 `legacy-unbound|slot|param` 占位 key，保持休眠（在「未连接的自动化」中可删除）。

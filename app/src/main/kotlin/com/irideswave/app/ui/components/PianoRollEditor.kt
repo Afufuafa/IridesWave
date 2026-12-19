@@ -394,7 +394,7 @@ fun PianoRollEditor(
     val keyAxisWidth = if (foldMode == PianoFoldMode.ALL) 48.dp else 54.dp
     val rulerHeight = 28.dp
     var draggingVelHeightDp by remember { mutableStateOf<Float?>(null) }
-    val safeVelHeightDp = (draggingVelHeightDp ?: velocityLaneHeightDp).coerceIn(28f, 180f)
+    val safeVelHeightDp = (draggingVelHeightDp ?: velocityLaneHeightDp).coerceIn(0f, 180f)
 
     // Infinite Song-Timeline Expansion (decoupled from playheadBeat to avoid 60Hz recomposition!)
     val contentMaxBeat = remember(clip, sameTrackOtherClips, ghostNotesSongTimeline) {
@@ -3639,12 +3639,12 @@ fun PianoRollEditor(
                         onDragDeltaPx = { deltaPx ->
                             val deltaDp = with(density) { (-deltaPx).toDp().value }
                             val base = draggingVelHeightDp ?: currentVelHeight
-                            draggingVelHeightDp = (base + deltaDp).coerceIn(28f, 180f)
+                            draggingVelHeightDp = (base + deltaDp).coerceIn(0f, 180f)
                         },
                         onDragEnd = {
                             val finalH = draggingVelHeightDp
                             if (finalH != null) {
-                                velResizeCb(finalH.coerceIn(28f, 180f))
+                                velResizeCb(finalH.coerceIn(0f, 180f))
                             }
                             draggingVelHeightDp = null
                         }

@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev53",
+                                                notes = if (isZh) {
+                                                    "① 钢琴卷帘底部力度/参数车道现在可以完全拖到 0 折叠（保留分隔条可拖回）；② 修复轨道自动化的曲线、参考线和主题色底带穿出到时间轴与编曲窗工具栏之上的问题（overlay 加裁剪）。"
+                                                } else {
+                                                    "1) The piano roll bottom velocity/parameter lane can now be dragged fully to 0 to collapse (the splitter handle remains to drag it back); 2) fixed automation curves, guide lines and tinted bands spilling over the timeline ruler and arrangement toolbar (the overlay is now clipped to the lane viewport)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev52",
                                                 notes = if (isZh) {
                                                     "修复两个问题：① 换设备时自动化曲线又继承到新设备：早于设备标识（deviceKey）的旧车道在载入时现在会绑定到当时的设备，之后换设备只进入休眠、不会套到新参数上；② 钢琴卷帘非包络模式下底部参数框的参数下拉没有跟随上下文列表（还显示硬编码的旧全集），现在与包络模式一致：SF2 轨不再出现波表/滤波参数，人声轨保留歌声参数。"

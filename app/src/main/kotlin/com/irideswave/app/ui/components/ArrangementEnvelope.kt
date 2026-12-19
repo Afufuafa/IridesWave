@@ -40,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -292,7 +293,10 @@ internal fun ArrangementEnvelopeOverlay(
     val onClipLatest by rememberUpdatedState(onClipEnvelopes)
     val onDeviceLatest by rememberUpdatedState(onDeviceLanes)
 
-    Box(modifier) {
+    // Clip the overlay to the lane viewport: otherwise rows outside the visible area (and the
+    // guide/theme background drawn for them) spill over the timeline ruler and the arrangement
+    // toolbar above it.
+    Box(modifier.clipToBounds()) {
     Canvas(
         Modifier.matchParentSize()
             .pointerInput(ui, beatPx, rowPx) {
