@@ -3740,9 +3740,22 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeAnalyzeAudioToVocal(
 
 static jboolean bounceOfflineWavImpl(
     JNIEnv* env, jlong handle, jstring outputPath,
-    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth, int tap=-1, double tailSeconds=.6) {
+    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth, jdoubleArray deviceAutomation = nullptr, int tap=-1, double tailSeconds=.6) {
     auto h = fromHandle(handle);
     if (!h || !outputPath) return JNI_FALSE;
+    // Optional device-parameter automation table (offline bounce): repeated
+    //   [trackIndex, slotIndex, paramId, n, (beat, value) * n]
+    // Values are already mapped to the parameter's real range by the caller. Before the first
+    // point the manual value wins (nothing is written); after the last point the value holds.
+    std::vector<double> autoData;
+    if (deviceAutomation != nullptr) {
+        const jsize autoLen = env->GetArrayLength(deviceAutomation);
+        if (autoLen > 0) {
+            autoData.resize(static_cast<size_t>(autoLen));
+            env->GetDoubleArrayRegion(deviceAutomation, 0, autoLen, autoData.data());
+        }
+    }
+    const std::vector<double>* autoPtr = autoData.empty() ? nullptr : &autoData;
 
     const char* pathStr = env->GetStringUTFChars(outputPath, nullptr);
     if (!pathStr) return JNI_FALSE;
@@ -3804,6 +3817,44 @@ static jboolean bounceOfflineWavImpl(
         if(written==programFrames)h->engine.beginOfflineTail();
         const auto untilBoundary=written<programFrames ? programFrames-written : remaining;
         const int32_t chunk=static_cast<int32_t>(std::min<int64_t>(untilBoundary,kBlock));
+        if (autoPtr != nullptr) {
+            const double beatNow = static_cast<double>(written) / static_cast<double>(sr) * safeBpm / 60.0;
+            size_t ai = 0;
+            while (ai + 4 <= autoPtr->size()) {
+                const int aTrack = static_cast<int>((*autoPtr)[ai]);
+                const int aSlot = static_cast<int>((*autoPtr)[ai + 1]);
+                const int aParam = static_cast<int>((*autoPtr)[ai + 2]);
+                const int aN = static_cast<int>((*autoPtr)[ai + 3]);
+                ai += 4;
+                if (aN < 0 || ai + static_cast<size_t>(aN) * 2 > autoPtr->size()) break;
+                if (aN > 0) {
+                    double aValue = -1.0;
+                    const double firstBeat = (*autoPtr)[ai];
+                    if (beatNow >= firstBeat) {
+                        const double lastBeat = (*autoPtr)[ai + static_cast<size_t>(aN - 1) * 2];
+                        if (beatNow >= lastBeat) {
+                            aValue = (*autoPtr)[ai + static_cast<size_t>(aN - 1) * 2 + 1];
+                        } else {
+                            double prevBeat = firstBeat;
+                            double prevVal = (*autoPtr)[ai + 1];
+                            for (int k = 1; k < aN; ++k) {
+                                const double b = (*autoPtr)[ai + static_cast<size_t>(k) * 2];
+                                const double v = (*autoPtr)[ai + static_cast<size_t>(k) * 2 + 1];
+                                if (beatNow < b) {
+                                    const double span = std::max(1e-9, b - prevBeat);
+                                    aValue = prevVal + (v - prevVal) * ((beatNow - prevBeat) / span);
+                                    break;
+                                }
+                                prevBeat = b;
+                                prevVal = v;
+                            }
+                        }
+                    }
+                    if (aValue >= 0.0) h->engine.setDeviceParameter(aTrack, aSlot, aParam, static_cast<float>(aValue));
+                }
+                ai += static_cast<size_t>(aN) * 2;
+            }
+        }
         h->engine.renderInterleaved(floatBuf.data(), chunk);
         const int32_t sampleCount = chunk * 2;
         if (bitsPerSample == 32) {
@@ -3846,7 +3897,7 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWav(
 
 JNIEXPORT jboolean JNICALL
 Java_com_irideswave_engine_IridesAudioEngine_nativeBounceMixTap(JNIEnv* env,jobject,jlong handle,jstring path,jdouble bpm,jdouble beats,jint rate,jint depth,jint tap,jdouble tail) {
-    return bounceOfflineWavImpl(env,handle,path,bpm,beats,rate,depth,tap,tail);
+    return bounceOfflineWavImpl(env,handle,path,bpm,beats,rate,depth,nullptr,tap,tail);
 }
 
 JNIEXPORT jboolean JNICALL
@@ -3854,6 +3905,13 @@ Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWavEx(
     JNIEnv* env, jobject, jlong handle, jstring outputPath,
     jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth) {
     return bounceOfflineWavImpl(env, handle, outputPath, bpm, durationBeats, sampleRate, bitDepth);
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_irideswave_engine_IridesAudioEngine_nativeBounceOfflineWavExAuto(
+    JNIEnv* env, jobject, jlong handle, jstring outputPath,
+    jdouble bpm, jdouble durationBeats, jint sampleRate, jint bitDepth, jdoubleArray deviceAutomation) {
+    return bounceOfflineWavImpl(env, handle, outputPath, bpm, durationBeats, sampleRate, bitDepth, deviceAutomation);
 }
 
 } // extern "C"

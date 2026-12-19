@@ -3005,6 +3005,30 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     }
 
     private external fun nativeBounceMixTap(handle:Long,path:String,bpm:Double,beats:Double,rate:Int,depth:Int,tap:Int,tail:Double):Boolean
+    private external fun nativeBounceOfflineWavExAuto(handle: Long, path: String, bpm: Double, beats: Double, sampleRate: Int, bitDepth: Int, automation: DoubleArray): Boolean
+
+    /**
+     * Device-parameter automation for the offline bounce: repeated
+     * [trackIndex, slotIndex, paramId, n, (beat, value) * n] using the parameter's real range.
+     * Dormant lanes (device replaced / param name changed) are skipped, matching live playback.
+     */
+    private fun buildOfflineDeviceAutomation(project: DawProjectModel): DoubleArray {
+        val out = ArrayList<Double>()
+        project.tracks.forEach { t ->
+            t.mixRoute.deviceLanes.forEach { lane ->
+                if (!lane.enabled || lane.points.isEmpty()) return@forEach
+                val dev = t.devices.firstOrNull { it.slotIndex == lane.slotIndex } ?: return@forEach
+                if (lane.deviceKey.isNotEmpty() && "${dev.pluginId}|${dev.packageName}|${dev.sourcePath}" != lane.deviceKey) return@forEach
+                val pm = dev.parameters.firstOrNull { it.id == lane.paramId } ?: return@forEach
+                if (lane.paramName.isNotEmpty() && pm.name != lane.paramName) return@forEach
+                val span = pm.maxValue - pm.minValue
+                out.add(t.index.toDouble()); out.add(lane.slotIndex.toDouble()); out.add(lane.paramId.toDouble())
+                out.add(lane.points.size.toDouble())
+                lane.points.forEach { pt -> out.add(pt.beat); out.add((pm.minValue + pt.value * span).toDouble()) }
+            }
+        }
+        return out.toDoubleArray()
+    }
 
     suspend fun renderProjectToWav(
         project: DawProjectModel,
@@ -3019,7 +3043,12 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         try {
             outputFile.parentFile?.mkdirs()
             loadProjectIntoHandle(offlineHandle, project, offlineSync = true)
-            nativeBounceOfflineWavEx(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate, bitDepth)
+            val offlineAuto = buildOfflineDeviceAutomation(project)
+            if (offlineAuto.isNotEmpty()) {
+                nativeBounceOfflineWavExAuto(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate, bitDepth, offlineAuto)
+            } else {
+                nativeBounceOfflineWavEx(offlineHandle, outputFile.absolutePath, project.bpm, durationBeats, sampleRate, bitDepth)
+            }
         } finally {
             nativeDestroy(offlineHandle)
         }

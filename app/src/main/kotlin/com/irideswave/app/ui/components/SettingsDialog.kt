@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev51",
+                                                notes = if (isZh) {
+                                                    "设备参数自动化接入离线导出：离线渲染（WAV/MP3/M4A/FLAC 导出）现在会在每个渲染块按拍对启用的设备参数车道做线性插值并写入引擎，首点前用手动值、末点后保持末值；休眠/设备不匹配的车道不参与。"
+                                                } else {
+                                                    "Device-parameter automation now applies to offline export: the offline bounce interpolates enabled device lanes per block at the current beat and writes them to the engine (manual value before the first point, holds the last value after it); dormant or device-mismatched lanes are skipped."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev50",
                                                 notes = if (isZh) {
                                                     "钢琴卷帘包络模式的参数菜单新增「设备 · 设备名 · 参数」段：选中后在当前 clip 的时间窗里显示并编辑轨道设备参数自动化（与编曲窗同一份 deviceLanes，改一处另一处同步），支持加点/拖点/双击删除/手绘，HUD 显示设备参数名与百分比。"

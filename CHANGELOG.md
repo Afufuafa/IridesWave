@@ -2,6 +2,13 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev51] - 2026-12-20
+### 设备参数自动化接入离线导出
+- 原生 `bounceOfflineWavImpl` 新增可选的设备参数自动化表（重复 `[trackIndex, slotIndex, paramId, n, (beat,value)*n]`）：离线 bounce 每个 512 帧块开始时按当前拍（由已写帧数推算）线性插值并调用 `engine.setDeviceParameter`；首点前不写（手动值生效），末点后保持末值。
+- 新增 JNI `nativeBounceOfflineWavExAuto(handle, path, bpm, beats, sr, depth, automation)`；`nativeBounceMixTap` 调用已同步新签名（传 nullptr，不含自动化）。
+- Kotlin `IridesAudioEngine.renderProjectToWav` 新增 `buildOfflineDeviceAutomation(project)`：把每条启用的设备车道（跳过休眠/设备不匹配/参数名不符的）按 `ParameterModel.minValue..maxValue` 映射成真实值，有数据时走 `nativeBounceOfflineWavExAuto`，否则仍走原路径。`renderProjectToFormat`（WAV/MP3/M4A/FLAC）共用该函数，因此都覆盖。
+- 版本号 `0.5.0dev51`（versionCode 103）。
+
 ## [0.5.0dev50] - 2026-12-20
 ### 钢琴卷帘里的设备参数自动化视图（同一份 deviceLanes 的第二个可编辑视图）
 - 钢琴卷帘 ENVELOPE 模式的参数菜单追加「设备 · <设备名> · 参数」段（来自 `trk.devices[*].parameters`，id `dev:<slot>:<paramId>`）；选中后包络区显示**当前 clip 时间窗内**的轨道设备参数车道点（绝对拍 − clip.startBeat 换算成 clip 相对拍），编辑（加点/拖点/双击删除/手绘）写回 `MixRoute.deviceLanes` 的同一份数据（回调 `onDeviceLanePoints` → `commitProject("Device Automation")`），与编曲窗自动化实时一致。
