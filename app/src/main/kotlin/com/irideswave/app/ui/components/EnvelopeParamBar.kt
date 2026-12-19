@@ -15,7 +15,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.Gesture
 import androidx.compose.material.icons.filled.ShowChart
+import androidx.compose.material.icons.filled.Timeline
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
@@ -57,6 +59,9 @@ internal fun EnvelopeParamBar(
     paramLabel: String,
     choices: List<EnvParamChoice>,
     onPickParam: (EnvParamChoice) -> Unit,
+    freehand: Boolean,
+    onFreehandChange: (Boolean) -> Unit,
+    gridLabel: String,
     pointCount: Int,
     onClear: (() -> Unit)?,
     onInfoHint: (String) -> Unit,
@@ -125,6 +130,38 @@ internal fun EnvelopeParamBar(
                                 onClick = { menuOpen = false; onPickParam(choice) }
                             )
                         }
+                    }
+                }
+
+                // Sub-mode: control points vs freehand draw — icon-only buttons (no text labels).
+                Row(
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(StudioRoundedShape(13.dp))
+                        .background(p.bgSurface)
+                        .padding(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconToolButton(
+                        active = !freehand,
+                        activeColor = p.accentPlay,
+                        width = 25.dp,
+                        height = 22.dp,
+                        cornerRadius = 11.dp,
+                        onClick = { onFreehandChange(false); onInfoHint(s.envSubPoints) }
+                    ) { fg ->
+                        Icon(Icons.Default.Timeline, contentDescription = s.envSubPoints, tint = fg, modifier = Modifier.size(13.dp))
+                    }
+                    IconToolButton(
+                        active = freehand,
+                        activeColor = p.accentPlay,
+                        width = 25.dp,
+                        height = 22.dp,
+                        cornerRadius = 11.dp,
+                        onClick = { onFreehandChange(true); onInfoHint("${s.envSubDraw} · $gridLabel") }
+                    ) { fg ->
+                        Icon(Icons.Default.Gesture, contentDescription = s.envSubDraw, tint = fg, modifier = Modifier.size(13.dp))
                     }
                 }
 

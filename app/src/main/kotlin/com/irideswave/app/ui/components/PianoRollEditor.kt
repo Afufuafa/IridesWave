@@ -2241,7 +2241,7 @@ fun PianoRollEditor(
                                                 var lastDrawnBeat = startRelBeat.coerceIn(0.0, clipLen)
                                                 var lastDrawnVal = yToEnvValForParam(envParam, lastDrawnBeat, downPos.y)
 
-                                                if (!initiallySuppressed) {
+                                                if (subMode == EnvelopeSubMode.POINTS && !initiallySuppressed) {
                                                     val hitRadiusPx = 22.dp.toPx()
                                                     draggedPtIndex = workingPoints.indexOfFirst { pt ->
                                                         val px = ((c0.startBeat + pt.beat) * beatPx).toFloat()
@@ -2263,7 +2263,7 @@ fun PianoRollEditor(
                                                                 isPianoTwoFingerPanning = false
                                                                 lastEnvMultiTouchEndMs = SystemClock.uptimeMillis()
                                                             } else if (!initiallySuppressed && !inMultiTouchCooldown && !multiTouchSuppressedCb() && insideActiveClip) {
-                                                                if (!moved) {
+                                                                if (subMode == EnvelopeSubMode.POINTS && !moved) {
                                                                     val tapDurationMs = SystemClock.uptimeMillis() - downUptimeMs
                                                                     if (draggedPtIndex >= 0 && maxTravelPx <= envTouchSlop) {
                                                                         val now = System.currentTimeMillis()
@@ -2350,7 +2350,7 @@ fun PianoRollEditor(
                                                         val disambiguated = (elapsedMs >= multiTouchDisambiguationMs && travelPx > 6f) ||
                                                             (elapsedMs >= 75L && travelPx > envTouchSlop * 1.45f)
 
-                                                        if (draggedPtIndex >= 0) {
+                                                        if (subMode == EnvelopeSubMode.POINTS) {
                                                             if (!moved && disambiguated) {
                                                                 if (draggedPtIndex >= 0 || insideActiveClip) {
                                                                     moved = true
@@ -2375,7 +2375,7 @@ fun PianoRollEditor(
                                                                 hadGestureCommitted = true
                                                                 updateEnvelopePoints(envParam, workingPoints)
                                                             }
-                                                        } else if (insideActiveClip) {
+                                                        } else if (subMode == EnvelopeSubMode.DRAW && insideActiveClip) {
                                                             if (!drawStarted && disambiguated) {
                                                                 drawStarted = true
                                                                 moved = true
@@ -3588,6 +3588,9 @@ fun PianoRollEditor(
                             runCatching { EnvelopeParamType.valueOf(c.id) }.getOrNull()?.let { selectedEnvParam = it }
                         },
                         pointCount = activeEnvPoints.size,
+                        freehand = envSubMode == EnvelopeSubMode.DRAW,
+                        onFreehandChange = { fh -> envSubMode = if (fh) EnvelopeSubMode.DRAW else EnvelopeSubMode.POINTS },
+                        gridLabel = gridSnap.label,
                         onClear = {
                             editStartCb()
                             updateEnvelopePoints(selectedEnvParam, emptyList())

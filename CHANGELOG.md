@@ -2,6 +2,13 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev44] - 2026-12-20
+### 控制点/手绘恢复为两种模式（图标按钮）+ 每轨独立参数 + 恢复滤波类片段参数
+- 控制点与手绘重新分开：共享 `EnvelopeParamBar` 恢复子模式切换，但改成**图标化按钮**（Timeline / Gesture 两个 IconToolButton，active=accentPlay，contentDescription = 控制点/手绘）；钢琴卷帘与编曲窗自动化手势各自按 `subMode/freehand` 分支（控制点：点空白加点、拖已有点移动、双击删除；手绘：拖动连续写入）。
+- 每轨独立参数选择：`ArrEnvelopeUi.perTrack: Map<Int, ArrEnvelopeTarget>`；overlay 按行取 `ui.targetFor(trk.index)` 绘制/命中；参数栏编辑当前选中轨道（`syncedFor`）并在切换选中轨道时载入该轨目标（`selecting`），不同轨道可以同时显示不同参数曲线。
+- 恢复 `FILTER_CUTOFF / FILTER_RESO / WAVETABLE_MORPH` 到片段自动化参数列表（片段自动化段现在含全部片段包络参数）；设备参数段仍然存在。
+- 版本号 `0.5.0dev44`（versionCode 96）。
+
 ## [0.5.0dev43] - 2026-12-20
 ### 自动化交互收口
 - 文案统一为「自动化」：模式按钮 `modeEnvelope` 中英文 → `自动化` / `Automation`；参数菜单分段改为 `轨道 · 自动化` / `片段 · 自动化` / `设备 · <设备名>`。

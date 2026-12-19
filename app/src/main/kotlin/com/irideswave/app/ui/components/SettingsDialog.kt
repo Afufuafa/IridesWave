@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev44",
+                                                notes = if (isZh) {
+                                                    "自动化调整：① 控制点与手绘恢复为两种模式，切换按钮改为图标（Timeline 控制点 / Gesture 手绘，无文字）；② 每条轨道各自记住自己的自动化参数，不同轨道可同时显示不同参数的曲线，底部参数栏显示/编辑当前选中轨道的参数；③ 滤波截止、滤波共振、波表形态恢复到片段自动化参数列表（设备参数段仍然保留）。"
+                                                } else {
+                                                    "Automation adjustments: 1) Control points and freehand are two modes again, switched by icon-only buttons (Timeline for points, Gesture for freehand). 2) Each track keeps its own automation parameter, so different tracks can show different parameter curves at once; the bottom parameter bar shows and edits the selected track's parameter. 3) Filter cutoff, resonance and wavetable morph are back in the clip automation parameter list (the device parameter section stays)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev43",
                                                 notes = if (isZh) {
                                                     "自动化交互收口：① 文案统一为「自动化」（模式按钮、菜单分段：轨道 · 自动化 / 片段 · 自动化 / 设备 · 设备名）；② 控制点与手绘合并，去掉切换 UI：点空白加点、按住空白拖动连画、拖已有点移动、双击删除，钢琴卷帘与编曲窗一致；③ 编曲窗自动化曲线与命中限制在 clip 的缩略图区域，点击 clip 标题栏直接选中该 clip；微缩轨道不参与编辑；④ 双指可竖直滚动轨道列表（横向滚动保留），不再画曲线；⑤ 自动化曲线改用强调色（同片段自动化），不再用轨道色。"

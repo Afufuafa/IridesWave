@@ -35,8 +35,8 @@ android {
         applicationId = "com.irideswave.daw"
         minSdk = libs.versions.android.minSdk.get().toInt()
         targetSdk = libs.versions.android.targetSdk.get().toInt()
-        versionCode = 95
-        versionName = "0.5.0dev43"
+        versionCode = 96
+        versionName = "0.5.0dev44"
     }
 
     signingConfigs {

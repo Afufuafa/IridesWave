@@ -272,6 +272,11 @@ fun ArrangementView(
     var beatWidthDp by remember { mutableFloatStateOf(40f) }
     // Arrangement "包络模式": draw fader/pan/send or clip envelopes directly on the track clips.
     var arrEnvUi by remember { mutableStateOf(ArrEnvelopeUi()) }
+    // Per-track automation targets: when the selected track changes, the parameter bar shows that
+    // track's stored target (each track keeps its own parameter choice).
+    LaunchedEffect(selectedTrackIndex) {
+        arrEnvUi = arrEnvUi.selecting(selectedTrackIndex)
+    }
 
     val beatsPerBar = project.beatsPerBar
     val beatStep = (4.0 / project.timeSigDenominator.coerceIn(2, 16)).coerceAtLeast(0.25)
@@ -1852,7 +1857,7 @@ fun ArrangementView(
                 project = project,
                 selectedTrack = project.tracks.getOrNull(selectedTrackIndex),
                 ui = arrEnvUi,
-                onUiChange = { arrEnvUi = it },
+                onUiChange = { arrEnvUi = it.syncedFor(selectedTrackIndex) },
                 onChannelLanes = onChangeTrackLanes,
                 onClipEnvelopes = onChangeClipEnvelopes,
                 onDeviceLanes = onChangeDeviceLanes
