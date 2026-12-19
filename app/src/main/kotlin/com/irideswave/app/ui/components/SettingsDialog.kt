@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev42",
+                                                notes = if (isZh) {
+                                                    "设备参数自动化 + 包络手势修正：① 轨道自动化新增「设备 · 设备名」参数段——合成器/SF2/任意插件的参数都能在编曲窗包络模式里画曲线（存于轨道级 deviceLanes，按绝对拍、归一化 0..1），播放时按播放头实时写入设备参数；② 片段包络只保留片段固有参数（片段增益、片段声像、弯音、发送），滤波截止/共振/波表形态改由设备参数自动化承担；③ 修正包络模式激活时手形/编辑按钮同时点亮的问题；④ 编曲窗包络手势与钢琴卷帘对齐：点空白加点、拖动移动、双击点删除、手绘写入，双指或快捷键操作时立即取消草稿并进入 380ms 冷却，不再边缩放边画曲线；⑤ 通道「推子」参数正式改名为「音量」。"
+                                                } else {
+                                                    "Device-parameter automation and envelope gesture fixes: 1) Track automation gains a Device section listing every parameter of the track's instruments, SF2 devices and plugins; curves are stored as track-level absolute normalized deviceLanes and written to the device parameter at playback time. 2) Clip envelopes now keep only clip-intrinsic parameters (clip gain, clip pan, pitch bend, sends); filter cutoff/resonance/wavetable morph moved to device automation. 3) The Hand/Edit buttons no longer stay lit while Envelope mode is active. 4) Arrangement envelope gestures match the piano roll: tap to add, drag to move, double-tap a point to delete, freehand draw; two-finger or shortcut input cancels the draft and enters a 380 ms cooldown. 5) The FADER parameter is now labelled Volume."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev41",
                                                 notes = if (isZh) {
                                                     "包络模式对齐钢琴卷帘：编曲窗的模式选择组改为 手形/编辑/包络 三个按钮（和钢琴卷帘的五模式组同款），包络模式不再另设在底部开关里；包络参数栏抽取为共享组件，钢琴卷帘与编曲窗使用同一视觉与交互（图标块、参数下拉、控制点/手绘·网格切换、点数、清除）；编曲窗参数菜单分段列出轨道自动化（推子/声像/发送→总线）与片段包络参数，且仅在包络模式激活时显示。"

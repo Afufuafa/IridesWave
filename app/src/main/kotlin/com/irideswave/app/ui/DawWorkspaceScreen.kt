@@ -508,6 +508,33 @@ fun DawWorkspaceScreen(
         loopEndBeat = project.loopEndBeat
     )
 
+    // Track-scoped device-parameter automation (absolute beats, normalized 0..1 lanes). Applied at a
+    // control rate to the engine device parameter; manual value wins before the first point.
+    val deviceLaneApplied = remember { mutableMapOf<String, Float>() }
+    LaunchedEffect(project) {
+        while (true) {
+            val tel = engine.telemetry.value
+            if (tel.playing) {
+                project.tracks.forEach { t ->
+                    t.mixRoute.deviceLanes.forEach { lane ->
+                        if (!lane.enabled || lane.points.isEmpty()) return@forEach
+                        val v = lane.sample(tel.beatPosition) ?: return@forEach
+                        val key = "${t.index}:${lane.slotIndex}:${lane.paramId}"
+                        val prev = deviceLaneApplied[key]
+                        if (prev == null || kotlin.math.abs(prev - v) > 0.0005f) {
+                            val dev = t.devices.firstOrNull { it.slotIndex == lane.slotIndex } ?: return@forEach
+                            val pm = dev.parameters.firstOrNull { it.id == lane.paramId } ?: return@forEach
+                            val actual = pm.minValue + v * (pm.maxValue - pm.minValue)
+                            engine.setDeviceParameterWithGroups(project, t.index, lane.slotIndex, lane.paramId, actual)
+                            deviceLaneApplied[key] = v
+                        }
+                    }
+                }
+            }
+            kotlinx.coroutines.delay(16)
+        }
+    }
+
     LaunchedEffect(settings.countInSoundType) {
         engine.setMetronomeSoundType(settings.countInSoundType)
     }
@@ -7435,6 +7462,10 @@ fun DawWorkspaceScreen(
                                                                 val next = project.copy(tracks = project.tracks.map { t -> if (t.index == trackIndex) t.copy(clips = t.clips.map { c -> if (c.id == clipId) c.copy(envelopes = envelopes) else c }) else t })
                                                                 commitProject(next, label = "Clip Envelope")
                                                                 engine.syncTrackDevicesInPlace(next, trackIndex)
+                                                            },
+                                                            onChangeDeviceLanes = { trackIndex, lanes ->
+                                                                val next = project.copy(tracks = project.tracks.map { t -> if (t.index == trackIndex) t.copy(mixRoute = t.mixRoute.copy(deviceLanes = lanes)) else t })
+                                                                commitProject(next, label = "Device Automation")
                                                             },
                                                             modifier = m.onGloballyPositioned { coords -> arrangementBounds = coords.boundsInRoot() }
                                                         )

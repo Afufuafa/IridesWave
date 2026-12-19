@@ -1,8 +1,12 @@
 package com.irideswave.app.ui.components
 
+import android.os.SystemClock
+
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -47,6 +51,7 @@ import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.model.ClipEnvelopeLane
 import com.irideswave.model.DawProjectModel
+import com.irideswave.model.DeviceParamLane
 import com.irideswave.model.EnvelopeParamType
 import com.irideswave.model.EnvelopePoint
 import com.irideswave.model.MidiClipModel
@@ -58,7 +63,7 @@ import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /** Scope of the arrangement envelope edit mode. */
-enum class ArrEnvelopeScope { CHANNEL, CLIP }
+enum class ArrEnvelopeScope { CHANNEL, CLIP, DEVICE }
 
 /** UI state of the arrangement "包络模式" (envelope overlay over the track clips). */
 data class ArrEnvelopeUi(
@@ -67,7 +72,10 @@ data class ArrEnvelopeUi(
     val mixParam: MixParameter = MixParameter.FADER,
     val sendBusId: String? = null,
     val clipParam: EnvelopeParamType = EnvelopeParamType.CLIP_GAIN,
-    val freehand: Boolean = false
+    val freehand: Boolean = false,
+    /** Device parameter target when scope == DEVICE (slotIndex + paramId of the track device chain). */
+    val deviceSlot: Int = -1,
+    val deviceParamId: Int = -1
 )
 
 private val vocalOnlyClipParams = setOf(
@@ -86,7 +94,7 @@ private fun arrMixRange(parameter: MixParameter): ClosedFloatingPointRange<Float
 }
 
 private fun arrMixLabel(parameter: MixParameter, isZh: Boolean): String = when (parameter) {
-    MixParameter.FADER -> if (isZh) "推子" else "Fader"
+    MixParameter.FADER -> if (isZh) "音量" else "Volume"
     MixParameter.PAN -> if (isZh) "声像" else "Pan"
     MixParameter.SEND -> if (isZh) "发送" else "Send"
 }
@@ -105,6 +113,18 @@ private fun withClipLane(clip: MidiClipModel, param: EnvelopeParamType, points: 
     else others + ClipEnvelopeLane(param, points.sortedBy { it.beat }.distinctBy { it.beat })
 }
 
+private fun withDeviceLane(track: TrackModel, slot: Int, paramId: Int, points: List<MixPoint>): List<DeviceParamLane> {
+    val others = track.mixRoute.deviceLanes.filterNot { it.slotIndex == slot && it.paramId == paramId }
+    return if (points.isEmpty()) others
+    else others + DeviceParamLane(slot, paramId, points.sortedBy { it.beat }.distinctBy { it.beat }.map { MixPoint(it.beat, it.value.coerceIn(0f, 1f)) }, true)
+}
+
+/** Clip envelope parameters that are clip-intrinsic. Device parameters (filter/morph) moved to track automation. */
+internal val clipIntrinsicEnvelopeParams: List<EnvelopeParamType> = listOf(
+    EnvelopeParamType.PITCH_BEND, EnvelopeParamType.CLIP_GAIN, EnvelopeParamType.PAN,
+    EnvelopeParamType.SEND_DELAY, EnvelopeParamType.SEND_REVERB
+)
+
 /**
  * Transparent overlay drawn over the arrangement track lanes while "包络模式" is on. It maps a
  * pointer position to the track row (and clip) under it and edits channel automation lanes
@@ -121,6 +141,8 @@ internal fun ArrangementEnvelopeOverlay(
     ui: ArrEnvelopeUi,
     onChannelLanes: (Int, List<MixLane>) -> Unit,
     onClipEnvelopes: (Int, String, List<ClipEnvelopeLane>) -> Unit,
+    onDeviceLanes: (Int, List<DeviceParamLane>) -> Unit = { _, _ -> },
+    isSuppressed: () -> Boolean = { false },
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
@@ -137,6 +159,11 @@ internal fun ArrangementEnvelopeOverlay(
     var draftTrack by remember { mutableStateOf(-1) }
     var draftClip by remember { mutableStateOf<String?>(null) }
     var draftPoints by remember { mutableStateOf<List<MixPoint>>(emptyList()) }
+    // Two-finger / shortcut suppression window (mirrors the piano roll envelope gesture) and the
+    // double-tap delete tracking.
+    var lastMultiTouchEndMs by remember { mutableStateOf(0L) }
+    var lastPointTapIndex by remember { mutableStateOf(-1) }
+    var lastPointTapMs by remember { mutableStateOf(0L) }
 
     val mixRange = arrMixRange(ui.mixParam)
     val sendKey = if (ui.mixParam == MixParameter.SEND) ui.sendBusId else null
@@ -145,217 +172,144 @@ internal fun ArrangementEnvelopeOverlay(
     val uiLatest by rememberUpdatedState(ui)
     val onChannelLatest by rememberUpdatedState(onChannelLanes)
     val onClipLatest by rememberUpdatedState(onClipEnvelopes)
+    val onDeviceLatest by rememberUpdatedState(onDeviceLanes)
 
     Canvas(
         modifier
             .pointerInput(ui, beatPx, rowPx, originY, visibleTracks) {
-                detectTapGestures(
-                    onTap = { pos ->
-                        val w = size.width.toFloat()
-                        val h = size.height.toFloat()
-                        val rowIdx = ((pos.y + originY) / rowPx).toInt()
-                        val trk = visibleTracks.getOrNull(rowIdx) ?: return@detectTapGestures
-                        val rowTop = rowIdx * rowPx - originY
-                        val bandTop = rowTop + padPx
-                        val bandBottom = rowTop + rowPx - padPx
-                        val t = ((bandBottom - pos.y) / (bandBottom - bandTop).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        val beat = (pos.x / beatPx).toDouble().coerceAtLeast(0.0)
-                        if (ui.scope == ArrEnvelopeScope.CHANNEL) {
-                            val lane = trk.mixRoute.lanes.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey }
-                            val current = lane?.points.orEmpty()
-                            val hit = current.indexOfFirst { pt ->
-                                abs(pt.beat * beatPx - pos.x) <= hitPx &&
-                                    abs(yOfArrValue(pt.value, bandTop, bandBottom, mixRange) - pos.y) <= hitPx
-                            }
-                            if (hit >= 0) return@detectTapGestures
-                            val value = arrValueAt(t, mixRange)
-                            val snapped = arrSnap(beat)
-                            val next = (current.filterNot { abs(it.beat - snapped) < 1e-6 } + MixPoint(snapped, value)).sortedBy { it.beat }
-                            if (next.size <= 4096) onChannelLatest(trk.index, withChannelLane(trk, ui.mixParam, sendKey, next))
-                        } else {
-                            val clip = trk.clips.firstOrNull { beat >= it.startBeat && beat <= it.endBeat } ?: return@detectTapGestures
-                            val rel = beat - clip.startBeat
-                            val lane = clip.envelopes.firstOrNull { it.param == ui.clipParam }
-                            val current = lane?.points.orEmpty()
-                            val hit = current.indexOfFirst { pt ->
-                                abs((clip.startBeat + pt.beat) * beatPx - pos.x) <= hitPx &&
-                                    abs(yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f) - pos.y) <= hitPx
-                            }
-                            if (hit >= 0) return@detectTapGestures
-                            val value = arrValueAt(t, 0f..1f)
-                            val snapped = arrSnap(rel).coerceIn(0.0, clip.lengthBeats)
-                            val next = (current.filterNot { abs(it.beat - snapped) < 1e-6 } + EnvelopePoint(snapped, value)).sortedBy { it.beat }
-                            if (next.size <= 4096) onClipLatest(trk.index, clip.id, withClipLane(clip, ui.clipParam, next))
-                        }
-                    },
-                    onLongPress = { pos ->
-                        val rowIdx = ((pos.y + originY) / rowPx).toInt()
-                        val trk = visibleTracks.getOrNull(rowIdx) ?: return@detectTapGestures
-                        val rowTop = rowIdx * rowPx - originY
-                        val bandTop = rowTop + padPx
-                        val bandBottom = rowTop + rowPx - padPx
-                        val beat = (pos.x / beatPx).toDouble().coerceAtLeast(0.0)
-                        if (ui.scope == ArrEnvelopeScope.CHANNEL) {
-                            val lane = trk.mixRoute.lanes.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey } ?: return@detectTapGestures
-                            val hit = lane.points.indices.minByOrNull { i ->
-                                abs(lane.points[i].beat * beatPx - pos.x) + abs(yOfArrValue(lane.points[i].value, bandTop, bandBottom, mixRange) - pos.y)
-                            }?.takeIf { i ->
-                                abs(lane.points[i].beat * beatPx - pos.x) <= hitPx && abs(yOfArrValue(lane.points[i].value, bandTop, bandBottom, mixRange) - pos.y) <= hitPx
-                            } ?: return@detectTapGestures
-                            val next = lane.points.filterIndexed { i, _ -> i != hit }
-                            onChannelLatest(trk.index, withChannelLane(trk, ui.mixParam, sendKey, next))
-                        } else {
-                            val clip = trk.clips.firstOrNull { beat >= it.startBeat && beat <= it.endBeat } ?: return@detectTapGestures
-                            val lane = clip.envelopes.firstOrNull { it.param == ui.clipParam } ?: return@detectTapGestures
-                            val hit = lane.points.indices.minByOrNull { i ->
-                                abs((clip.startBeat + lane.points[i].beat) * beatPx - pos.x) + abs(yOfArrValue(lane.points[i].value, bandTop, bandBottom, 0f..1f) - pos.y)
-                            }?.takeIf { i ->
-                                abs((clip.startBeat + lane.points[i].beat) * beatPx - pos.x) <= hitPx && abs(yOfArrValue(lane.points[i].value, bandTop, bandBottom, 0f..1f) - pos.y) <= hitPx
-                            } ?: return@detectTapGestures
-                            val next = lane.points.filterIndexed { i, _ -> i != hit }
-                            onClipLatest(trk.index, clip.id, withClipLane(clip, ui.clipParam, next))
+                awaitEachGesture {
+                    val down = awaitFirstDown(requireUnconsumed = false)
+                    val downPos = down.position
+                    val downMs = SystemClock.uptimeMillis()
+                    var suppressedGesture = (lastMultiTouchEndMs > 0 && downMs - lastMultiTouchEndMs < 380L) || isSuppressed()
+                    val rowIdx0 = ((downPos.y + originY) / rowPx).toInt()
+                    val trk0 = visibleTracks.getOrNull(rowIdx0) ?: return@awaitEachGesture
+                    val rowTop0 = rowIdx0 * rowPx - originY
+                    val bandTop0 = rowTop0 + padPx
+                    val bandBottom0 = rowTop0 + rowPx - padPx
+                    val t0 = ((bandBottom0 - downPos.y) / (bandBottom0 - bandTop0).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                    val beat0 = (downPos.x / beatPx).toDouble().coerceAtLeast(0.0)
+                    val clipTarget: MidiClipModel? = if (ui.scope == ArrEnvelopeScope.CLIP)
+                        trk0.clips.firstOrNull { beat0 >= it.startBeat && beat0 <= it.endBeat } else null
+                    if (ui.scope == ArrEnvelopeScope.CLIP && clipTarget == null) return@awaitEachGesture
+                    val xOffset = if (clipTarget != null) clipTarget.startBeat else 0.0
+                    val laneRange = when (ui.scope) {
+                        ArrEnvelopeScope.CHANNEL -> mixRange
+                        else -> 0f..1f
+                    }
+                    val basePoints: List<MixPoint> = when (ui.scope) {
+                        ArrEnvelopeScope.CHANNEL -> trk0.mixRoute.lanes.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey }?.points.orEmpty()
+                        ArrEnvelopeScope.CLIP -> clipTarget?.envelopes?.firstOrNull { it.param == ui.clipParam }?.points.orEmpty().map { MixPoint(it.beat, it.value) }
+                        ArrEnvelopeScope.DEVICE -> trk0.mixRoute.deviceLanes.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId }?.points.orEmpty()
+                    }
+                    fun hitIndexOf(pos: Offset): Int = basePoints.indices.minByOrNull { i ->
+                        abs((xOffset + basePoints[i].beat) * beatPx - pos.x) + abs(yOfArrValue(basePoints[i].value, bandTop0, bandBottom0, laneRange) - pos.y)
+                    }?.takeIf { i ->
+                        abs((xOffset + basePoints[i].beat) * beatPx - pos.x) <= hitPx && abs(yOfArrValue(basePoints[i].value, bandTop0, bandBottom0, laneRange) - pos.y) <= hitPx
+                    } ?: -1
+                    fun commitPoints(points: List<MixPoint>) {
+                        val clean = points.sortedBy { it.beat }.distinctBy { it.beat }
+                        when (ui.scope) {
+                            ArrEnvelopeScope.CHANNEL -> onChannelLatest(trk0.index, withChannelLane(trk0, ui.mixParam, sendKey, clean))
+                            ArrEnvelopeScope.CLIP -> clipTarget?.let { onClipLatest(trk0.index, it.id, withClipLane(it, ui.clipParam, clean.map { pt -> EnvelopePoint(pt.beat, pt.value) })) }
+                            ArrEnvelopeScope.DEVICE -> onDeviceLatest(trk0.index, withDeviceLane(trk0, ui.deviceSlot, ui.deviceParamId, clean))
                         }
                     }
-                )
-            }
-            .pointerInput(ui, beatPx, rowPx, originY, visibleTracks) {
-                var dragKind = 0 // 1 = channel point, 2 = clip point, 3 = freehand channel, 4 = freehand clip
-                var dragIndex = -1
-                var dragTrackIdx = -1
-                var dragClipId: String? = null
-                var strokeStart = 0.0
-                var strokeSamples = emptyList<MixPoint>()
-                var strokeBase = emptyList<MixPoint>()
-                detectDragGestures(
-                    onDragStart = { pos ->
-                        val rowIdx = ((pos.y + originY) / rowPx).toInt()
-                        val trk = visibleTracks.getOrNull(rowIdx) ?: return@detectDragGestures
-                        val rowTop = rowIdx * rowPx - originY
+                    val hitIdx = if (ui.freehand) -1 else hitIndexOf(downPos)
+                    var moved = false
+                    var working: List<MixPoint> = basePoints
+                    var startedStroke = false
+                    var strokeBase: List<MixPoint> = basePoints
+                    var strokeStartBeat = 0.0
+                    var strokeSamples: List<MixPoint> = emptyList()
+                    var hadTwoFinger = false
+                    val touchSlop = 6.dp.toPx()
+                    while (true) {
+                        val event = awaitPointerEvent()
+                        val pressed = event.changes.filter { it.pressed }
+                        if (pressed.isEmpty()) {
+                            if (!hadTwoFinger && !suppressedGesture) {
+                                if (!moved) {
+                                    val dur = SystemClock.uptimeMillis() - downMs
+                                    if (hitIdx >= 0) {
+                                        val now = System.currentTimeMillis()
+                                        if (lastPointTapIndex == hitIdx && now - lastPointTapMs < 320L) {
+                                            commitPoints(basePoints.filterIndexed { i, _ -> i != hitIdx })
+                                            lastPointTapIndex = -1; lastPointTapMs = 0L
+                                        } else {
+                                            lastPointTapIndex = hitIdx; lastPointTapMs = now
+                                        }
+                                    } else if (dur in 25L..450L) {
+                                        val relBeat = if (ui.scope == ArrEnvelopeScope.CLIP) beat0 - xOffset else beat0
+                                        val snapped = arrSnap(relBeat).let { if (ui.scope == ArrEnvelopeScope.CLIP) it.coerceIn(0.0, clipTarget!!.lengthBeats) else it }
+                                        val nv = arrValueAt(t0, laneRange)
+                                        val next = (basePoints.filterNot { abs(it.beat - snapped) < 1e-6 } + MixPoint(snapped, nv)).sortedBy { it.beat }
+                                        if (next.size <= 4096) commitPoints(next)
+                                    }
+                                } else if (moved && (startedStroke || hitIdx >= 0)) {
+                                    commitPoints(working)
+                                }
+                            }
+                            draftTrack = -1; draftClip = null; draftPoints = emptyList()
+                            break
+                        }
+                        if (pressed.size >= 2 || isSuppressed()) {
+                            if (!hadTwoFinger) {
+                                hadTwoFinger = true
+                                lastMultiTouchEndMs = SystemClock.uptimeMillis()
+                                draftTrack = -1; draftClip = null; draftPoints = emptyList()
+                            }
+                            continue
+                        }
+                        if (hadTwoFinger || suppressedGesture) {
+                            pressed.forEach { it.consume() }
+                            continue
+                        }
+                        val ch = pressed.first()
+                        val pos = ch.position
+                        if (!moved && (pos - downPos).getDistance() > touchSlop) moved = true
+                        if (!moved) continue
+                        ch.consume()
+                        val lRow = ((pos.y + originY) / rowPx).toInt()
+                        val rowTop = lRow * rowPx - originY
                         val bandTop = rowTop + padPx
                         val bandBottom = rowTop + rowPx - padPx
-                        val beat = (pos.x / beatPx).toDouble().coerceAtLeast(0.0)
                         val t = ((bandBottom - pos.y) / (bandBottom - bandTop).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        if (ui.scope == ArrEnvelopeScope.CHANNEL) {
-                            val lane = trk.mixRoute.lanes.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey }
-                            val pts = lane?.points.orEmpty()
-                            if (ui.freehand) {
-                                val snapped = arrSnap(beat)
-                                dragKind = 3
-                                dragTrackIdx = trk.index
-                                draftTrack = trk.index; draftClip = null
-                                strokeBase = pts
-                                strokeStart = snapped
-                                strokeSamples = listOf(MixPoint(snapped, arrValueAt(t, mixRange)))
-                                draftPoints = (pts.filterNot { abs(it.beat - snapped) < 1e-6 } + strokeSamples).sortedBy { it.beat }
-                            } else {
-                                dragIndex = pts.indices.minByOrNull { i ->
-                                    abs(pts[i].beat * beatPx - pos.x) + abs(yOfArrValue(pts[i].value, bandTop, bandBottom, mixRange) - pos.y)
-                                }?.takeIf { i ->
-                                    abs(pts[i].beat * beatPx - pos.x) <= hitPx && abs(yOfArrValue(pts[i].value, bandTop, bandBottom, mixRange) - pos.y) <= hitPx
-                                } ?: -1
-                                if (dragIndex >= 0) {
-                                    dragKind = 1; dragTrackIdx = trk.index
-                                    draftTrack = trk.index; draftClip = null; draftPoints = pts
-                                }
+                        val beat = (pos.x / beatPx).toDouble()
+                        if (ui.freehand) {
+                            if (!startedStroke) {
+                                startedStroke = true
+                                strokeBase = basePoints
+                                strokeStartBeat = arrSnap(if (ui.scope == ArrEnvelopeScope.CLIP) beat0 - xOffset else beat0)
+                                strokeSamples = emptyList()
                             }
-                        } else {
-                            val clip = trk.clips.firstOrNull { beat >= it.startBeat && beat <= it.endBeat } ?: return@detectDragGestures
-                            val lane = clip.envelopes.firstOrNull { it.param == ui.clipParam }
-                            val pts = lane?.points.orEmpty().map { MixPoint(it.beat, it.value) }
-                            if (ui.freehand) {
-                                val rel = arrSnap((beat - clip.startBeat).coerceIn(0.0, clip.lengthBeats))
-                                dragKind = 4; dragTrackIdx = trk.index; dragClipId = clip.id
-                                draftTrack = trk.index; draftClip = clip.id
-                                strokeBase = pts
-                                strokeStart = rel
-                                strokeSamples = listOf(MixPoint(rel, arrValueAt(t, 0f..1f)))
-                                draftPoints = (pts.filterNot { abs(it.beat - rel) < 1e-6 } + strokeSamples).sortedBy { it.beat }
-                            } else {
-                                dragIndex = pts.indices.minByOrNull { i ->
-                                    abs((clip.startBeat + pts[i].beat) * beatPx - pos.x) + abs(yOfArrValue(pts[i].value, bandTop, bandBottom, 0f..1f) - pos.y)
-                                }?.takeIf { i ->
-                                    abs((clip.startBeat + pts[i].beat) * beatPx - pos.x) <= hitPx && abs(yOfArrValue(pts[i].value, bandTop, bandBottom, 0f..1f) - pos.y) <= hitPx
-                                } ?: -1
-                                if (dragIndex >= 0) {
-                                    dragKind = 2; dragTrackIdx = trk.index; dragClipId = clip.id
-                                    draftTrack = trk.index; draftClip = clip.id; draftPoints = pts
-                                }
+                            val relBeat = if (ui.scope == ArrEnvelopeScope.CLIP) beat - xOffset else beat
+                            val snapped = arrSnap(relBeat).let { if (ui.scope == ArrEnvelopeScope.CLIP) it.coerceIn(0.0, clipTarget!!.lengthBeats) else it }
+                            val last = strokeSamples.lastOrNull()
+                            if (last == null) {
+                                strokeSamples = listOf(MixPoint(maxOf(snapped, strokeStartBeat), arrValueAt(t, laneRange)))
+                            } else if (snapped > last.beat + 1e-6) {
+                                strokeSamples = strokeSamples + MixPoint(snapped, arrValueAt(t, laneRange))
+                            } else if (snapped == last.beat) {
+                                strokeSamples = strokeSamples.dropLast(1) + MixPoint(snapped, arrValueAt(t, laneRange))
                             }
+                            val endBeat = strokeSamples.last().beat
+                            val lo = minOf(strokeStartBeat, strokeSamples.first().beat)
+                            working = (strokeBase.filter { it.beat < lo - 1e-6 || it.beat > endBeat + 1e-6 } + strokeSamples).sortedBy { it.beat }
+                        } else if (hitIdx >= 0 && hitIdx < working.size) {
+                            val relBeat = if (ui.scope == ArrEnvelopeScope.CLIP) beat - xOffset else beat
+                            val lo = if (hitIdx > 0) basePoints[hitIdx - 1].beat + 0.0625 else 0.0
+                            val hi = if (hitIdx < basePoints.lastIndex) basePoints[hitIdx + 1].beat - 0.0625
+                            else if (ui.scope == ArrEnvelopeScope.CLIP) clipTarget!!.lengthBeats else (pos.x / beatPx).toDouble().coerceAtLeast(lo) + 16.0
+                            val nb = relBeat.coerceIn(lo, maxOf(lo, hi))
+                            working = basePoints.toMutableList().also { it[hitIdx] = MixPoint(nb, arrValueAt(t, laneRange)) }
                         }
-                    },
-                    onDrag = { change, _ ->
-                        if (dragKind == 0) return@detectDragGestures
-                        change.consume()
-                        val pos = change.position
-                        val rowIdx = ((pos.y + originY) / rowPx).toInt()
-                        val trk = visibleTracks.getOrNull(rowIdx) ?: return@detectDragGestures
-                        val rowTop = rowIdx * rowPx - originY
-                        val bandTop = rowTop + padPx
-                        val bandBottom = rowTop + rowPx - padPx
-                        val beat = (pos.x / beatPx).toDouble().coerceAtLeast(0.0)
-                        val t = ((bandBottom - pos.y) / (bandBottom - bandTop).coerceAtLeast(1f)).coerceIn(0f, 1f)
-                        if (dragKind == 1 || dragKind == 3) {
-                            if (trk.index != dragTrackIdx) return@detectDragGestures
-                            if (dragKind == 1) {
-                                val pts = draftPoints.toMutableList()
-                                if (dragIndex in pts.indices) {
-                                    val lo = if (dragIndex > 0) pts[dragIndex - 1].beat + 0.0625 else 0.0
-                                    val hi = if (dragIndex < pts.lastIndex) pts[dragIndex + 1].beat - 0.0625 else (size.width / beatPx).toDouble().coerceAtLeast(lo)
-                                    pts[dragIndex] = pts[dragIndex].copy(beat = beat.coerceIn(lo, hi), value = arrValueAt(t, mixRange))
-                                    draftPoints = pts
-                                }
-                            } else {
-                                val snapped = arrSnap(beat)
-                                val last = strokeSamples.lastOrNull()
-                                if (last == null || snapped > last.beat + 1e-6) strokeSamples = strokeSamples + MixPoint(snapped, arrValueAt(t, mixRange))
-                                else if (last.beat == snapped) strokeSamples = strokeSamples.dropLast(1) + MixPoint(snapped, arrValueAt(t, mixRange))
-                                val end = strokeSamples.last().beat
-                                draftPoints = (strokeBase.filter { it.beat < strokeStart - 1e-6 || it.beat > end + 1e-6 } + strokeSamples).sortedBy { it.beat }
-                            }
-                        } else {
-                            if (trk.index != dragTrackIdx) return@detectDragGestures
-                            val clip = trk.clips.firstOrNull { it.id == dragClipId } ?: return@detectDragGestures
-                            val rel = (beat - clip.startBeat).coerceIn(0.0, clip.lengthBeats)
-                            if (dragKind == 2) {
-                                val pts = draftPoints.toMutableList()
-                                if (dragIndex in pts.indices) {
-                                    val lo = if (dragIndex > 0) pts[dragIndex - 1].beat + 0.0625 else 0.0
-                                    val hi = if (dragIndex < pts.lastIndex) pts[dragIndex + 1].beat - 0.0625 else clip.lengthBeats
-                                    pts[dragIndex] = pts[dragIndex].copy(beat = rel.coerceIn(lo, hi), value = arrValueAt(t, 0f..1f))
-                                    draftPoints = pts
-                                }
-                            } else {
-                                val snapped = arrSnap(rel).coerceIn(0.0, clip.lengthBeats)
-                                val last = strokeSamples.lastOrNull()
-                                if (last == null || snapped > last.beat + 1e-6) strokeSamples = strokeSamples + MixPoint(snapped, arrValueAt(t, 0f..1f))
-                                else if (last.beat == snapped) strokeSamples = strokeSamples.dropLast(1) + MixPoint(snapped, arrValueAt(t, 0f..1f))
-                                val end = strokeSamples.last().beat
-                                draftPoints = (strokeBase.filter { it.beat < strokeStart - 1e-6 || it.beat > end + 1e-6 } + strokeSamples).sortedBy { it.beat }
-                            }
-                        }
-                    },
-                    onDragEnd = {
-                        val trk = trackByIndexLatest[dragTrackIdx]
-                        if (dragKind != 0 && trk != null) {
-                            val finalPts = draftPoints
-                            if (dragKind == 1 || dragKind == 3) {
-                                onChannelLatest(trk.index, withChannelLane(trk, ui.mixParam, sendKey, finalPts))
-                            } else {
-                                val clipId = dragClipId
-                                val clip = trk.clips.firstOrNull { it.id == clipId }
-                                if (clip != null && clipId != null) {
-                                    onClipLatest(trk.index, clipId, withClipLane(clip, ui.clipParam, finalPts.map { EnvelopePoint(it.beat, it.value) }))
-                                }
-                            }
-                        }
-                        draftTrack = -1; draftClip = null; draftPoints = emptyList()
-                        dragKind = 0; dragIndex = -1
-                    },
-                    onDragCancel = {
-                        draftTrack = -1; draftClip = null; draftPoints = emptyList()
-                        dragKind = 0; dragIndex = -1
+                        draftTrack = trk0.index
+                        draftClip = clipTarget?.id
+                        draftPoints = working
                     }
-                )
+                    draftTrack = -1; draftClip = null; draftPoints = emptyList()
+                }
             }
     ) {
         val w = size.width
@@ -371,7 +325,28 @@ internal fun ArrangementEnvelopeOverlay(
             if (bandBottom <= bandTop) continue
             val color = Color(trk.colorHex.toInt())
             if (trk.index == trk.index && false) { /* placeholder to keep structure clear */ }
-            if (ui.scope == ArrEnvelopeScope.CHANNEL) {
+            if (ui.scope == ArrEnvelopeScope.DEVICE) {
+                val lane = trk.mixRoute.deviceLanes.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId }
+                val pts: List<MixPoint> = if (draftTrack == trk.index && draftClip == null) draftPoints else lane?.points.orEmpty()
+                val laneColor = if (lane?.enabled == false) p.textMuted else color
+                drawRoundRect(color.copy(alpha = 0.06f), Offset(0f, bandTop), Size(w, bandBottom - bandTop), CornerRadius(3.dp.toPx()))
+                if (pts.isEmpty()) {
+                    val mid = (bandTop + bandBottom) / 2f
+                    drawLine(laneColor.copy(alpha = 0.5f), Offset(0f, mid), Offset(w, mid), strokeWidth = 1.5f,
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(6f, 6f)))
+                } else {
+                    val path = Path()
+                    path.moveTo(pts.first().beat.toFloat() * beatPx, yOfArrValue(pts.first().value, bandTop, bandBottom, 0f..1f))
+                    pts.forEach { pt -> path.lineTo(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f)) }
+                    path.lineTo(w, yOfArrValue(pts.last().value, bandTop, bandBottom, 0f..1f))
+                    drawPath(path, laneColor, style = Stroke(width = 2.dp.toPx()))
+                    pts.forEach { pt ->
+                        val c = Offset(pt.beat.toFloat() * beatPx, yOfArrValue(pt.value, bandTop, bandBottom, 0f..1f))
+                        drawCircle(laneColor, 4.dp.toPx(), c)
+                        drawCircle(p.bgCanvas, 2.dp.toPx(), c)
+                    }
+                }
+            } else if (ui.scope == ArrEnvelopeScope.CHANNEL) {
                 val lane = trk.mixRoute.lanes.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey }
                 val pts: List<MixPoint> = if (draftTrack == trk.index && draftClip == null) draftPoints else lane?.points.orEmpty()
                 val laneColor = if (lane?.enabled == false) p.textMuted else color
@@ -451,6 +426,7 @@ internal fun ArrangementEnvelopeBar(
     onUiChange: (ArrEnvelopeUi) -> Unit,
     onChannelLanes: (Int, List<MixLane>) -> Unit = { _, _ -> },
     onClipEnvelopes: (Int, String, List<ClipEnvelopeLane>) -> Unit = { _, _, _ -> },
+    onDeviceLanes: (Int, List<DeviceParamLane>) -> Unit = { _, _ -> },
     onInfoHint: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -474,22 +450,40 @@ internal fun ArrangementEnvelopeBar(
                 selectedTrack?.mixRoute?.lanes?.any { it.parameter == MixParameter.SEND && it.sendBusId == send.busId && it.points.isNotEmpty() } == true
             ))
         }
-        EnvelopeParamType.entries.filter { isVocal || it !in vocalOnlyClipParams }.forEach { cp ->
+        (clipIntrinsicEnvelopeParams + (if (isVocal) EnvelopeParamType.entries.filter { it in vocalOnlyClipParams } else emptyList())).forEach { cp ->
             add(EnvParamChoice(
                 "clip:${cp.name}", s.envParamName(cp), clipTitle,
                 hasPoints = selectedTrack?.clips?.any { c -> c.envelopes.any { it.param == cp && it.points.isNotEmpty() } } == true,
                 accent = if (cp in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
             ))
         }
+        // Device parameters (built-in synth / SF2 / plugins): track-level absolute automation,
+        // shared with the piano roll clip-window view of the same lane.
+        selectedTrack?.devices.orEmpty().forEach { dev ->
+            if (dev.parameters.isEmpty()) return@forEach
+            val section = if (isZh) "设备 · ${dev.displayName}" else "Device · ${dev.displayName}"
+            dev.parameters.take(64).forEach { pm ->
+                add(EnvParamChoice(
+                    "dev:${dev.slotIndex}:${pm.id}", pm.name, section,
+                    hasPoints = selectedTrack?.mixRoute?.deviceLanes?.any { it.slotIndex == dev.slotIndex && it.paramId == pm.id && it.points.isNotEmpty() } == true
+                ))
+            }
+        }
     }
-    val currentId = if (ui.scope == ArrEnvelopeScope.CHANNEL) {
-        if (ui.mixParam == MixParameter.SEND) "mix:SEND:${ui.sendBusId}" else "mix:${ui.mixParam.name}"
-    } else "clip:${ui.clipParam.name}"
+    val currentId = when (ui.scope) {
+        ArrEnvelopeScope.CHANNEL -> if (ui.mixParam == MixParameter.SEND) "mix:SEND:${ui.sendBusId}" else "mix:${ui.mixParam.name}"
+        ArrEnvelopeScope.CLIP -> "clip:${ui.clipParam.name}"
+        ArrEnvelopeScope.DEVICE -> "dev:${ui.deviceSlot}:${ui.deviceParamId}"
+    }
     val currentLabel = choices.firstOrNull { it.id == currentId }?.label ?: "?"
     val sendKey = if (ui.mixParam == MixParameter.SEND) ui.sendBusId else null
     val activeLane = selectedTrack?.mixRoute?.lanes?.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey }
     val clipLaneCount = selectedTrack?.clips?.sumOf { c -> c.envelopes.firstOrNull { it.param == ui.clipParam }?.points?.size ?: 0 } ?: 0
-    val pointCount = if (ui.scope == ArrEnvelopeScope.CHANNEL) activeLane?.points?.size ?: 0 else clipLaneCount
+    val pointCount = when (ui.scope) {
+        ArrEnvelopeScope.CHANNEL -> activeLane?.points?.size ?: 0
+        ArrEnvelopeScope.CLIP -> clipLaneCount
+        ArrEnvelopeScope.DEVICE -> selectedTrack?.mixRoute?.deviceLanes?.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId }?.points?.size ?: 0
+    }
 
     EnvelopeParamBar(
         paramLabel = currentLabel,
@@ -502,6 +496,11 @@ internal fun ArrangementEnvelopeBar(
                     rest == "PAN" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.PAN, sendBusId = null))
                     rest.startsWith("SEND:") -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.SEND, sendBusId = rest.removePrefix("SEND:")))
                 }
+            } else if (c.id.startsWith("dev:")) {
+                val parts = c.id.removePrefix("dev:").split(":")
+                val slot = parts.getOrNull(0)?.toIntOrNull()
+                val pid = parts.getOrNull(1)?.toIntOrNull()
+                if (slot != null && pid != null) onUiChange(ui.copy(scope = ArrEnvelopeScope.DEVICE, deviceSlot = slot, deviceParamId = pid))
             } else {
                 runCatching { EnvelopeParamType.valueOf(c.id.removePrefix("clip:")) }.getOrNull()
                     ?.let { onUiChange(ui.copy(scope = ArrEnvelopeScope.CLIP, clipParam = it)) }
@@ -516,6 +515,10 @@ internal fun ArrangementEnvelopeBar(
             if (ui.scope == ArrEnvelopeScope.CHANNEL) {
                 if ((activeLane?.points?.size ?: 0) > 0) {
                     onChannelLanes(trk.index, withChannelLane(trk, ui.mixParam, sendKey, emptyList()))
+                }
+            } else if (ui.scope == ArrEnvelopeScope.DEVICE) {
+                if (trk.mixRoute.deviceLanes.any { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId && it.points.isNotEmpty() }) {
+                    onDeviceLanes(trk.index, withDeviceLane(trk, ui.deviceSlot, ui.deviceParamId, emptyList()))
                 }
             } else {
                 trk.clips.forEach { c ->

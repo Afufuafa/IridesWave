@@ -988,11 +988,11 @@ private fun ChannelSettingsDialog(
                         ) {
                             val lanes = strip.route.lanes
                             if (lanes.isEmpty()) {
-                                SettingsCaption(if (isZhDlg) "还没有自动化曲线；在编曲窗开启「包络模式」后直接在轨道片段上绘制（推子/声像/发送）" else "No automation yet; turn on Envelope mode in the arrangement and draw directly on the track clips")
+                                SettingsCaption(if (isZhDlg) "还没有自动化曲线；在编曲窗开启「包络模式」后直接在轨道片段上绘制（音量/声像/发送）" else "No automation yet; turn on Envelope mode in the arrangement and draw directly on the track clips")
                             } else {
                                 lanes.forEach { lane ->
                                     val laneName = when (lane.parameter) {
-                                        MixParameter.FADER -> if (isZhDlg) "推子" else "Fader"
+                                        MixParameter.FADER -> if (isZhDlg) "音量" else "Volume"
                                         MixParameter.PAN -> if (isZhDlg) "声像" else "Pan"
                                         MixParameter.SEND -> (if (isZhDlg) "发送 → " else "Send → ") +
                                             (buses.firstOrNull { it.id == lane.sendBusId }?.name ?: "?")

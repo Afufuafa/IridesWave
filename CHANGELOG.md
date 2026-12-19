@@ -2,6 +2,16 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev42] - 2026-12-20
+### 设备参数自动化车道 + 包络手势修正
+- 新增 `MixRoute.deviceLanes: List<DeviceParamLane>`（track 级、绝对拍、归一化 0..1，寻址 = deviceSlot + paramId）：合成器 / SF2 / 插件的任意设备参数都可以自动化；`MixerRouting.valid` 校验点序与值域，`ProjectSerializer` 读写 `deviceLanes`（旧工程缺省为空）。
+- 编曲窗包络模式的参数菜单新增「设备 · <设备名>」分段，条目来自 `track.devices[*].parameters`（含推子/音量改名：通道 FADER 的中文标签由「推子」改为「音量」）；设备参数曲线可在轨道泳道上点/拖/手绘/双击删除，松手一次提交。
+- 回放：工作区 `LaunchedEffect` 以 16ms 控制周期按播放头采样 deviceLanes 并调用 `engine.setDeviceParameterWithGroups`（值变化才写，首点前回退手动值）。
+- **片段包络收敛为片段固有参数**：包络菜单只剩 PITCH_BEND / CLIP_GAIN / PAN / SEND_DELAY / SEND_REVERB（+人声轨的歌声参数），FILTER_CUTOFF / FILTER_RESO / WAVETABLE_MORPH 从 clip 包络菜单移除（它们现在是设备参数自动化的条目）。
+- **模式按钮高亮修复**：包络模式激活时手形（拖拽）按钮不再同时点亮（`Hand active = !clipSelectMode && !envelopeMode`，Edit 同理）。
+- **包络手势对齐钢琴卷帘**：编曲窗包络模式改用 `awaitEachGesture` 原始事件循环——双指按下或 `isMultiTouchSuppressed`（全局双指/快捷键静默窗口）时立刻取消本次草稿并 380ms 冷却，不消费事件以允许双指滚动；点空白加点、拖动移动点、双击点删除、手绘连续写入。
+- 版本号 `0.5.0dev42`（versionCode 94）。
+
 ## [0.5.0dev41] - 2026-12-20
 ### 包络模式改为统一模式按钮 + 共享参数栏
 - 编曲窗的选择模式组从 `手形/编辑` 扩成 `手形/编辑/包络` 三按钮（与钢琴卷帘 `手形/编辑/铅笔/力度/包络` 同一套 IconToolButton 样式），激活包络模式自动退出框选；点回手形/编辑自动退出包络模式。底部「包络模式」开关胶囊删除。

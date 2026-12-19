@@ -256,7 +256,9 @@ fun ArrangementView(
     /** Arrangement envelope mode: commit channel automation lanes of one track. */
     onChangeTrackLanes: (trackIndex: Int, lanes: List<MixLane>) -> Unit = { _, _ -> },
     /** Arrangement envelope mode: commit clip envelopes of one clip. */
-    onChangeClipEnvelopes: (trackIndex: Int, clipId: String, envelopes: List<ClipEnvelopeLane>) -> Unit = { _, _, _ -> }
+    onChangeClipEnvelopes: (trackIndex: Int, clipId: String, envelopes: List<ClipEnvelopeLane>) -> Unit = { _, _, _ -> },
+    /** Arrangement envelope mode: commit a track's device-parameter automation lanes (absolute beats). */
+    onChangeDeviceLanes: (trackIndex: Int, lanes: List<DeviceParamLane>) -> Unit = { _, _ -> }
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
@@ -1608,6 +1610,8 @@ fun ArrangementView(
                                 ui = arrEnvUi,
                                 onChannelLanes = onChangeTrackLanes,
                                 onClipEnvelopes = onChangeClipEnvelopes,
+                                onDeviceLanes = onChangeDeviceLanes,
+                                isSuppressed = isMultiTouchSuppressed,
                                 modifier = Modifier.matchParentSize()
                             )
                         }
@@ -1848,7 +1852,8 @@ fun ArrangementView(
                 ui = arrEnvUi,
                 onUiChange = { arrEnvUi = it },
                 onChannelLanes = onChangeTrackLanes,
-                onClipEnvelopes = onChangeClipEnvelopes
+                onClipEnvelopes = onChangeClipEnvelopes,
+                onDeviceLanes = onChangeDeviceLanes
             )
         }
 
@@ -2112,7 +2117,7 @@ private fun ArrangementSubToolbar(
             horizontalArrangement = Arrangement.spacedBy(2.dp)
         ) {
             IconToolButton(
-                active = !clipSelectMode,
+                active = !clipSelectMode && !envelopeMode,
                 activeColor = p.accentPrimary,
                 width = 22.dp,
                 height = 20.dp,
@@ -2122,7 +2127,7 @@ private fun ArrangementSubToolbar(
                 Icon(Icons.Default.PanTool, contentDescription = s.modeHand, tint = fg, modifier = Modifier.size(11.dp))
             }
             IconToolButton(
-                active = clipSelectMode,
+                active = clipSelectMode && !envelopeMode,
                 activeColor = p.accentPrimary,
                 width = 22.dp,
                 height = 20.dp,

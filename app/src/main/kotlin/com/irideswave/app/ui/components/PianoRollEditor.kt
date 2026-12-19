@@ -203,7 +203,7 @@ fun PianoRollEditor(
 
     var mode by remember { mutableStateOf(PianoRollMode.EDIT) }
     var envSubMode by remember { mutableStateOf(EnvelopeSubMode.POINTS) }
-    var selectedEnvParam by remember { mutableStateOf(if (isVocalTrack) EnvelopeParamType.VOCAL_DYNAMICS else EnvelopeParamType.FILTER_CUTOFF) }
+    var selectedEnvParam by remember { mutableStateOf(if (isVocalTrack) EnvelopeParamType.VOCAL_DYNAMICS else EnvelopeParamType.CLIP_GAIN) }
     var envParamMenuOpen by remember { mutableStateOf(false) }
     var bottomLaneEnvParam by remember { mutableStateOf<EnvelopeParamType?>(null) }
     var bottomLaneMenuOpen by remember { mutableStateOf(false) }
@@ -230,10 +230,11 @@ fun PianoRollEditor(
         }
     }
     LaunchedEffect(isVocalTrack, selectedEnvParam, bottomLaneEnvParam) {
+        val allowed = clipIntrinsicEnvelopeParams + if (isVocalTrack) vocalOnlyEnvParams else emptySet()
+        if (selectedEnvParam !in allowed) {
+            selectedEnvParam = if (isVocalTrack) EnvelopeParamType.VOCAL_DYNAMICS else EnvelopeParamType.CLIP_GAIN
+        }
         if (!isVocalTrack) {
-            if (selectedEnvParam in vocalOnlyEnvParams) {
-                selectedEnvParam = EnvelopeParamType.PITCH_BEND
-            }
             if (bottomLaneEnvParam in vocalOnlyEnvParams) {
                 bottomLaneEnvParam = null
             }
@@ -3566,9 +3567,9 @@ fun PianoRollEditor(
                             EnvelopeParamType.VOCAL_VIBRATO,
                             EnvelopeParamType.VOCAL_VIB_RATE,
                             EnvelopeParamType.PITCH_BEND
-                        ) + EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams || it == EnvelopeParamType.PITCH_BEND }
+                        ) + clipIntrinsicEnvelopeParams.filterNot { it == EnvelopeParamType.PITCH_BEND }
                     } else {
-                        EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams }
+                        clipIntrinsicEnvelopeParams
                     }
                     EnvelopeParamBar(
                         paramLabel = s.envParamName(selectedEnvParam),

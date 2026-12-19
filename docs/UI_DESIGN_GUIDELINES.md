@@ -142,6 +142,15 @@
 - 尚未支持：任意插件/合成器设备参数（`DeviceModel.parameters`）的自动化——引擎目前只有固定的 clip 包络车道（含合成器 滤波截止/共振/波表形态）；设备参数自动化需要新增原生动控制器通道，列为后续工作。
 - 主输出（`masterVolume`）无 `MixRoute`，暂无主输出自动化。
 
+### 13.1 设备参数自动化（0.5.0dev42）
+
+- 参数菜单第三段「设备 · <设备名>」：条目来自 `track.devices[*].parameters`（合成器 / SF2 / 插件），id 约定 `dev:<slotIndex>:<paramId>`。
+- 存储：`MixRoute.deviceLanes: List<DeviceParamLane>`（track 级、绝对拍、归一化 0..1，按 deviceSlot+paramId 寻址），与通道车道同在 `MixRoute`，`MixerRouting.valid` 校验点序/值域，`ProjectSerializer` 读写 `deviceLanes`。
+- 回放：工作区 16ms 控制周期按播放头采样 → 映射到 `ParameterModel.minValue..maxValue` → `engine.setDeviceParameterWithGroups`（仅变化时写；首点前回退手动值）。
+- 片段包络菜单只保留片段固有参数：`clipIntrinsicEnvelopeParams` = PITCH_BEND / CLIP_GAIN / PAN / SEND_DELAY / SEND_REVERB（+人声轨的歌声参数）；FILTER_CUTOFF / FILTER_RESO / WAVETABLE_MORPH 已从片段包络移除，改由设备参数自动化承担。钢琴卷帘默认包络参数改为 CLIP_GAIN，并对不在允许集合的旧选择做回退。
+- 通道参数 FADER 的显示名统一为「音量 / Volume」（不再叫「推子」）。
+- 包络手势与钢琴卷帘对齐：`awaitEachGesture` 原始循环；双指或 `isMultiTouchSuppressed`（全局双指/快捷键静默窗口）时立刻清空草稿、380ms 冷却且不消费事件（允许双指滚动）；点空白加点、拖动移动点、双击点删除、手绘连续写入（区间外保留）。
+
 ## 14. 共享 UI 组件（`UiKit.kt`，0.5.0dev38）
 
 - `PinnedEntryBanner(title, subtitle, accent, icon, onClick)`：库内所有「置顶入口」的唯一实现（padding 10/2/2/4、圆角 10dp、强调色 20% 底、标题 10.5sp Bold、副标题 9sp muted、图标 15dp）。新增入口一律复用它，禁止再手写 Row。
