@@ -252,7 +252,11 @@ fun ArrangementView(
     onCutClips: (Set<Pair<Int, String>>) -> Unit = {},
     onCopyClips: (Set<Pair<Int, String>>) -> Unit = {},
     onPasteClipsAt: (trackIndex: Int, beat: Double) -> Unit = { _, _ -> },
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    /** Arrangement envelope mode: commit channel automation lanes of one track. */
+    onChangeTrackLanes: (trackIndex: Int, lanes: List<MixLane>) -> Unit = { _, _ -> },
+    /** Arrangement envelope mode: commit clip envelopes of one clip. */
+    onChangeClipEnvelopes: (trackIndex: Int, clipId: String, envelopes: List<ClipEnvelopeLane>) -> Unit = { _, _, _ -> }
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
@@ -264,6 +268,8 @@ fun ArrangementView(
     var timelineViewportWidthPx by remember { mutableIntStateOf(0) }
 
     var beatWidthDp by remember { mutableFloatStateOf(40f) }
+    // Arrangement "包络模式": draw fader/pan/send or clip envelopes directly on the track clips.
+    var arrEnvUi by remember { mutableStateOf(ArrEnvelopeUi()) }
 
     val beatsPerBar = project.beatsPerBar
     val beatStep = (4.0 / project.timeSigDenominator.coerceIn(2, 16)).coerceAtLeast(0.25)
@@ -634,7 +640,7 @@ fun ArrangementView(
         Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
 
         // Main Resizable Split: [Left Track Headers] | [Splitter] | [Right Timeline]
-        Row(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
             // ================= LEFT COLUMN: PINNED REORDERABLE TRACK HEADERS =================
             Column(
                 modifier = Modifier
@@ -1585,6 +1591,20 @@ fun ArrangementView(
                             }
                         }
 
+                        if (arrEnvUi.enabled) {
+                            ArrangementEnvelopeOverlay(
+                                project = project,
+                                visibleTracks = visibleTracks,
+                                listState = listStateLanes,
+                                beatPx = beatPx,
+                                rowPx = rowPx,
+                                ui = arrEnvUi,
+                                onChannelLanes = onChangeTrackLanes,
+                                onClipEnvelopes = onChangeClipEnvelopes,
+                                modifier = Modifier.matchParentSize()
+                            )
+                        }
+
                         // Synchronized Drop Slot Ghosts + Lifted Floating Clips Overlay
                         if (draggingClips != null) {
                             ArrangementClipDragAutoScroll(
@@ -1814,6 +1834,14 @@ fun ArrangementView(
             )
             }
         }
+        Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+        ArrangementEnvelopeBar(
+            project = project,
+            selectedTrack = project.tracks.getOrNull(selectedTrackIndex),
+            ui = arrEnvUi,
+            onUiChange = { arrEnvUi = it }
+        )
+
         }
 
         // Unified Morandi Floating Clip Cut/Copy/Paste Batch Bar (only when clips are checked!)

@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev40",
+                                                notes = if (isZh) {
+                                                    "自动化交互重做：撤掉底部「自动化」标签页与通道设置里的小画布，改为编曲窗「包络模式」——底部参数栏（包络模式开关 / 通道或片段作用域 / 参数下拉 / 控制点·手绘切换），开启后直接在轨道的 clip 上画曲线：点空白加点、拖动移动、长按删除、手绘连续写入，1/8 拍吸附；通道自动化（推子/声像/发送）与片段包络（片段增益/声像/滤波器/弯音等）都能在同一模式里编辑。"
+                                                } else {
+                                                    "Automation rework: the bottom Automation tab and the small dialog canvas are gone. A new Envelope mode in the arrangement adds a parameter bar at the bottom (toggle, Channel/Clip scope, parameter picker, control-point/freehand switch) and draws curves directly over the track clips: tap to add, drag to move, long-press to delete, freehand drawing with 1/8-beat snapping. Channel automation (fader/pan/send) and clip envelopes (clip gain/pan/filter/pitch bend...) are both edited in this one mode."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev39",
                                                 notes = if (isZh) {
                                                     "① 轨道/总线自动化改到时间线：底部停靠栏新增「自动化」标签页，绝对拍时间轴、片段/循环区背景、播放头、1/8 吸附，点模式（点空白加点、拖动移动、长按删除）与手绘模式（连续写入），右上启用/停用/清除；通道设置窗口只保留摘要与「在自动化面板编辑」入口。② SF2 管理窗口的内存行移到窗口底部栏，改为显示真实运行内存（进程 PSS）与已载入音源数，不再把音源包体积当成占用内存。③ 内置真实采样预设去掉每个名称前重复的「真实」前缀。"

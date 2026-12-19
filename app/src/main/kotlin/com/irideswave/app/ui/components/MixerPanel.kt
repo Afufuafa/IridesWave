@@ -860,8 +860,7 @@ private fun ChannelSettingsDialog(
     project: DawProjectModel, strip: Strip, onDismiss: () -> Unit, onEdit: (DawProjectModel, String) -> Unit,
     onBusParam: (String, Int, Int, Float) -> Unit,
     pollGainReduction: (String, Int) -> Float?,
-    onDetectorListen: (String, Int, Boolean) -> Unit,
-    onOpenAutomation: () -> Unit = {}
+    onDetectorListen: (String, Int, Boolean) -> Unit
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
@@ -985,14 +984,11 @@ private fun ChannelSettingsDialog(
                     if (!isMaster) {
                         val isZhDlg = s.cancel == "取消"
                         SettingsPanel(
-                            if (isZhDlg) "自动化" else "Automation", strip.color,
-                            trailing = {
-                                MixPill(if (isZhDlg) "在自动化面板编辑 →" else "Edit on timeline →") { onOpenAutomation() }
-                            }
+                            if (isZhDlg) "自动化" else "Automation", strip.color
                         ) {
                             val lanes = strip.route.lanes
                             if (lanes.isEmpty()) {
-                                SettingsCaption(if (isZhDlg) "还没有自动化曲线；在底部「自动化」面板按时间线绘制（推子/声像/发送）" else "No automation yet; draw lanes on the timeline in the bottom Automation tab")
+                                SettingsCaption(if (isZhDlg) "还没有自动化曲线；在编曲窗开启「包络模式」后直接在轨道片段上绘制（推子/声像/发送）" else "No automation yet; turn on Envelope mode in the arrangement and draw directly on the track clips")
                             } else {
                                 lanes.forEach { lane ->
                                     val laneName = when (lane.parameter) {
@@ -1236,8 +1232,6 @@ internal fun MixerPanel(
     onBusParam: (String, Int, Int, Float) -> Unit = { _, _, _, _ -> },
     pollGainReduction: (String, Int) -> Float? = { _, _ -> null },
     onDetectorListen: (String, Int, Boolean) -> Unit = { _, _, _ -> },
-    /** Jumps to the timeline Automation panel (curves are edited there, not in this dialog). */
-    onOpenAutomation: () -> Unit = {},
     /** Hoisted so the workspace can mirror the mixer selection (e.g. into the device rack). */
     selectedStripId: String? = null,
     onSelectStrip: (String?) -> Unit = {},
@@ -1359,7 +1353,7 @@ internal fun MixerPanel(
     }
     settingsFor?.let { id ->
         (strips + master).firstOrNull { it.id == id }?.let {
-            ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit, onBusParam, pollGainReduction, onDetectorListen, onOpenAutomation)
+            ChannelSettingsDialog(project, it, { settingsFor = null }, onEdit, onBusParam, pollGainReduction, onDetectorListen)
         }
     }
 }
