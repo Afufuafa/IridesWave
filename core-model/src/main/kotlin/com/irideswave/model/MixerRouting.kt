@@ -90,7 +90,7 @@ object MixerRouting {
      */
     fun migrateGroupTracks(project: DawProjectModel): DawProjectModel {
         val groups = project.tracks.filter { it.isGroupTrack }
-        if (groups.isEmpty()) return project
+        if (groups.isEmpty()) return migrateLegacyDeviceLanes(project)
         val usedIds = project.mixBuses.map { it.id }.toMutableSet()
         val busIdByGroupUid = LinkedHashMap<String, String>()
         val newBuses = groups.map { g ->
@@ -123,7 +123,35 @@ object MixerRouting {
                 )
             }
         }.mapIndexed { idx, t -> t.copy(index = idx) }
-        return project.copy(tracks = tracks, mixBuses = project.mixBuses + newBuses)
+        return migrateLegacyDeviceLanes(project.copy(tracks = tracks, mixBuses = project.mixBuses + newBuses))
+    }
+
+    /**
+     * Lanes saved before device identity existed have an empty [DeviceParamLane.deviceKey] and would
+     * otherwise attach to whatever device sits in that slot later. Bind them once to the device that
+     * occupies the slot at load time (key + parameter name + device name); lanes without a matching
+     * device get a non-matching placeholder key so they stay dormant (visible in the offline list).
+     */
+    fun migrateLegacyDeviceLanes(project: DawProjectModel): DawProjectModel {
+        var changed = false
+        val tracks = project.tracks.map { t ->
+            if (t.mixRoute.deviceLanes.none { it.deviceKey.isEmpty() }) t else {
+                changed = true
+                t.copy(mixRoute = t.mixRoute.copy(deviceLanes = t.mixRoute.deviceLanes.map { l ->
+                    if (l.deviceKey.isNotEmpty()) l else {
+                        val dev = t.devices.firstOrNull { it.slotIndex == l.slotIndex }
+                        val pm = dev?.parameters?.firstOrNull { it.id == l.paramId }
+                            ?: dev?.parameters?.firstOrNull { l.paramName.isNotEmpty() && it.name == l.paramName }
+                        if (dev != null && pm != null) {
+                            l.copy(deviceKey = "${dev.pluginId}|${dev.packageName}|${dev.sourcePath}", paramName = pm.name, deviceName = dev.displayName)
+                        } else {
+                            l.copy(deviceKey = "legacy-unbound|${l.slotIndex}|${l.paramId}")
+                        }
+                    }
+                }))
+            }
+        }
+        return if (changed) project.copy(tracks = tracks) else project
     }
 
     fun withoutTarget(route: MixRoute, id: String) = route.copy(

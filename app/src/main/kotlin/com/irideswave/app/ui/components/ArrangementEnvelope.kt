@@ -159,7 +159,7 @@ internal fun DeviceModel.laneDeviceKey(): String = "$pluginId|$packageName|$sour
 /** True when this lane belongs to the device currently loaded in its slot (a legacy lane without a
  *  key falls back to plain slot+param matching). Dormant lanes are kept but not evaluated. */
 internal fun DeviceParamLane.matchesDevice(track: TrackModel): Boolean {
-    if (deviceKey.isEmpty()) return true
+    if (deviceKey.isEmpty()) return false
     return track.devices.any { it.slotIndex == slotIndex && it.laneDeviceKey() == deviceKey }
 }
 

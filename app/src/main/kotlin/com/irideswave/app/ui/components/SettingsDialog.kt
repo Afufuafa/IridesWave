@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev52",
+                                                notes = if (isZh) {
+                                                    "修复两个问题：① 换设备时自动化曲线又继承到新设备：早于设备标识（deviceKey）的旧车道在载入时现在会绑定到当时的设备，之后换设备只进入休眠、不会套到新参数上；② 钢琴卷帘非包络模式下底部参数框的参数下拉没有跟随上下文列表（还显示硬编码的旧全集），现在与包络模式一致：SF2 轨不再出现波表/滤波参数，人声轨保留歌声参数。"
+                                                } else {
+                                                    "Two fixes: 1) automation curves inheriting onto a newly loaded device: legacy lanes without a device key are now bound to the device in their slot at load time, so later device changes leave them dormant instead of attaching to the new parameters; 2) the piano roll bottom parameter lane selector (non-envelope modes) now uses the same contextual parameter list as envelope mode (no wavetable/filter parameters on SF2 tracks, vocal parameters kept for vocal tracks)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev51",
                                                 notes = if (isZh) {
                                                     "设备参数自动化接入离线导出：离线渲染（WAV/MP3/M4A/FLAC 导出）现在会在每个渲染块按拍对启用的设备参数车道做线性插值并写入引擎，首点前用手动值、末点后保持末值；休眠/设备不匹配的车道不参与。"

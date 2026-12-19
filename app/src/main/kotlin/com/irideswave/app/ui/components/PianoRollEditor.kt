@@ -242,15 +242,13 @@ fun PianoRollEditor(
             bottomLaneEnvParam = null
         }
     }
-    LaunchedEffect(isVocalTrack, selectedEnvParam, bottomLaneEnvParam) {
+    LaunchedEffect(isVocalTrack, selectedEnvParam, bottomLaneEnvParam, envelopeAllowedParams) {
         val allowed = envelopeAllowedParams + if (isVocalTrack) vocalOnlyEnvParams else emptySet()
         if (selectedEnvParam !in allowed) {
             selectedEnvParam = if (isVocalTrack) EnvelopeParamType.VOCAL_DYNAMICS else EnvelopeParamType.CLIP_GAIN
         }
-        if (!isVocalTrack) {
-            if (bottomLaneEnvParam in vocalOnlyEnvParams) {
-                bottomLaneEnvParam = null
-            }
+        if (bottomLaneEnvParam != null && bottomLaneEnvParam !in allowed) {
+            bottomLaneEnvParam = null
         }
     }
 
@@ -3705,20 +3703,20 @@ fun PianoRollEditor(
                                 onDismissRequest = { bottomLaneMenuOpen = false }
                             ) {
                                 val laneOptions: List<EnvelopeParamType?> = if (isVocalTrack) {
-                                    listOf(
-                                        null,
-                                        EnvelopeParamType.VOCAL_DYNAMICS,
-                                        EnvelopeParamType.VOCAL_BREATH,
-                                        EnvelopeParamType.VOCAL_GENDER,
-                                        EnvelopeParamType.VOCAL_TENSION,
-                                        EnvelopeParamType.VOCAL_VIBRATO,
-                                        EnvelopeParamType.VOCAL_VIB_RATE,
-                                        EnvelopeParamType.PITCH_BEND
-                                    )
-                                } else {
-                                    listOf<EnvelopeParamType?>(null) + EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams }
-                                }
-                                laneOptions.forEach { opt ->
+            listOf(
+                null,
+                EnvelopeParamType.VOCAL_DYNAMICS,
+                EnvelopeParamType.VOCAL_BREATH,
+                EnvelopeParamType.VOCAL_GENDER,
+                EnvelopeParamType.VOCAL_TENSION,
+                EnvelopeParamType.VOCAL_VIBRATO,
+                EnvelopeParamType.VOCAL_VIB_RATE,
+                EnvelopeParamType.PITCH_BEND
+            ) + envelopeAllowedParams.filterNot { it == EnvelopeParamType.PITCH_BEND || it in vocalOnlyEnvParams }
+        } else {
+            listOf<EnvelopeParamType?>(null) + envelopeAllowedParams.filterNot { it in vocalOnlyEnvParams }
+        }
+        laneOptions.forEach { opt ->
                                     val sel = bottomLaneEnvParam == opt
                                     val hasCurve = opt != null && clip.envelopes.any { it.param == opt && it.points.isNotEmpty() }
                                     val optColor = when {

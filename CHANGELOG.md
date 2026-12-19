@@ -2,6 +2,12 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev52] - 2026-12-20
+### 修复：旧设备车道换设备继承 + 钢琴卷帘底部参数菜单未跟随上下文
+- `DeviceParamLane.deviceKey` 为空的旧车道（dev46 之前保存的）此前 `matchesDevice` 返回 true 会套到任意设备上。现在 `matchesDevice` 对空 key 一律 false；`MixerRouting.migrateLegacyDeviceLanes` 在载入（`migrateGroupTracks` 结尾）把空 key 车道一次性绑定到当时该槽位的设备（填 deviceKey/paramName/deviceName）；槽位当时没有设备则写入不匹配的 `legacy-unbound|slot|param` 占位 key，保持休眠（在「未连接的自动化」中可删除）。
+- 钢琴卷帘非包络模式的底部参数框（力度/声部曲率车道）的参数下拉改用上下文列表 `envelopeAllowedParams`（原来硬编码 `EnvelopeParamType.entries`）：非人声轨不再出现波表/滤波参数（SF2 轨），人声轨保留歌声参数序；`bottomLaneEnvParam` 若已不在允许列表会自动清空。
+- 版本号 `0.5.0dev52`（versionCode 104）。
+
 ## [0.5.0dev51] - 2026-12-20
 ### 设备参数自动化接入离线导出
 - 原生 `bounceOfflineWavImpl` 新增可选的设备参数自动化表（重复 `[trackIndex, slotIndex, paramId, n, (beat,value)*n]`）：离线 bounce 每个 512 帧块开始时按当前拍（由已写帧数推算）线性插值并调用 `engine.setDeviceParameter`；首点前不写（手动值生效），末点后保持末值。
