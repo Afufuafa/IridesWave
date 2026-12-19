@@ -2,6 +2,15 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev43] - 2026-12-20
+### 自动化交互收口
+- 文案统一为「自动化」：模式按钮 `modeEnvelope` 中英文 → `自动化` / `Automation`；参数菜单分段改为 `轨道 · 自动化` / `片段 · 自动化` / `设备 · <设备名>`。
+- **控制点与手绘合并**：共享 `EnvelopeParamBar` 去掉 `控制点/手绘` 分段开关（以及 freehand/grid 参数）；编曲窗自动化与钢琴卷帘包络均改为无模式手势——点空白加点、按住空白拖动连续画线、按住已有点拖动移动、双击已有删除；双击/长按语义与钢琴卷帘一致。钢琴卷帘手势按此改写（`draggedPtIndex >= 0` 走移动点，否则空白拖动走手绘）。
+- **编曲窗自动化几何**：曲线与命中区域限制在 clip 的音符缩略图区域（clip 顶部 19dp 标题条 + 5dp 内边距之外），**标题栏点击改为选中 clip**（overlay 在标题条上调用 onSelectClip）；微缩轨道（≤38dp）只保留标题条不参与编辑。
+- **双指竖直滚动**：overlay 不再把 originY/visibleTracks 作为 pointerInput key（改用 rememberUpdatedState），双指时 `listState.dispatchRawDelta(-avgDy)` 竖直滚动轨道列表，同时不消费事件让横向滚动继续生效。
+- **配色**：编曲窗自动化曲线改用与片段自动化一致的 `accentPlay`（人声参数保持玫瑰色），不再用轨道色（太淡）。
+- 版本号 `0.5.0dev43`（versionCode 95）。
+
 ## [0.5.0dev42] - 2026-12-20
 ### 设备参数自动化车道 + 包络手势修正
 - 新增 `MixRoute.deviceLanes: List<DeviceParamLane>`（track 级、绝对拍、归一化 0..1，寻址 = deviceSlot + paramId）：合成器 / SF2 / 插件的任意设备参数都可以自动化；`MixerRouting.valid` 校验点序与值域，`ProjectSerializer` 读写 `deviceLanes`（旧工程缺省为空）。

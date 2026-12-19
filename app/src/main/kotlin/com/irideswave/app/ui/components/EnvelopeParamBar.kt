@@ -57,9 +57,6 @@ internal fun EnvelopeParamBar(
     paramLabel: String,
     choices: List<EnvParamChoice>,
     onPickParam: (EnvParamChoice) -> Unit,
-    freehand: Boolean,
-    onFreehandChange: (Boolean) -> Unit,
-    gridLabel: String,
     pointCount: Int,
     onClear: (() -> Unit)?,
     onInfoHint: (String) -> Unit,
@@ -126,35 +123,6 @@ internal fun EnvelopeParamBar(
                                     }
                                 },
                                 onClick = { menuOpen = false; onPickParam(choice) }
-                            )
-                        }
-                    }
-                }
-
-                // Sub-Mode Switcher: Control Points vs Freehand Draw (identical to the piano roll)
-                Row(
-                    modifier = Modifier
-                        .height(26.dp)
-                        .clip(StudioRoundedShape(13.dp))
-                        .background(p.bgSurface)
-                        .padding(2.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp)
-                ) {
-                    listOf(false to s.envSubPoints, true to "${s.envSubDraw} · $gridLabel").forEach { (fh, lbl) ->
-                        val sel = freehand == fh
-                        Box(
-                            modifier = Modifier
-                                .height(22.dp)
-                                .clip(StudioRoundedShape(11.dp))
-                                .background(if (sel) p.accentPlay else Color.Transparent)
-                                .clickable { onFreehandChange(fh); onInfoHint(lbl) }
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                lbl,
-                                color = if (sel) p.onAccent else p.textSecondary,
-                                fontSize = 10.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
                             )
                         }
                     }

@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev43",
+                                                notes = if (isZh) {
+                                                    "自动化交互收口：① 文案统一为「自动化」（模式按钮、菜单分段：轨道 · 自动化 / 片段 · 自动化 / 设备 · 设备名）；② 控制点与手绘合并，去掉切换 UI：点空白加点、按住空白拖动连画、拖已有点移动、双击删除，钢琴卷帘与编曲窗一致；③ 编曲窗自动化曲线与命中限制在 clip 的缩略图区域，点击 clip 标题栏直接选中该 clip；微缩轨道不参与编辑；④ 双指可竖直滚动轨道列表（横向滚动保留），不再画曲线；⑤ 自动化曲线改用强调色（同片段自动化），不再用轨道色。"
+                                                } else {
+                                                    "Automation interaction wrap-up: 1) UI wording unified to Automation (mode button; menu sections Track · Automation / Clip · Automation / Device · name). 2) Control points and freehand merged with the switch removed: tap empty to add, drag empty to draw, drag a point to move, double-tap to delete; the piano roll and the arrangement now share this. 3) Arrangement automation curves and hit area are limited to the clip thumbnail area, and tapping a clip title bar selects the clip; micro rows skip editing. 4) Two-finger drag scrolls the track list vertically (horizontal scrolling still works) instead of drawing. 5) Automation curves now use the accent colour (same as clip automation) instead of the faint track colour."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev42",
                                                 notes = if (isZh) {
                                                     "设备参数自动化 + 包络手势修正：① 轨道自动化新增「设备 · 设备名」参数段——合成器/SF2/任意插件的参数都能在编曲窗包络模式里画曲线（存于轨道级 deviceLanes，按绝对拍、归一化 0..1），播放时按播放头实时写入设备参数；② 片段包络只保留片段固有参数（片段增益、片段声像、弯音、发送），滤波截止/共振/波表形态改由设备参数自动化承担；③ 修正包络模式激活时手形/编辑按钮同时点亮的问题；④ 编曲窗包络手势与钢琴卷帘对齐：点空白加点、拖动移动、双击点删除、手绘写入，双指或快捷键操作时立即取消草稿并进入 380ms 冷却，不再边缩放边画曲线；⑤ 通道「推子」参数正式改名为「音量」。"

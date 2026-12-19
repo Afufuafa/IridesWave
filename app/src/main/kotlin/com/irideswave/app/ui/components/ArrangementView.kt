@@ -1612,6 +1612,8 @@ fun ArrangementView(
                                 onClipEnvelopes = onChangeClipEnvelopes,
                                 onDeviceLanes = onChangeDeviceLanes,
                                 isSuppressed = isMultiTouchSuppressed,
+                                onSelectClip = onSelectClip,
+                                trackHeightDp = clampedTrackHeightDp,
                                 modifier = Modifier.matchParentSize()
                             )
                         }

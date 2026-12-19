@@ -41,6 +41,7 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -143,6 +144,10 @@ internal fun ArrangementEnvelopeOverlay(
     onClipEnvelopes: (Int, String, List<ClipEnvelopeLane>) -> Unit,
     onDeviceLanes: (Int, List<DeviceParamLane>) -> Unit = { _, _ -> },
     isSuppressed: () -> Boolean = { false },
+    /** Called when the user taps a clip's title bar in automation mode (selects that clip). */
+    onSelectClip: (Int, String) -> Unit = { _, _ -> },
+    /** Track row height in dp, used to exclude the clip title bar from the automation band. */
+    trackHeightDp: Float = 64f,
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
@@ -153,6 +158,17 @@ internal fun ArrangementEnvelopeOverlay(
     val firstIndex = listState.firstVisibleItemIndex
     val firstOffset = listState.firstVisibleItemScrollOffset
     val originY = (firstIndex * rowPx + firstOffset).toFloat()
+    // The automation band lives in the clip body below the 19dp title bar: the title bar stays
+    // reserved for selecting the clip. Micro rows show only a title strip, so they are not editable.
+    val isMicroRow = trackHeightDp <= 38f
+    val clipVertPadPx = with(density) { (if (isMicroRow) 2.dp else 5.dp).toPx() }
+    val titleBandPx = with(density) { 19.dp.toPx() }
+    fun bandTopOf(rowTop: Float): Float = rowTop + clipVertPadPx + titleBandPx + 1f
+    fun bandBottomOf(rowTop: Float): Float = rowTop + rowPx - clipVertPadPx - 1f
+    val originYLatest by rememberUpdatedState(originY)
+    val visibleTracksLatest by rememberUpdatedState(visibleTracks)
+    val suppressedLatest by rememberUpdatedState(isSuppressed)
+    val onSelectClipLatest by rememberUpdatedState(onSelectClip)
 
     // Draft while a drag/freehand stroke is in flight; null otherwise. Points live in the lane's
     // own coordinate space (channel lanes: absolute beats, clip envelopes: clip-relative beats).
@@ -176,19 +192,24 @@ internal fun ArrangementEnvelopeOverlay(
 
     Canvas(
         modifier
-            .pointerInput(ui, beatPx, rowPx, originY, visibleTracks) {
+            .pointerInput(ui, beatPx, rowPx) {
                 awaitEachGesture {
                     val down = awaitFirstDown(requireUnconsumed = false)
                     val downPos = down.position
                     val downMs = SystemClock.uptimeMillis()
-                    var suppressedGesture = (lastMultiTouchEndMs > 0 && downMs - lastMultiTouchEndMs < 380L) || isSuppressed()
-                    val rowIdx0 = ((downPos.y + originY) / rowPx).toInt()
-                    val trk0 = visibleTracks.getOrNull(rowIdx0) ?: return@awaitEachGesture
-                    val rowTop0 = rowIdx0 * rowPx - originY
-                    val bandTop0 = rowTop0 + padPx
-                    val bandBottom0 = rowTop0 + rowPx - padPx
+                    var suppressedGesture = (lastMultiTouchEndMs > 0 && downMs - lastMultiTouchEndMs < 380L) || suppressedLatest()
+                    val rowIdx0 = ((downPos.y + originYLatest) / rowPx).toInt()
+                    val trk0 = visibleTracksLatest.getOrNull(rowIdx0) ?: return@awaitEachGesture
+                    val rowTop0 = rowIdx0 * rowPx - originYLatest
+                    val bandTop0 = bandTopOf(rowTop0)
+                    val bandBottom0 = bandBottomOf(rowTop0)
                     val t0 = ((bandBottom0 - downPos.y) / (bandBottom0 - bandTop0).coerceAtLeast(1f)).coerceIn(0f, 1f)
                     val beat0 = (downPos.x / beatPx).toDouble().coerceAtLeast(0.0)
+                    val titleClip = trk0.clips.firstOrNull { c ->
+                        beat0 >= c.startBeat && beat0 <= c.endBeat &&
+                            downPos.y >= rowTop0 + clipVertPadPx &&
+                            downPos.y <= rowTop0 + clipVertPadPx + (if (isMicroRow) (rowPx - clipVertPadPx * 2f).coerceAtLeast(1f) else titleBandPx)
+                    }
                     val clipTarget: MidiClipModel? = if (ui.scope == ArrEnvelopeScope.CLIP)
                         trk0.clips.firstOrNull { beat0 >= it.startBeat && beat0 <= it.endBeat } else null
                     if (ui.scope == ArrEnvelopeScope.CLIP && clipTarget == null) return@awaitEachGesture
@@ -215,7 +236,7 @@ internal fun ArrangementEnvelopeOverlay(
                             ArrEnvelopeScope.DEVICE -> onDeviceLatest(trk0.index, withDeviceLane(trk0, ui.deviceSlot, ui.deviceParamId, clean))
                         }
                     }
-                    val hitIdx = if (ui.freehand) -1 else hitIndexOf(downPos)
+                    val hitIdx = hitIndexOf(downPos)
                     var moved = false
                     var working: List<MixPoint> = basePoints
                     var startedStroke = false
@@ -231,7 +252,9 @@ internal fun ArrangementEnvelopeOverlay(
                             if (!hadTwoFinger && !suppressedGesture) {
                                 if (!moved) {
                                     val dur = SystemClock.uptimeMillis() - downMs
-                                    if (hitIdx >= 0) {
+                                    if (titleClip != null) {
+                                        onSelectClipLatest(trk0.index, titleClip.id)
+                                    } else if (hitIdx >= 0) {
                                         val now = System.currentTimeMillis()
                                         if (lastPointTapIndex == hitIdx && now - lastPointTapMs < 320L) {
                                             commitPoints(basePoints.filterIndexed { i, _ -> i != hitIdx })
@@ -246,18 +269,27 @@ internal fun ArrangementEnvelopeOverlay(
                                         val next = (basePoints.filterNot { abs(it.beat - snapped) < 1e-6 } + MixPoint(snapped, nv)).sortedBy { it.beat }
                                         if (next.size <= 4096) commitPoints(next)
                                     }
-                                } else if (moved && (startedStroke || hitIdx >= 0)) {
+                                } else if (titleClip == null && moved && (startedStroke || hitIdx >= 0)) {
                                     commitPoints(working)
                                 }
                             }
                             draftTrack = -1; draftClip = null; draftPoints = emptyList()
                             break
                         }
-                        if (pressed.size >= 2 || isSuppressed()) {
+                        if (pressed.size >= 2 || suppressedLatest()) {
                             if (!hadTwoFinger) {
                                 hadTwoFinger = true
                                 lastMultiTouchEndMs = SystemClock.uptimeMillis()
                                 draftTrack = -1; draftClip = null; draftPoints = emptyList()
+                            }
+                            // Two-finger drag scrolls the track list vertically; the timeline's own
+                            // horizontal scroll is an ancestor and keeps working because we do not
+                            // consume these events.
+                            if (pressed.size >= 2) {
+                                var sumDy = 0f
+                                for (ch2 in pressed) sumDy += ch2.positionChange().y
+                                val avgDy = sumDy / pressed.size
+                                if (avgDy != 0f) listState.dispatchRawDelta(-avgDy)
                             }
                             continue
                         }
@@ -270,13 +302,15 @@ internal fun ArrangementEnvelopeOverlay(
                         if (!moved && (pos - downPos).getDistance() > touchSlop) moved = true
                         if (!moved) continue
                         ch.consume()
-                        val lRow = ((pos.y + originY) / rowPx).toInt()
-                        val rowTop = lRow * rowPx - originY
-                        val bandTop = rowTop + padPx
-                        val bandBottom = rowTop + rowPx - padPx
+                        // Title bar: dragging it does nothing here (selection is handled on tap).
+                        if (titleClip != null) continue
+                        val lRow = ((pos.y + originYLatest) / rowPx).toInt()
+                        val rowTop = lRow * rowPx - originYLatest
+                        val bandTop = bandTopOf(rowTop)
+                        val bandBottom = bandBottomOf(rowTop)
                         val t = ((bandBottom - pos.y) / (bandBottom - bandTop).coerceAtLeast(1f)).coerceIn(0f, 1f)
                         val beat = (pos.x / beatPx).toDouble()
-                        if (ui.freehand) {
+                        if (hitIdx < 0) {
                             if (!startedStroke) {
                                 startedStroke = true
                                 strokeBase = basePoints
@@ -296,7 +330,7 @@ internal fun ArrangementEnvelopeOverlay(
                             val endBeat = strokeSamples.last().beat
                             val lo = minOf(strokeStartBeat, strokeSamples.first().beat)
                             working = (strokeBase.filter { it.beat < lo - 1e-6 || it.beat > endBeat + 1e-6 } + strokeSamples).sortedBy { it.beat }
-                        } else if (hitIdx >= 0 && hitIdx < working.size) {
+                        } else if (hitIdx < working.size) {
                             val relBeat = if (ui.scope == ArrEnvelopeScope.CLIP) beat - xOffset else beat
                             val lo = if (hitIdx > 0) basePoints[hitIdx - 1].beat + 0.0625 else 0.0
                             val hi = if (hitIdx < basePoints.lastIndex) basePoints[hitIdx + 1].beat - 0.0625
@@ -320,10 +354,12 @@ internal fun ArrangementEnvelopeOverlay(
             val rowTop = i * rowPx - originY
             if (rowTop + rowPx < -4f || rowTop > h + 4f) continue
             val trk = visibleTracks[i]
-            val bandTop = rowTop + padPx
-            val bandBottom = rowTop + rowPx - padPx
+            val bandTop = bandTopOf(rowTop)
+            val bandBottom = bandBottomOf(rowTop)
             if (bandBottom <= bandTop) continue
-            val color = Color(trk.colorHex.toInt())
+            // Automation curves use the same accent as the clip automation curves in the piano roll
+            // (vocal params keep their rose accent); the track colour was too faint on the clip rows.
+            val color = if (ui.scope == ArrEnvelopeScope.CLIP && ui.clipParam in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
             if (trk.index == trk.index && false) { /* placeholder to keep structure clear */ }
             if (ui.scope == ArrEnvelopeScope.DEVICE) {
                 val lane = trk.mixRoute.deviceLanes.firstOrNull { it.slotIndex == ui.deviceSlot && it.paramId == ui.deviceParamId }
@@ -437,8 +473,8 @@ internal fun ArrangementEnvelopeBar(
     val sends = selectedTrack?.mixRoute?.sends.orEmpty()
     val buses = project.mixBuses
     val isVocal = selectedTrack?.isVocalTrack == true
-    val channelTitle = if (isZh) "轨道自动化" else "Track automation"
-    val clipTitle = if (isZh) "片段包络" else "Clip envelope"
+    val channelTitle = if (isZh) "轨道 · 自动化" else "Track · Automation"
+    val clipTitle = if (isZh) "片段 · 自动化" else "Clip · Automation"
     fun channelHas(mp: MixParameter) = selectedTrack?.mixRoute?.lanes?.any { it.parameter == mp && it.points.isNotEmpty() } == true
     val choices = buildList {
         add(EnvParamChoice("mix:FADER", arrMixLabel(MixParameter.FADER, isZh), channelTitle, channelHas(MixParameter.FADER)))
@@ -506,9 +542,6 @@ internal fun ArrangementEnvelopeBar(
                     ?.let { onUiChange(ui.copy(scope = ArrEnvelopeScope.CLIP, clipParam = it)) }
             }
         },
-        freehand = ui.freehand,
-        onFreehandChange = { onUiChange(ui.copy(freehand = it)) },
-        gridLabel = "1/8",
         pointCount = pointCount,
         onClear = {
             val trk = selectedTrack ?: return@EnvelopeParamBar
