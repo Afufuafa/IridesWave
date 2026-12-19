@@ -416,11 +416,10 @@ internal fun ArrangementEnvelopeOverlay(
                         ch.consume()
                         // Title bar: dragging it does nothing here (selection is handled on tap).
                         if (titleClip != null) continue
-                        val lRow = ((pos.y + originYLatest) / rowPx).toInt()
-                        val rowTop = lRow * rowPx - originYLatest
-                        val bandTop = bandTopOf(rowTop)
-                        val bandBottom = bandBottomOf(rowTop)
-                        val t = ((bandBottom - pos.y) / (bandBottom - bandTop).coerceAtLeast(1f)).coerceIn(0f, 1f)
+                        // Clamp against the row where the gesture started. Re-measuring the band
+                        // from whichever row is under the finger made the point wrap to the other
+                        // end when the finger left the track vertically; now it sticks to the limit.
+                        val t = ((bandBottom0 - pos.y) / (bandBottom0 - bandTop0).coerceAtLeast(1f)).coerceIn(0f, 1f)
                         val beat = (pos.x / beatPx).toDouble()
                         if (ui.freehand) {
                             if (!startedStroke) {

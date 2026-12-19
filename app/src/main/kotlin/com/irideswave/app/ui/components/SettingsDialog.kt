@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev54",
+                                                notes = if (isZh) {
+                                                    "修复轨道自动化拖点越界时点循环到另一端：拖拽值现在按手势开始所在轨道的范围 clamp（手指越过上界停在上限、越过下界停在下限），不再按手指下方的行重新计算。"
+                                                } else {
+                                                    "Fixed automation points wrapping to the other end when dragged past the track's vertical bounds: the dragged value is now clamped against the band of the track where the gesture started (above the top = max, below the bottom = min) instead of being re-measured from the row under the finger."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev53",
                                                 notes = if (isZh) {
                                                     "① 钢琴卷帘底部力度/参数车道现在可以完全拖到 0 折叠（保留分隔条可拖回）；② 修复轨道自动化的曲线、参考线和主题色底带穿出到时间轴与编曲窗工具栏之上的问题（overlay 加裁剪）。"
