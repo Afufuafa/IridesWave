@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev50",
+                                                notes = if (isZh) {
+                                                    "钢琴卷帘包络模式的参数菜单新增「设备 · 设备名 · 参数」段：选中后在当前 clip 的时间窗里显示并编辑轨道设备参数自动化（与编曲窗同一份 deviceLanes，改一处另一处同步），支持加点/拖点/双击删除/手绘，HUD 显示设备参数名与百分比。"
+                                                } else {
+                                                    "The piano roll envelope menu now has a Device section: selecting a device parameter shows and edits the track's device-parameter automation for the current clip window (the same deviceLanes the arrangement edits), with add/drag/double-tap-delete/freehand gestures and a HUD showing the device parameter name and percentage."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev49",
                                                 notes = if (isZh) {
                                                     "设备自动化开关挪到参数栏：不再藏在参数下拉菜单末尾，改为底部参数栏「清除」左侧的电源图标按钮（启用 accentPlay / 停用灰色），仅当选中设备参数且已有自动化点时显示。"

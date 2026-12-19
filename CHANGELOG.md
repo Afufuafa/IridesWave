@@ -2,6 +2,12 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev50] - 2026-12-20
+### 钢琴卷帘里的设备参数自动化视图（同一份 deviceLanes 的第二个可编辑视图）
+- 钢琴卷帘 ENVELOPE 模式的参数菜单追加「设备 · <设备名> · 参数」段（来自 `trk.devices[*].parameters`，id `dev:<slot>:<paramId>`）；选中后包络区显示**当前 clip 时间窗内**的轨道设备参数车道点（绝对拍 − clip.startBeat 换算成 clip 相对拍），编辑（加点/拖点/双击删除/手绘）写回 `MixRoute.deviceLanes` 的同一份数据（回调 `onDeviceLanePoints` → `commitProject("Device Automation")`），与编曲窗自动化实时一致。
+- `PianoRollEditor` 新增 `deviceParamChoices`、`deviceLanes`、`onDeviceLanePoints` 参数；`activeEnvPoints` 在选设备参数时改取设备车道（clip 窗口过滤），手势快照改用 latestActiveEnvPoints，`updateEnvelopePoints` 在设备模式下把相对拍换回绝对拍并回调；HUD 显示设备参数名与 `%` 值；y 映射用线性 0..1（选中设备参数时把 `selectedEnvParam` 设为 CLIP_GAIN 作为中性轴）。
+- 版本号 `0.5.0dev50`（versionCode 102）。
+
 ## [0.5.0dev49] - 2026-12-20
 ### 设备自动化开关移到参数栏（图标）
 - 移除设备参数下拉菜单里的「设备自动化开关」条目；改为底部共享参数栏**「清除」按钮左侧**的图标按钮（`PowerSettingsNew`，25×22 圆角 11 的 IconToolButton，启用时 accentPlay、停用时 textMuted；contentDescription = 停用/启用此设备自动化）。

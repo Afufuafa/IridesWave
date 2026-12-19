@@ -7941,6 +7941,26 @@ fun DawWorkspaceScreen(
                                                                             PianoRollEditor(
                                                                                 activeTrackIndex = safeTrackIdx,
                                                                                 envelopeAllowedParams = clipEnvelopeParamsFor(trk),
+                                                                                deviceParamChoices = trk.devices.flatMap { dev ->
+                                                                                    dev.parameters.take(64).map { pm ->
+                                                                                        com.irideswave.app.ui.components.EnvParamChoice(
+                                                                                            id = "dev:${dev.slotIndex}:${pm.id}",
+                                                                                            label = pm.name,
+                                                                                            section = (if (settings.language == AppLanguage.ZH_CN) "设备 · " else "Device · ") + dev.displayName,
+                                                                                            hasPoints = trk.mixRoute.deviceLanes.any { it.slotIndex == dev.slotIndex && it.paramId == pm.id && it.points.isNotEmpty() }
+                                                                                        )
+                                                                                    }
+                                                                                },
+                                                                                deviceLanes = trk.mixRoute.deviceLanes,
+                                                                                onDeviceLanePoints = { slot, pid, pts ->
+                                                                                    val dev = trk.devices.firstOrNull { it.slotIndex == slot }
+                                                                                    val pm = dev?.parameters?.firstOrNull { it.id == pid }
+                                                                                    val key = if (dev != null) "${dev.pluginId}|${dev.packageName}|${dev.sourcePath}" else ""
+                                                                                    val others = trk.mixRoute.deviceLanes.filterNot { it.slotIndex == slot && it.paramId == pid && (key.isEmpty() || it.deviceKey.isEmpty() || it.deviceKey == key) }
+                                                                                    val newLanes = if (pts.isEmpty()) others else others + com.irideswave.model.DeviceParamLane(slot, pid, pts, true, key, pm?.name.orEmpty(), dev?.displayName.orEmpty())
+                                                                                    val next = project.copy(tracks = project.tracks.map { t -> if (t.index == trk.index) t.copy(mixRoute = t.mixRoute.copy(deviceLanes = newLanes)) else t })
+                                                                                    commitProject(next, label = "Device Automation")
+                                                                                },
                                                                                 clip = selectedClip?.takeUnless { it.isAudioClip },
                                                                                 sameTrackOtherClips = sameTrackOtherClips,
                                                                                 trackColorHex = trk.colorHex,

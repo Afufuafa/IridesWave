@@ -80,6 +80,8 @@ import com.irideswave.model.ClipEnvelopeLane
 import com.irideswave.model.ChordHarmonyEngine
 import com.irideswave.model.ChordSuggestion
 import com.irideswave.model.DetectedChord
+import com.irideswave.model.DeviceParamLane
+import com.irideswave.model.MixPoint
 import com.irideswave.model.EnvelopeParamType
 import com.irideswave.model.EnvelopePoint
 import com.irideswave.model.GhostNoteItem
@@ -181,6 +183,12 @@ fun PianoRollEditor(
     isMultiTouchSuppressed: () -> Boolean = { false },
     /** Clip-envelope parameters applicable to the current track (contextual; see clipEnvelopeParamsFor). */
     envelopeAllowedParams: List<EnvelopeParamType> = clipIntrinsicEnvelopeParams,
+    /** Device parameter choices for the envelope menu (ids dev:<slot>:<paramId>). */
+    deviceParamChoices: List<EnvParamChoice> = emptyList(),
+    /** Track device-parameter automation lanes (absolute beats) shown in the clip window. */
+    deviceLanes: List<DeviceParamLane> = emptyList(),
+    /** Commits device-lane points for (slot, paramId) — absolute beats, normalized 0..1. */
+    onDeviceLanePoints: (Int, Int, List<MixPoint>) -> Unit = { _, _, _ -> },
     modifier: Modifier = Modifier
 ) {
     val s = LocalStrings.current
@@ -206,6 +214,9 @@ fun PianoRollEditor(
     var mode by remember { mutableStateOf(PianoRollMode.EDIT) }
     var envSubMode by remember { mutableStateOf(EnvelopeSubMode.POINTS) }
     var selectedEnvParam by remember { mutableStateOf(if (isVocalTrack) EnvelopeParamType.VOCAL_DYNAMICS else EnvelopeParamType.CLIP_GAIN) }
+    // When non-null, the envelope editor shows the track's device-parameter lane (slot, paramId) for
+    // the current clip window instead of a clip envelope — the same data the arrangement edits.
+    var selectedDevice by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var envParamMenuOpen by remember { mutableStateOf(false) }
     var bottomLaneEnvParam by remember { mutableStateOf<EnvelopeParamType?>(null) }
     var bottomLaneMenuOpen by remember { mutableStateOf(false) }
@@ -731,8 +742,13 @@ fun PianoRollEditor(
     }
 
     val clipColor = Color(trackColorHex)
-    val activeEnvPoints = remember(clip.envelopes, selectedEnvParam) {
-        clip.envelopes.firstOrNull { it.param == selectedEnvParam }?.points ?: emptyList()
+    val activeEnvPoints = remember(clip.envelopes, selectedEnvParam, selectedDevice, deviceLanes) {
+        val dev = selectedDevice
+        if (dev != null) {
+            deviceLanes.firstOrNull { it.slotIndex == dev.first && it.paramId == dev.second }?.points.orEmpty()
+                .filter { it.beat >= clip.startBeat - 1e-6 && it.beat <= clip.endBeat + 1e-6 }
+                .map { EnvelopePoint(it.beat - clip.startBeat, it.value) }
+        } else clip.envelopes.firstOrNull { it.param == selectedEnvParam }?.points ?: emptyList()
     }
 
     val latestClip by rememberUpdatedState(clip)
@@ -743,6 +759,7 @@ fun PianoRollEditor(
     val latestVisiblePitches by rememberUpdatedState(visiblePitches)
     val latestPitchToRow by rememberUpdatedState(pitchToRow)
     val latestEnvParam by rememberUpdatedState(selectedEnvParam)
+    val latestActiveEnvPoints by rememberUpdatedState(activeEnvPoints)
     val latestEnvSubMode by rememberUpdatedState(envSubMode)
     val notesCallback by rememberUpdatedState(onNotesChanged)
     val clipMetaCallback by rememberUpdatedState(onUpdateClipMeta)
@@ -865,6 +882,11 @@ fun PianoRollEditor(
     fun updateEnvelopePoints(param: EnvelopeParamType, nextPoints: List<EnvelopePoint>) {
         val c = latestClip
         val sorted = nextPoints.sortedBy { it.beat }
+        val dev = selectedDevice
+        if (dev != null) {
+            onDeviceLanePoints(dev.first, dev.second, sorted.map { MixPoint(c.startBeat + it.beat, it.value.coerceIn(0f, 1f)) })
+            return
+        }
         val others = c.envelopes.filterNot { it.param == param }
         val nextEnvs = if (sorted.isEmpty()) others else others + ClipEnvelopeLane(param, sorted)
         clipMetaCallback(c.copy(envelopes = nextEnvs))
@@ -2219,10 +2241,7 @@ fun PianoRollEditor(
                                                 val envTouchSlop = viewConfiguration.touchSlop
                                                 val inMultiTouchCooldown = (downUptimeMs - lastEnvMultiTouchEndMs) < 380L
                                                 val envDefaultVal = defaultEnvValue(envParam)
-                                                val pointsSnapshotBeforeGesture: List<EnvelopePoint> =
-                                                    (c0.envelopes.firstOrNull { it.param == envParam }?.points ?: emptyList())
-                                                        .sortedBy { it.beat }
-                                                        .toList()
+                                                val pointsSnapshotBeforeGesture: List<EnvelopePoint> = latestActiveEnvPoints.sortedBy { it.beat }.toList()
                                                 var workingPoints = pointsSnapshotBeforeGesture.toMutableList()
                                                 val strokeSamples = mutableMapOf<Int, Float>()
                                                 var hadGestureCommitted = false
@@ -3394,7 +3413,7 @@ fun PianoRollEditor(
 
                         // Envelope drag HUD badge (viewport-aligned)
                         activeEnvHud?.let { v ->
-                            val hudValText = formatEnvValueLabel(selectedEnvParam, v)
+                            val hudValText = if (selectedDevice != null) "${(v * 100).toInt()}%" else formatEnvValueLabel(selectedEnvParam, v)
                             Box(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
@@ -3405,7 +3424,7 @@ fun PianoRollEditor(
                                     .padding(horizontal = 10.dp, vertical = 4.dp)
                             ) {
                                 Text(
-                                    text = "${s.envParamName(selectedEnvParam)} $hudValText",
+                                    text = "${selectedDevice?.let { d -> deviceParamChoices.firstOrNull { it.id == "dev:${d.first}:${d.second}" }?.label } ?: s.envParamName(selectedEnvParam)} $hudValText",
                                     color = p.accentPlay,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 11.sp,
@@ -3585,9 +3604,22 @@ fun PianoRollEditor(
                                 hasPoints = clip.envelopes.any { it.param == param && it.points.isNotEmpty() },
                                 accent = if (isVocalParam) Color(0xFFD492B4L) else p.accentPlay
                             )
-                        },
+                        } + deviceParamChoices,
                         onPickParam = { c ->
-                            runCatching { EnvelopeParamType.valueOf(c.id) }.getOrNull()?.let { selectedEnvParam = it }
+                            if (c.id.startsWith("dev:")) {
+                                val parts = c.id.removePrefix("dev:").split(":")
+                                val slot = parts.getOrNull(0)?.toIntOrNull()
+                                val pid = parts.getOrNull(1)?.toIntOrNull()
+                                if (slot != null && pid != null) {
+                                    selectedEnvParam = EnvelopeParamType.CLIP_GAIN
+                                    selectedDevice = slot to pid
+                                }
+                            } else {
+                                runCatching { EnvelopeParamType.valueOf(c.id) }.getOrNull()?.let {
+                                    selectedDevice = null
+                                    selectedEnvParam = it
+                                }
+                            }
                         },
                         pointCount = activeEnvPoints.size,
                         freehand = envSubMode == EnvelopeSubMode.DRAW,
