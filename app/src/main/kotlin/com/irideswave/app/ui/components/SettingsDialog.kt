@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev48",
+                                                notes = if (isZh) {
+                                                    "设备参数自动化补全：① AI 新增 set_device_automation 动作，可按轨道/槽位/参数 id 写入或清除设备参数自动化（带设备身份与参数名，经过混音路由校验），上下文输出 devauto 摘要，动作卡片有展示；② 设备参数菜单末尾新增设备自动化开关（停用/启用此设备自动化）。"
+                                                } else {
+                                                    "Device-parameter automation additions: 1) new AI action set_device_automation writes or clears a device-parameter automation lane by track, slot and parameter id (with device identity and parameter name, validated through the mixer routing); the context shows a devauto summary and the action card presents it. 2) The device parameter menu ends with a device automation switch entry (Disable/Enable this automation)."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev47",
                                                 notes = if (isZh) {
                                                     "轨道自动化的拖点数值提示改为与钢琴卷帘片段自动化完全同款的浮层（圆角 10、bgElevated 94%、glassBorder、内边距 10/4、accentPlay 等宽 11sp 粗体，视口右上角 10dp），不再是自绘的指针旁黑色小条。"

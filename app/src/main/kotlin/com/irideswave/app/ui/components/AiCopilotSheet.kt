@@ -2172,6 +2172,12 @@ private fun presentAiAction(act: DawAiAction, isZh: Boolean): AiActionPresentati
                 (act.sendBusId?.let { " (send $it)" } ?: "") + (if (act.enabled) "" else " [off]")
         }
     )
+    is DawAiAction.SetDeviceAutomation -> AiActionPresentation(
+        categoryLabel = if (isZh) "设备自动化" else "Device automation",
+        icon = Icons.Default.Timeline,
+        tintKey = 2,
+        summary = if (isZh) "轨 #${act.trackIndex} 槽 ${act.slotIndex} 参数 ${act.paramId}：${act.points.size} 点" + (if (act.enabled) "" else " [停用]") else "Track#${act.trackIndex} slot ${act.slotIndex} param ${act.paramId}: ${act.points.size} pts" + (if (act.enabled) "" else " [off]")
+    )
     is DawAiAction.ClearMixAutomation -> AiActionPresentation(
         categoryLabel = if (isZh) "混音自动化" else "Automation",
         icon = Icons.Default.Delete,

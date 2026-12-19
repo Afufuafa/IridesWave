@@ -2,6 +2,12 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0dev48] - 2026-12-20
+### 设备参数自动化：AI 动作 + 启用开关
+- 新增 AI 动作 `set_device_automation`：`{"type":"set_device_automation","trackIndex":0,"slotIndex":0,"paramId":11,"points":[[0,0.2],[16,0.8]],"enabled":true}` —— 按轨道、设备槽位与参数 id 写/清（空 points 即清除）设备参数自动化车道；写入时带 deviceKey（pluginId|packageName|sourcePath）、paramName、deviceName；经过 `MixerRouting.orderedBuses` 校验；上下文 TRK 行追加 `devauto=[s<slot>:<paramId>:<n>[x]]`；系统提示词加入该动作说明；AI 动作卡片补展示分支。
+- 设备参数菜单末尾新增 **设备自动化开关** 条目（`停用此设备自动化` / `启用此设备自动化`），切换当前设备车道的 enabled。
+- 版本号 `0.5.0dev48`（versionCode 100）。
+
 ## [0.5.0dev47] - 2026-12-20
 ### 拖动数值提示与钢琴卷帘完全同款
 - 轨道自动化的拖点数值 HUD 从自绘的指针旁黑色小条改为**钢琴卷帘包络同款浮层**：`StudioRoundedShape(10.dp)` + `p.bgElevated.copy(alpha = 0.94f)` 底 + `glassBorder` + 内边距(10,4) + `p.accentPlay` 等宽 11sp Bold 文本，位置在视口右上角 padding 10dp（按横向滚动量对齐，与钢琴卷帘 `Alignment.TopEnd` 一致）。

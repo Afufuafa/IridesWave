@@ -374,6 +374,15 @@ sealed interface DawAiAction {
         val enabled: Boolean = true
     ) : DawAiAction
 
+    /** Replaces (or clears, with empty points) the device-parameter automation lane of a track. */
+    data class SetDeviceAutomation(
+        val trackIndex: Int = -1,
+        val slotIndex: Int = 0,
+        val paramId: Int = 0,
+        val points: List<MixPoint> = emptyList(),
+        val enabled: Boolean = true
+    ) : DawAiAction
+
     /** Removes automation lanes on a track or bus; parameter null clears every lane. */
     data class ClearMixAutomation(
         val trackIndex: Int = -1,
@@ -600,7 +609,8 @@ object DawAiContextBuilder {
                 "$sel#${t.index} ${t.name}[${t.trackType.name.first()} v=${"%.2f".format(java.util.Locale.US, t.volume)} p=${"%.1f".format(java.util.Locale.US, t.pan)} trim=${"%.2f".format(java.util.Locale.US, route.trim)} out=${route.output ?: "master"}] d=[$devs] c=[$clipInfo]" +
                     (if (trackSends.isNotEmpty()) " sends=[$trackSends]" else "") +
                     (if (trackDets.isNotEmpty()) " det=[$trackDets]" else "") +
-                    (if (route.lanes.isNotEmpty()) " auto=[${laneSummary(route)}]" else "")
+                    (if (route.lanes.isNotEmpty()) " auto=[${laneSummary(route)}]" else "") +
+                    (if (route.deviceLanes.isNotEmpty()) " devauto=[" + route.deviceLanes.joinToString(",") { dl -> "s${dl.slotIndex}:${dl.paramId}:${dl.points.size}${if (dl.enabled) "" else "x"}" } + "]" else "")
             )
         }
 
@@ -983,6 +993,7 @@ Actions (full create/edit/delete DAW control):
 24.set_bus_device_params:{"type":"set_bus_device_params","bus":"Drums","slot":0,"params":[{"id":8,"norm":0.45}]} | toggle_bus_device_bypass:{"type":"toggle_bus_device_bypass","bus":"Drums","slot":0,"bypassed":true} | remove_bus_device:{"type":"remove_bus_device","bus":"Drums","slot":0}
 25.create_track:{"type":"create_track","trackType":"midi"|"audio"|"vocal","name":"Keys","instrument":"real-piano","presetIndex":0} (type=audio/vocal creates an empty track of that kind; instrument key follows the same list as create_midi_track.)
 26.set_soundfont:{"type":"set_soundfont","trackIndex":0,"font":"Arachno_SoundFont_Version_1.0"|"builtin","bank":0,"program":33} (font matches an entry in CTX SF2_IMPORT; omit font or use "builtin" for GeneralUser GS. Selecting from an imported font keeps its .sf2 file bound to the track.)
+28.set_device_automation:{"type":"set_device_automation","trackIndex":0,"slotIndex":0,"paramId":11,"points":[[0,0.2],[16,0.8],[32,0.2]],"enabled":true} (Track-level absolute-beat automation of one device parameter — synth/SF2/plugin. slotIndex is the device slot on the track, paramId is the parameter id from the device parameter list (e.g. wavetable Cutoff=11, Resonance=12, OSC1 Morph=1). Empty points remove the lane; values are normalized 0..1. One lane per (slot, param, device).)
 27.set_mix_automation:{"type":"set_mix_automation","trackIndex":0,"parameter":"fader"|"pan"|"send","sendBus":"Reverb","points":[[0,0.8],[16,0.5],[32,0.8]],"enabled":true} (Also accepts "bus":"Drums" instead of trackIndex. One lane per parameter (+sendBus for send); the new points replace that lane. Before the first point the manual value wins; values: fader 0..1.5, pan -1..1, send 0..1; ascending unique beats.) | clear_mix_automation:{"type":"clear_mix_automation","trackIndex":0,"parameter":"fader"|"pan"|"send"|"all","sendBus":"Reverb"} (Omit parameter or use "all" to clear every lane; "bus" works instead of trackIndex.)
 MIXING WORKFLOW: build submixes with create_bus (e.g. "Drums" group, "Reverb" return), route tracks with set_track_route (output = bus name) and add sends the same way; key compressors with set_sidechain; add bus inserts with add_bus_fx. Always re-read CTX MIX after creating buses before referring to them. Changes are rejected if they would create a routing cycle.
 $generatorSection$studioResourcesSection$skillSection
@@ -1242,6 +1253,15 @@ Pure theory/feedback Q -> "actions":[] with clear diagnostic guidance. Respect B
                     parameter = param,
                     sendBusId = ((m["sendBus"] ?: m["sendTo"]) as? String)?.trim()?.ifBlank { null },
                     points = parseMixPoints(m["points"]),
+                    enabled = (m["enabled"] as? Boolean) ?: true
+                )
+            }
+            "set_device_automation" -> {
+                DawAiAction.SetDeviceAutomation(
+                    trackIndex = m["trackIndex"].asInt(-1),
+                    slotIndex = m["slotIndex"].asInt(m["slot"].asInt(0)).coerceIn(0, 7),
+                    paramId = m["paramId"].asInt(m["param"].asInt(0)),
+                    points = parseMixPoints(m["points"]).map { MixPoint(it.beat, it.value.coerceIn(0f, 1f)) },
                     enabled = (m["enabled"] as? Boolean) ?: true
                 )
             }
@@ -2591,6 +2611,31 @@ object DawAiCommandExecutor {
                     }
                     if (trkIdx != null) modifiedTracks.add(trkIdx)
                     descriptions.add("Automation cleared -> ${bus?.name ?: cur.tracks[trkIdx!!].name}")
+                }
+
+                is DawAiAction.SetDeviceAutomation -> {
+                    val trkIdx = resolveTrackIndex(cur, action.trackIndex, selectedTrackIndex, requireMidi = false) ?: continue
+                    val trk = cur.tracks[trkIdx]
+                    val dev = trk.devices.firstOrNull { it.slotIndex == action.slotIndex } ?: continue
+                    val pm = dev.parameters.firstOrNull { it.id == action.paramId } ?: continue
+                    val key = "${dev.pluginId}|${dev.packageName}|${dev.sourcePath}"
+                    val clean = action.points.sortedBy { it.beat }.distinctBy { it.beat }
+                    val others = trk.mixRoute.deviceLanes.filterNot {
+                        it.slotIndex == action.slotIndex && it.paramId == action.paramId && it.deviceKey == key
+                    }
+                    val newLanes = if (clean.isEmpty()) others else others + DeviceParamLane(
+                        action.slotIndex, action.paramId, clean, action.enabled, key, pm.name, dev.displayName
+                    )
+                    val candidate = cur.copy(tracks = cur.tracks.map { t ->
+                        if (t.index == trkIdx) t.copy(mixRoute = t.mixRoute.copy(deviceLanes = newLanes)) else t
+                    })
+                    if (MixerRouting.orderedBuses(candidate.mixBuses, candidate.tracks.map { it.mixRoute }) == null) {
+                        descriptions.add("skip device automation: invalid points")
+                        continue
+                    }
+                    cur = candidate
+                    modifiedTracks.add(trkIdx)
+                    descriptions.add("Device automation ${dev.displayName} · ${pm.name}: ${clean.size} pts")
                 }
 
                 is DawAiAction.GenerateChords -> {
