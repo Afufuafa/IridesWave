@@ -131,17 +131,16 @@
 - 导入类操作走系统文件选择器；非法文件（非 RIFF/sfbk）必须拒绝且不留在列表；同名自动加序号，不覆盖内置库。
 - 所有用户可见文案接入 `Strings.kt` 双语表，禁止在 Composable 里散落硬编码中文分支。
 
-## 13. 自动化 / 包络编辑（0.5.0dev40 定稿：编曲窗「包络模式」）
+## 13. 自动化 / 包络编辑（0.5.0dev41 定稿：编曲窗「包络模式」）
 
-- **入口**：编曲窗底部常驻参数栏里的「包络模式」胶囊。不再有独立的「自动化」底部标签页；通道设置窗口只保留曲线摘要（启用/停用、删除）与提示，禁止在窗口内画曲线。
-- **作用域**：参数栏先选作用域——`通道`（轨道 `MixRoute.lanes`：推子 0..1.5 / 声像 -1..1 / 发送→总线 0..1，绝对拍）或 `片段`（`clip.envelopes`：`EnvelopeParamType`，0..1，clip 相对拍）；片段参数按人声/普通轨过滤（人声参数只在人声轨出现）。
-- **同款参数栏**：作用域胶囊 → 参数下拉（带「有点」圆点）→ `控制点 / 手绘` 分段开关 → 右侧提示与点数。视觉、点尺寸、颜色、字号沿用钢琴卷帘 ENVELOPE 栏。
-- **叠加层**：开启后在编曲窗轨道泳道上直接绘制包络层——每个轨道行一条所选参数的曲线（无点显示虚线中线；轨道色淡带 6% 标出范围）；片段作用域在每个 clip 的范围内画曲线并标注 clip 色带。
-- **交互**（对齐 Clip 包络）：控制点模式 点空白加点 / 拖动移动点 / 长按删除；手绘模式 按住拖动连续写入（区间外旧曲线保留）；1/8 拍吸附；点 4dp 圆点 + 2dp 描边；拖动/手绘期间只改本地草稿，松手才提交一次（不产生冗余撤销历史）。
-- **写入路径**：通道 → `onChangeTrackLanes` → workspace `engine.syncMixGraph(next)`，失败则提示并回滚；片段 → `onChangeClipEnvelopes` → `commitProject` + `engine.syncTrackDevicesInPlace(next, trackIndex)`。
-- **模态**：包络模式下泳道上的手势优先用于编辑（不用于滚动/选片段），关闭「包络模式」后恢复普通的片段选择、拖动、滚动。
-- 主输出（`masterVolume`）没有 `MixRoute`，暂无主输出自动化。
-- 数据模型不变：`MixLane/MixPoint`、`ClipEnvelopeLane/EnvelopePoint` 与 AI 动作 `set_mix_automation` / `set_clip_automation` 写的就是同一批数据。
+- **入口是模式按钮**：编曲窗子工具栏的选择模式组现在是 `手形 / 编辑 / 包络` 三个等尺寸 IconToolButton（与钢琴卷帘的 手形/编辑/铅笔/力度/包络 五模式组同款：25×22 圆角 11 的 IconToolButton、activeColor 分别 accentPrimary / accentPrimary / accentPlay）。包络模式激活时自动退出框选模式；点回手形或编辑会退出包络模式。**不再有底部「包络模式」开关胶囊**，也**不再有独立的「自动化」底部标签页**。
+- **参数栏只在包络模式激活时出现**，并且与钢琴卷帘 ENVELOPE 栏**共用同一个 `EnvelopeParamBar` 组件**：0.5dp 分隔线 → 38dp 行 → 左侧 `bgCanvasAlt` 图标块（ShowChart，accentPlay，宽度 = keyAxisWidth / 编曲窗 46dp）→ 参数下拉胶囊（26dp 高，圆角 10，名称 accentPlay 11sp SemiBold + ArrowDropDown）→ `控制点 / 手绘 · <网格>` 分段开关（26dp 高，圆角 13，选中 accentPlay 底 + onAccent 字 10sp）→ 点数读数（等宽 10sp）→ 弹性空白 → 「清除」按钮（仅有点时显示，accentArm 16% 底）。任何一边改动都必须改这个共享组件。
+- **参数菜单统一**：由 `EnvParamChoice(id, label, section, hasPoints, accent)` 驱动、`StudioDropdownMenu` 呈现、分段标题（`section`）+ 有点的条目在名称后带 ●。钢琴卷帘列 `片段包络`（EnvelopeParamType 全量，人声轨含 `歌声参数` 段）；编曲窗列 `轨道自动化`（推子 / 声像 / 发送→总线）+ 同样的 `片段包络` 段。id 约定：`clip:<EnvelopeParamType>`、`mix:FADER|PAN|SEND:<busId>`。
+- **作用域由所选参数决定**：编曲窗选 `mix:*` 即编辑该轨的 `MixRoute.lanes`（绝对拍，推子 0..1.5 / 声像 -1..1 / 发送 0..1），选 `clip:*` 即编辑各 clip 的 `clip.envelopes`（clip 相对拍，0..1）。钢琴卷帘只编辑所选 clip 的包络。
+- **交互**（对齐钢琴卷帘包络）：控制点模式 点空白加点 / 拖动移动点 / 长按删除；手绘模式 按住拖动连续写入（区间外旧曲线保留）；1/8 拍吸附；拖动/手绘期间只改本地草稿，松手才提交一次。包络模式下泳道手势优先用于编辑，关闭模式后恢复正常选择/滚动。
+- **写入路径**：通道 → `onChangeTrackLanes` → workspace `engine.syncMixGraph(next)`；片段 → `onChangeClipEnvelopes` → `commitProject` + `engine.syncTrackDevicesInPlace(next, trackIndex)`。
+- 尚未支持：任意插件/合成器设备参数（`DeviceModel.parameters`）的自动化——引擎目前只有固定的 clip 包络车道（含合成器 滤波截止/共振/波表形态）；设备参数自动化需要新增原生动控制器通道，列为后续工作。
+- 主输出（`masterVolume`）无 `MixRoute`，暂无主输出自动化。
 
 ## 14. 共享 UI 组件（`UiKit.kt`，0.5.0dev38）
 

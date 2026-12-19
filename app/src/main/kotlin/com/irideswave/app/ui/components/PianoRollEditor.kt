@@ -3557,141 +3557,46 @@ fun PianoRollEditor(
                 }
 
                 if (mode == PianoRollMode.ENVELOPE) {
-                    // Standalone, fixed-height Envelope sub-bar (independent of Velocity lane & non-resizable!)
-                    Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(38.dp)
-                            .background(p.bgPanel)
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .width(keyAxisWidth)
-                                .fillMaxHeight()
-                                .background(p.bgCanvasAlt),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(Icons.Default.ShowChart, contentDescription = s.modeEnvelope, tint = p.accentPlay, modifier = Modifier.size(16.dp))
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .weight(1f)
-                                .fillMaxHeight()
-                                .background(p.bgCanvasAlt.copy(alpha = 0.55f))
-                                .padding(horizontal = 12.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            // Parameter Selector Dropdown
-                            Box {
-                                Row(
-                                    modifier = Modifier
-                                        .height(26.dp)
-                                        .clip(StudioRoundedShape(10.dp))
-                                        .background(p.bgSurface)
-                                        .clickable { envParamMenuOpen = true }
-                                        .padding(horizontal = 10.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                                ) {
-                                    Text(s.envParamName(selectedEnvParam), color = p.accentPlay, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
-                                    Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(15.dp))
-                                }
-                                StudioDropdownMenu(expanded = envParamMenuOpen, onDismissRequest = { envParamMenuOpen = false }) {
-                                    val orderedParams = if (isVocalTrack) {
-                                        listOf(
-                                            EnvelopeParamType.VOCAL_DYNAMICS,
-                                            EnvelopeParamType.VOCAL_BREATH,
-                                            EnvelopeParamType.VOCAL_GENDER,
-                                            EnvelopeParamType.VOCAL_TENSION,
-                                            EnvelopeParamType.VOCAL_VIBRATO,
-                                            EnvelopeParamType.VOCAL_VIB_RATE,
-                                            EnvelopeParamType.PITCH_BEND
-                                        ) + EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams || it == EnvelopeParamType.PITCH_BEND }
-                                    } else {
-                                        EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams }
-                                    }
-                                    orderedParams.forEach { param ->
-                                        val hasPts = clip.envelopes.any { it.param == param && it.points.isNotEmpty() }
-                                        val isVocalParam = param in vocalOnlyEnvParams
-                                        val itemAccent = if (isVocalParam) Color(0xFFD492B4L) else p.accentPlay
-                                        DropdownMenuItem(
-                                            text = {
-                                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                                    Text(
-                                                        text = s.envParamName(param),
-                                                        color = if (param == selectedEnvParam) itemAccent else p.textPrimary,
-                                                        fontSize = 12.sp,
-                                                        fontWeight = if (param == selectedEnvParam) FontWeight.Bold else FontWeight.Normal
-                                                    )
-                                                    if (hasPts) {
-                                                        Text("●", color = itemAccent, fontSize = 8.sp)
-                                                    }
-                                                }
-                                            },
-                                            onClick = { envParamMenuOpen = false; selectedEnvParam = param }
-                                        )
-                                    }
-                                }
-                            }
-
-                            // Sub-Mode Switcher: Control Points vs Freehand Draw!
-                            Row(
-                                modifier = Modifier
-                                    .height(26.dp)
-                                    .clip(StudioRoundedShape(13.dp))
-                                    .background(p.bgSurface)
-                                    .padding(2.dp),
-                                horizontalArrangement = Arrangement.spacedBy(2.dp)
-                            ) {
-                                listOf(
-                                    EnvelopeSubMode.POINTS to s.envSubPoints,
-                                    EnvelopeSubMode.DRAW to "${s.envSubDraw} · ${gridSnap.label}"
-                                ).forEach { (sm, lbl) ->
-                                    val sel = envSubMode == sm
-                                    Box(
-                                        modifier = Modifier
-                                            .height(22.dp)
-                                            .clip(StudioRoundedShape(11.dp))
-                                            .background(if (sel) p.accentPlay else Color.Transparent)
-                                            .clickable { envSubMode = sm; onInfoHint("${s.modeEnvelope}: $lbl") }
-                                            .padding(horizontal = 10.dp),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Text(lbl, color = if (sel) p.onAccent else p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                                    }
-                                }
-                            }
-
-                            Text(
-                                text = if (isZhUi) "${activeEnvPoints.size} 个点" else "${activeEnvPoints.size} pts",
-                                color = p.textMuted,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 10.sp
-                            )
-
-                            Spacer(Modifier.weight(1f))
-
-                            if (activeEnvPoints.isNotEmpty()) {
-                                Box(
-                                    modifier = Modifier
-                                        .height(26.dp)
-                                        .clip(StudioRoundedShape(10.dp))
-                                        .background(p.accentArm.copy(alpha = 0.16f))
-                                        .clickable {
-                                            editStartCb()
-                                            updateEnvelopePoints(selectedEnvParam, emptyList())
-                                        }
-                                        .padding(horizontal = 10.dp),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Text(s.envClear, color = p.accentArm, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)
-                                }
-                            }
-                        }
+                    val orderedEnvParams = if (isVocalTrack) {
+                        listOf(
+                            EnvelopeParamType.VOCAL_DYNAMICS,
+                            EnvelopeParamType.VOCAL_BREATH,
+                            EnvelopeParamType.VOCAL_GENDER,
+                            EnvelopeParamType.VOCAL_TENSION,
+                            EnvelopeParamType.VOCAL_VIBRATO,
+                            EnvelopeParamType.VOCAL_VIB_RATE,
+                            EnvelopeParamType.PITCH_BEND
+                        ) + EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams || it == EnvelopeParamType.PITCH_BEND }
+                    } else {
+                        EnvelopeParamType.entries.filterNot { it in vocalOnlyEnvParams }
                     }
+                    EnvelopeParamBar(
+                        paramLabel = s.envParamName(selectedEnvParam),
+                        choices = orderedEnvParams.map { param ->
+                            val isVocalParam = param in vocalOnlyEnvParams
+                            EnvParamChoice(
+                                id = param.name,
+                                label = s.envParamName(param),
+                                section = if (isVocalParam) (if (isZhUi) "歌声参数" else "Vocal")
+                                else (if (isZhUi) "片段包络" else "Clip envelope"),
+                                hasPoints = clip.envelopes.any { it.param == param && it.points.isNotEmpty() },
+                                accent = if (isVocalParam) Color(0xFFD492B4L) else p.accentPlay
+                            )
+                        },
+                        onPickParam = { c ->
+                            runCatching { EnvelopeParamType.valueOf(c.id) }.getOrNull()?.let { selectedEnvParam = it }
+                        },
+                        freehand = envSubMode == EnvelopeSubMode.DRAW,
+                        onFreehandChange = { fh -> envSubMode = if (fh) EnvelopeSubMode.DRAW else EnvelopeSubMode.POINTS },
+                        gridLabel = gridSnap.label,
+                        pointCount = activeEnvPoints.size,
+                        onClear = {
+                            editStartCb()
+                            updateEnvelopePoints(selectedEnvParam, emptyList())
+                        },
+                        onInfoHint = onInfoHint,
+                        iconLeadingWidth = keyAxisWidth
+                    )
                 } else {
                     // Draggable Splitter above Velocity Lane (only in Velocity/Edit/Pencil modes!)
                     HorizontalResizeSplitter(

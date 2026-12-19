@@ -449,118 +449,83 @@ internal fun ArrangementEnvelopeBar(
     selectedTrack: TrackModel?,
     ui: ArrEnvelopeUi,
     onUiChange: (ArrEnvelopeUi) -> Unit,
+    onChannelLanes: (Int, List<MixLane>) -> Unit = { _, _ -> },
+    onClipEnvelopes: (Int, String, List<ClipEnvelopeLane>) -> Unit = { _, _, _ -> },
+    onInfoHint: (String) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
+    if (!ui.enabled) return
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val isZh = s.cancel == "取消"
-    var paramMenu by remember { mutableStateOf(false) }
     val sends = selectedTrack?.mixRoute?.sends.orEmpty()
     val buses = project.mixBuses
     val isVocal = selectedTrack?.isVocalTrack == true
-    val clipParams = remember(isVocal) {
-        EnvelopeParamType.entries.filter { isVocal || it !in vocalOnlyClipParams }
+    val channelTitle = if (isZh) "轨道自动化" else "Track automation"
+    val clipTitle = if (isZh) "片段包络" else "Clip envelope"
+    fun channelHas(mp: MixParameter) = selectedTrack?.mixRoute?.lanes?.any { it.parameter == mp && it.points.isNotEmpty() } == true
+    val choices = buildList {
+        add(EnvParamChoice("mix:FADER", arrMixLabel(MixParameter.FADER, isZh), channelTitle, channelHas(MixParameter.FADER)))
+        add(EnvParamChoice("mix:PAN", arrMixLabel(MixParameter.PAN, isZh), channelTitle, channelHas(MixParameter.PAN)))
+        sends.forEach { send ->
+            val busName = buses.firstOrNull { it.id == send.busId }?.name ?: send.busId
+            add(EnvParamChoice(
+                "mix:SEND:${send.busId}", (if (isZh) "发送→" else "Send→") + busName, channelTitle,
+                selectedTrack?.mixRoute?.lanes?.any { it.parameter == MixParameter.SEND && it.sendBusId == send.busId && it.points.isNotEmpty() } == true
+            ))
+        }
+        EnvelopeParamType.entries.filter { isVocal || it !in vocalOnlyClipParams }.forEach { cp ->
+            add(EnvParamChoice(
+                "clip:${cp.name}", s.envParamName(cp), clipTitle,
+                hasPoints = selectedTrack?.clips?.any { c -> c.envelopes.any { it.param == cp && it.points.isNotEmpty() } } == true,
+                accent = if (cp in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
+            ))
+        }
     }
-    val mixParamLabel = when {
-        ui.mixParam == MixParameter.SEND -> {
-            val busName = buses.firstOrNull { it.id == ui.sendBusId }?.name ?: ui.sendBusId ?: "?"
-            (if (isZh) "发送→" else "Send→") + busName
-        }
-        else -> arrMixLabel(ui.mixParam, isZh)
-    }
-    Row(
-        modifier.fillMaxWidth().height(34.dp).background(p.bgPanel).padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(6.dp)
-    ) {
-        MixPill(if (isZh) "包络模式" else "Envelope", active = ui.enabled) { onUiChange(ui.copy(enabled = !ui.enabled)) }
-        if (!ui.enabled) {
-            Text(
-                if (isZh) "在轨道片段上直接绘制推子/声像/发送或片段包络曲线" else "Draw fader / pan / send or clip-envelope curves directly on the track clips",
-                color = p.textMuted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
-            )
-            return@Row
-        }
-        // scope
-        MixPill(if (isZh) "通道" else "Channel", active = ui.scope == ArrEnvelopeScope.CHANNEL) {
-            onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL))
-        }
-        MixPill(if (isZh) "片段" else "Clip", active = ui.scope == ArrEnvelopeScope.CLIP) {
-            onUiChange(ui.copy(scope = ArrEnvelopeScope.CLIP))
-        }
-        // parameter selector
-        Box {
-            Row(
-                modifier = Modifier.height(24.dp).clip(StudioRoundedShape(10.dp)).background(p.bgSurface)
-                    .clickable { paramMenu = true }.padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                Text(
-                    if (ui.scope == ArrEnvelopeScope.CHANNEL) mixParamLabel else s.envParamName(ui.clipParam),
-                    color = p.accentPlay, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, maxLines = 1
-                )
-                Icon(Icons.Default.ArrowDropDown, null, tint = p.textSecondary, modifier = Modifier.size(15.dp))
+    val currentId = if (ui.scope == ArrEnvelopeScope.CHANNEL) {
+        if (ui.mixParam == MixParameter.SEND) "mix:SEND:${ui.sendBusId}" else "mix:${ui.mixParam.name}"
+    } else "clip:${ui.clipParam.name}"
+    val currentLabel = choices.firstOrNull { it.id == currentId }?.label ?: "?"
+    val sendKey = if (ui.mixParam == MixParameter.SEND) ui.sendBusId else null
+    val activeLane = selectedTrack?.mixRoute?.lanes?.firstOrNull { it.parameter == ui.mixParam && it.sendBusId == sendKey }
+    val clipLaneCount = selectedTrack?.clips?.sumOf { c -> c.envelopes.firstOrNull { it.param == ui.clipParam }?.points?.size ?: 0 } ?: 0
+    val pointCount = if (ui.scope == ArrEnvelopeScope.CHANNEL) activeLane?.points?.size ?: 0 else clipLaneCount
+
+    EnvelopeParamBar(
+        paramLabel = currentLabel,
+        choices = choices,
+        onPickParam = { c ->
+            if (c.id.startsWith("mix:")) {
+                val rest = c.id.removePrefix("mix:")
+                when {
+                    rest == "FADER" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.FADER, sendBusId = null))
+                    rest == "PAN" -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.PAN, sendBusId = null))
+                    rest.startsWith("SEND:") -> onUiChange(ui.copy(scope = ArrEnvelopeScope.CHANNEL, mixParam = MixParameter.SEND, sendBusId = rest.removePrefix("SEND:")))
+                }
+            } else {
+                runCatching { EnvelopeParamType.valueOf(c.id.removePrefix("clip:")) }.getOrNull()
+                    ?.let { onUiChange(ui.copy(scope = ArrEnvelopeScope.CLIP, clipParam = it)) }
             }
-            StudioDropdownMenu(expanded = paramMenu, onDismissRequest = { paramMenu = false }) {
-                if (ui.scope == ArrEnvelopeScope.CHANNEL) {
-                    listOf(MixParameter.FADER, MixParameter.PAN).forEach { mp ->
-                        DropdownMenuItem(
-                            text = { Text(arrMixLabel(mp, isZh), color = if (ui.mixParam == mp) p.accentPlay else p.textPrimary, fontSize = 12.sp) },
-                            onClick = { paramMenu = false; onUiChange(ui.copy(mixParam = mp, sendBusId = null)) }
-                        )
-                    }
-                    sends.forEach { send ->
-                        val busName = buses.firstOrNull { it.id == send.busId }?.name ?: send.busId
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    (if (isZh) "发送→" else "Send→") + busName,
-                                    color = if (ui.mixParam == MixParameter.SEND && ui.sendBusId == send.busId) p.accentPlay else p.textPrimary,
-                                    fontSize = 12.sp
-                                )
-                            },
-                            onClick = { paramMenu = false; onUiChange(ui.copy(mixParam = MixParameter.SEND, sendBusId = send.busId)) }
-                        )
-                    }
-                } else {
-                    clipParams.forEach { cp ->
-                        val hasPts = selectedTrack?.clips?.any { c -> c.envelopes.any { it.param == cp && it.points.isNotEmpty() } } == true
-                        DropdownMenuItem(
-                            text = {
-                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    Text(s.envParamName(cp), color = if (ui.clipParam == cp) p.accentPlay else p.textPrimary, fontSize = 12.sp)
-                                    if (hasPts) Text("●", color = p.accentPlay, fontSize = 8.sp)
-                                }
-                            },
-                            onClick = { paramMenu = false; onUiChange(ui.copy(clipParam = cp)) }
-                        )
+        },
+        freehand = ui.freehand,
+        onFreehandChange = { onUiChange(ui.copy(freehand = it)) },
+        gridLabel = "1/8",
+        pointCount = pointCount,
+        onClear = {
+            val trk = selectedTrack ?: return@EnvelopeParamBar
+            if (ui.scope == ArrEnvelopeScope.CHANNEL) {
+                if ((activeLane?.points?.size ?: 0) > 0) {
+                    onChannelLanes(trk.index, withChannelLane(trk, ui.mixParam, sendKey, emptyList()))
+                }
+            } else {
+                trk.clips.forEach { c ->
+                    if (c.envelopes.any { it.param == ui.clipParam && it.points.isNotEmpty() }) {
+                        onClipEnvelopes(trk.index, c.id, withClipLane(c, ui.clipParam, emptyList()))
                     }
                 }
             }
-        }
-        // sub-mode: control points / freehand
-        Row(
-            modifier = Modifier.height(24.dp).clip(StudioRoundedShape(12.dp)).background(p.bgSurface).padding(2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
-        ) {
-            listOf(false to s.envSubPoints, true to s.envSubDraw).forEach { (fh, lbl) ->
-                val sel = ui.freehand == fh
-                Box(
-                    modifier = Modifier.height(20.dp).clip(StudioRoundedShape(10.dp))
-                        .background(if (sel) p.accentPlay else Color.Transparent)
-                        .clickable { onUiChange(ui.copy(freehand = fh)) }.padding(horizontal = 8.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(lbl, color = if (sel) p.bgCanvas else p.textSecondary, fontSize = 9.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
-                }
-            }
-        }
-        Spacer(Modifier.weight(1f))
-        Text(
-            if (ui.freehand) (if (isZh) "按住拖动连续写入 · 松手提交" else "Drag to draw · release to commit")
-            else (if (isZh) "点空白加点 · 拖动移动 · 长按删除" else "Tap to add · drag to move · long-press delete"),
-            color = p.textMuted, fontSize = 9.sp, maxLines = 1, overflow = TextOverflow.Ellipsis
-        )
-    }
+        },
+        onInfoHint = onInfoHint,
+        iconLeadingWidth = 46.dp
+    )
 }

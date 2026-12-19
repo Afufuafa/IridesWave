@@ -601,10 +601,17 @@ fun ArrangementView(
             clipSelectMode = clipSelectMode,
             onToggleClipSelectMode = { on ->
                 clipSelectMode = on
+                if (arrEnvUi.enabled) arrEnvUi = arrEnvUi.copy(enabled = false)
                 if (!on) {
                     clipMarqueeOrigin = null
                     clipMarqueeRect = null
                 }
+            },
+            envelopeMode = arrEnvUi.enabled,
+            onToggleEnvelopeMode = {
+                val next = !arrEnvUi.enabled
+                arrEnvUi = arrEnvUi.copy(enabled = next)
+                if (next) clipSelectMode = false
             },
             beatWidthDp = beatWidthDp,
             onBeatWidthDpChange = { beatWidthDp = it },
@@ -1834,13 +1841,16 @@ fun ArrangementView(
             )
             }
         }
-        Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
-        ArrangementEnvelopeBar(
-            project = project,
-            selectedTrack = project.tracks.getOrNull(selectedTrackIndex),
-            ui = arrEnvUi,
-            onUiChange = { arrEnvUi = it }
-        )
+        if (arrEnvUi.enabled) {
+            ArrangementEnvelopeBar(
+                project = project,
+                selectedTrack = project.tracks.getOrNull(selectedTrackIndex),
+                ui = arrEnvUi,
+                onUiChange = { arrEnvUi = it },
+                onChannelLanes = onChangeTrackLanes,
+                onClipEnvelopes = onChangeClipEnvelopes
+            )
+        }
 
         }
 
@@ -1880,6 +1890,8 @@ private fun ArrangementSubToolbar(
     clipGridSnap: ClipGridSnap,
     clipSelectMode: Boolean = false,
     onToggleClipSelectMode: (Boolean) -> Unit = {},
+    envelopeMode: Boolean = false,
+    onToggleEnvelopeMode: () -> Unit = {},
     beatWidthDp: Float,
     onBeatWidthDpChange: (Float) -> Unit,
     clampedTrackHeightDp: Float,
@@ -2118,6 +2130,16 @@ private fun ArrangementSubToolbar(
                 onClick = { onToggleClipSelectMode(true) }
             ) { fg ->
                 Icon(Icons.Default.NearMe, contentDescription = s.modeEdit, tint = fg, modifier = Modifier.size(11.dp))
+            }
+            IconToolButton(
+                active = envelopeMode,
+                activeColor = p.accentPlay,
+                width = 22.dp,
+                height = 20.dp,
+                cornerRadius = 10.dp,
+                onClick = { onToggleEnvelopeMode() }
+            ) { fg ->
+                Icon(Icons.Default.ShowChart, contentDescription = s.modeEnvelope, tint = fg, modifier = Modifier.size(11.dp))
             }
         }
 

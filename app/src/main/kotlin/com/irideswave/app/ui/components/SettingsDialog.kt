@@ -3513,6 +3513,14 @@ private fun SettingsCategoryContent(
                                             onDismiss = { showChangelogModal = false }
                                         ) {
                                             ChangelogEntryRow(
+                                                version = "v0.5.0dev41",
+                                                notes = if (isZh) {
+                                                    "包络模式对齐钢琴卷帘：编曲窗的模式选择组改为 手形/编辑/包络 三个按钮（和钢琴卷帘的五模式组同款），包络模式不再另设在底部开关里；包络参数栏抽取为共享组件，钢琴卷帘与编曲窗使用同一视觉与交互（图标块、参数下拉、控制点/手绘·网格切换、点数、清除）；编曲窗参数菜单分段列出轨道自动化（推子/声像/发送→总线）与片段包络参数，且仅在包络模式激活时显示。"
+                                                } else {
+                                                    "Envelope mode now matches the piano roll: the arrangement mode switcher is a Hand/Edit/Envelope group (same style as the piano roll five-mode group) instead of a bottom toggle. The envelope parameter bar is a shared component used by both editors (icon block, parameter dropdown, control-point/freehand·grid switch, point count, clear). The arrangement menu lists track automation (fader/pan/send) and clip envelope parameters in sections and only appears while Envelope mode is active."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
                                                 version = "v0.5.0dev40",
                                                 notes = if (isZh) {
                                                     "自动化交互重做：撤掉底部「自动化」标签页与通道设置里的小画布，改为编曲窗「包络模式」——底部参数栏（包络模式开关 / 通道或片段作用域 / 参数下拉 / 控制点·手绘切换），开启后直接在轨道的 clip 上画曲线：点空白加点、拖动移动、长按删除、手绘连续写入，1/8 拍吸附；通道自动化（推子/声像/发送）与片段包络（片段增益/声像/滤波器/弯音等）都能在同一模式里编辑。"
