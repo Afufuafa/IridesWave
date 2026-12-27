@@ -19,7 +19,10 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -34,10 +37,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.PathEffect
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.PointerEventPass
@@ -49,22 +56,39 @@ import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import androidx.compose.ui.zIndex
+import com.irideswave.app.ui.i18n.AppStrings
 import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.i18n.ZhStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.engine.AapHostManager
 import com.irideswave.model.*
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
 import kotlin.math.exp
+import kotlin.math.log10
 import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
+import kotlin.math.tanh
 
 /**
  * ReveriePaint-styled Horizontal Device Chain Rack:
@@ -72,7 +96,7 @@ import kotlin.math.roundToInt
  *  - Unified circular Checkbox + circular Power toggle (color-only state, no extra text).
  *  - Multi-select batch action bar floats up smoothly from the bottom edge as an overlay (never squeezes cards!).
  *  - Built-in Instruments: Wavetable Synth, Grand Piano, Studio Drum Kit (with pads!), Symphonic Orchestra, FM Bass & Lead, Choir & Pad.
- *  - Built-in FX: Studio Filter, 3-Band EQ, Studio Comp, Chorus Ensemble, Tube Overdrive, Hall Reverb, Stereo Delay + AAP plugins.
+ *  - Built-in FX: Studio Filter, Auto Filter, 3-Band EQ, Pro EQ 8, Studio Comp, Noise Gate, Mastering Limiter, OTT Multiband, Chorus, Phaser, Flanger, Tremolo, Tube Overdrive, Tape & Vinyl, Hall Reverb, Studio Plate, Vintage Spring, Cloud FDN Reverb, Shimmer Reverb, Stereo Delay, Stereo Imager + AAP/CLAP plugins.
  */
 @Composable
 fun DeviceRack(
@@ -96,6 +120,7 @@ fun DeviceRack(
     onOpenDiffSingerHub: () -> Unit = {},
     onOpenRemoteBridgeGui: (deviceSlot: Int) -> Unit = {},
     onParameterChange: (deviceSlot: Int, paramId: Int, value: Float) -> Unit,
+    onParamGestureStart: (deviceSlot: Int) -> Unit = {},
     onToggleDeviceBypass: (deviceSlot: Int) -> Unit,
     onSetDevicesBypassed: (deviceSlots: Set<Int>, bypassed: Boolean) -> Unit,
     onAddBuiltinFx: (pluginId: String) -> Unit,
@@ -131,11 +156,13 @@ fun DeviceRack(
     var showSynthPresetBrowser by remember { mutableStateOf(false) }
     var showSoundFontPresetBrowser by remember { mutableStateOf(false) }
     var activeAapPresetBrowserSlot by remember(track.trackUid) { mutableStateOf<Int?>(null) }
+    var activeReverbPresetBrowserSlot by remember(track.trackUid) { mutableStateOf<Int?>(null) }
     var editingNoteTarget by remember { mutableStateOf<Triple<String, String, DeviceModel>?>(null) }
     val effectiveCanShowEmbeddedAapGui = canShowEmbeddedAapGui &&
         !showSynthPresetBrowser &&
         !showSoundFontPresetBrowser &&
         activeAapPresetBrowserSlot == null &&
+        activeReverbPresetBrowserSlot == null &&
         editingNoteTarget == null
 
     // Enforce single Instrument always at front (slot 0), followed by ordered Audio FX chain!
@@ -177,28 +204,63 @@ fun DeviceRack(
     val approxFxCardWidthPx = with(density) { 310.dp.toPx() }
     val approxFxCardHeightPx = with(density) { 210.dp.toPx() }
 
-    Box(
+    var batchMoreMenuOpen by remember { mutableStateOf(false) }
+
+    BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(if (isResourceDropTarget) p.accentPrimary.copy(alpha = 0.10f) else p.bgCanvas)
+            .background(if (isResourceDropTarget) p.accentPrimary.copy(alpha = 0.10f) else Color.Transparent)
             .border(
                 width = if (isResourceDropTarget) 1.8.dp else 0.dp,
                 color = if (isResourceDropTarget) p.accentPrimary else Color.Transparent,
-                shape = StudioRoundedShape(14.dp)
+                shape = StudioRoundedShape(StudioTokens.RadiusMd)
             )
     ) {
+        val rackAvailW = maxWidth
+        val isNarrowRack = rackAvailW < 360.dp
+        val isUltraNarrowRack = rackAvailW < 260.dp
+
         Column(modifier = Modifier.fillMaxSize()) {
             if (track.isGroupTrack) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(Color(track.colorHex).copy(alpha = 0.14f))
-                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                        .padding(horizontal = if (isNarrowRack) 8.dp else 12.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(if (isNarrowRack) 4.dp else 6.dp)
                 ) {
                     Icon(Icons.Default.FolderCopy, contentDescription = null, tint = Color(track.colorHex), modifier = Modifier.size(13.dp))
-                    Text(s.groupBusBadge, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                    Text(
+                        text = s.groupBusBadge,
+                        color = p.textPrimary,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        style = CenteredCompactTextStyle,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false)
+                    )
+                    Spacer(Modifier.weight(1f))
+                    Row(
+                        modifier = Modifier
+                            .clip(StudioRoundedShape(8.dp))
+                            .background(p.bgSurface.copy(alpha = 0.72f))
+                            .clickable { addFxMenuOpen = true }
+                            .padding(horizontal = if (isNarrowRack) 6.dp else 8.dp, vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(12.dp))
+                        Text(
+                            text = if (isNarrowRack) "FX" else "FX / AAP",
+                            color = p.textSecondary,
+                            fontSize = 10.sp,
+                            fontWeight = FontWeight.Medium,
+                            style = CenteredCompactTextStyle,
+                            maxLines = 1
+                        )
+                    }
                 }
             }
 
@@ -285,9 +347,16 @@ fun DeviceRack(
                     val isExtInst = inst.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
                         inst.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
                         inst.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+                    val isWavetableInst = inst.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP
+                    val isCompactFillInst = inst.backend == DeviceBackend.BUILTIN_INSTRUMENT &&
+                        inst.pluginId != DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID &&
+                        inst.pluginId != DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID &&
+                        rackViewportWidthDp >= 292f
                     val instRowModifier = if (useVerticalRack) {
-                        if (isExtInst) {
+                        if (isExtInst || isWavetableInst) {
                             Modifier.fillMaxWidth().wrapContentHeight()
+                        } else if (isCompactFillInst) {
+                            Modifier.fillMaxWidth().height(198.dp)
                         } else {
                             Modifier
                                 .fillMaxWidth()
@@ -297,6 +366,7 @@ fun DeviceRack(
                     } else {
                         Modifier.fillMaxHeight()
                     }
+                    val fillInstWidth = useVerticalRack && isCompactFillInst
                     Box(modifier = instRowModifier) {
                     CompositionLocalProvider(LocalDeviceCardMeta provides instMeta) {
                     when {
@@ -381,7 +451,9 @@ fun DeviceRack(
                             IridesWaveSynthDeviceCard(
                                 device = inst,
                                 previewWave = wavetablePreview,
+                                language = language,
                                 isChecked = instChecked,
+                                verticalRack = useVerticalRack,
                                 presetNameLabel = matchedSynthPreset.displayName(language),
                                 presetHeaderSlot = unifiedSynthHeader,
                                 onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
@@ -394,6 +466,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID -> GrandPianoDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -411,6 +484,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_ORCHESTRA_PLUGIN_ID -> OrchestraDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -419,6 +493,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_FM_PLUGIN_ID -> FmSynthDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -427,6 +502,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_GUITAR_PLUGIN_ID -> GuitarPluckDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -435,6 +511,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID -> VintageKeysDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -443,6 +520,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID -> WorldEthnicDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -451,6 +529,7 @@ fun DeviceRack(
                                 DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID -> Sub808BassDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -459,6 +538,7 @@ fun DeviceRack(
                                 else -> ChoirPadDeviceCard(
                                     device = inst,
                                     isChecked = instChecked,
+                                    fillWidth = fillInstWidth,
                                     presetHeaderSlot = unifiedSynthHeader,
                                     onToggleChecked = { toggleCheckedSlot(inst.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(inst.slotIndex) },
@@ -580,10 +660,15 @@ fun DeviceRack(
                     val isExtFx = device.backend == DeviceBackend.LOCAL_CLAP_PLUGIN ||
                         device.backend == DeviceBackend.REMOTE_LAN_BRIDGE ||
                         device.backend == DeviceBackend.REMOTE_AAP_PLUGIN
+                    val fillFxWidth = useVerticalRack && !isExtFx && rackViewportWidthDp >= 292f
                     Box(
                         modifier = (if (useVerticalRack) {
                             if (isExtFx) {
                                 Modifier.fillMaxWidth().wrapContentHeight()
+                            } else if (fillFxWidth) {
+                                Modifier
+                                    .fillMaxWidth()
+                                    .height(198.dp)
                             } else {
                                 Modifier
                                     .fillMaxWidth()
@@ -607,7 +692,7 @@ fun DeviceRack(
                             .border(
                                 width = if (isDropTarget || isDragging || devChecked) 1.6.dp else 0.dp,
                                 color = if (isDropTarget || isDragging || devChecked) p.accentPrimary else Color.Transparent,
-                                shape = StudioRoundedShape(16.dp)
+                                shape = StudioRoundedShape(StudioTokens.RadiusMd)
                             )
                     ) {
                         CompositionLocalProvider(LocalDeviceCardMeta provides fxMeta) {
@@ -616,6 +701,7 @@ fun DeviceRack(
                                 StudioFilterDeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -627,6 +713,7 @@ fun DeviceRack(
                                 ParametricEq3DeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -638,6 +725,7 @@ fun DeviceRack(
                                 StudioCompDeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -649,6 +737,7 @@ fun DeviceRack(
                                 ChorusEnsembleDeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -660,6 +749,7 @@ fun DeviceRack(
                                 TubeOverdriveDeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -668,9 +758,302 @@ fun DeviceRack(
                                 )
                             }
                             device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID -> {
+                                val isZhRev = language == AppLanguage.ZH_CN
+                                val revPresets = remember(device.pluginId) { ReverbPresetCatalog.presetsForPlugin(device.pluginId) }
+                                val matchedRevIdx = remember(revPresets, device.parameters) {
+                                    findMatchingReverbPresetIndex(revPresets, device.parameters)
+                                }
+                                val applyRevPreset: (FxPresetSpec) -> Unit = { spec ->
+                                    onParamGestureStart(device.slotIndex)
+                                    spec.paramValues.entries.sortedBy { it.key }.forEach { (id, v) ->
+                                        onParameterChange(device.slotIndex, id, v)
+                                    }
+                                }
                                 HallReverbDeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    presetHeaderSlot = { labelMaxW ->
+                                        ReverbUnifiedPresetHeaderBar(
+                                            presets = revPresets,
+                                            matchedIndex = matchedRevIdx,
+                                            accent = p.accentSecondary,
+                                            isZh = isZhRev,
+                                            maxLabelWidth = labelMaxW,
+                                            onApplyPreset = applyRevPreset,
+                                            onOpenMenu = { activeReverbPresetBrowserSlot = device.slotIndex }
+                                        )
+                                    },
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID -> {
+                                val isZhRev = language == AppLanguage.ZH_CN
+                                val revPresets = remember(device.pluginId) { ReverbPresetCatalog.presetsForPlugin(device.pluginId) }
+                                val matchedRevIdx = remember(revPresets, device.parameters) {
+                                    findMatchingReverbPresetIndex(revPresets, device.parameters)
+                                }
+                                val applyRevPreset: (FxPresetSpec) -> Unit = { spec ->
+                                    onParamGestureStart(device.slotIndex)
+                                    spec.paramValues.entries.sortedBy { it.key }.forEach { (id, v) ->
+                                        onParameterChange(device.slotIndex, id, v)
+                                    }
+                                }
+                                StudioPlateReverbDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    presetHeaderSlot = { labelMaxW ->
+                                        ReverbUnifiedPresetHeaderBar(
+                                            presets = revPresets,
+                                            matchedIndex = matchedRevIdx,
+                                            accent = p.accentAmber,
+                                            isZh = isZhRev,
+                                            maxLabelWidth = labelMaxW,
+                                            onApplyPreset = applyRevPreset,
+                                            onOpenMenu = { activeReverbPresetBrowserSlot = device.slotIndex }
+                                        )
+                                    },
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID -> {
+                                val isZhRev = language == AppLanguage.ZH_CN
+                                val revPresets = remember(device.pluginId) { ReverbPresetCatalog.presetsForPlugin(device.pluginId) }
+                                val matchedRevIdx = remember(revPresets, device.parameters) {
+                                    findMatchingReverbPresetIndex(revPresets, device.parameters)
+                                }
+                                val applyRevPreset: (FxPresetSpec) -> Unit = { spec ->
+                                    onParamGestureStart(device.slotIndex)
+                                    spec.paramValues.entries.sortedBy { it.key }.forEach { (id, v) ->
+                                        onParameterChange(device.slotIndex, id, v)
+                                    }
+                                }
+                                VintageSpringReverbDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    presetHeaderSlot = { labelMaxW ->
+                                        ReverbUnifiedPresetHeaderBar(
+                                            presets = revPresets,
+                                            matchedIndex = matchedRevIdx,
+                                            accent = p.accentLanBridge,
+                                            isZh = isZhRev,
+                                            maxLabelWidth = labelMaxW,
+                                            onApplyPreset = applyRevPreset,
+                                            onOpenMenu = { activeReverbPresetBrowserSlot = device.slotIndex }
+                                        )
+                                    },
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID -> {
+                                val isZhRev = language == AppLanguage.ZH_CN
+                                val revPresets = remember(device.pluginId) { ReverbPresetCatalog.presetsForPlugin(device.pluginId) }
+                                val matchedRevIdx = remember(revPresets, device.parameters) {
+                                    findMatchingReverbPresetIndex(revPresets, device.parameters)
+                                }
+                                val applyRevPreset: (FxPresetSpec) -> Unit = { spec ->
+                                    onParamGestureStart(device.slotIndex)
+                                    spec.paramValues.entries.sortedBy { it.key }.forEach { (id, v) ->
+                                        onParameterChange(device.slotIndex, id, v)
+                                    }
+                                }
+                                CloudFdnReverbDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    presetHeaderSlot = { labelMaxW ->
+                                        ReverbUnifiedPresetHeaderBar(
+                                            presets = revPresets,
+                                            matchedIndex = matchedRevIdx,
+                                            accent = p.accentSynth,
+                                            isZh = isZhRev,
+                                            maxLabelWidth = labelMaxW,
+                                            onApplyPreset = applyRevPreset,
+                                            onOpenMenu = { activeReverbPresetBrowserSlot = device.slotIndex }
+                                        )
+                                    },
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID -> {
+                                JetPhaserDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID -> {
+                                TapeFlangerDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID -> {
+                                AutoPanTremoloDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID -> {
+                                val isZhRev = language == AppLanguage.ZH_CN
+                                val revPresets = remember(device.pluginId) { ReverbPresetCatalog.presetsForPlugin(device.pluginId) }
+                                val matchedRevIdx = remember(revPresets, device.parameters) {
+                                    findMatchingReverbPresetIndex(revPresets, device.parameters)
+                                }
+                                val applyRevPreset: (FxPresetSpec) -> Unit = { spec ->
+                                    onParamGestureStart(device.slotIndex)
+                                    spec.paramValues.entries.sortedBy { it.key }.forEach { (id, v) ->
+                                        onParameterChange(device.slotIndex, id, v)
+                                    }
+                                }
+                                ShimmerReverbDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    presetHeaderSlot = { labelMaxW ->
+                                        ReverbUnifiedPresetHeaderBar(
+                                            presets = revPresets,
+                                            matchedIndex = matchedRevIdx,
+                                            accent = p.accentPluginAap,
+                                            isZh = isZhRev,
+                                            maxLabelWidth = labelMaxW,
+                                            onApplyPreset = applyRevPreset,
+                                            onOpenMenu = { activeReverbPresetBrowserSlot = device.slotIndex }
+                                        )
+                                    },
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID -> {
+                                StereoImagerDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID -> {
+                                ProEq8DeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID -> {
+                                AutoFilterDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID -> {
+                                NoiseGateDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID -> {
+                                MasteringLimiterDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID -> {
+                                VinylTapeDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
+                                    onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
+                                    onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
+                                    headerDragModifier = dragHeaderMod,
+                                    onParamChange = { id, v -> onParameterChange(device.slotIndex, id, v) },
+                                    onRemove = { onRemoveDevice(device.slotIndex) }
+                                )
+                            }
+                            device.backend == DeviceBackend.BUILTIN_FX && device.pluginId == DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID -> {
+                                MultibandOttDeviceCard(
+                                    device = device,
+                                    language = language,
+                                    isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -682,6 +1065,7 @@ fun DeviceRack(
                                 StereoDelayDeviceCard(
                                     device = device,
                                     isChecked = devChecked,
+                                    fillWidth = fillFxWidth,
                                     onToggleChecked = { toggleCheckedSlot(device.slotIndex) },
                                     onToggleBypass = { onToggleDeviceBypass(device.slotIndex) },
                                     headerDragModifier = dragHeaderMod,
@@ -735,51 +1119,78 @@ fun DeviceRack(
 
                 // + Add FX / AAP Device Tile
                 Box {
-                    val addShape = StudioRoundedShape(16.dp)
+                    val addShape = StudioRoundedShape(StudioTokens.RadiusMd)
                     if (useVerticalRack) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(54.dp)
+                                .height(48.dp)
                                 .clip(addShape)
                                 .background(p.bgPanel)
-                                .glassBorder(addShape)
+                                .glassBorder(addShape, strokeWidth = StudioTokens.BorderHairline)
                                 .clickable { addFxMenuOpen = true },
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.Center
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(18.dp))
                             Spacer(Modifier.width(6.dp))
-                            Text("FX / AAP", color = p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = if (isUltraNarrowRack) "FX" else "FX / AAP",
+                                color = p.textSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = CenteredCompactTextStyle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     } else {
                         Column(
                             modifier = Modifier
                                 .fillMaxHeight()
-                                .width(82.dp)
+                                .width(if (isNarrowRack) 58.dp else 76.dp)
                                 .clip(addShape)
                                 .background(p.bgPanel)
-                                .glassBorder(addShape)
+                                .glassBorder(addShape, strokeWidth = StudioTokens.BorderHairline)
                                 .clickable { addFxMenuOpen = true },
                             verticalArrangement = Arrangement.Center,
                             horizontalAlignment = Alignment.CenterHorizontally
                         ) {
-                            Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(22.dp))
+                            Icon(Icons.Default.Add, contentDescription = null, tint = p.accentSecondary, modifier = Modifier.size(if (isNarrowRack) 18.dp else 22.dp))
                             Spacer(Modifier.height(3.dp))
-                            Text("FX / AAP", color = p.textSecondary, fontSize = 10.sp, fontWeight = FontWeight.Medium)
+                            Text(
+                                text = if (isNarrowRack) "FX" else "FX / AAP",
+                                color = p.textSecondary,
+                                fontSize = 10.sp,
+                                fontWeight = FontWeight.Medium,
+                                style = CenteredCompactTextStyle,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
                     }
 
+                    val isZhMenu = language == AppLanguage.ZH_CN
                     StudioDropdownMenu(expanded = addFxMenuOpen, onDismissRequest = { addFxMenuOpen = false }) {
                         DropdownMenuItem(
                             text = { Text(s.fxFilterTitle, color = p.textPrimary, fontSize = 12.sp) },
-                            leadingIcon = { Icon(Icons.Default.Tune, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            leadingIcon = { Icon(Icons.Default.Tune, null, tint = p.accentFx, modifier = Modifier.size(16.dp)) },
                             onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID) }
                         )
                         DropdownMenuItem(
                             text = { Text(s.fxEq3Title, color = p.textPrimary, fontSize = 12.sp) },
-                            leadingIcon = { Icon(Icons.Default.Equalizer, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                            leadingIcon = { Icon(Icons.Default.Equalizer, null, tint = p.accentFx, modifier = Modifier.size(16.dp)) },
                             onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "专业均衡 · Pro EQ 8" else "Pro EQ 8", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Equalizer, null, tint = p.accentFx, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "自动滤波 · Auto Filter" else "Auto Filter", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.ShowChart, null, tint = p.accentSynth, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID) }
                         )
                         DropdownMenuItem(
                             text = { Text(s.fxCompTitle, color = p.textPrimary, fontSize = 12.sp) },
@@ -787,9 +1198,19 @@ fun DeviceRack(
                             onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID) }
                         )
                         DropdownMenuItem(
-                            text = { Text(s.fxChorusTitle, color = p.textPrimary, fontSize = 12.sp) },
-                            leadingIcon = { Icon(Icons.Default.BlurOn, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
-                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID) }
+                            text = { Text(if (isZhMenu) "噪声门 · Noise Gate" else "Noise Gate", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.VolumeOff, null, tint = p.accentPluginClap, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "母带限幅 · Limiter" else "Mastering Limiter", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.VerticalAlignTop, null, tint = p.accentArm, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "三段压缩 · OTT" else "OTT Multiband", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.ViewColumn, null, tint = p.accentNeural, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID) }
                         )
                         DropdownMenuItem(
                             text = { Text(s.fxDriveTitle, color = p.textPrimary, fontSize = 12.sp) },
@@ -797,14 +1218,66 @@ fun DeviceRack(
                             onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID) }
                         )
                         DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "黑胶磁带 · Tape & Vinyl" else "Tape & Vinyl", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Album, null, tint = p.accentLanBridge, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID) }
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
+                            text = { Text(s.fxChorusTitle, color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.BlurOn, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "喷射移相 · Jet Phaser" else "Jet Phaser", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Sync, null, tint = p.accentNeural, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "磁带镶边 · Tape Flanger" else "Tape Flanger", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Air, null, tint = p.accentPluginClap, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "自动声像颤音 · Auto-Pan" else "Auto-Pan & Tremolo", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.SwapHoriz, null, tint = p.accentLanBridge, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID) }
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
                             text = { Text(s.fxReverbTitle, color = p.textPrimary, fontSize = 12.sp) },
-                            leadingIcon = { Icon(Icons.Default.Waves, null, tint = p.accentPlay, modifier = Modifier.size(16.dp)) },
+                            leadingIcon = { Icon(Icons.Default.Waves, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
                             onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID) }
                         )
                         DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "金属板混响 · Studio Plate" else "Studio Plate", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Layers, null, tint = p.accentAmber, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "复古弹簧 · Vintage Spring" else "Vintage Spring", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Timeline, null, tint = p.accentLanBridge, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "云雾混响 · Cloud FDN" else "Cloud FDN Reverb", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.Cloud, null, tint = p.accentSynth, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "辉光混响 · Shimmer" else "Shimmer Reverb", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.AutoAwesome, null, tint = p.accentPluginAap, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
                             text = { Text(s.fxDelayTitle, color = p.textPrimary, fontSize = 12.sp) },
-                            leadingIcon = { Icon(Icons.Default.GraphicEq, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                            leadingIcon = { Icon(Icons.Default.GraphicEq, null, tint = p.accentPluginClap, modifier = Modifier.size(16.dp)) },
                             onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_DELAY_PLUGIN_ID) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhMenu) "立体声扩宽 · Imager" else "Stereo Imager", color = p.textPrimary, fontSize = 12.sp) },
+                            leadingIcon = { Icon(Icons.Default.OpenInFull, null, tint = p.accentFx, modifier = Modifier.size(16.dp)) },
+                            onClick = { addFxMenuOpen = false; onAddBuiltinFx(DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID) }
                         )
                         HorizontalDivider(color = p.borderHairline)
                         DropdownMenuItem(
@@ -819,9 +1292,9 @@ fun DeviceRack(
                 Column(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(10.dp)
+                        .padding(StudioTokens.SpaceMd)
                         .verticalScroll(verticalScrollState, enabled = draggingFxIndex == null),
-                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalArrangement = Arrangement.spacedBy(StudioTokens.SpaceMd),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                     renderRackChildren()
@@ -830,9 +1303,9 @@ fun DeviceRack(
                 Row(
                     modifier = Modifier
                         .fillMaxSize()
-                        .padding(10.dp)
+                        .padding(StudioTokens.SpaceMd)
                         .horizontalScroll(scrollState, enabled = draggingFxIndex == null),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceMd),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     renderRackChildren()
@@ -866,20 +1339,24 @@ fun DeviceRack(
             val barShape = StudioRoundedShape(18.dp)
             Row(
                 modifier = Modifier
+                    .widthIn(max = (rackAvailW - 16.dp).coerceAtLeast(160.dp))
                     .shadow(20.dp, barShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(barShape)
                     .background(p.bgElevated.copy(alpha = 0.96f))
                     .glassBorder(barShape)
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                    .padding(horizontal = if (isNarrowRack) 8.dp else 12.dp, vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (isNarrowRack) 6.dp else 10.dp)
             ) {
                 Icon(Icons.Default.CheckCircle, contentDescription = null, tint = p.accentPrimary, modifier = Modifier.size(15.dp))
                 Text(
-                    text = s.deviceBatchSelected(activeCheckedSlots.size),
+                    text = if (isNarrowRack) "×${activeCheckedSlots.size}" else s.deviceBatchSelected(activeCheckedSlots.size),
                     color = p.textPrimary,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    style = CenteredCompactTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
                 Row(
                     modifier = Modifier
@@ -888,38 +1365,84 @@ fun DeviceRack(
                         .clickable {
                             onSetDevicesBypassed(activeCheckedSlots, anyActive)
                         }
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                        .padding(horizontal = if (isNarrowRack) 7.dp else 10.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     Icon(
                         Icons.Default.PowerSettingsNew,
-                        contentDescription = null,
+                        contentDescription = if (anyActive) s.deviceBypass else s.deviceActive,
                         tint = if (anyActive) p.accentAmber else p.accentPlay,
                         modifier = Modifier.size(13.dp)
                     )
-                    Text(
-                        text = if (anyActive) s.deviceBypass else s.deviceActive,
-                        color = if (anyActive) p.accentAmber else p.accentPlay,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold
-                    )
+                    if (!isUltraNarrowRack) {
+                        Text(
+                            text = if (anyActive) s.deviceBypass else s.deviceActive,
+                            color = if (anyActive) p.accentAmber else p.accentPlay,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            style = CenteredCompactTextStyle,
+                            maxLines = 1
+                        )
+                    }
                 }
                 if (deletableSlots.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .clip(StudioRoundedShape(12.dp))
-                            .background(p.accentArm.copy(alpha = 0.18f))
-                            .clickable {
-                                onRemoveDevicesBatch(deletableSlots)
-                                checkedSlots = checkedSlots - deletableSlots
+                    if (!isUltraNarrowRack) {
+                        Row(
+                            modifier = Modifier
+                                .clip(StudioRoundedShape(12.dp))
+                                .background(p.accentArm.copy(alpha = 0.18f))
+                                .clickable {
+                                    onRemoveDevicesBatch(deletableSlots)
+                                    checkedSlots = checkedSlots - deletableSlots
+                                }
+                                .padding(horizontal = if (isNarrowRack) 7.dp else 10.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.DeleteOutline, s.menuDelete, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                            if (!isNarrowRack) {
+                                Text(
+                                    s.menuDelete,
+                                    color = p.accentArm,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = CenteredCompactTextStyle,
+                                    maxLines = 1
+                                )
                             }
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(13.dp))
-                        Text(s.menuDelete, color = p.accentArm, fontSize = 10.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    } else {
+                        Box {
+                            IconToolButton(width = 22.dp, height = 22.dp, onClick = { batchMoreMenuOpen = true }) { fg ->
+                                Icon(Icons.Default.MoreHoriz, contentDescription = s.toolbarMoreToolsMenu, tint = fg, modifier = Modifier.size(14.dp))
+                            }
+                            StudioDropdownMenu(
+                                expanded = batchMoreMenuOpen,
+                                onDismissRequest = { batchMoreMenuOpen = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            s.menuDelete,
+                                            color = p.accentArm,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = CenteredCompactTextStyle,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        batchMoreMenuOpen = false
+                                        onRemoveDevicesBatch(deletableSlots)
+                                        checkedSlots = checkedSlots - deletableSlots
+                                    }
+                                )
+                            }
+                        }
                     }
                 }
                 IconToolButton(width = 22.dp, height = 22.dp, onClick = { checkedSlots = emptySet() }) { fg ->
@@ -932,16 +1455,19 @@ fun DeviceRack(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
-                    .padding(top = 6.dp)
+                    .padding(top = 6.dp, start = 8.dp, end = 8.dp)
                     .clip(StudioRoundedShape(12.dp))
                     .background(p.accentPrimary.copy(alpha = 0.94f))
-                    .padding(horizontal = 12.dp, vertical = 4.dp)
+                    .padding(horizontal = if (isNarrowRack) 8.dp else 12.dp, vertical = 4.dp)
             ) {
                 Text(
                     text = s.deviceDropHint,
                     color = p.onAccent,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = CenteredCompactTextStyle,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
                 )
             }
         }
@@ -1060,6 +1586,44 @@ fun DeviceRack(
             },
             onDismiss = { editingNoteTarget = null }
         )
+    }
+
+    activeReverbPresetBrowserSlot?.let { browserSlot ->
+        val browserDevice = track.devices.firstOrNull {
+            it.slotIndex == browserSlot &&
+                it.backend == DeviceBackend.BUILTIN_FX &&
+                ReverbPresetCatalog.presetsForPlugin(it.pluginId).isNotEmpty()
+        }
+        if (browserDevice == null) {
+            LaunchedEffect(browserSlot) {
+                activeReverbPresetBrowserSlot = null
+            }
+        } else {
+            val isZhRev = language == AppLanguage.ZH_CN
+            val browserPresets = remember(browserDevice.pluginId) {
+                ReverbPresetCatalog.presetsForPlugin(browserDevice.pluginId)
+            }
+            val activeIdx = remember(browserPresets, browserDevice.parameters) {
+                findMatchingReverbPresetIndex(browserPresets, browserDevice.parameters)
+            }
+            val browserAccent = reverbEngineAccent(browserDevice.pluginId, p)
+            val browserTitle = reverbEngineTitle(browserDevice.pluginId, s, isZhRev)
+            ReverbPresetBrowserDialog(
+                engineTitle = browserTitle,
+                engineSubtitle = browserDevice.displayName.takeIf { it.isNotBlank() && it != browserTitle },
+                accent = browserAccent,
+                language = language,
+                presets = browserPresets,
+                activePresetId = browserPresets.getOrNull(activeIdx)?.id,
+                onSelectPreset = { spec ->
+                    onParamGestureStart(browserSlot)
+                    spec.paramValues.entries.sortedBy { it.key }.forEach { (id, v) ->
+                        onParameterChange(browserSlot, id, v)
+                    }
+                },
+                onDismiss = { activeReverbPresetBrowserSlot = null }
+            )
+        }
     }
 }
 
@@ -1369,6 +1933,7 @@ internal fun DevicePowerToggleButton(
 private fun GrandPianoDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1377,18 +1942,18 @@ private fun GrandPianoDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFFCBB590L)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentAmber
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(470.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(470.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1430,8 +1995,8 @@ private fun StudioDrumKitDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFFC8929AL)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentArm
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
     val pads = remember {
         listOf(
             "KICK" to 36, "SNARE" to 38, "CLAP" to 39, "RIM" to 37,
@@ -1447,7 +2012,7 @@ private fun StudioDrumKitDeviceCard(
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
@@ -1516,6 +2081,7 @@ private fun StudioDrumKitDeviceCard(
 private fun OrchestraDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1524,18 +2090,18 @@ private fun OrchestraDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFF88A89BL)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentPlay
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(480.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(480.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1568,6 +2134,7 @@ private fun OrchestraDeviceCard(
 private fun FmSynthDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1576,18 +2143,18 @@ private fun FmSynthDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFF7FA8B4L)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentSynth
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(470.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(470.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1620,6 +2187,7 @@ private fun FmSynthDeviceCard(
 private fun ChoirPadDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1628,18 +2196,18 @@ private fun ChoirPadDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFFA596C4L)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentNeural
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(460.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(460.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1672,6 +2240,7 @@ private fun ChoirPadDeviceCard(
 private fun GuitarPluckDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1680,18 +2249,18 @@ private fun GuitarPluckDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFFC99B84L)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentLanBridge
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(480.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(480.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1724,6 +2293,7 @@ private fun GuitarPluckDeviceCard(
 private fun VintageKeysDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1732,18 +2302,18 @@ private fun VintageKeysDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFFD4A76AL)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentFavorite
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(480.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(480.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1776,6 +2346,7 @@ private fun VintageKeysDeviceCard(
 private fun WorldEthnicDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1784,18 +2355,18 @@ private fun WorldEthnicDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFF7FA68EL)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentSynth
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(480.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(480.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1828,6 +2399,7 @@ private fun WorldEthnicDeviceCard(
 private fun Sub808BassDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     presetHeaderSlot: @Composable () -> Unit,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
@@ -1836,18 +2408,18 @@ private fun Sub808BassDeviceCard(
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
     val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val accent = Color(0xFFB87E8EL)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentVocal
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(480.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(480.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, cardShape)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
@@ -1877,13 +2449,14 @@ private fun Sub808BassDeviceCard(
 }
 
 // ============================================================================
-// BUILT-IN AUDIO EFFECT CARDS (7 Copyright-Free Stereo C++ DSP Processors)
+// BUILT-IN AUDIO EFFECT CARDS (12 Copyright-Free Stereo C++ DSP Processors)
 // ============================================================================
 
 @Composable
 private fun ParametricEq3DeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
     headerDragModifier: Modifier,
@@ -1897,17 +2470,17 @@ private fun ParametricEq3DeviceCard(
     val midDb = paramById(1)?.value ?: 0f
     val midFreq = paramById(2)?.value ?: 0.48f
     val highDb = paramById(3)?.value ?: 0f
-    val accent = Color(0xFF7FA8B4L)
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentFx
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(320.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(310.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -1976,6 +2549,7 @@ private fun ParametricEq3DeviceCard(
 private fun StudioCompDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
     headerDragModifier: Modifier,
@@ -1991,16 +2565,16 @@ private fun StudioCompDeviceCard(
     val rel = paramById(3)?.value ?: 0.35f
     val makeup = paramById(4)?.value ?: 3f
     val accent = p.accentAmber
-    val cardShape = StudioRoundedShape(16.dp)
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(340.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(330.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2064,6 +2638,7 @@ private fun StudioCompDeviceCard(
 private fun ChorusEnsembleDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
     headerDragModifier: Modifier,
@@ -2078,16 +2653,16 @@ private fun ChorusEnsembleDeviceCard(
     val dly = paramById(2)?.value ?: 0.38f
     val mix = paramById(3)?.value ?: 0.42f
     val accent = p.accentPlay
-    val cardShape = StudioRoundedShape(16.dp)
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(290.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(280.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2123,6 +2698,7 @@ private fun ChorusEnsembleDeviceCard(
 private fun TubeOverdriveDeviceCard(
     device: DeviceModel,
     isChecked: Boolean,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit,
     onToggleBypass: () -> Unit,
     headerDragModifier: Modifier,
@@ -2137,16 +2713,16 @@ private fun TubeOverdriveDeviceCard(
     val crush = paramById(2)?.value ?: 0f
     val mix = paramById(3)?.value ?: 0.65f
     val accent = p.accentArm
-    val cardShape = StudioRoundedShape(16.dp)
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(290.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(280.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2182,6 +2758,7 @@ private fun TubeOverdriveDeviceCard(
 private fun StudioFilterDeviceCard(
     device: DeviceModel,
     isChecked: Boolean = false,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit = {},
     onToggleBypass: () -> Unit = {},
     headerDragModifier: Modifier = Modifier,
@@ -2196,25 +2773,26 @@ private fun StudioFilterDeviceCard(
     val reso = paramById(2)?.value ?: 0.24f
     val drive = paramById(3)?.value ?: 0.12f
     val mix = paramById(4)?.value ?: 1.0f
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentFx
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(340.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(330.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         DeviceHeaderRow(
-            accent = p.accentPrimary,
+            accent = accent,
             dragModifier = headerDragModifier,
             leading = {
                 StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
-                DevicePowerToggleButton(bypassed = device.bypassed, accent = p.accentPrimary, onClick = onToggleBypass)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
                 Icon(Icons.Default.DragIndicator, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
                 Text(s.fxFilterTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
             },
@@ -2224,12 +2802,23 @@ private fun StudioFilterDeviceCard(
                         val sel = idx == modeIdx
                         Box(
                             modifier = Modifier
-                                .clip(StudioRoundedShape(8.dp))
-                                .background(if (sel) p.accentPrimary else p.bgSurface)
+                                .height(18.dp)
+                                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                .background(if (sel) accent else p.bgSurface)
                                 .clickable { onParamChange(0, idx.toFloat()) }
-                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center
                         ) {
-                            Text(lbl, color = if (sel) p.onAccent else p.textSecondary, fontFamily = FontFamily.Monospace, fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            Text(
+                                text = lbl,
+                                color = if (sel) p.onAccent else p.textSecondary,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                textAlign = TextAlign.Center,
+                                style = CenteredCompactTextStyle
+                            )
                         }
                     }
                     IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
@@ -2269,8 +2858,8 @@ private fun StudioFilterDeviceCard(
                 }
                 fill.lineTo(size.width, size.height)
                 fill.close()
-                drawPath(fill, Brush.verticalGradient(listOf(p.accentPrimary.copy(alpha = 0.30f), Color.Transparent)))
-                drawPath(path, p.accentPrimary, style = Stroke(width = 2.dp.toPx()))
+                drawPath(fill, Brush.verticalGradient(listOf(accent.copy(alpha = 0.30f), Color.Transparent)))
+                drawPath(path, accent, style = Stroke(width = 2.dp.toPx()))
             }
         }
 
@@ -2281,10 +2870,391 @@ private fun StudioFilterDeviceCard(
         ) {
             val hz = (40.0 * 450.0.pow(cutoff.toDouble())).toInt()
             val hzText = if (hz >= 1000) "%.1fk".format(hz / 1000f) else "${hz}Hz"
-            StudioKnob(s.paramCutoff, cutoff, 0f, 1f, 0.68f, p.accentPrimary, valueText = hzText, knobSize = 40.dp, onValueChange = { onParamChange(1, it) })
-            StudioKnob(s.paramResonance, reso, 0f, 1f, 0.24f, p.accentPrimary, knobSize = 40.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob(s.paramCutoff, cutoff, 0f, 1f, 0.68f, accent, valueText = hzText, knobSize = 40.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob(s.paramResonance, reso, 0f, 1f, 0.24f, accent, knobSize = 40.dp, onValueChange = { onParamChange(2, it) })
             StudioKnob("Drive", drive, 0f, 1f, 0.12f, p.accentAmber, knobSize = 40.dp, onValueChange = { onParamChange(3, it) })
             StudioKnob("Mix", mix, 0f, 1f, 1.0f, p.accentSecondary, knobSize = 40.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+private fun findMatchingReverbPresetIndex(
+    presets: List<FxPresetSpec>,
+    params: List<ParameterModel>
+): Int {
+    if (presets.isEmpty() || params.isEmpty()) return -1
+    val paramMap = params.associate { it.id to it.value }
+    return presets.indexOfFirst { spec ->
+        spec.paramValues.isNotEmpty() && spec.paramValues.all { (k, v) ->
+            val cur = paramMap[k]
+            cur != null && abs(cur - v) < 0.03f
+        }
+    }
+}
+
+private fun reverbEngineTitle(pluginId: String, s: AppStrings, isZh: Boolean): String = when (pluginId) {
+    DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID -> if (isZh) "金属板混响" else "Studio Plate"
+    DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID -> if (isZh) "复古弹簧" else "Vintage Spring"
+    DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID -> if (isZh) "云雾混响" else "Cloud FDN"
+    DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID -> if (isZh) "辉光混响" else "Shimmer"
+    else -> s.fxReverbTitle
+}
+
+private fun reverbEngineAccent(pluginId: String, p: com.irideswave.app.ui.theme.StudioPalette): Color = when (pluginId) {
+    DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID -> p.accentAmber
+    DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID -> p.accentLanBridge
+    DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID -> p.accentSynth
+    DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID -> p.accentPluginAap
+    else -> p.accentSecondary
+}
+
+@Composable
+private fun ReverbUnifiedPresetHeaderBar(
+    presets: List<FxPresetSpec>,
+    matchedIndex: Int,
+    accent: Color,
+    isZh: Boolean,
+    maxLabelWidth: Dp,
+    onApplyPreset: (FxPresetSpec) -> Unit,
+    onOpenMenu: () -> Unit
+) {
+    val matchedSpec = presets.getOrNull(matchedIndex)
+    val label = when {
+        matchedSpec != null -> if (isZh) matchedSpec.nameZh else matchedSpec.nameEn
+        else -> if (isZh) "自定义" else "Custom"
+    }
+    val badge = if (matchedIndex >= 0) {
+        "${matchedIndex + 1}/${presets.size}"
+    } else {
+        "·/${presets.size}"
+    }
+    val navEnabled = presets.isNotEmpty()
+    UnifiedPresetHeaderBar(
+        presetName = label,
+        badgeText = badge,
+        accent = accent,
+        onPrev = {
+            if (navEnabled) {
+                val prevIdx = if (matchedIndex < 0) presets.lastIndex else (matchedIndex - 1 + presets.size) % presets.size
+                onApplyPreset(presets[prevIdx])
+            }
+        },
+        onNext = {
+            if (navEnabled) {
+                val nextIdx = if (matchedIndex < 0) 0 else (matchedIndex + 1) % presets.size
+                onApplyPreset(presets[nextIdx])
+            }
+        },
+        onOpenMenu = onOpenMenu,
+        maxLabelWidth = maxLabelWidth,
+        navEnabled = navEnabled
+    )
+}
+
+@Composable
+private fun ReverbDeviceHeader(
+    title: String,
+    accent: Color,
+    bypassed: Boolean,
+    isChecked: Boolean,
+    dragModifier: Modifier,
+    presetHeaderSlot: @Composable (maxLabelWidth: Dp) -> Unit,
+    onToggleChecked: () -> Unit,
+    onToggleBypass: () -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+        val availW = maxWidth
+        if (availW >= 340.dp) {
+            val labelMaxW = (availW - 282.dp).coerceIn(64.dp, 124.dp)
+            DeviceHeaderRow(
+                accent = accent,
+                dragModifier = dragModifier,
+                leading = {
+                    StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                    DevicePowerToggleButton(bypassed = bypassed, accent = accent, onClick = onToggleBypass)
+                    Icon(Icons.Default.DragIndicator, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                    Text(
+                        text = title,
+                        color = p.textPrimary,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                trailing = {
+                    presetHeaderSlot(labelMaxW)
+                    IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                        Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                    }
+                }
+            )
+        } else {
+            Column(
+                modifier = Modifier.fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                DeviceHeaderRow(
+                    accent = accent,
+                    dragModifier = dragModifier,
+                    leading = {
+                        StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                        DevicePowerToggleButton(bypassed = bypassed, accent = accent, onClick = onToggleBypass)
+                        Icon(Icons.Default.DragIndicator, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                        Text(
+                            text = title,
+                            color = p.textPrimary,
+                            fontSize = 11.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    },
+                    trailing = {
+                        IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                            Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                        }
+                    }
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    presetHeaderSlot((availW - 116.dp).coerceAtLeast(88.dp))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ReverbPresetBrowserDialog(
+    engineTitle: String,
+    engineSubtitle: String?,
+    accent: Color,
+    language: AppLanguage,
+    presets: List<FxPresetSpec>,
+    activePresetId: String?,
+    onSelectPreset: (FxPresetSpec) -> Unit,
+    onDismiss: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    var search by remember { mutableStateOf("") }
+
+    val filtered = remember(presets, search) {
+        val q = search.trim().lowercase()
+        if (q.isEmpty()) {
+            presets
+        } else {
+            presets.filter { spec ->
+                spec.nameZh.lowercase().contains(q) ||
+                    spec.nameEn.lowercase().contains(q) ||
+                    spec.subtitleZh.lowercase().contains(q) ||
+                    spec.subtitleEn.lowercase().contains(q)
+            }
+        }
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        // Dialog windows do not inherit the studio's scaled density — rescale so presets follow uiScale.
+        ScaledUiOverlay {
+            val shape = StudioRoundedShape(22.dp)
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth(0.86f)
+                    .widthIn(max = 520.dp)
+                    .heightIn(max = 560.dp)
+                    .shadow(28.dp, shape)
+                    .clip(shape)
+                    .background(p.bgElevated)
+                    .glassBorder(shape)
+                    .padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // Header
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        Icon(Icons.Default.Waves, null, tint = accent, modifier = Modifier.size(18.dp))
+                        Column {
+                            Text(
+                                text = if (isZh) "$engineTitle 预设库（${presets.size}）"
+                                else "$engineTitle Presets (${presets.size})",
+                                color = p.textPrimary,
+                                fontSize = 14.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Text(
+                                text = buildString {
+                                    if (!engineSubtitle.isNullOrBlank()) {
+                                        append(engineSubtitle)
+                                        append(" · ")
+                                    }
+                                    append(if (isZh) "点击预设立即应用参数" else "Tap a preset to apply instantly")
+                                },
+                                color = p.textMuted,
+                                fontSize = 9.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    IconToolButton(width = 28.dp, height = 28.dp, onClick = onDismiss) { fg ->
+                        Icon(Icons.Default.Close, contentDescription = null, tint = fg, modifier = Modifier.size(16.dp))
+                    }
+                }
+
+                // Search bar
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(StudioRoundedShape(11.dp))
+                        .background(p.bgPanel)
+                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(Icons.Default.Search, null, tint = p.textMuted, modifier = Modifier.size(15.dp))
+                    BasicTextField(
+                        value = search,
+                        onValueChange = { search = it },
+                        singleLine = true,
+                        textStyle = TextStyle(color = p.textPrimary, fontSize = 12.sp),
+                        cursorBrush = SolidColor(accent),
+                        modifier = Modifier.weight(1f),
+                        decorationBox = { inner ->
+                            if (search.isEmpty()) {
+                                Text(
+                                    if (isZh) "搜索预设名称或描述…" else "Search presets...",
+                                    color = p.textMuted,
+                                    fontSize = 11.5.sp
+                                )
+                            }
+                            inner()
+                        }
+                    )
+                    if (search.isNotEmpty()) {
+                        Icon(
+                            Icons.Default.Close, null, tint = p.textMuted,
+                            modifier = Modifier.size(14.dp).clickable { search = "" }
+                        )
+                    }
+                }
+
+                if (filtered.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(120.dp),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (isZh) "未找到匹配的混响预设" else "No matching reverb presets",
+                            color = p.textMuted,
+                            fontSize = 12.sp
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .weight(1f, fill = false),
+                        verticalArrangement = Arrangement.spacedBy(7.dp)
+                    ) {
+                        itemsIndexed(filtered, key = { _, spec -> spec.id }) { idx, spec ->
+                            val active = spec.id == activePresetId
+                            val primaryName = if (isZh) spec.nameZh else spec.nameEn
+                            val secondaryName = if (isZh) spec.nameEn else spec.nameZh
+                            val subtitle = if (isZh) spec.subtitleZh else spec.subtitleEn
+                            val rowShape = StudioRoundedShape(12.dp)
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(rowShape)
+                                    .background(if (active) accent.copy(alpha = 0.20f) else p.bgPanel)
+                                    .border(
+                                        width = if (active) 1.2.dp else 0.6.dp,
+                                        color = if (active) accent else p.borderHairline,
+                                        shape = rowShape
+                                    )
+                                    .clickable {
+                                        onSelectPreset(spec)
+                                        onDismiss()
+                                    }
+                                    .padding(horizontal = 11.dp, vertical = 9.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(9.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(24.dp)
+                                        .clip(CircleShape)
+                                        .background(if (active) accent else accent.copy(alpha = 0.16f)),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}",
+                                        color = if (active) p.onAccent else accent,
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                }
+                                Column(
+                                    modifier = Modifier.weight(1f),
+                                    verticalArrangement = Arrangement.spacedBy(1.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = primaryName,
+                                            color = if (active) p.textPrimary else p.textPrimary.copy(alpha = 0.92f),
+                                            fontSize = 12.sp,
+                                            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        Text(
+                                            text = secondaryName,
+                                            color = p.textMuted,
+                                            fontSize = 9.5.sp,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    Text(
+                                        text = subtitle,
+                                        color = p.textSecondary,
+                                        fontSize = 10.sp,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                                if (active) {
+                                    Icon(Icons.Default.Check, null, tint = accent, modifier = Modifier.size(16.dp))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -2293,9 +3263,11 @@ private fun StudioFilterDeviceCard(
 private fun HallReverbDeviceCard(
     device: DeviceModel,
     isChecked: Boolean = false,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit = {},
     onToggleBypass: () -> Unit = {},
     headerDragModifier: Modifier = Modifier,
+    presetHeaderSlot: @Composable (maxLabelWidth: Dp) -> Unit = {},
     onParamChange: (Int, Float) -> Unit,
     onRemove: () -> Unit
 ) {
@@ -2306,39 +3278,36 @@ private fun HallReverbDeviceCard(
     val damp = paramById(1)?.value ?: 0.40f
     val width = paramById(2)?.value ?: 0.85f
     val mix = paramById(3)?.value ?: 0.35f
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentSecondary
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(290.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(380.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        DeviceHeaderRow(
-            accent = p.accentPlay,
+        ReverbDeviceHeader(
+            title = s.fxReverbTitle,
+            accent = accent,
+            bypassed = device.bypassed,
+            isChecked = isChecked,
             dragModifier = headerDragModifier,
-            leading = {
-                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
-                DevicePowerToggleButton(bypassed = device.bypassed, accent = p.accentPlay, onClick = onToggleBypass)
-                Icon(Icons.Default.DragIndicator, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
-                Text(s.fxReverbTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
-            },
-            trailing = {
-                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
-                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
-                }
-            }
+            presetHeaderSlot = presetHeaderSlot,
+            onToggleChecked = onToggleChecked,
+            onToggleBypass = onToggleBypass,
+            onRemove = onRemove
         )
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(42.dp)
+                .height(38.dp)
                 .clip(StudioRoundedShape(10.dp))
                 .background(p.bgDeepest)
                 .padding(horizontal = 8.dp, vertical = 6.dp)
@@ -2353,7 +3322,7 @@ private fun HallReverbDeviceCard(
                     val y = size.height * (1f - decay * (0.3f + mix * 0.65f))
                     if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
                 }
-                drawPath(path, p.accentPlay, style = Stroke(width = 2.dp.toPx()))
+                drawPath(path, accent, style = Stroke(width = 2.dp.toPx()))
             }
         }
 
@@ -2362,10 +3331,10 @@ private fun HallReverbDeviceCard(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StudioKnob("Room", room, 0f, 1f, 0.72f, p.accentPlay, knobSize = 40.dp, onValueChange = { onParamChange(0, it) })
-            StudioKnob("Damp", damp, 0f, 1f, 0.40f, p.accentPlay, knobSize = 40.dp, onValueChange = { onParamChange(1, it) })
-            StudioKnob("Width", width, 0f, 1f, 0.85f, p.accentSecondary, knobSize = 40.dp, onValueChange = { onParamChange(2, it) })
-            StudioKnob("Mix", mix, 0f, 1f, 0.35f, p.accentPrimary, knobSize = 40.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Room", room, 0f, 1f, 0.72f, accent, knobSize = 36.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Damp", damp, 0f, 1f, 0.40f, accent, knobSize = 36.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Width", width, 0f, 1f, 0.85f, p.accentFx, knobSize = 36.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 0.35f, p.accentPrimary, knobSize = 36.dp, onValueChange = { onParamChange(3, it) })
         }
     }
 }
@@ -2374,6 +3343,7 @@ private fun HallReverbDeviceCard(
 private fun StereoDelayDeviceCard(
     device: DeviceModel,
     isChecked: Boolean = false,
+    fillWidth: Boolean = false,
     onToggleChecked: () -> Unit = {},
     onToggleBypass: () -> Unit = {},
     headerDragModifier: Modifier = Modifier,
@@ -2387,25 +3357,26 @@ private fun StereoDelayDeviceCard(
     val fb = paramById(1)?.value ?: 0.42f
     val damp = paramById(2)?.value ?: 0.35f
     val mix = paramById(3)?.value ?: 0.30f
-    val cardShape = StudioRoundedShape(16.dp)
+    val accent = p.accentPluginClap
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
 
     Column(
         modifier = Modifier
             .fillMaxHeight()
-            .width(290.dp)
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(280.dp))
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         DeviceHeaderRow(
-            accent = p.accentSecondary,
+            accent = accent,
             dragModifier = headerDragModifier,
             leading = {
                 StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
-                DevicePowerToggleButton(bypassed = device.bypassed, accent = p.accentSecondary, onClick = onToggleBypass)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
                 Icon(Icons.Default.DragIndicator, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
                 Text(s.fxDelayTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
             },
@@ -2420,8 +3391,8 @@ private fun StereoDelayDeviceCard(
             horizontalArrangement = Arrangement.SpaceEvenly,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            StudioKnob("Time", time, 0.125f, 2.0f, 0.75f, p.accentSecondary, valueText = "%.2fB".format(time), knobSize = 40.dp, onValueChange = { onParamChange(0, it) })
-            StudioKnob("FB", fb, 0f, 0.85f, 0.42f, p.accentSecondary, knobSize = 40.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Time", time, 0.125f, 2.0f, 0.75f, accent, valueText = "%.2fB".format(time), knobSize = 40.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("FB", fb, 0f, 0.85f, 0.42f, accent, knobSize = 40.dp, onValueChange = { onParamChange(1, it) })
             StudioKnob("Damp", damp, 0f, 1f, 0.35f, p.accentPrimary, knobSize = 40.dp, onValueChange = { onParamChange(2, it) })
             StudioKnob("Mix", mix, 0f, 1f, 0.30f, p.accentAmber, knobSize = 40.dp, onValueChange = { onParamChange(3, it) })
         }
@@ -2429,10 +3400,1997 @@ private fun StereoDelayDeviceCard(
 }
 
 @Composable
+private fun JetPhaserDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun paramVal(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+    val rate = paramVal(0, 0.32f)
+    val depth = paramVal(1, 0.68f)
+    val fb = paramVal(2, 0.45f)
+    val center = paramVal(3, 0.48f)
+    val mix = paramVal(4, 0.50f)
+    val accent = p.accentNeural
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(310.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(if (isZh) "喷射移相" else "Jet Phaser", color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val path = Path()
+                val steps = 64
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val sweep = (t - center) * (4f + depth * 6f)
+                    val notch = (0.5f + 0.5f * sin((sweep * PI).toDouble()).toFloat())
+                    val peak = 0.25f + (0.70f - notch * (0.45f + kotlin.math.abs(fb) * 0.45f)) * (0.55f + mix * 0.45f)
+                    val x = t * size.width
+                    val y = size.height * (1f - peak.coerceIn(0.06f, 0.96f))
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path, accent, style = Stroke(width = 2.dp.toPx()))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Rate", rate, 0f, 1f, 0.32f, accent, valueText = "%.1fHz".format(0.1f + rate * 6f), knobSize = 36.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Depth", depth, 0f, 1f, 0.68f, accent, knobSize = 36.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("FB", fb, -0.9f, 0.9f, 0.45f, p.accentPrimary, valueText = "%+.0f%%".format(fb * 100f), knobSize = 36.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Center", center, 0f, 1f, 0.48f, p.accentSecondary, knobSize = 36.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 0.50f, p.accentAmber, knobSize = 36.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun TapeFlangerDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun paramVal(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+    val rate = paramVal(0, 0.26f)
+    val depth = paramVal(1, 0.62f)
+    val fb = paramVal(2, 0.52f)
+    val dly = paramVal(3, 0.28f)
+    val mix = paramVal(4, 0.50f)
+    val accent = p.accentPluginClap
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(310.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(if (isZh) "磁带镶边" else "Tape Flanger", color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val path = Path()
+                val steps = 72
+                val densityFreq = 3.5f + dly * 9.5f
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val comb = kotlin.math.abs(sin(((t * densityFreq) * PI).toDouble()).toFloat())
+                    val amp = 0.20f + comb * (0.45f + kotlin.math.abs(fb) * 0.35f) * (0.5f + depth * 0.5f)
+                    val x = t * size.width
+                    val y = size.height * (1f - amp.coerceIn(0.05f, 0.96f))
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                }
+                drawPath(path, accent, style = Stroke(width = 1.8.dp.toPx()))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Rate", rate, 0f, 1f, 0.26f, accent, valueText = "%.1fHz".format(0.08f + rate * 4.5f), knobSize = 36.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Depth", depth, 0f, 1f, 0.62f, accent, knobSize = 36.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("FB", fb, -0.88f, 0.88f, 0.52f, p.accentPrimary, valueText = "%+.0f%%".format(fb * 100f), knobSize = 36.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Delay", dly, 0f, 1f, 0.28f, p.accentSecondary, valueText = "%.1fms".format(0.5f + dly * 9.5f), knobSize = 36.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 0.50f, p.accentAmber, knobSize = 36.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun AutoPanTremoloDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun paramVal(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+    val rate = paramVal(0, 0.40f)
+    val depth = paramVal(1, 0.65f)
+    val stereo = paramVal(2, 0.50f)
+    val shape = paramVal(3, 0.20f)
+    val mix = paramVal(4, 1.0f)
+    val accent = p.accentLanBridge
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(310.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(if (isZh) "自动声像颤音" else "Auto-Pan", color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val pathL = Path()
+                val pathR = Path()
+                val steps = 60
+                val cycles = 1.5f + rate * 3.5f
+                val midY = size.height * 0.5f
+                val phaseRad = stereo * PI
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val rawL = sin((t * cycles * 2.0 * PI)).toFloat()
+                    val rawR = sin((t * cycles * 2.0 * PI) + phaseRad).toFloat()
+                    val shapedL = (rawL * (1f + shape * 2.2f)).coerceIn(-1f, 1f)
+                    val shapedR = (rawR * (1f + shape * 2.2f)).coerceIn(-1f, 1f)
+                    val x = t * size.width
+                    val yL = midY - shapedL * size.height * 0.40f * depth
+                    val yR = midY - shapedR * size.height * 0.40f * depth
+                    if (i == 0) {
+                        pathL.moveTo(x, yL); pathR.moveTo(x, yR)
+                    } else {
+                        pathL.lineTo(x, yL); pathR.lineTo(x, yR)
+                    }
+                }
+                drawLine(p.borderHairline, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1f)
+                drawPath(pathR, p.accentSecondary.copy(alpha = 0.65f), style = Stroke(width = 1.6.dp.toPx()))
+                drawPath(pathL, accent, style = Stroke(width = 2.dp.toPx()))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Rate", rate, 0f, 1f, 0.40f, accent, valueText = "%.1fHz".format(0.4f + rate * 14f), knobSize = 36.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Depth", depth, 0f, 1f, 0.65f, accent, knobSize = 36.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Stereo", stereo, 0f, 1f, 0.50f, p.accentSecondary, valueText = "%.0f°".format(stereo * 180f), knobSize = 36.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Shape", shape, 0f, 1f, 0.20f, p.accentPrimary, knobSize = 36.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 1.0f, p.accentPlay, knobSize = 36.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun ShimmerReverbDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    presetHeaderSlot: @Composable (maxLabelWidth: Dp) -> Unit = {},
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun paramVal(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+    val decay = paramVal(0, 0.78f)
+    val shimmer = paramVal(1, 0.48f)
+    val damp = paramVal(2, 0.38f)
+    val tone = paramVal(3, 0.65f)
+    val mix = paramVal(4, 0.38f)
+    val accent = p.accentPluginAap
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(380.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ReverbDeviceHeader(
+            title = if (isZh) "辉光混响" else "Shimmer",
+            accent = accent,
+            bypassed = device.bypassed,
+            isChecked = isChecked,
+            dragModifier = headerDragModifier,
+            presetHeaderSlot = presetHeaderSlot,
+            onToggleChecked = onToggleChecked,
+            onToggleBypass = onToggleBypass,
+            onRemove = onRemove
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(38.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val basePath = Path()
+                val haloPath = Path()
+                val fillHalo = Path()
+                val steps = 48
+                fillHalo.moveTo(0f, size.height)
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val env = exp((-t * (4.6f - decay * 3.4f)).toDouble()).toFloat()
+                    val octRise = (t * 2.2f).coerceAtMost(1f) * env * shimmer
+                    val x = t * size.width
+                    val yBase = size.height * (1f - env * (0.25f + mix * 0.65f))
+                    val yHalo = size.height * (1f - (env * 0.55f + octRise * 0.45f) * (0.35f + mix * 0.60f)).coerceIn(0.04f, 0.98f)
+                    if (i == 0) {
+                        basePath.moveTo(x, yBase)
+                        haloPath.moveTo(x, yHalo)
+                    } else {
+                        basePath.lineTo(x, yBase)
+                        haloPath.lineTo(x, yHalo)
+                    }
+                    fillHalo.lineTo(x, yHalo)
+                }
+                fillHalo.lineTo(size.width, size.height)
+                fillHalo.close()
+                drawPath(fillHalo, Brush.verticalGradient(listOf(accent.copy(alpha = 0.28f), Color.Transparent)))
+                drawPath(haloPath, p.accentNeural.copy(alpha = 0.78f), style = Stroke(width = 1.5.dp.toPx()))
+                drawPath(basePath, accent, style = Stroke(width = 2.dp.toPx()))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Decay", decay, 0f, 1f, 0.78f, accent, knobSize = 36.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Shimmer", shimmer, 0f, 1f, 0.48f, p.accentNeural, knobSize = 36.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Damp", damp, 0f, 1f, 0.38f, p.accentSecondary, knobSize = 36.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Tone", tone, 0f, 1f, 0.65f, p.accentPrimary, knobSize = 36.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 0.38f, p.accentPlay, knobSize = 36.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun StudioPlateReverbDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    presetHeaderSlot: @Composable (maxLabelWidth: Dp) -> Unit = {},
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = (device.parameters.firstOrNull { it.id == id }?.value ?: def).coerceIn(0f, 1f)
+    val preDelay = pv(0, 0.15f)
+    val decay = pv(1, 0.68f)
+    val damp = pv(2, 0.38f)
+    val mod = pv(3, 0.32f)
+    val tone = pv(4, 0.62f)
+    val mix = pv(5, 0.35f)
+    val accent = p.accentAmber
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(400.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ReverbDeviceHeader(
+            title = if (isZh) "金属板混响" else "Studio Plate",
+            accent = accent,
+            bypassed = device.bypassed,
+            isChecked = isChecked,
+            dragModifier = headerDragModifier,
+            presetHeaderSlot = presetHeaderSlot,
+            onToggleChecked = onToggleChecked,
+            onToggleBypass = onToggleBypass,
+            onRemove = onRemove
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val preX = w * (preDelay * 0.28f).coerceIn(0f, 0.28f)
+
+                // Subtle metallic plate sheen wash
+                drawRect(
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(Color.Transparent, accent.copy(alpha = 0.06f), Color.Transparent)
+                    ),
+                    size = size
+                )
+
+                // Pre-delay gap indicator
+                if (preX > 1.5f) {
+                    drawRect(
+                        color = accent.copy(alpha = 0.08f),
+                        topLeft = Offset.Zero,
+                        size = Size(preX, h)
+                    )
+                    drawLine(
+                        color = p.accentSecondary.copy(alpha = 0.65f),
+                        start = Offset(preX, 0f),
+                        end = Offset(preX, h),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(4f, 4f))
+                    )
+                }
+
+                // High-density golden metallic impulse reflections
+                val span = (w - preX).coerceAtLeast(1f)
+                val pulseCount = 42
+                val decayRate = 4.9f - decay * 3.5f
+                for (i in 0 until pulseCount) {
+                    val t = i.toFloat() / (pulseCount - 1).coerceAtLeast(1)
+                    val shimmerRipple = 1f + sin(i * 1.9f + mod * 6.0f) * (0.14f + mod * 0.14f)
+                    val dampAtten = 1f - t * damp * 0.52f
+                    val env = exp((-t * decayRate).toDouble()).toFloat() * dampAtten
+                    val barH = (env * shimmerRipple * (0.32f + mix * 0.66f) * h).coerceIn(1.5f, h * 0.96f)
+                    val px = preX + t * span
+                    val barAlpha = ((0.24f + env * 0.55f) * (0.6f + tone * 0.4f)).coerceIn(0.10f, 0.85f)
+                    val barColor = if (i % 3 == 0) p.accentPrimary else accent
+                    drawLine(
+                        color = barColor.copy(alpha = barAlpha),
+                        start = Offset(px, h),
+                        end = Offset(px, h - barH),
+                        strokeWidth = 1.3.dp.toPx()
+                    )
+                }
+
+                // Velvet plate decay envelope overlay
+                val envPath = Path()
+                val fillPath = Path()
+                val steps = 44
+                fillPath.moveTo(preX, h)
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val env = exp((-t * decayRate).toDouble()).toFloat()
+                    val dampAtten = 1f - t * damp * 0.42f
+                    val modWobble = 1f + sin(t * 22f + mod * 4f) * mod * 0.06f
+                    val px = preX + t * span
+                    val py = h * (1f - (env * dampAtten * modWobble * (0.30f + mix * 0.64f)).coerceIn(0.02f, 0.96f))
+                    if (i == 0) envPath.moveTo(px, py) else envPath.lineTo(px, py)
+                    fillPath.lineTo(px, py)
+                }
+                fillPath.lineTo(w, h)
+                fillPath.close()
+                drawPath(
+                    path = fillPath,
+                    brush = Brush.verticalGradient(listOf(accent.copy(alpha = 0.22f), Color.Transparent))
+                )
+                drawPath(
+                    path = envPath,
+                    color = accent,
+                    style = Stroke(width = 1.7.dp.toPx())
+                )
+                // Input dry impulse transient
+                drawLine(
+                    color = p.textPrimary.copy(alpha = 0.55f),
+                    start = Offset(1.dp.toPx(), h),
+                    end = Offset(1.dp.toPx(), h * 0.14f),
+                    strokeWidth = 1.6.dp.toPx()
+                )
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            val useTwoRows = maxWidth < 324.dp
+            val ks = if (useTwoRows) 28.dp else 32.dp
+            val preMs = (preDelay * 120f).roundToInt()
+            val decaySec = 0.4f + decay * 4.8f
+            val knobs: List<@Composable () -> Unit> = listOf(
+                { StudioKnob("Pre-Dly", preDelay, 0f, 1f, 0.15f, p.accentSecondary, valueText = "${preMs}ms", knobSize = ks, onValueChange = { onParamChange(0, it) }) },
+                { StudioKnob("Decay", decay, 0f, 1f, 0.68f, accent, valueText = "%.1fs".format(decaySec), knobSize = ks, onValueChange = { onParamChange(1, it) }) },
+                { StudioKnob("Damp", damp, 0f, 1f, 0.38f, p.accentFx, valueText = "${(damp * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(2, it) }) },
+                { StudioKnob("Mod", mod, 0f, 1f, 0.32f, p.accentNeural, valueText = "${(mod * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(3, it) }) },
+                { StudioKnob("Tone", tone, 0f, 1f, 0.62f, p.accentPrimary, valueText = "${(tone * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(4, it) }) },
+                { StudioKnob("Mix", mix, 0f, 1f, 0.35f, p.accentPlay, valueText = "${(mix * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(5, it) }) }
+            )
+            if (useTwoRows) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        knobs[0](); knobs[1](); knobs[2]()
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        knobs[3](); knobs[4](); knobs[5]()
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    knobs.forEach { it() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun VintageSpringReverbDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    presetHeaderSlot: @Composable (maxLabelWidth: Dp) -> Unit = {},
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = (device.parameters.firstOrNull { it.id == id }?.value ?: def).coerceIn(0f, 1f)
+    val dwell = pv(0, 0.58f)
+    val drip = pv(1, 0.52f)
+    val tone = pv(2, 0.55f)
+    val tension = pv(3, 0.45f)
+    val mix = pv(4, 0.36f)
+    val accent = p.accentLanBridge
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(392.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ReverbDeviceHeader(
+            title = if (isZh) "复古弹簧" else "Vintage Spring",
+            accent = accent,
+            bypassed = device.bypassed,
+            isChecked = isChecked,
+            dragModifier = headerDragModifier,
+            presetHeaderSlot = presetHeaderSlot,
+            onToggleChecked = onToggleChecked,
+            onToggleBypass = onToggleBypass,
+            onRemove = onRemove
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val midY = h * 0.5f
+                val padX = 4.dp.toPx()
+                val span = (w - padX * 2f).coerceAtLeast(1f)
+
+                // Tank top/bottom mounting rails
+                drawLine(p.borderHairline, Offset(0f, 1.dp.toPx()), Offset(w, 1.dp.toPx()), strokeWidth = 0.8.dp.toPx())
+                drawLine(p.borderHairline, Offset(0f, h - 1.dp.toPx()), Offset(w, h - 1.dp.toPx()), strokeWidth = 0.8.dp.toPx())
+
+                val turns = 8f + tension * 12f
+                val steps = 110
+                val backPath = Path()
+                val frontPath = Path()
+                val dampRate = 3.1f - dwell * 2.1f
+
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val decayEnv = exp((-t * dampRate).toDouble()).toFloat()
+                    val dripBounce = 1f + sin(t * 2.0 * PI * 3.0).toFloat() * drip * 0.28f * (1f - t * 0.5f)
+                    val radius = ((0.22f + mix * 0.22f + dwell * 0.16f) * h * (0.48f + decayEnv * 0.52f) * dripBounce)
+                        .coerceIn(2.5f, h * 0.44f)
+                    val angle = t * turns * 2.0 * PI
+                    val chirpShift = (sin(angle * 0.5) * drip * 0.08f).toFloat()
+                    val px = (padX + t * span + chirpShift * 14f).coerceIn(padX, w - padX)
+                    val yFront = midY + sin(angle).toFloat() * radius
+                    val yBack = midY + sin(angle + PI * 0.85).toFloat() * radius * 0.78f
+                    if (i == 0) {
+                        frontPath.moveTo(px, yFront)
+                        backPath.moveTo(px, yBack)
+                    } else {
+                        frontPath.lineTo(px, yFront)
+                        backPath.lineTo(px, yBack)
+                    }
+                }
+
+                // Rear shadow helical coil for spring tank depth
+                drawPath(
+                    path = backPath,
+                    color = p.accentAmber.copy(alpha = (0.20f + tone * 0.26f).coerceIn(0.18f, 0.48f)),
+                    style = Stroke(width = 1.3.dp.toPx())
+                )
+                // Primary spring coil
+                drawPath(
+                    path = frontPath,
+                    brush = Brush.horizontalGradient(
+                        colors = listOf(accent, p.accentAmber, accent.copy(alpha = 0.65f + dwell * 0.3f))
+                    ),
+                    style = Stroke(width = 1.85.dp.toPx())
+                )
+                // Left/right transducer anchor pins
+                drawCircle(color = accent, radius = 2.6.dp.toPx(), center = Offset(padX, midY))
+                drawCircle(color = p.accentAmber, radius = 2.6.dp.toPx(), center = Offset(w - padX, midY))
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Dwell", dwell, 0f, 1f, 0.58f, accent, valueText = "${(dwell * 100f).roundToInt()}%", knobSize = 36.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Drip", drip, 0f, 1f, 0.52f, p.accentAmber, valueText = "${(drip * 100f).roundToInt()}%", knobSize = 36.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Tone", tone, 0f, 1f, 0.55f, p.accentPrimary, valueText = "${(tone * 100f).roundToInt()}%", knobSize = 36.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Tension", tension, 0f, 1f, 0.45f, p.accentSecondary, valueText = "${(tension * 100f).roundToInt()}%", knobSize = 36.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 0.36f, p.accentPlay, valueText = "${(mix * 100f).roundToInt()}%", knobSize = 36.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun CloudFdnReverbDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    presetHeaderSlot: @Composable (maxLabelWidth: Dp) -> Unit = {},
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = (device.parameters.firstOrNull { it.id == id }?.value ?: def).coerceIn(0f, 1f)
+    val preDelay = pv(0, 0.22f)
+    val decay = pv(1, 0.82f)
+    val sizeVal = pv(2, 0.72f)
+    val mod = pv(3, 0.42f)
+    val airDamp = pv(4, 0.32f)
+    val lowCut = pv(5, 0.28f)
+    val mix = pv(6, 0.42f)
+    val accent = p.accentSynth
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(416.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        ReverbDeviceHeader(
+            title = if (isZh) "云雾混响" else "Cloud FDN",
+            accent = accent,
+            bypassed = device.bypassed,
+            isChecked = isChecked,
+            dragModifier = headerDragModifier,
+            presetHeaderSlot = presetHeaderSlot,
+            onToggleChecked = onToggleChecked,
+            onToggleBypass = onToggleBypass,
+            onRemove = onRemove
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(40.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val preX = w * (preDelay * 0.22f).coerceIn(0f, 0.22f)
+                val spreadW = ((w - preX) * (0.42f + sizeVal * 0.58f)).coerceAtLeast(16f)
+
+                if (preX > 1.5f) {
+                    drawLine(
+                        color = p.accentSecondary.copy(alpha = 0.55f),
+                        start = Offset(preX, 0f),
+                        end = Offset(preX, h),
+                        strokeWidth = 1.dp.toPx(),
+                        pathEffect = PathEffect.dashPathEffect(floatArrayOf(3f, 3f))
+                    )
+                }
+
+                // 8-channel nebula diffusion cloud blooms
+                val channelColors = listOf(accent, p.accentFx, p.accentNeural, p.accentPluginAap)
+                val decayRate = 4.2f - decay * 3.1f
+                for (ch in 0 until 8) {
+                    val u = ch.toFloat() / 7f
+                    val modShift = sin(ch * 1.45f + mod * 5.2f) * mod * 0.14f
+                    val cx = (preX + u * spreadW + modShift * 26f).coerceIn(preX + 2f, w - 2f)
+                    val env = exp((-u * decayRate * 0.72f).toDouble()).toFloat()
+                    val airFade = 1f - u * airDamp * 0.45f
+                    val cy = (h * (0.68f - env * (0.28f + mix * 0.24f) + modShift * 0.6f)).coerceIn(h * 0.2f, h * 0.85f)
+                    val radius = ((8f + sizeVal * 18f) * (0.65f + decay * 0.45f) * airFade).dp.toPx().coerceAtLeast(6f)
+                    val col = channelColors[ch % channelColors.size]
+                    val alphaPeak = ((0.14f + mix * 0.22f) * (0.55f + env * 0.45f) * airFade).coerceIn(0.06f, 0.34f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            colors = listOf(col.copy(alpha = alphaPeak), Color.Transparent),
+                            center = Offset(cx, cy),
+                            radius = radius
+                        ),
+                        radius = radius,
+                        center = Offset(cx, cy)
+                    )
+                    // Crisp diffusion node dot
+                    drawCircle(
+                        color = col.copy(alpha = (0.45f + env * 0.4f).coerceIn(0.25f, 0.85f)),
+                        radius = 1.6.dp.toPx(),
+                        center = Offset(cx, cy)
+                    )
+                }
+
+                // Soft dome diffusion tail envelope
+                val domePath = Path()
+                val domeFill = Path()
+                val steps = 48
+                val lowCutInset = lowCut * 0.10f
+                domeFill.moveTo(preX, h)
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val rise = (t / (0.14f + sizeVal * 0.16f)).coerceIn(0f, 1f)
+                    val decayTail = exp((-t * decayRate).toDouble()).toFloat()
+                    val airSoft = 1f - t * airDamp * 0.42f
+                    val cloudWave = 1f + sin(t * 14f + mod * 4.5f) * mod * 0.08f
+                    val amp = rise * (0.35f + 0.65f * decayTail) * airSoft * cloudWave * (0.32f + mix * 0.62f)
+                    val px = preX + (t * (1f - lowCutInset) + lowCutInset * 0.5f) * spreadW
+                    val py = h * (1f - amp.coerceIn(0.03f, 0.94f))
+                    if (i == 0) domePath.moveTo(px, py) else domePath.lineTo(px, py)
+                    domeFill.lineTo(px, py)
+                }
+                domeFill.lineTo(preX + spreadW, h)
+                domeFill.close()
+                drawPath(
+                    path = domeFill,
+                    brush = Brush.verticalGradient(listOf(accent.copy(alpha = 0.20f), Color.Transparent))
+                )
+                drawPath(
+                    path = domePath,
+                    brush = Brush.horizontalGradient(listOf(accent, p.accentFx, p.accentNeural.copy(alpha = 0.85f))),
+                    style = Stroke(width = 1.7.dp.toPx())
+                )
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            val useTwoRows = maxWidth < 368.dp
+            val ks = if (useTwoRows) 26.dp else 30.dp
+            val preMs = (preDelay * 140f).roundToInt()
+            val decaySec = 0.5f + decay * 9.5f
+            val loCutHz = (40f + lowCut * 380f).roundToInt()
+            val knobs: List<@Composable () -> Unit> = listOf(
+                { StudioKnob("Pre-Dly", preDelay, 0f, 1f, 0.22f, p.accentSecondary, valueText = "${preMs}ms", knobSize = ks, onValueChange = { onParamChange(0, it) }) },
+                { StudioKnob("Decay", decay, 0f, 1f, 0.82f, accent, valueText = "%.1fs".format(decaySec), knobSize = ks, onValueChange = { onParamChange(1, it) }) },
+                { StudioKnob("Size", sizeVal, 0f, 1f, 0.72f, p.accentFx, valueText = "${(sizeVal * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(2, it) }) },
+                { StudioKnob("Mod", mod, 0f, 1f, 0.42f, p.accentNeural, valueText = "${(mod * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(3, it) }) },
+                { StudioKnob("Air", airDamp, 0f, 1f, 0.32f, p.accentPluginAap, valueText = "${(airDamp * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(4, it) }) },
+                { StudioKnob("LoCut", lowCut, 0f, 1f, 0.28f, p.accentAmber, valueText = "${loCutHz}Hz", knobSize = ks, onValueChange = { onParamChange(5, it) }) },
+                { StudioKnob("Mix", mix, 0f, 1f, 0.42f, p.accentPlay, valueText = "${(mix * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(6, it) }) }
+            )
+            if (useTwoRows) {
+                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        knobs[0](); knobs[1](); knobs[2](); knobs[3]()
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        knobs[4](); knobs[5](); knobs[6]()
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    knobs.forEach { it() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StereoImagerDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun paramVal(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+    val width = paramVal(0, 1.25f)
+    val bassMono = paramVal(1, 0.35f)
+    val haas = paramVal(2, 0.15f)
+    val output = paramVal(3, 1.0f)
+    val accent = p.accentFx
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(280.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(if (isZh) "立体声扩宽" else "Stereo Imager", color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 6.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val cx = size.width * 0.5f
+                val cy = size.height * 0.85f
+                val maxSpread = size.width * 0.44f
+                val spread = (width / 2.0f).coerceIn(0f, 1f) * maxSpread
+                drawLine(p.borderHairline, Offset(cx, 0f), Offset(cx, size.height), strokeWidth = 1f)
+                val fan = Path().apply {
+                    moveTo(cx, cy)
+                    lineTo(cx - spread, size.height * 0.14f)
+                    lineTo(cx + spread, size.height * 0.14f)
+                    close()
+                }
+                drawPath(fan, accent.copy(alpha = 0.22f))
+                drawPath(fan, accent, style = Stroke(width = 1.8.dp.toPx()))
+                val monoR = (bassMono * size.height * 0.28f).coerceAtLeast(2.dp.toPx())
+                drawCircle(p.accentAmber.copy(alpha = 0.72f), radius = monoR, center = Offset(cx, cy - monoR * 0.5f))
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Width", width, 0f, 2.0f, 1.25f, accent, valueText = "%.0f%%".format(width * 100f), knobSize = 38.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("BassMono", bassMono, 0f, 1f, 0.35f, p.accentAmber, valueText = "${(40f + bassMono * 260f).toInt()}Hz", knobSize = 38.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Haas", haas, 0f, 1f, 0.15f, p.accentSecondary, valueText = "%.1fms".format(haas * 20f), knobSize = 38.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Out", output, 0.25f, 1.5f, 1.0f, p.accentPlay, valueText = "%.2fx".format(output), knobSize = 38.dp, onValueChange = { onParamChange(3, it) })
+        }
+    }
+}
+
+private val CenteredCompactTextStyle = TextStyle(
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both
+    )
+)
+
+private fun formatFxFreq(hz: Float): String =
+    if (hz >= 1000f) "%.1fk".format(hz / 1000f) else "${hz.roundToInt()}Hz"
+
+@Composable
+private fun ProEq8DeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+
+    val hpfHz = pv(0, 20f).coerceIn(20f, 500f)
+    val lowGain = pv(1, 0f).coerceIn(-15f, 15f)
+    val lowFreq = pv(2, 110f).coerceIn(40f, 350f)
+    val lmGain = pv(3, 0f).coerceIn(-15f, 15f)
+    val lmFreq = pv(4, 480f).coerceIn(180f, 1800f)
+    val lmQ = pv(5, 1.2f).coerceIn(0.35f, 6.0f)
+    val hmGain = pv(6, 0f).coerceIn(-15f, 15f)
+    val hmFreq = pv(7, 2400f).coerceIn(900f, 7500f)
+    val hmQ = pv(8, 1.2f).coerceIn(0.35f, 6.0f)
+    val highGain = pv(9, 0f).coerceIn(-15f, 15f)
+    val highFreq = pv(10, 7500f).coerceIn(3000f, 14000f)
+    val lpfHz = pv(11, 20000f).coerceIn(2000f, 20000f)
+
+    var activeTab by remember { mutableIntStateOf(0) }
+    val accent = p.accentFx
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(368.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(
+                    text = if (isZh) "专业均衡 Pro EQ 8" else "Pro EQ 8",
+                    color = p.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+
+        // Real-time 6-band logarithmic EQ response curve
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val midY = h * 0.5f
+                val logMin = log10(20f)
+                val logSpan = log10(20000f) - logMin
+                fun freqToXNorm(hz: Float): Float = ((log10(hz.coerceIn(20f, 20000f)) - logMin) / logSpan).coerceIn(0f, 1f)
+                fun evalDbAt(logF: Float): Float {
+                    val logHpf = log10(hpfHz)
+                    val logLpf = log10(lpfHz)
+                    val logLow = log10(lowFreq)
+                    val logLm = log10(lmFreq)
+                    val logHm = log10(hmFreq)
+                    val logHigh = log10(highFreq)
+
+                    val hpfCut = if (hpfHz > 22f && logF < logHpf) {
+                        val dist = logHpf - logF
+                        -22f * (dist / 0.36f).coerceIn(0f, 1.15f).pow(1.45f)
+                    } else 0f
+                    val lpfCut = if (lpfHz < 19500f && logF > logLpf) {
+                        val dist = logF - logLpf
+                        -22f * (dist / 0.36f).coerceIn(0f, 1.15f).pow(1.45f)
+                    } else 0f
+
+                    val lowShelf = lowGain / (1f + exp(((logF - logLow) * 7.5f).toDouble()).toFloat())
+                    val highShelf = highGain / (1f + exp((-(logF - logHigh) * 7.5f).toDouble()).toFloat())
+                    val lmWidth = (0.34f / lmQ.pow(0.58f)).coerceIn(0.06f, 0.50f)
+                    val hmWidth = (0.34f / hmQ.pow(0.58f)).coerceIn(0.06f, 0.50f)
+                    val lmDist = (logF - logLm) / lmWidth
+                    val hmDist = (logF - logHm) / hmWidth
+                    val lmBell = lmGain * exp(-(lmDist * lmDist).toDouble()).toFloat()
+                    val hmBell = hmGain * exp(-(hmDist * hmDist).toDouble()).toFloat()
+
+                    return (hpfCut + lpfCut + lowShelf + lmBell + hmBell + highShelf).coerceIn(-18f, 18f)
+                }
+
+                // Subtle log frequency grid lines
+                listOf(50f, 100f, 500f, 1000f, 5000f, 10000f).forEach { f ->
+                    val gx = freqToXNorm(f) * w
+                    drawLine(p.borderHairline.copy(alpha = 0.45f), Offset(gx, 0f), Offset(gx, h), strokeWidth = 1f)
+                }
+                // 0dB baseline
+                drawLine(p.textMuted.copy(alpha = 0.35f), Offset(0f, midY), Offset(w, midY), strokeWidth = 1f)
+
+                val curve = Path()
+                val fill = Path()
+                val steps = 72
+                for (i in 0..steps) {
+                    val xNorm = i.toFloat() / steps
+                    val logF = logMin + xNorm * logSpan
+                    val db = evalDbAt(logF)
+                    val x = xNorm * w
+                    val y = (midY - (db / 18f) * (h * 0.46f)).coerceIn(1f, h - 1f)
+                    if (i == 0) {
+                        curve.moveTo(x, y)
+                        fill.moveTo(x, midY)
+                        fill.lineTo(x, y)
+                    } else {
+                        curve.lineTo(x, y)
+                        fill.lineTo(x, y)
+                    }
+                }
+                fill.lineTo(w, midY)
+                fill.close()
+                drawPath(
+                    fill,
+                    Brush.verticalGradient(listOf(accent.copy(alpha = 0.26f), accent.copy(alpha = 0.04f)))
+                )
+                drawPath(curve, accent, style = Stroke(width = 1.9.dp.toPx()))
+
+                // Colored band control nodes along the curve
+                val nodes = listOf(
+                    hpfHz to p.accentArm,
+                    lowFreq to p.accentFx,
+                    lmFreq to p.accentPrimary,
+                    hmFreq to p.accentSecondary,
+                    highFreq to p.accentSynth,
+                    lpfHz to p.accentAmber
+                )
+                nodes.forEach { (freq, col) ->
+                    val xNorm = freqToXNorm(freq)
+                    val logF = logMin + xNorm * logSpan
+                    val db = evalDbAt(logF)
+                    val cx = xNorm * w
+                    val cy = (midY - (db / 18f) * (h * 0.46f)).coerceIn(2.5.dp.toPx(), h - 2.5.dp.toPx())
+                    drawCircle(p.bgDeepest, radius = 3.8.dp.toPx(), center = Offset(cx, cy))
+                    drawCircle(col, radius = 2.6.dp.toPx(), center = Offset(cx, cy))
+                }
+            }
+        }
+
+        StudioSegmentedToggle(
+            options = listOf("GAIN / CUT", "FREQ / Q"),
+            selectedIndex = activeTab,
+            accent = accent,
+            modifier = Modifier.fillMaxWidth(),
+            onSelect = { activeTab = it }
+        )
+
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            val useTwoRows = maxWidth < 330.dp
+            val ks = if (useTwoRows) 26.dp else 32.dp
+            val items: List<@Composable () -> Unit> = if (activeTab == 0) {
+                listOf(
+                    { StudioKnob("HPF", hpfHz, 20f, 500f, 20f, p.accentArm, valueText = formatFxFreq(hpfHz), knobSize = ks, onValueChange = { onParamChange(0, it) }) },
+                    { StudioKnob("Low", lowGain, -15f, 15f, 0f, p.accentFx, valueText = "%+.1f".format(lowGain), knobSize = ks, onValueChange = { onParamChange(1, it) }) },
+                    { StudioKnob("LM", lmGain, -15f, 15f, 0f, p.accentPrimary, valueText = "%+.1f".format(lmGain), knobSize = ks, onValueChange = { onParamChange(3, it) }) },
+                    { StudioKnob("HM", hmGain, -15f, 15f, 0f, p.accentSecondary, valueText = "%+.1f".format(hmGain), knobSize = ks, onValueChange = { onParamChange(6, it) }) },
+                    { StudioKnob("High", highGain, -15f, 15f, 0f, p.accentSynth, valueText = "%+.1f".format(highGain), knobSize = ks, onValueChange = { onParamChange(9, it) }) },
+                    { StudioKnob("LPF", lpfHz, 2000f, 20000f, 20000f, p.accentAmber, valueText = formatFxFreq(lpfHz), knobSize = ks, onValueChange = { onParamChange(11, it) }) }
+                )
+            } else {
+                listOf(
+                    { StudioKnob("LowF", lowFreq, 40f, 350f, 110f, p.accentFx, valueText = formatFxFreq(lowFreq), knobSize = ks, onValueChange = { onParamChange(2, it) }) },
+                    { StudioKnob("LM F", lmFreq, 180f, 1800f, 480f, p.accentPrimary, valueText = formatFxFreq(lmFreq), knobSize = ks, onValueChange = { onParamChange(4, it) }) },
+                    { StudioKnob("LM Q", lmQ, 0.35f, 6.0f, 1.2f, p.accentPrimary, valueText = "%.2f".format(lmQ), knobSize = ks, onValueChange = { onParamChange(5, it) }) },
+                    { StudioKnob("HM F", hmFreq, 900f, 7500f, 2400f, p.accentSecondary, valueText = formatFxFreq(hmFreq), knobSize = ks, onValueChange = { onParamChange(7, it) }) },
+                    { StudioKnob("HM Q", hmQ, 0.35f, 6.0f, 1.2f, p.accentSecondary, valueText = "%.2f".format(hmQ), knobSize = ks, onValueChange = { onParamChange(8, it) }) },
+                    { StudioKnob("HiF", highFreq, 3000f, 14000f, 7500f, p.accentSynth, valueText = formatFxFreq(highFreq), knobSize = ks, onValueChange = { onParamChange(10, it) }) }
+                )
+            }
+            if (useTwoRows) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        items[0](); items[1](); items[2]()
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        items[3](); items[4](); items[5]()
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items.forEach { it() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AutoFilterDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+
+    val modeIdx = pv(0, 0f).roundToInt().coerceIn(0, 4)
+    val cutoff = pv(1, 0.62f).coerceIn(0f, 1f)
+    val reso = pv(2, 0.28f).coerceIn(0f, 1f)
+    val lfoRate = pv(3, 0.30f).coerceIn(0f, 1f)
+    val lfoAmt = pv(4, 0.25f).coerceIn(0f, 1f)
+    val envAmt = pv(5, 0.30f).coerceIn(-1f, 1f)
+    val drive = pv(6, 0.15f).coerceIn(0f, 1f)
+
+    val accent = p.accentSynth
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(368.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(
+                    text = if (isZh) "自动滤波 Auto Filter" else "Auto Filter",
+                    color = p.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+
+        StudioSegmentedToggle(
+            options = listOf("LP", "HP", "BP", "Notch", "Comb"),
+            selectedIndex = modeIdx,
+            accent = accent,
+            modifier = Modifier.fillMaxWidth(),
+            onSelect = { onParamChange(0, it.toFloat()) }
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(44.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val cutX = cutoff * w
+                // LFO sweep window shading
+                val span = lfoAmt * 0.28f * w
+                if (span > 2f) {
+                    val left = (cutX - span).coerceIn(0f, w)
+                    val right = (cutX + span).coerceIn(0f, w)
+                    drawRect(
+                        color = p.accentPrimary.copy(alpha = 0.14f),
+                        topLeft = Offset(left, 0f),
+                        size = Size((right - left).coerceAtLeast(1f), h)
+                    )
+                }
+                drawLine(p.borderHairline.copy(alpha = 0.55f), Offset(0f, h * 0.5f), Offset(w, h * 0.5f), strokeWidth = 1f)
+
+                val path = Path()
+                val fill = Path()
+                val steps = 64
+                fill.moveTo(0f, h)
+                for (i in 0..steps) {
+                    val xNorm = i.toFloat() / steps
+                    val dist = xNorm - cutoff
+                    val slope = when (modeIdx) {
+                        0 -> if (dist > 0f) exp(-dist * 11.0).toFloat() else 1f
+                        1 -> if (dist < 0f) exp(dist * 11.0).toFloat() else 1f
+                        2 -> exp(-(dist * dist) * 44.0).toFloat()
+                        3 -> (1f - 0.90f * exp(-(dist * dist) * 80.0).toFloat()).coerceIn(0.05f, 1f)
+                        else -> {
+                            val freq = 3f + cutoff * 10f
+                            (0.45f + 0.52f * abs(cos((xNorm * freq * PI).toDouble())).toFloat() * (0.45f + 0.55f * reso))
+                        }
+                    }
+                    val peak = if (modeIdx != 3 && modeIdx != 4) reso * 0.48f * exp(-((dist * dist) * 100.0)).toFloat() else 0f
+                    val mag = (slope * 0.66f + peak + drive * 0.04f).coerceIn(0.04f, 0.97f)
+                    val x = xNorm * w
+                    val y = h * (1f - mag)
+                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                    fill.lineTo(x, y)
+                }
+                fill.lineTo(w, h)
+                fill.close()
+                drawPath(fill, Brush.verticalGradient(listOf(accent.copy(alpha = 0.28f), Color.Transparent)))
+                drawPath(path, accent, style = Stroke(width = (1.8f + drive * 0.8f).dp.toPx()))
+                drawLine(accent.copy(alpha = 0.45f), Offset(cutX, 0f), Offset(cutX, h), strokeWidth = 1.dp.toPx())
+                drawCircle(accent, radius = 2.8.dp.toPx(), center = Offset(cutX, h * 0.34f))
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            val useTwoRows = maxWidth < 330.dp
+            val ks = if (useTwoRows) 26.dp else 32.dp
+            val cutHz = (40.0 * 450.0.pow(cutoff.toDouble())).toFloat()
+            val lfoHz = 0.08f + lfoRate.pow(1.6f) * 12f
+            val items: List<@Composable () -> Unit> = listOf(
+                { StudioKnob("Cutoff", cutoff, 0f, 1f, 0.62f, accent, valueText = formatFxFreq(cutHz), knobSize = ks, onValueChange = { onParamChange(1, it) }) },
+                { StudioKnob("Res", reso, 0f, 1f, 0.28f, accent, valueText = "${(reso * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(2, it) }) },
+                { StudioKnob("Rate", lfoRate, 0f, 1f, 0.30f, p.accentPrimary, valueText = "%.1fHz".format(lfoHz), knobSize = ks, onValueChange = { onParamChange(3, it) }) },
+                { StudioKnob("LFO", lfoAmt, 0f, 1f, 0.25f, p.accentPrimary, valueText = "${(lfoAmt * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(4, it) }) },
+                { StudioKnob("Env", envAmt, -1f, 1f, 0.30f, p.accentSecondary, valueText = "%+.0f%%".format(envAmt * 100f), knobSize = ks, onValueChange = { onParamChange(5, it) }) },
+                { StudioKnob("Drive", drive, 0f, 1f, 0.15f, p.accentAmber, valueText = "${(drive * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(6, it) }) }
+            )
+            if (useTwoRows) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        items[0](); items[1](); items[2]()
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        items[3](); items[4](); items[5]()
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items.forEach { it() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun NoiseGateDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+
+    val thresh = pv(0, -36f).coerceIn(-60f, 0f)
+    val floor = pv(1, -48f).coerceIn(-60f, 0f)
+    val atk = pv(2, 0.08f).coerceIn(0f, 1f)
+    val hold = pv(3, 0.25f).coerceIn(0f, 1f)
+    val rel = pv(4, 0.35f).coerceIn(0f, 1f)
+
+    val accent = p.accentPluginClap
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(336.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(
+                    text = if (isZh) "噪声门 Noise Gate" else "Noise Gate",
+                    color = p.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                fun dbToX(db: Float) = ((db + 60f) / 60f).coerceIn(0f, 1f) * w
+                fun dbToY(db: Float) = (1f - ((db + 60f) / 60f).coerceIn(0f, 1f)) * h
+
+                // Faint 1:1 unity reference
+                drawLine(p.borderHairline.copy(alpha = 0.65f), Offset(0f, h), Offset(w, 0f), strokeWidth = 1f)
+                val thX = dbToX(thresh)
+                val thY = dbToY(thresh)
+                val floorDb = floor.coerceAtMost(thresh)
+                val floorY = dbToY(floorDb)
+                val gatePath = Path().apply {
+                    moveTo(0f, floorY)
+                    lineTo(thX, floorY)
+                    lineTo(thX, thY)
+                    lineTo(w, 0f)
+                }
+                // Highlight attenuated region below threshold down to floor shelf
+                val cutArea = Path().apply {
+                    val floorCrossX = dbToX(floorDb)
+                    moveTo(floorCrossX, floorY)
+                    lineTo(thX, floorY)
+                    lineTo(thX, thY)
+                    close()
+                }
+                drawPath(cutArea, p.accentArm.copy(alpha = 0.16f))
+                drawLine(
+                    color = accent.copy(alpha = 0.45f),
+                    start = Offset(thX, 0f),
+                    end = Offset(thX, h),
+                    strokeWidth = 1.dp.toPx(),
+                    pathEffect = PathEffect.dashPathEffect(floatArrayOf(5f, 4f))
+                )
+                drawPath(gatePath, accent, style = Stroke(width = 2.dp.toPx()))
+                drawCircle(p.bgDeepest, radius = 4.dp.toPx(), center = Offset(thX, thY))
+                drawCircle(accent, radius = 2.8.dp.toPx(), center = Offset(thX, thY))
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Thresh", thresh, -60f, 0f, -36f, accent, valueText = "%.0fdB".format(thresh), knobSize = 35.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Floor", floor, -60f, 0f, -48f, p.accentArm, valueText = "%.0fdB".format(floor), knobSize = 35.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Atk", atk, 0f, 1f, 0.08f, p.accentPrimary, valueText = "%.0fms".format(0.2f + atk * 49.8f), knobSize = 35.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Hold", hold, 0f, 1f, 0.25f, p.accentSecondary, valueText = "%.0fms".format(hold * 300f), knobSize = 35.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Rel", rel, 0f, 1f, 0.35f, p.accentSynth, valueText = "%.0fms".format(10f + rel * 490f), knobSize = 35.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun MasteringLimiterDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+
+    val gainDb = pv(0, 3.0f).coerceIn(0f, 18f)
+    val ceilingDb = pv(1, -0.3f).coerceIn(-12f, 0f)
+    val rel = pv(2, 0.30f).coerceIn(0f, 1f)
+    val softClip = pv(3, 0.18f).coerceIn(0f, 1f)
+
+    val accent = p.accentArm
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(296.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(
+                    text = if (isZh) "母带限幅 Limiter" else "Mastering Limiter",
+                    color = p.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                fun dbToY(db: Float) = (1f - ((db + 24f) / 24f).coerceIn(0f, 1f)) * h
+                val ceilY = dbToY(ceilingDb)
+
+                // Headroom cap tint above ceiling
+                if (ceilY > 0f) {
+                    drawRect(accent.copy(alpha = 0.14f), Offset.Zero, Size(w, ceilY))
+                }
+                // 1:1 baseline
+                drawLine(p.borderHairline.copy(alpha = 0.65f), Offset(0f, h), Offset(w, 0f), strokeWidth = 1f)
+
+                val curve = Path()
+                val fill = Path()
+                val steps = 56
+                val knee = 0.8f + softClip * 5.2f
+                fill.moveTo(0f, h)
+                for (i in 0..steps) {
+                    val xNorm = i.toFloat() / steps
+                    val inDb = -24f + xNorm * 24f
+                    val boosted = inDb + gainDb
+                    val over = boosted - ceilingDb
+                    val outDb = if (over <= -knee) {
+                        boosted
+                    } else if (softClip > 0.02f) {
+                        val ratio = ((over + knee) / knee).coerceAtLeast(0f)
+                        (ceilingDb - knee + knee * tanh((ratio * (0.8f + (1f - softClip) * 0.4f)).toDouble()).toFloat()).coerceAtMost(ceilingDb)
+                    } else {
+                        boosted.coerceAtMost(ceilingDb)
+                    }.coerceIn(-24f, ceilingDb)
+                    val x = xNorm * w
+                    val y = dbToY(outDb)
+                    if (i == 0) curve.moveTo(x, y) else curve.lineTo(x, y)
+                    fill.lineTo(x, y)
+                }
+                fill.lineTo(w, h)
+                fill.close()
+                drawPath(fill, Brush.verticalGradient(listOf(p.accentAmber.copy(alpha = 0.24f), Color.Transparent)))
+                drawPath(curve, p.accentAmber, style = Stroke(width = 2.dp.toPx()))
+                // Crisp red ceiling line
+                drawLine(accent, Offset(0f, ceilY), Offset(w, ceilY), strokeWidth = 1.4.dp.toPx())
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Gain", gainDb, 0f, 18f, 3.0f, p.accentAmber, valueText = "+%.1fdB".format(gainDb), knobSize = 38.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Ceiling", ceilingDb, -12f, 0f, -0.3f, accent, valueText = "%.1fdB".format(ceilingDb), knobSize = 38.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Rel", rel, 0f, 1f, 0.30f, p.accentSecondary, valueText = "%.0fms".format(15f + rel * 385f), knobSize = 38.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Clip", softClip, 0f, 1f, 0.18f, p.accentPrimary, valueText = "${(softClip * 100f).roundToInt()}%", knobSize = 38.dp, onValueChange = { onParamChange(3, it) })
+        }
+    }
+}
+
+@Composable
+private fun VinylTapeDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+
+    val warmth = pv(0, 0.45f).coerceIn(0f, 1f)
+    val wow = pv(1, 0.30f).coerceIn(0f, 1f)
+    val crackle = pv(2, 0.22f).coerceIn(0f, 1f)
+    val age = pv(3, 0.35f).coerceIn(0f, 1f)
+    val mix = pv(4, 0.85f).coerceIn(0f, 1f)
+
+    val accent = p.accentLanBridge
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(336.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(
+                    text = if (isZh) "黑胶磁带 Tape & Vinyl" else "Tape & Vinyl",
+                    color = p.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 10.dp, vertical = 5.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                val w = size.width
+                val h = size.height
+                val cy = h * 0.5f
+                // Mini vinyl groove disc on the left
+                val discR = (h * 0.44f).coerceAtLeast(10f)
+                val discCenter = Offset(discR + 2f, cy)
+                drawCircle(accent.copy(alpha = 0.08f + warmth * 0.14f), radius = discR, center = discCenter)
+                for (g in 1..3) {
+                    val r = discR * (0.38f + g * 0.20f)
+                    drawCircle(
+                        color = accent.copy(alpha = 0.26f + age * 0.25f),
+                        radius = r,
+                        center = discCenter,
+                        style = Stroke(width = 0.9.dp.toPx())
+                    )
+                }
+                drawCircle(p.accentAmber.copy(alpha = 0.85f), radius = discR * 0.22f, center = discCenter)
+
+                // Tape ripple waveform across the rest of the display
+                val startX = discCenter.x + discR + 10.dp.toPx()
+                val spanW = (w - startX).coerceAtLeast(24f)
+                val wavePath = Path()
+                val ghostPath = Path()
+                val steps = 64
+                for (i in 0..steps) {
+                    val t = i.toFloat() / steps
+                    val drift = sin((t * 2.0 * PI * (1.2 + wow * 2.8)).toDouble()).toFloat() * wow * 0.24f
+                    val harmonic = sin((t * 2.0 * PI * (4.0 + age * 2.5)).toDouble()).toFloat() * (0.14f + warmth * 0.22f)
+                    val yNorm = (harmonic + drift).coerceIn(-0.42f, 0.42f)
+                    val x = startX + t * spanW
+                    val y = cy - yNorm * h
+                    val yg = cy - (yNorm * 0.65f) * h
+                    if (i == 0) {
+                        wavePath.moveTo(x, y)
+                        ghostPath.moveTo(x, yg)
+                    } else {
+                        wavePath.lineTo(x, y)
+                        ghostPath.lineTo(x, yg)
+                    }
+                }
+                drawLine(p.borderHairline.copy(alpha = 0.5f), Offset(startX, cy), Offset(w, cy), strokeWidth = 1f)
+                drawPath(ghostPath, p.accentAmber.copy(alpha = 0.28f + warmth * 0.26f), style = Stroke(width = 1.2.dp.toPx()))
+                drawPath(wavePath, accent, style = Stroke(width = (1.6f + warmth * 0.8f).dp.toPx()))
+
+                // Deterministic vinyl crackle / dust specks scaled by Crackle
+                val speckCount = (crackle * 16f).roundToInt()
+                for (i in 0 until speckCount) {
+                    val fx = ((i * 37 + 13) % 100) / 100f
+                    val fy = ((i * 53 + 29) % 100) / 100f
+                    val sx = startX + fx * spanW
+                    val sy = 3f + fy * (h - 6f)
+                    val sr = if (i % 3 == 0) 1.5.dp.toPx() else 0.9.dp.toPx()
+                    drawCircle(p.textPrimary.copy(alpha = 0.28f + crackle * 0.35f), radius = sr, center = Offset(sx, sy))
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            horizontalArrangement = Arrangement.SpaceEvenly,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            StudioKnob("Warmth", warmth, 0f, 1f, 0.45f, accent, valueText = "${(warmth * 100f).roundToInt()}%", knobSize = 35.dp, onValueChange = { onParamChange(0, it) })
+            StudioKnob("Wow/Flut", wow, 0f, 1f, 0.30f, p.accentPrimary, valueText = "${(wow * 100f).roundToInt()}%", knobSize = 35.dp, onValueChange = { onParamChange(1, it) })
+            StudioKnob("Crackle", crackle, 0f, 1f, 0.22f, p.accentAmber, valueText = "${(crackle * 100f).roundToInt()}%", knobSize = 35.dp, onValueChange = { onParamChange(2, it) })
+            StudioKnob("Age", age, 0f, 1f, 0.35f, p.accentSecondary, valueText = "${(age * 100f).roundToInt()}%", knobSize = 35.dp, onValueChange = { onParamChange(3, it) })
+            StudioKnob("Mix", mix, 0f, 1f, 0.85f, p.accentPlay, valueText = "${(mix * 100f).roundToInt()}%", knobSize = 35.dp, onValueChange = { onParamChange(4, it) })
+        }
+    }
+}
+
+@Composable
+private fun MultibandOttDeviceCard(
+    device: DeviceModel,
+    language: AppLanguage,
+    isChecked: Boolean = false,
+    fillWidth: Boolean = false,
+    onToggleChecked: () -> Unit = {},
+    onToggleBypass: () -> Unit = {},
+    headerDragModifier: Modifier = Modifier,
+    onParamChange: (Int, Float) -> Unit,
+    onRemove: () -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val isZh = language == AppLanguage.ZH_CN
+    fun pv(id: Int, def: Float) = device.parameters.firstOrNull { it.id == id }?.value ?: def
+
+    val depth = pv(0, 0.55f).coerceIn(0f, 1f)
+    val time = pv(1, 0.45f).coerceIn(0f, 1f)
+    val lowDb = pv(2, 1.5f).coerceIn(-12f, 12f)
+    val midDb = pv(3, 0.0f).coerceIn(-12f, 12f)
+    val highDb = pv(4, 2.0f).coerceIn(-12f, 12f)
+    val outDb = pv(5, 0.0f).coerceIn(-12f, 12f)
+
+    val accent = p.accentNeural
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    Column(
+        modifier = Modifier
+            .fillMaxHeight()
+            .then(if (fillWidth) Modifier.fillMaxWidth() else Modifier.width(368.dp))
+            .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
+            .clip(cardShape)
+            .background(p.bgPanel)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(10.dp),
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        DeviceHeaderRow(
+            accent = accent,
+            dragModifier = headerDragModifier,
+            leading = {
+                StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
+                Icon(Icons.Default.DragIndicator, null, tint = p.textMuted, modifier = Modifier.size(13.dp))
+                Text(
+                    text = if (isZh) "三段压缩 OTT" else "OTT Multiband",
+                    color = p.textPrimary,
+                    fontSize = 11.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            },
+            trailing = {
+                IconToolButton(width = 20.dp, height = 20.dp, onClick = onRemove) { fg ->
+                    Icon(Icons.Default.Close, null, tint = fg, modifier = Modifier.size(12.dp))
+                }
+            }
+        )
+
+        // Classic 3-band LOW / MID / HIGH energy visualizer
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(48.dp)
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                .background(p.bgDeepest)
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Canvas(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                val w = size.width
+                val h = size.height
+                val midX = w * 0.5f
+                val bandGap = 4.dp.toPx()
+                val laneH = ((h - bandGap * 2f) / 3f).coerceAtLeast(4f)
+                val bands = listOf(
+                    lowDb to p.accentFx,
+                    midDb to p.accentPrimary,
+                    highDb to p.accentSynth
+                )
+                // Bidirectional OTT target window narrows as depth increases
+                val winHalf = (0.48f - depth * 0.22f) * w
+                drawRect(
+                    color = accent.copy(alpha = 0.08f + depth * 0.06f),
+                    topLeft = Offset(midX - winHalf, 0f),
+                    size = Size(winHalf * 2f, h)
+                )
+                drawLine(p.textMuted.copy(alpha = 0.38f), Offset(midX, 0f), Offset(midX, h), strokeWidth = 1f)
+                bands.forEachIndexed { i, (db, col) ->
+                    val y = i * (laneH + bandGap)
+                    // Track slot
+                    drawRoundRect(
+                        color = p.bgSurface.copy(alpha = 0.55f),
+                        topLeft = Offset(0f, y),
+                        size = Size(w, laneH),
+                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                    )
+                    val energyNorm = (0.50f + (db / 24f) + depth * 0.14f).coerceIn(0.08f, 0.98f)
+                    val barW = energyNorm * w
+                    drawRoundRect(
+                        color = col.copy(alpha = 0.80f),
+                        topLeft = Offset(0f, y),
+                        size = Size(barW, laneH),
+                        cornerRadius = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                    )
+                    // Upward / downward compression marker
+                    val gainX = (midX + (db / 12f) * (w * 0.44f)).coerceIn(2.dp.toPx(), w - 2.dp.toPx())
+                    drawLine(p.textPrimary.copy(alpha = 0.82f), Offset(gainX, y), Offset(gainX, y + laneH), strokeWidth = 1.6.dp.toPx())
+                }
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text("LOW %+.1f".format(lowDb), color = p.accentFx, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, style = CenteredCompactTextStyle)
+                Text("MID %+.1f".format(midDb), color = p.accentPrimary, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, style = CenteredCompactTextStyle)
+                Text("HIGH %+.1f".format(highDb), color = p.accentSynth, fontSize = 8.sp, fontFamily = FontFamily.Monospace, fontWeight = FontWeight.SemiBold, style = CenteredCompactTextStyle)
+            }
+        }
+
+        BoxWithConstraints(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentAlignment = Alignment.Center
+        ) {
+            val useTwoRows = maxWidth < 330.dp
+            val ks = if (useTwoRows) 26.dp else 32.dp
+            val items: List<@Composable () -> Unit> = listOf(
+                { StudioKnob("Depth", depth, 0f, 1f, 0.55f, accent, valueText = "${(depth * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(0, it) }) },
+                { StudioKnob("Time", time, 0f, 1f, 0.45f, p.accentSecondary, valueText = "${(time * 100f).roundToInt()}%", knobSize = ks, onValueChange = { onParamChange(1, it) }) },
+                { StudioKnob("Low", lowDb, -12f, 12f, 1.5f, p.accentFx, valueText = "%+.1f".format(lowDb), knobSize = ks, onValueChange = { onParamChange(2, it) }) },
+                { StudioKnob("Mid", midDb, -12f, 12f, 0.0f, p.accentPrimary, valueText = "%+.1f".format(midDb), knobSize = ks, onValueChange = { onParamChange(3, it) }) },
+                { StudioKnob("High", highDb, -12f, 12f, 2.0f, p.accentSynth, valueText = "%+.1f".format(highDb), knobSize = ks, onValueChange = { onParamChange(4, it) }) },
+                { StudioKnob("Out", outDb, -12f, 12f, 0.0f, p.accentAmber, valueText = "%+.1f".format(outDb), knobSize = ks, onValueChange = { onParamChange(5, it) }) }
+            )
+            if (useTwoRows) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        items[0](); items[1](); items[2]()
+                    }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        items[3](); items[4](); items[5]()
+                    }
+                }
+            } else {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    items.forEach { it() }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun StudioSegmentedToggle(
+    options: List<String>,
+    selectedIndex: Int,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val barShape = StudioRoundedShape(StudioTokens.RadiusSm)
+    Row(
+        modifier = modifier
+            .clip(barShape)
+            .background(p.bgDeepest)
+            .padding(2.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        options.forEachIndexed { idx, label ->
+            val active = idx == selectedIndex
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(20.dp)
+                    .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                    .background(if (active) accent.copy(alpha = 0.24f) else Color.Transparent)
+                    .clickable { onSelect(idx) }
+                    .padding(horizontal = 4.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    color = if (active) accent else p.textMuted,
+                    fontSize = 9.sp,
+                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    textAlign = TextAlign.Center,
+                    style = CenteredCompactTextStyle
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun WavetableTableStepper(
+    label: String,
+    tableIndex: Int,
+    tableNames: List<String>,
+    accent: Color,
+    modifier: Modifier = Modifier,
+    onSelect: (Int) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val safeIdx = tableIndex.coerceIn(0, (tableNames.size - 1).coerceAtLeast(0))
+    Row(
+        modifier = modifier
+            .height(22.dp)
+            .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+            .background(p.bgDeepest)
+            .padding(horizontal = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
+    ) {
+        Text(
+            text = label,
+            color = accent,
+            fontSize = 8.5.sp,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.padding(start = 2.dp, end = 2.dp),
+            style = CenteredCompactTextStyle
+        )
+        Icon(
+            imageVector = Icons.Default.ChevronLeft,
+            contentDescription = null,
+            tint = p.textSecondary,
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .clickable { onSelect((safeIdx - 1 + tableNames.size) % tableNames.size) }
+        )
+        Text(
+            text = tableNames.getOrElse(safeIdx) { "Basic" },
+            color = p.textPrimary,
+            fontSize = 9.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+            textAlign = TextAlign.Center,
+            style = CenteredCompactTextStyle
+        )
+        Icon(
+            imageVector = Icons.Default.ChevronRight,
+            contentDescription = null,
+            tint = p.textSecondary,
+            modifier = Modifier
+                .size(14.dp)
+                .clip(CircleShape)
+                .clickable { onSelect((safeIdx + 1) % tableNames.size) }
+        )
+    }
+}
+
+private val WAVETABLE_V2_NAMES = listOf(
+    "Basic", "Analog", "FM", "Formant", "Glass",
+    "SuperSaw", "Acid 303", "Vocal", "Bell", "Organ"
+)
+
+@Composable
 private fun IridesWaveSynthDeviceCard(
     device: DeviceModel,
     previewWave: FloatArray,
+    language: AppLanguage = AppLanguage.ZH_CN,
     isChecked: Boolean = false,
+    verticalRack: Boolean = false,
     presetNameLabel: String = "",
     presetHeaderSlot: @Composable () -> Unit = {},
     onToggleChecked: () -> Unit = {},
@@ -2441,14 +5399,63 @@ private fun IridesWaveSynthDeviceCard(
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
-    val currentPreset = device.parameters.firstOrNull { it.id == 27 }?.value?.toInt()?.coerceIn(0, 4) ?: 0
-    val paramById: (Int) -> ParameterModel? = { id -> device.parameters.firstOrNull { it.id == id } }
-    val cardShape = StudioRoundedShape(16.dp)
+    val isZh = language == AppLanguage.ZH_CN
+    fun paramVal(id: Int, fallback: Float): Float =
+        device.parameters.firstOrNull { it.id == id }?.value ?: fallback
+
+    val currentPreset = paramVal(27, 0f).roundToInt().coerceIn(0, 9)
+    var activeTab by remember(device.slotIndex, device.pluginId) { mutableIntStateOf(0) }
+    val accent = p.accentSynth
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+    val cardModifier = if (verticalRack) {
+        Modifier
+            .fillMaxWidth()
+            .wrapContentHeight()
+    } else {
+        Modifier
+            .fillMaxHeight()
+            .width(510.dp)
+    }
+
+    val osc1Table = paramVal(0, 0f).roundToInt().coerceIn(0, 9)
+    val osc1Morph = paramVal(1, 0.50f)
+    val unison = paramVal(2, 1f).roundToInt().coerceIn(1, 7)
+    val detune = paramVal(3, 0.10f)
+    val osc1Level = paramVal(4, 0.85f)
+    val osc2Table = paramVal(5, 1f).roundToInt().coerceIn(0, 9)
+    val osc2Morph = paramVal(6, 0.30f)
+    val osc2Semi = paramVal(7, 0f)
+    val osc2Level = paramVal(8, 0.35f)
+    val subLevel = paramVal(9, 0.25f)
+    val filterMode = paramVal(10, 0f).roundToInt().coerceIn(0, 2) // 0=LP, 1=BP, 2=HP
+    val cutoff = paramVal(11, 0.75f)
+    val resonance = paramVal(12, 0.25f)
+    val envToCut = paramVal(13, 0.35f)
+    val ampA = paramVal(14, 0.02f)
+    val ampD = paramVal(15, 0.32f)
+    val ampS = paramVal(16, 0.72f)
+    val ampR = paramVal(17, 0.24f)
+    val modA = paramVal(18, 0.02f)
+    val modD = paramVal(19, 0.28f)
+    val modS = paramVal(20, 0.20f)
+    val modR = paramVal(21, 0.22f)
+    val lfoRate = paramVal(22, 0.25f)
+    val lfoMorph = paramVal(23, 0.18f)
+    val lfoCut = paramVal(24, 0.08f)
+    val chorus = paramVal(25, 0.25f)
+    val master = paramVal(26, 0.78f)
+    val osc1Warp = paramVal(28, 0f)
+    val noise = paramVal(29, 0f)
+    val filterDrive = paramVal(30, 0f)
+    val glide = paramVal(31, 0f)
+    val lfoShape = paramVal(32, 0f).roundToInt().coerceIn(0, 3) // 0=Sine, 1=Tri, 2=Saw, 3=S&H
+    val lfoPitch = paramVal(33, 0f)
+    val unisonWidth = paramVal(34, 0.75f)
+    val voiceMode = paramVal(35, 0f).roundToInt().coerceIn(0, 1) // 0=Poly, 1=Mono Legato
 
     Column(
-        modifier = Modifier
-            .fillMaxHeight()
-            .width(850.dp)
+        modifier = cardModifier
             .graphicsLayer { alpha = if (device.bypassed) 0.50f else 1f }
             .clip(cardShape)
             .background(p.bgPanel)
@@ -2457,134 +5464,408 @@ private fun IridesWaveSynthDeviceCard(
                 color = if (isChecked) p.accentPrimary else Color.Transparent,
                 shape = cardShape
             )
-            .glassBorder(cardShape)
+            .glassBorder(cardShape, strokeWidth = StudioTokens.BorderHairline)
     ) {
         DeviceHeaderRow(
-            accent = p.accentSecondary,
+            accent = accent,
             rowModifier = Modifier
-                .height(34.dp)
-                .padding(horizontal = 12.dp),
-            bannerPadding = PaddingValues(start = 12.dp, end = 12.dp, bottom = 4.dp),
+                .height(28.dp)
+                .padding(horizontal = 10.dp),
+            bannerPadding = PaddingValues(start = 10.dp, end = 10.dp, bottom = 3.dp),
             leading = {
                 StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
-                DevicePowerToggleButton(bypassed = device.bypassed, accent = p.accentSecondary, onClick = onToggleBypass)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = accent, onClick = onToggleBypass)
                 Text(s.synthTitle, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold)
             },
             trailing = { presetHeaderSlot() }
         )
 
-        Box(modifier = Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+        Box(modifier = Modifier.fillMaxWidth().height(StudioTokens.BorderHairline).background(p.borderHairline))
 
-        Row(
+        // Compact 4-Tab Segmented Synth Rack Bar
+        StudioSegmentedToggle(
+            options = listOf("OSC", "FILTER", "MOD", "GLOBAL"),
+            selectedIndex = activeTab,
+            accent = accent,
             modifier = Modifier
-                .weight(1f)
                 .fillMaxWidth()
-                .padding(10.dp),
-            horizontalArrangement = Arrangement.spacedBy(10.dp),
-            verticalAlignment = Alignment.CenterVertically
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+            onSelect = { activeTab = it }
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .then(if (verticalRack) Modifier.wrapContentHeight() else Modifier.weight(1f))
+                .padding(start = 8.dp, end = 8.dp, bottom = 6.dp)
         ) {
-            Column(
-                modifier = Modifier
-                    .width(205.dp)
-                    .fillMaxHeight()
-                    .clip(StudioRoundedShape(12.dp))
-                    .background(p.bgDeepest)
-                    .padding(8.dp),
-                verticalArrangement = Arrangement.SpaceBetween
-            ) {
-                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-                    Text(s.sectionOsc, color = p.accentSecondary, fontSize = 9.sp, fontWeight = FontWeight.SemiBold)
-                    Text(
-                        text = presetNameLabel.ifBlank { s.presetNames.getOrElse(currentPreset) { "" } },
-                        color = p.textMuted,
-                        fontSize = 9.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-
-                Canvas(modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 4.dp)) {
-                    val midY = size.height * 0.5f
-                    drawLine(p.borderHairline, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1f)
-                    if (previewWave.size >= 2) {
-                        val path = Path()
-                        val fillPath = Path()
-                        fillPath.moveTo(0f, midY)
-                        for (i in previewWave.indices) {
-                            val x = (i.toFloat() / (previewWave.size - 1)) * size.width
-                            val y = midY - (previewWave[i].coerceIn(-1f, 1f) * size.height * 0.42f)
-                            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
-                            fillPath.lineTo(x, y)
+            when (activeTab) {
+                // ---------------- TAB 0: OSC (Wave Preview + OSC1/OSC2 + Sub + Noise) ----------------
+                0 -> {
+                    val waveCanvasBox: @Composable (Modifier) -> Unit = { boxMod ->
+                        Box(
+                            modifier = boxMod
+                                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                .background(p.bgDeepest)
+                                .padding(horizontal = 6.dp, vertical = 4.dp)
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val midY = size.height * 0.5f
+                                drawLine(p.borderHairline, Offset(0f, midY), Offset(size.width, midY), strokeWidth = 1f)
+                                if (previewWave.size >= 2) {
+                                    val path = Path()
+                                    val fillPath = Path()
+                                    fillPath.moveTo(0f, midY)
+                                    for (i in previewWave.indices) {
+                                        val x = (i.toFloat() / (previewWave.size - 1)) * size.width
+                                        val y = midY - (previewWave[i].coerceIn(-1f, 1f) * size.height * 0.42f)
+                                        if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                                        fillPath.lineTo(x, y)
+                                    }
+                                    fillPath.lineTo(size.width, midY)
+                                    fillPath.close()
+                                    drawPath(
+                                        path = fillPath,
+                                        brush = Brush.verticalGradient(
+                                            colors = listOf(accent.copy(alpha = 0.28f), Color.Transparent)
+                                        )
+                                    )
+                                    drawPath(path = path, color = accent, style = Stroke(width = 1.8.dp.toPx()))
+                                }
+                            }
                         }
-                        fillPath.lineTo(size.width, midY)
-                        fillPath.close()
+                    }
 
-                        drawPath(
-                            path = fillPath,
-                            brush = Brush.verticalGradient(
-                                colors = listOf(p.accentSecondary.copy(alpha = 0.26f), Color.Transparent)
-                            )
-                        )
-                        drawPath(
-                            path = path,
-                            color = p.accentSecondary,
-                            style = Stroke(width = 2.dp.toPx())
-                        )
+                    if (verticalRack) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            waveCanvasBox(Modifier.fillMaxWidth().height(48.dp))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                                WavetableTableStepper("1", osc1Table, WAVETABLE_V2_NAMES, accent, Modifier.weight(1f)) { onParamChange(0, it.toFloat()) }
+                                WavetableTableStepper("2", osc2Table, WAVETABLE_V2_NAMES, p.accentSecondary, Modifier.weight(1f)) { onParamChange(5, it.toFloat()) }
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("Morph", osc1Morph, 0f, 1f, 0.50f, accent, knobSize = 28.dp, onValueChange = { onParamChange(1, it) })
+                                StudioKnob("Warp", osc1Warp, 0f, 1f, 0f, accent, knobSize = 28.dp, onValueChange = { onParamChange(28, it) })
+                                StudioKnob("Unison", unison.toFloat(), 1f, 7f, 1f, accent, valueText = "${unison}v", knobSize = 28.dp, onValueChange = { onParamChange(2, kotlin.math.round(it)) })
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("Detune", detune, 0f, 1f, 0.10f, accent, knobSize = 28.dp, onValueChange = { onParamChange(3, it) })
+                                StudioKnob("Width", unisonWidth, 0f, 1f, 0.75f, accent, knobSize = 28.dp, onValueChange = { onParamChange(34, it) })
+                                StudioKnob("Lvl1", osc1Level, 0f, 1f, 0.85f, accent, knobSize = 28.dp, onValueChange = { onParamChange(4, it) })
+                            }
+                            Box(Modifier.fillMaxWidth().height(StudioTokens.BorderHairline).background(p.borderHairline))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("Mph2", osc2Morph, 0f, 1f, 0.30f, p.accentSecondary, knobSize = 28.dp, onValueChange = { onParamChange(6, it) })
+                                StudioKnob("Semi", osc2Semi, -24f, 24f, 0f, p.accentSecondary, valueText = "%+.0fst".format(osc2Semi), knobSize = 28.dp, onValueChange = { onParamChange(7, kotlin.math.round(it)) })
+                                StudioKnob("Lvl2", osc2Level, 0f, 1f, 0.35f, p.accentSecondary, knobSize = 28.dp, onValueChange = { onParamChange(8, it) })
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("Sub", subLevel, 0f, 1f, 0.25f, p.accentPrimary, knobSize = 28.dp, onValueChange = { onParamChange(9, it) })
+                                StudioKnob("Noise", noise, 0f, 1f, 0f, p.accentAmber, knobSize = 28.dp, onValueChange = { onParamChange(29, it) })
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.fillMaxSize(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(
+                                modifier = Modifier.width(126.dp).fillMaxHeight(),
+                                verticalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                waveCanvasBox(Modifier.fillMaxWidth().weight(1f))
+                                WavetableTableStepper("1", osc1Table, WAVETABLE_V2_NAMES, accent, Modifier.fillMaxWidth()) { onParamChange(0, it.toFloat()) }
+                                WavetableTableStepper("2", osc2Table, WAVETABLE_V2_NAMES, p.accentSecondary, Modifier.fillMaxWidth()) { onParamChange(5, it.toFloat()) }
+                            }
+                            Column(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                    .background(p.bgCanvas)
+                                    .padding(horizontal = 4.dp, vertical = 4.dp),
+                                verticalArrangement = Arrangement.SpaceEvenly
+                            ) {
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                                    StudioKnob("Morph", osc1Morph, 0f, 1f, 0.50f, accent, knobSize = 28.dp, onValueChange = { onParamChange(1, it) })
+                                    StudioKnob("Warp", osc1Warp, 0f, 1f, 0f, accent, knobSize = 28.dp, onValueChange = { onParamChange(28, it) })
+                                    StudioKnob("Unison", unison.toFloat(), 1f, 7f, 1f, accent, valueText = "${unison}v", knobSize = 28.dp, onValueChange = { onParamChange(2, kotlin.math.round(it)) })
+                                    StudioKnob("Detune", detune, 0f, 1f, 0.10f, accent, knobSize = 28.dp, onValueChange = { onParamChange(3, it) })
+                                    StudioKnob("Width", unisonWidth, 0f, 1f, 0.75f, accent, knobSize = 28.dp, onValueChange = { onParamChange(34, it) })
+                                    StudioKnob("Lvl1", osc1Level, 0f, 1f, 0.85f, accent, knobSize = 28.dp, onValueChange = { onParamChange(4, it) })
+                                }
+                                Box(Modifier.fillMaxWidth().height(StudioTokens.BorderHairline).background(p.borderHairline))
+                                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                                    StudioKnob("Mph2", osc2Morph, 0f, 1f, 0.30f, p.accentSecondary, knobSize = 28.dp, onValueChange = { onParamChange(6, it) })
+                                    StudioKnob("Semi", osc2Semi, -24f, 24f, 0f, p.accentSecondary, valueText = "%+.0fst".format(osc2Semi), knobSize = 28.dp, onValueChange = { onParamChange(7, kotlin.math.round(it)) })
+                                    StudioKnob("Lvl2", osc2Level, 0f, 1f, 0.35f, p.accentSecondary, knobSize = 28.dp, onValueChange = { onParamChange(8, it) })
+                                    StudioKnob("Sub", subLevel, 0f, 1f, 0.25f, p.accentPrimary, knobSize = 28.dp, onValueChange = { onParamChange(9, it) })
+                                    StudioKnob("Noise", noise, 0f, 1f, 0f, p.accentAmber, knobSize = 28.dp, onValueChange = { onParamChange(29, it) })
+                                }
+                            }
+                        }
                     }
                 }
-            }
 
-            KnobModuleBox(title = s.sectionOsc, accent = p.accentSecondary, modifier = Modifier.weight(1.1f)) {
-                paramById(1)?.let { pm ->
-                    StudioKnob(s.paramMorph, pm.value, pm.minValue, pm.maxValue, 0.5f, p.accentSecondary,
-                        onValueChange = { onParamChange(pm.id, it) })
-                }
-                paramById(2)?.let { pm ->
-                    StudioKnob(s.paramUnison, pm.value, pm.minValue, pm.maxValue, 3f, p.accentSecondary,
-                        valueText = "${pm.value.toInt()}v",
-                        onValueChange = { onParamChange(pm.id, kotlin.math.round(it)) })
-                }
-                paramById(3)?.let { pm ->
-                    StudioKnob(s.paramDetune, pm.value, pm.minValue, pm.maxValue, 0.22f, p.accentSecondary,
-                        onValueChange = { onParamChange(pm.id, it) })
-                }
-            }
-
-            KnobModuleBox(title = s.sectionFilter, accent = p.accentPrimary, modifier = Modifier.weight(1.1f)) {
-                paramById(11)?.let { pm ->
-                    val hz = (40.0 * Math.pow(450.0, pm.value.toDouble())).toInt()
+                // ---------------- TAB 1: FILTER (Live Curve + LP/BP/HP + Drive + Env->Cut) ----------------
+                1 -> {
+                    val hz = (40.0 * 450.0.pow(cutoff.toDouble())).toInt()
                     val hzText = if (hz >= 1000) "%.1fk".format(hz / 1000f) else "${hz}Hz"
-                    StudioKnob(s.paramCutoff, pm.value, pm.minValue, pm.maxValue, 0.68f, p.accentPrimary,
-                        valueText = hzText,
-                        onValueChange = { onParamChange(pm.id, it) })
+                    val filterCurveBox: @Composable (Modifier) -> Unit = { boxMod ->
+                        Box(
+                            modifier = boxMod
+                                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                .background(p.bgDeepest)
+                                .padding(horizontal = 8.dp, vertical = 6.dp)
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize()) {
+                                val path = Path()
+                                val fill = Path()
+                                val steps = 48
+                                fill.moveTo(0f, size.height)
+                                for (i in 0..steps) {
+                                    val xNorm = i.toFloat() / steps
+                                    val dist = xNorm - cutoff
+                                    // 0=LP, 1=BP, 2=HP
+                                    val slope = when (filterMode) {
+                                        0 -> if (dist > 0f) exp(-dist * 10.0).toFloat() else 1f
+                                        1 -> exp(-(dist * dist) * 42.0).toFloat()
+                                        else -> if (dist < 0f) exp(dist * 10.0).toFloat() else 1f
+                                    }
+                                    val peak = resonance * 0.55f * exp(-((dist * dist) * 90.0)).toFloat()
+                                    val mag = (slope * (0.64f + filterDrive * 0.14f) + peak).coerceIn(0.03f, 0.98f)
+                                    val x = xNorm * size.width
+                                    val y = size.height * (1f - mag)
+                                    if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                                    fill.lineTo(x, y)
+                                }
+                                fill.lineTo(size.width, size.height)
+                                fill.close()
+                                drawPath(fill, Brush.verticalGradient(listOf(p.accentPrimary.copy(alpha = 0.30f), Color.Transparent)))
+                                drawPath(path, p.accentPrimary, style = Stroke(width = 2.dp.toPx()))
+                            }
+                        }
+                    }
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (verticalRack) Modifier.wrapContentHeight() else Modifier.fillMaxHeight()),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StudioSegmentedToggle(
+                                options = listOf("LP", "BP", "HP"),
+                                selectedIndex = filterMode,
+                                accent = p.accentPrimary,
+                                modifier = Modifier.width(if (verticalRack) 128.dp else 156.dp),
+                                onSelect = { onParamChange(10, it.toFloat()) }
+                            )
+                            filterCurveBox(Modifier.weight(1f).height(if (verticalRack) 44.dp else 54.dp))
+                        }
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .then(if (verticalRack) Modifier.wrapContentHeight() else Modifier.weight(1f))
+                                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                .background(p.bgCanvas)
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            horizontalArrangement = Arrangement.SpaceEvenly,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StudioKnob(s.paramCutoff, cutoff, 0f, 1f, 0.75f, p.accentPrimary, valueText = hzText, knobSize = if (verticalRack) 34.dp else 40.dp, onValueChange = { onParamChange(11, it) })
+                            StudioKnob(s.paramResonance, resonance, 0f, 1f, 0.25f, p.accentPrimary, knobSize = if (verticalRack) 34.dp else 40.dp, onValueChange = { onParamChange(12, it) })
+                            StudioKnob("Drive", filterDrive, 0f, 1f, 0f, p.accentAmber, knobSize = if (verticalRack) 34.dp else 40.dp, onValueChange = { onParamChange(30, it) })
+                            StudioKnob(s.paramEnvToCut, envToCut, -1f, 1f, 0.35f, p.accentSecondary, valueText = "%+.0f%%".format(envToCut * 100f), knobSize = if (verticalRack) 34.dp else 40.dp, onValueChange = { onParamChange(13, it) })
+                        }
+                    }
                 }
-                paramById(12)?.let { pm ->
-                    StudioKnob(s.paramResonance, pm.value, pm.minValue, pm.maxValue, 0.22f, p.accentPrimary,
-                        onValueChange = { onParamChange(pm.id, it) })
-                }
-                paramById(13)?.let { pm ->
-                    StudioKnob(s.paramEnvToCut, pm.value, pm.minValue, pm.maxValue, 0.35f, p.accentPrimary,
-                        valueText = "%+.0f%%".format(pm.value * 100f),
-                        onValueChange = { onParamChange(pm.id, it) })
-                }
-            }
 
-            KnobModuleBox(title = s.sectionEnvLfo, accent = p.accentAmber, modifier = Modifier.weight(1.4f)) {
-                paramById(14)?.let { pm ->
-                    StudioKnob(s.paramAttack, pm.value, pm.minValue, pm.maxValue, 0.04f, p.accentAmber,
-                        onValueChange = { onParamChange(pm.id, it) })
+                // ---------------- TAB 2: MOD (Amp ADSR + Mod ADSR + LFO Shape/Targets) ----------------
+                2 -> {
+                    val lfoShapeNames = listOf("Sine", "Tri", "Saw", "S&H")
+                    if (verticalRack) {
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(5.dp)
+                        ) {
+                            Text(if (isZh) "振幅包络 Amp ADSR" else "Amp ADSR", color = p.accentAmber, fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("A", ampA, 0f, 1f, 0.02f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(14, it) })
+                                StudioKnob("D", ampD, 0f, 1f, 0.32f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(15, it) })
+                                StudioKnob("S", ampS, 0f, 1f, 0.72f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(16, it) })
+                                StudioKnob("R", ampR, 0f, 1f, 0.24f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(17, it) })
+                            }
+                            Text(if (isZh) "调制包络 Mod ADSR" else "Mod ADSR", color = p.accentSecondary, fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold)
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("MA", modA, 0f, 1f, 0.02f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(18, it) })
+                                StudioKnob("MD", modD, 0f, 1f, 0.28f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(19, it) })
+                                StudioKnob("MS", modS, 0f, 1f, 0.20f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(20, it) })
+                                StudioKnob("MR", modR, 0f, 1f, 0.22f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(21, it) })
+                            }
+                            StudioSegmentedToggle(
+                                options = lfoShapeNames,
+                                selectedIndex = lfoShape,
+                                accent = p.accentPlay,
+                                modifier = Modifier.fillMaxWidth(),
+                                onSelect = { onParamChange(32, it.toFloat()) }
+                            )
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                                StudioKnob("Rate", lfoRate, 0f, 1f, 0.25f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(22, it) })
+                                StudioKnob("->Mph", lfoMorph, 0f, 1f, 0.18f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(23, it) })
+                                StudioKnob("->Cut", lfoCut, 0f, 1f, 0.08f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(24, it) })
+                                StudioKnob("->Pit", lfoPitch, 0f, 1f, 0f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(33, it) })
+                            }
+                        }
+                    } else {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                .background(p.bgCanvas)
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalArrangement = Arrangement.SpaceEvenly
+                        ) {
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly, verticalAlignment = Alignment.CenterVertically) {
+                                StudioKnob("A", ampA, 0f, 1f, 0.02f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(14, it) })
+                                StudioKnob("D", ampD, 0f, 1f, 0.32f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(15, it) })
+                                StudioKnob("S", ampS, 0f, 1f, 0.72f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(16, it) })
+                                StudioKnob("R", ampR, 0f, 1f, 0.24f, p.accentAmber, knobSize = 26.dp, onValueChange = { onParamChange(17, it) })
+                                Box(Modifier.width(StudioTokens.BorderHairline).height(38.dp).background(p.borderHairline))
+                                StudioKnob("MA", modA, 0f, 1f, 0.02f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(18, it) })
+                                StudioKnob("MD", modD, 0f, 1f, 0.28f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(19, it) })
+                                StudioKnob("MS", modS, 0f, 1f, 0.20f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(20, it) })
+                                StudioKnob("MR", modR, 0f, 1f, 0.22f, p.accentSecondary, knobSize = 26.dp, onValueChange = { onParamChange(21, it) })
+                            }
+                            Box(Modifier.fillMaxWidth().height(StudioTokens.BorderHairline).background(p.borderHairline))
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                                StudioSegmentedToggle(
+                                    options = lfoShapeNames,
+                                    selectedIndex = lfoShape,
+                                    accent = p.accentPlay,
+                                    modifier = Modifier.width(166.dp),
+                                    onSelect = { onParamChange(32, it.toFloat()) }
+                                )
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                    StudioKnob("Rate", lfoRate, 0f, 1f, 0.25f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(22, it) })
+                                    StudioKnob("->Mph", lfoMorph, 0f, 1f, 0.18f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(23, it) })
+                                    StudioKnob("->Cut", lfoCut, 0f, 1f, 0.08f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(24, it) })
+                                    StudioKnob("->Pit", lfoPitch, 0f, 1f, 0f, p.accentPlay, knobSize = 26.dp, onValueChange = { onParamChange(33, it) })
+                                }
+                            }
+                        }
+                    }
                 }
-                paramById(17)?.let { pm ->
-                    StudioKnob(s.paramRelease, pm.value, pm.minValue, pm.maxValue, 0.25f, p.accentAmber,
-                        onValueChange = { onParamChange(pm.id, it) })
-                }
-                paramById(23)?.let { pm ->
-                    StudioKnob(s.paramLfoMorph, pm.value, pm.minValue, pm.maxValue, 0.18f, p.accentPlay,
-                        onValueChange = { onParamChange(pm.id, it) })
-                }
-                paramById(25)?.let { pm ->
-                    StudioKnob(s.paramChorus, pm.value, pm.minValue, pm.maxValue, 0.22f, p.accentPlay,
-                        onValueChange = { onParamChange(pm.id, it) })
+
+                // ---------------- TAB 3: GLOBAL (Voice Mode + Glide + Chorus + Master + Presets 0..9) ----------------
+                else -> {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .then(if (verticalRack) Modifier.wrapContentHeight() else Modifier.fillMaxHeight()),
+                        verticalArrangement = Arrangement.SpaceEvenly
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            StudioSegmentedToggle(
+                                options = listOf("Poly", "Mono Legato"),
+                                selectedIndex = voiceMode,
+                                accent = accent,
+                                modifier = Modifier.width(if (verticalRack) 138.dp else 156.dp),
+                                onSelect = { onParamChange(35, it.toFloat()) }
+                            )
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.SpaceEvenly,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                StudioKnob("Glide", glide, 0f, 1f, 0f, p.accentPrimary, knobSize = if (verticalRack) 30.dp else 36.dp, onValueChange = { onParamChange(31, it) })
+                                StudioKnob(s.paramChorus, chorus, 0f, 1f, 0.25f, p.accentPlay, knobSize = if (verticalRack) 30.dp else 36.dp, onValueChange = { onParamChange(25, it) })
+                                StudioKnob("Master", master, 0f, 1f, 0.78f, p.accentAmber, knobSize = if (verticalRack) 30.dp else 36.dp, onValueChange = { onParamChange(26, it) })
+                            }
+                        }
+
+                        Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                            Text(
+                                text = if (isZh) "快速波表预设 · ${presetNameLabel.ifBlank { WAVETABLE_V2_NAMES.getOrElse(currentPreset) { "" } }}"
+                                else "Quick Preset · ${presetNameLabel.ifBlank { WAVETABLE_V2_NAMES.getOrElse(currentPreset) { "" } }}",
+                                color = p.textMuted,
+                                fontSize = 8.5.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                for (idx in 0..4) {
+                                    val sel = idx == currentPreset
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(21.dp)
+                                            .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                                            .background(if (sel) accent.copy(alpha = 0.24f) else p.bgDeepest)
+                                            .border(
+                                                width = if (sel) StudioTokens.BorderHairline else 0.dp,
+                                                color = if (sel) accent else Color.Transparent,
+                                                shape = StudioRoundedShape(StudioTokens.RadiusXs)
+                                            )
+                                            .clickable { onParamChange(27, idx.toFloat()) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = WAVETABLE_V2_NAMES.getOrElse(idx) { "P$idx" },
+                                            color = if (sel) accent else p.textSecondary,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            style = CenteredCompactTextStyle
+                                        )
+                                    }
+                                }
+                            }
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
+                                for (idx in 5..9) {
+                                    val sel = idx == currentPreset
+                                    Box(
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .height(21.dp)
+                                            .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                                            .background(if (sel) accent.copy(alpha = 0.24f) else p.bgDeepest)
+                                            .border(
+                                                width = if (sel) StudioTokens.BorderHairline else 0.dp,
+                                                color = if (sel) accent else Color.Transparent,
+                                                shape = StudioRoundedShape(StudioTokens.RadiusXs)
+                                            )
+                                            .clickable { onParamChange(27, idx.toFloat()) },
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        Text(
+                                            text = WAVETABLE_V2_NAMES.getOrElse(idx) { "P$idx" },
+                                            color = if (sel) accent else p.textSecondary,
+                                            fontSize = 8.5.sp,
+                                            fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            textAlign = TextAlign.Center,
+                                            style = CenteredCompactTextStyle
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -2602,7 +5883,7 @@ private fun KnobModuleBox(
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(StudioRoundedShape(12.dp))
+            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
             .background(p.bgCanvas)
             .padding(8.dp),
         verticalArrangement = Arrangement.SpaceBetween
@@ -2628,7 +5909,7 @@ private fun RemoteAapDeviceCard(
 ) {
     val s = LocalStrings.current
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(16.dp)
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
     Column(
         modifier = Modifier
             .fillMaxHeight()
@@ -2641,22 +5922,22 @@ private fun RemoteAapDeviceCard(
                 color = if (isChecked) p.accentPrimary else Color.Transparent,
                 shape = shape
             )
-            .glassBorder(shape)
+            .glassBorder(shape, strokeWidth = StudioTokens.BorderHairline)
             .padding(12.dp),
         verticalArrangement = Arrangement.SpaceBetween
     ) {
         DeviceHeaderRow(
-            accent = p.accentPrimary,
+            accent = p.accentPluginAap,
             dragModifier = headerDragModifier,
             leading = {
                 StudioCheckBadge(checked = isChecked, accentColor = p.accentPrimary, size = 15.dp, onToggle = onToggleChecked)
-                DevicePowerToggleButton(bypassed = device.bypassed, accent = p.accentPrimary, onClick = onToggleBypass)
+                DevicePowerToggleButton(bypassed = device.bypassed, accent = p.accentPluginAap, onClick = onToggleBypass)
                 if (!device.isInstrument) {
                     Icon(Icons.Default.DragIndicator, contentDescription = null, tint = p.textMuted, modifier = Modifier.size(13.dp))
                 }
                 Text(
                     text = device.displayName,
-                    color = p.accentPrimary,
+                    color = p.accentPluginAap,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
@@ -2692,8 +5973,8 @@ private fun OpenUtauVocalDeviceCard(
 ) {
     val p = LocalStudioPalette.current
     val isZh = language == AppLanguage.ZH_CN
-    val accent = Color(0xFFD492B4L)
-    val shape = StudioRoundedShape(16.dp)
+    val accent = p.accentVocal
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
     var vbMenuOpen by remember { mutableStateOf(false) }
 
     fun paramById(id: Int) = device.parameters.firstOrNull { it.id == id }
@@ -2712,7 +5993,7 @@ private fun OpenUtauVocalDeviceCard(
             .clip(shape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, shape)
-            .glassBorder(shape)
+            .glassBorder(shape, strokeWidth = StudioTokens.BorderHairline)
             .padding(10.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
@@ -2724,7 +6005,7 @@ private fun OpenUtauVocalDeviceCard(
                 Box {
                     Row(
                         modifier = Modifier
-                            .clip(StudioRoundedShape(8.dp))
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                             .background(accent.copy(alpha = 0.16f))
                             .clickable { vbMenuOpen = true }
                             .padding(horizontal = 8.dp, vertical = 3.dp),
@@ -2769,7 +6050,7 @@ private fun OpenUtauVocalDeviceCard(
                             text = {
                                 Text(
                                     if (isZh) "★ 打开开源 DiffSinger 声库与声码器下载中心" else "★ Open DiffSinger Voicebank & Vocoder Hub",
-                                    color = Color(0xFFA596C4L),
+                                    color = p.accentNeural,
                                     fontSize = 11.5.sp,
                                     fontWeight = FontWeight.Bold
                                 )
@@ -2875,11 +6156,11 @@ private fun DynamicExternalPluginCard(
     val isLan = device.backend == DeviceBackend.REMOTE_LAN_BRIDGE
     val isAap = device.backend == DeviceBackend.REMOTE_AAP_PLUGIN
     val accent = when {
-        isLan -> Color(0xFFD4A276L)
-        isAap -> p.accentPrimary
-        else -> Color(0xFF7FA8B4L)
+        isLan -> p.accentLanBridge
+        isAap -> p.accentPluginAap
+        else -> p.accentPluginClap
     }
-    val shape = StudioRoundedShape(16.dp)
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
     val latestRequestLoadPresets by rememberUpdatedState(onRequestLoadPresets)
 
     if (isAap) {
@@ -2967,7 +6248,7 @@ private fun DynamicExternalPluginCard(
             .clip(shape)
             .background(p.bgPanel)
             .border(if (isChecked) 1.6.dp else 0.dp, if (isChecked) p.accentPrimary else Color.Transparent, shape)
-            .glassBorder(shape)
+            .glassBorder(shape, strokeWidth = StudioTokens.BorderHairline)
     ) {
     Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
     Column(
@@ -3378,7 +6659,7 @@ private fun DynamicExternalPluginCard(
                     .width(3.dp)
                     .height(34.dp)
                     .clip(CircleShape)
-                    .background(if (manualInlineWidthDp != null) accent.copy(alpha = 0.72f) else p.borderSubtle.copy(alpha = 0.75f))
+                    .background(if (manualInlineWidthDp != null) accent.copy(alpha = 0.72f) else p.textMuted.copy(alpha = 0.36f))
             )
         }
     }
@@ -3418,7 +6699,7 @@ private fun DynamicExternalPluginCard(
                     .height(3.dp)
                     .width(34.dp)
                     .clip(CircleShape)
-                    .background(if (manualInlineHeightDp != null) accent.copy(alpha = 0.72f) else p.borderSubtle.copy(alpha = 0.75f))
+                    .background(if (manualInlineHeightDp != null) accent.copy(alpha = 0.72f) else p.textMuted.copy(alpha = 0.36f))
             )
         }
     }

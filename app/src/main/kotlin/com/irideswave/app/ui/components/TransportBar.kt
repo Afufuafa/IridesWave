@@ -7,6 +7,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -15,11 +16,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
@@ -30,12 +34,19 @@ import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.positionInWindow
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -43,7 +54,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -51,10 +65,14 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Popup
 import androidx.compose.ui.window.PopupProperties
 import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.ApplyNativeDialogWindowBlur
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
+import com.irideswave.app.ui.theme.computeContrastingOnAccent
 import com.irideswave.app.ui.theme.uiSpacing
 import com.irideswave.engine.CountInSoundPlayer
 import com.irideswave.model.CountInSoundType
@@ -65,6 +83,14 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlin.math.floor
 
 private val GLOBAL_NOTE_NAMES = arrayOf("C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B")
+
+private val CompactTransportTextStyle = TextStyle(
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both
+    )
+)
 
 /**
  * ReveriePaint-inspired Floating Capsule Top Bar:
@@ -174,6 +200,7 @@ fun TransportBar(
     var scaleMenuInsidePopoverOpen by remember { mutableStateOf(false) }
     // Compact two-row aggregate popover (time base + tempo + scale + master).
     var showTempoPopover by remember { mutableStateOf(false) }
+    var moreToolsMenuOpen by remember { mutableStateOf(false) }
 
     LaunchedEffect(showGlobalScalePopover) {
         if (!showGlobalScalePopover) {
@@ -290,17 +317,10 @@ fun TransportBar(
 
     var metroMenuOpen by remember { mutableStateOf(false) }
 
-    val navIsland: @Composable () -> Unit = {
-        StudioPillGroup(height = uiSpacing(36.dp)) {
+    val navIsland: @Composable (compact: Boolean) -> Unit = { compact ->
+        StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
             IconToolButton(onClick = { onInfoHint(s.backToHome); onNavigateHome() }) { _ ->
                 Icon(Icons.Default.GridView, contentDescription = s.backToHome, tint = p.accentPrimary, modifier = Modifier.size(16.dp))
-            }
-            IconToolButton(
-                active = showResourceBrowser,
-                activeColor = p.accentPrimary,
-                onClick = { onInfoHint(s.resourceBrowser); onToggleResourceBrowser() }
-            ) { fg ->
-                Icon(Icons.Default.LibraryMusic, contentDescription = s.resourceBrowser, tint = fg, modifier = Modifier.size(16.dp))
             }
             // Auto-save status capsule: informational only (never clickable). The manual Save
             // action no longer lives in the nav island; `onSaveProject` remains for other hosts.
@@ -324,16 +344,10 @@ fun TransportBar(
                         color = p.textSecondary,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.Medium,
+                        style = CompactTransportTextStyle,
                         maxLines = 1
                     )
                 }
-            }
-            IconToolButton(
-                active = showHistoryPopover,
-                activeColor = p.accentSecondary,
-                onClick = { onInfoHint(s.historyTitle); onToggleHistoryPopover() }
-            ) { fg ->
-                Icon(Icons.Default.History, contentDescription = s.historyTitle, tint = fg, modifier = Modifier.size(16.dp))
             }
             IconToolButton(enabled = canUndo, onClick = { onInfoHint(s.undo); onUndo() }) { fg ->
                 Icon(Icons.AutoMirrored.Filled.Undo, contentDescription = s.undo, tint = fg, modifier = Modifier.size(16.dp))
@@ -341,11 +355,27 @@ fun TransportBar(
             IconToolButton(enabled = canRedo, onClick = { onInfoHint(s.redo); onRedo() }) { fg ->
                 Icon(Icons.AutoMirrored.Filled.Redo, contentDescription = s.redo, tint = fg, modifier = Modifier.size(16.dp))
             }
+            if (!compact) {
+                IconToolButton(
+                    active = showResourceBrowser,
+                    activeColor = p.accentPrimary,
+                    onClick = { onInfoHint(s.resourceBrowser); onToggleResourceBrowser() }
+                ) { fg ->
+                    Icon(Icons.Default.LibraryMusic, contentDescription = s.resourceBrowser, tint = fg, modifier = Modifier.size(16.dp))
+                }
+                IconToolButton(
+                    active = showHistoryPopover,
+                    activeColor = p.accentSecondary,
+                    onClick = { onInfoHint(s.historyTitle); onToggleHistoryPopover() }
+                ) { fg ->
+                    Icon(Icons.Default.History, contentDescription = s.historyTitle, tint = fg, modifier = Modifier.size(16.dp))
+                }
+            }
         }
     }
 
     val tempoIsland: @Composable () -> Unit = {
-        StudioPillGroup(height = uiSpacing(36.dp)) {
+        StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
             Box(
                 modifier = Modifier
                     .height(uiSpacing(26.dp))
@@ -361,7 +391,9 @@ fun TransportBar(
                     color = if (tapFlash) p.onAccent else p.accentPrimary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 9.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = CompactTransportTextStyle,
+                    maxLines = 1
                 )
             }
             Row(
@@ -398,6 +430,7 @@ fun TransportBar(
                         fontSize = 11.5.sp,
                         fontWeight = FontWeight.SemiBold,
                         textAlign = TextAlign.Center,
+                        style = CompactTransportTextStyle,
                         modifier = Modifier
                             .fillMaxSize()
                             .clip(StudioRoundedShape(6.dp))
@@ -406,6 +439,7 @@ fun TransportBar(
                                 showTimeSigPopover = false
                                 showGlobalScalePopover = false
                                 metroMenuOpen = false
+                                moreToolsMenuOpen = false
                                 val txt = "%.1f".format(telemetry.bpm)
                                 bpmFieldValue = TextFieldValue(txt, TextRange(0, txt.length))
                                 bpmEditCommitted = false
@@ -428,49 +462,53 @@ fun TransportBar(
                                 dismissOnBackPress = true
                             )
                         ) {
-                            val focusRequester = remember { FocusRequester() }
-                            LaunchedEffect(Unit) {
-                                focusRequester.requestFocus()
-                            }
-                            Box(
-                                modifier = Modifier
-                                    .width(52.dp)
-                                    .height(uiSpacing(24.dp))
-                                    .clip(StudioRoundedShape(6.dp))
-                                    .background(p.bgElevated)
-                                    .background(p.accentPrimary.copy(alpha = 0.14f))
-                                    .border(1.dp, p.accentPrimary, StudioRoundedShape(6.dp))
-                                    .padding(horizontal = 3.dp)
-                                    .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                BasicTextField(
-                                    value = bpmFieldValue,
-                                    onValueChange = { next ->
-                                        if (next.text.length <= 6) {
-                                            bpmFieldValue = next
-                                        }
-                                    },
-                                    singleLine = true,
-                                    textStyle = TextStyle(
-                                        color = p.textPrimary,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontSize = 11.5.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        textAlign = TextAlign.Center
-                                    ),
-                                    cursorBrush = SolidColor(p.accentPrimary),
-                                    keyboardOptions = KeyboardOptions(
-                                        keyboardType = KeyboardType.Decimal,
-                                        imeAction = ImeAction.Done
-                                    ),
-                                    keyboardActions = KeyboardActions(
-                                        onDone = { commitBpmEdit() }
-                                    ),
+                            ScaledUiOverlay {
+                                val focusRequester = remember { FocusRequester() }
+                                val bpmInputShape = StudioRoundedShape(StudioTokens.RadiusSm)
+                                LaunchedEffect(Unit) {
+                                    focusRequester.requestFocus()
+                                }
+                                Box(
                                     modifier = Modifier
-                                        .fillMaxWidth()
-                                        .focusRequester(focusRequester)
-                                )
+                                        .width(58.dp)
+                                        .height(uiSpacing(24.dp))
+                                        .clip(bpmInputShape)
+                                        .background(p.bgElevated)
+                                        .background(p.accentPrimary.copy(alpha = 0.14f))
+                                        .border(StudioTokens.BorderFocus, p.accentPrimary, bpmInputShape)
+                                        .padding(horizontal = 4.dp)
+                                        .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    BasicTextField(
+                                        value = bpmFieldValue,
+                                        onValueChange = { next ->
+                                            if (next.text.length <= 6) {
+                                                bpmFieldValue = next
+                                            }
+                                        },
+                                        singleLine = true,
+                                        textStyle = TextStyle(
+                                            color = p.textPrimary,
+                                            fontFamily = FontFamily.Monospace,
+                                            fontSize = 11.5.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            textAlign = TextAlign.Center,
+                                            platformStyle = PlatformTextStyle(includeFontPadding = false)
+                                        ),
+                                        cursorBrush = SolidColor(p.accentPrimary),
+                                        keyboardOptions = KeyboardOptions(
+                                            keyboardType = KeyboardType.Decimal,
+                                            imeAction = ImeAction.Done
+                                        ),
+                                        keyboardActions = KeyboardActions(
+                                            onDone = { commitBpmEdit() }
+                                        ),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .focusRequester(focusRequester)
+                                    )
+                                }
                             }
                         }
                     }
@@ -490,6 +528,7 @@ fun TransportBar(
                             if (nextOpen) {
                                 showGlobalScalePopover = false
                                 metroMenuOpen = false
+                                moreToolsMenuOpen = false
                                 isEditingBpm = false
                             }
                         }
@@ -502,7 +541,9 @@ fun TransportBar(
                         color = if (showTimeSigPopover) p.accentPrimary else p.textPrimary,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontWeight = FontWeight.SemiBold,
+                        style = CompactTransportTextStyle,
+                        maxLines = 1
                     )
                 }
 
@@ -562,7 +603,7 @@ fun TransportBar(
 
     val scaleIsland: @Composable () -> Unit = {
         Box {
-            StudioPillGroup(height = uiSpacing(36.dp)) {
+            StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
                 Box(
                     modifier = Modifier
                         .height(uiSpacing(28.dp))
@@ -581,6 +622,7 @@ fun TransportBar(
                             if (nextOpen) {
                                 showTimeSigPopover = false
                                 metroMenuOpen = false
+                                moreToolsMenuOpen = false
                                 isEditingBpm = false
                             }
                         }
@@ -602,7 +644,9 @@ fun TransportBar(
                             text = if (globalScaleEnabled) "${GLOBAL_NOTE_NAMES[globalScaleRoot.coerceIn(0, 11)]} ${s.scaleTypeName(globalScaleType).take(3)}" else s.clipScaleLabel,
                             color = if (globalScaleEnabled || showGlobalScalePopover) p.accentSecondary else p.textSecondary,
                             fontSize = 10.5.sp,
-                            fontWeight = if (globalScaleEnabled) FontWeight.SemiBold else FontWeight.Medium
+                            fontWeight = if (globalScaleEnabled) FontWeight.SemiBold else FontWeight.Medium,
+                            style = CompactTransportTextStyle,
+                            maxLines = 1
                         )
                     }
                 }
@@ -651,7 +695,7 @@ fun TransportBar(
                             cornerRadius = 7.dp,
                             active = snapVisualActive,
                             activeColor = p.accentPlay,
-                            activeContentColor = Color(0xFF101218),
+                            activeContentColor = computeContrastingOnAccent(p.accentPlay),
                             onClick = {
                                 if (!globalScaleEnabled && !globalScaleSnapEnabled) {
                                     onGlobalScaleChange(true, globalScaleRoot, globalScaleType)
@@ -681,7 +725,9 @@ fun TransportBar(
                                 color = if (globalScaleEnabled) p.onAccent else p.textMuted,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                style = CompactTransportTextStyle,
+                                maxLines = 1
                             )
                         }
                         IconToolButton(
@@ -718,7 +764,7 @@ fun TransportBar(
 
     val metroIsland: @Composable () -> Unit = {
         Box {
-            StudioPillGroup(height = uiSpacing(36.dp)) {
+            StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
                 val metroActive = telemetry.metronomeEnabled
                 // Beat-synced flash — deliberately NOT a free-running rememberInfiniteTransition:
                 // the real transport position drives the brightness, one beat per cycle.
@@ -758,6 +804,7 @@ fun TransportBar(
                                 showTimeSigPopover = false
                                 showGlobalScalePopover = false
                                 showTempoPopover = false
+                                moreToolsMenuOpen = false
                                 isEditingBpm = false
                             }
                         }
@@ -795,7 +842,7 @@ fun TransportBar(
                 expanded = metroMenuOpen,
                 onDismissRequest = { metroMenuOpen = false },
                 width = 284.dp,
-                anchorYOffsetDp = 40.dp
+                anchorYOffsetDp = 34.dp
             ) {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -978,7 +1025,9 @@ fun TransportBar(
                                     color = if (sel) p.onAccent else p.textSecondary,
                                     fontFamily = FontFamily.Monospace,
                                     fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold
+                                    fontWeight = FontWeight.Bold,
+                                    style = CompactTransportTextStyle,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -989,7 +1038,7 @@ fun TransportBar(
     }
 
     val transportIsland: @Composable () -> Unit = {
-        StudioPillGroup(height = uiSpacing(36.dp)) {
+        StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
             IconToolButton(onClick = { onInfoHint(s.returnToStart); onReturnToZero() }) { fg ->
                 Icon(Icons.Default.SkipPrevious, contentDescription = s.returnToStart, tint = fg, modifier = Modifier.size(16.dp))
             }
@@ -1002,7 +1051,7 @@ fun TransportBar(
             IconToolButton(
                 active = isRecording || countInRemaining > 0,
                 activeColor = p.accentArm.copy(alpha = if (isRecording || countInRemaining > 0) recPulseAlpha else 1f),
-                activeContentColor = Color.White,
+                activeContentColor = computeContrastingOnAccent(p.accentArm),
                 onClick = { onInfoHint(s.record); onToggleRecord() }
             ) { _ ->
                 if (countInRemaining > 0) {
@@ -1011,7 +1060,9 @@ fun TransportBar(
                         color = Color.White,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        style = CompactTransportTextStyle,
+                        maxLines = 1
                     )
                 } else {
                     Box(
@@ -1048,7 +1099,9 @@ fun TransportBar(
                     color = if (isRecording) p.accentArm else p.accentPrimary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold
+                    fontWeight = FontWeight.SemiBold,
+                    style = CompactTransportTextStyle,
+                    maxLines = 1
                 )
                 Box(modifier = Modifier.width(1.dp).height(uiSpacing(11.dp)).background(p.borderHairline))
                 Text(
@@ -1056,14 +1109,16 @@ fun TransportBar(
                     color = p.textSecondary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium
+                    fontWeight = FontWeight.Medium,
+                    style = CompactTransportTextStyle,
+                    maxLines = 1
                 )
             }
         }
     }
 
     val masterIsland: @Composable () -> Unit = {
-        StudioPillGroup(height = uiSpacing(36.dp)) {
+        StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
             Box(
                 modifier = Modifier
                     .size(24.dp)
@@ -1108,8 +1163,8 @@ fun TransportBar(
         }
     }
 
-    val workspaceIsland: @Composable () -> Unit = {
-        StudioPillGroup(height = uiSpacing(36.dp)) {
+    val workspaceIsland: @Composable (compactOverflow: Boolean, includeNavSecondaryInOverflow: Boolean) -> Unit = { compactOverflow, includeNavSecondaryInOverflow ->
+        StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
             if (showDockPanelsButton) {
                 Box {
                     IconToolButton(
@@ -1126,6 +1181,7 @@ fun TransportBar(
                                 showGlobalScalePopover = false
                                 metroMenuOpen = false
                                 showTempoPopover = false
+                                moreToolsMenuOpen = false
                                 isEditingBpm = false
                                 if (showFilePopover) onToggleFilePopover()
                                 if (showHistoryPopover) onToggleHistoryPopover()
@@ -1158,28 +1214,214 @@ fun TransportBar(
                     }
                 }
             }
-            if (showAiToggle && aiCopilotEnabled) {
-                IconToolButton(
-                    active = showAiCopilot,
-                    activeColor = p.accentPrimary,
-                    onClick = { onInfoHint(s.aiTitle); onToggleAiCopilot() }
-                ) { fg ->
-                    Icon(Icons.Default.AutoAwesome, contentDescription = s.aiTitle, tint = fg, modifier = Modifier.size(16.dp))
+            if (!compactOverflow) {
+                if (showAiToggle && aiCopilotEnabled) {
+                    IconToolButton(
+                        active = showAiCopilot,
+                        activeColor = p.accentPrimary,
+                        onClick = { onInfoHint(s.aiTitle); onToggleAiCopilot() }
+                    ) { fg ->
+                        Icon(Icons.Default.AutoAwesome, contentDescription = s.aiTitle, tint = fg, modifier = Modifier.size(16.dp))
+                    }
                 }
-            }
-            if (showBottomDockToggle) {
-                IconToolButton(active = showBottomDock, activeColor = p.accentSecondary, onClick = { onInfoHint(s.toggleBottomDock); onToggleBottomDock() }) { fg ->
-                    Icon(Icons.Default.ViewAgenda, contentDescription = s.toggleBottomDock, tint = fg, modifier = Modifier.size(15.dp))
+                if (showBottomDockToggle) {
+                    IconToolButton(active = showBottomDock, activeColor = p.accentSecondary, onClick = { onInfoHint(s.toggleBottomDock); onToggleBottomDock() }) { fg ->
+                        Icon(Icons.Default.ViewAgenda, contentDescription = s.toggleBottomDock, tint = fg, modifier = Modifier.size(15.dp))
+                    }
                 }
-            }
-            IconToolButton(active = showKeyboard, activeColor = p.accentPrimary, onClick = { onInfoHint(s.keyboard); onToggleKeyboard() }) { fg ->
-                Icon(Icons.Default.Piano, contentDescription = s.keyboard, tint = fg, modifier = Modifier.size(16.dp))
-            }
-            IconToolButton(active = showInfoBar, activeColor = p.accentPrimary, onClick = { onToggleInfoBar() }) { fg ->
-                Icon(Icons.Default.Info, contentDescription = s.toggleInfoBar, tint = fg, modifier = Modifier.size(15.dp))
-            }
-            IconToolButton(active = showFilePopover, activeColor = p.accentPrimary, onClick = { onInfoHint(s.exportTitle); onToggleFilePopover() }) { fg ->
-                Icon(Icons.Default.IosShare, contentDescription = s.fileMenu, tint = fg, modifier = Modifier.size(16.dp))
+                IconToolButton(active = showKeyboard, activeColor = p.accentPrimary, onClick = { onInfoHint(s.keyboard); onToggleKeyboard() }) { fg ->
+                    Icon(Icons.Default.Piano, contentDescription = s.keyboard, tint = fg, modifier = Modifier.size(16.dp))
+                }
+                IconToolButton(active = showInfoBar, activeColor = p.accentPrimary, onClick = { onToggleInfoBar() }) { fg ->
+                    Icon(Icons.Default.Info, contentDescription = s.toggleInfoBar, tint = fg, modifier = Modifier.size(15.dp))
+                }
+                IconToolButton(active = showFilePopover, activeColor = p.accentPrimary, onClick = { onInfoHint(s.exportTitle); onToggleFilePopover() }) { fg ->
+                    Icon(Icons.Default.IosShare, contentDescription = s.fileMenu, tint = fg, modifier = Modifier.size(16.dp))
+                }
+            } else {
+                val anySecondaryActive = (includeNavSecondaryInOverflow && (showResourceBrowser || showHistoryPopover)) ||
+                    (showAiToggle && aiCopilotEnabled && showAiCopilot) ||
+                    (showBottomDockToggle && showBottomDock) ||
+                    showKeyboard || showInfoBar || showFilePopover
+                Box {
+                    IconToolButton(
+                        active = moreToolsMenuOpen || anySecondaryActive,
+                        activeColor = if (moreToolsMenuOpen) p.accentPrimary else p.accentPrimary.copy(alpha = 0.22f),
+                        activeContentColor = if (moreToolsMenuOpen) p.onAccent else p.accentPrimary,
+                        onClick = {
+                            onInfoHint(s.toolbarMoreToolsMenu)
+                            val nextOpen = !moreToolsMenuOpen
+                            moreToolsMenuOpen = nextOpen
+                            if (nextOpen) {
+                                showTimeSigPopover = false
+                                showGlobalScalePopover = false
+                                metroMenuOpen = false
+                                showTempoPopover = false
+                                isEditingBpm = false
+                                onDockPanelsMenuExpandedChange(false)
+                            }
+                        }
+                    ) { fg ->
+                        Icon(
+                            Icons.Default.MoreHoriz,
+                            contentDescription = s.toolbarMoreToolsMenu,
+                            tint = fg,
+                            modifier = Modifier.size(16.dp)
+                        )
+                    }
+                    StudioDropdownMenu(
+                        expanded = moreToolsMenuOpen,
+                        onDismissRequest = { moreToolsMenuOpen = false }
+                    ) {
+                        if (includeNavSecondaryInOverflow) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.resourceBrowser,
+                                        color = if (showResourceBrowser) p.accentPrimary else p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (showResourceBrowser) FontWeight.SemiBold else FontWeight.Medium,
+                                        style = CompactTransportTextStyle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.LibraryMusic, null, tint = if (showResourceBrowser) p.accentPrimary else p.textSecondary, modifier = Modifier.size(16.dp))
+                                },
+                                trailingIcon = if (showResourceBrowser) {
+                                    { Icon(Icons.Default.Check, null, tint = p.accentPrimary, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = { moreToolsMenuOpen = false; onInfoHint(s.resourceBrowser); onToggleResourceBrowser() }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.historyTitle,
+                                        color = if (showHistoryPopover) p.accentSecondary else p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (showHistoryPopover) FontWeight.SemiBold else FontWeight.Medium,
+                                        style = CompactTransportTextStyle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.History, null, tint = if (showHistoryPopover) p.accentSecondary else p.textSecondary, modifier = Modifier.size(16.dp))
+                                },
+                                trailingIcon = if (showHistoryPopover) {
+                                    { Icon(Icons.Default.Check, null, tint = p.accentSecondary, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = { moreToolsMenuOpen = false; onInfoHint(s.historyTitle); onToggleHistoryPopover() }
+                            )
+                            HorizontalDivider(color = p.borderHairline)
+                        }
+                        if (showAiToggle && aiCopilotEnabled) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.aiTitle,
+                                        color = if (showAiCopilot) p.accentPrimary else p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (showAiCopilot) FontWeight.SemiBold else FontWeight.Medium,
+                                        style = CompactTransportTextStyle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.AutoAwesome, null, tint = if (showAiCopilot) p.accentPrimary else p.textSecondary, modifier = Modifier.size(16.dp))
+                                },
+                                trailingIcon = if (showAiCopilot) {
+                                    { Icon(Icons.Default.Check, null, tint = p.accentPrimary, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = { moreToolsMenuOpen = false; onInfoHint(s.aiTitle); onToggleAiCopilot() }
+                            )
+                        }
+                        if (showBottomDockToggle) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.toggleBottomDock,
+                                        color = if (showBottomDock) p.accentSecondary else p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (showBottomDock) FontWeight.SemiBold else FontWeight.Medium,
+                                        style = CompactTransportTextStyle,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.ViewAgenda, null, tint = if (showBottomDock) p.accentSecondary else p.textSecondary, modifier = Modifier.size(16.dp))
+                                },
+                                trailingIcon = if (showBottomDock) {
+                                    { Icon(Icons.Default.Check, null, tint = p.accentSecondary, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = { moreToolsMenuOpen = false; onInfoHint(s.toggleBottomDock); onToggleBottomDock() }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    s.keyboard,
+                                    color = if (showKeyboard) p.accentPrimary else p.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (showKeyboard) FontWeight.SemiBold else FontWeight.Medium,
+                                    style = CompactTransportTextStyle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.Piano, null, tint = if (showKeyboard) p.accentPrimary else p.textSecondary, modifier = Modifier.size(16.dp))
+                            },
+                            trailingIcon = if (showKeyboard) {
+                                { Icon(Icons.Default.Check, null, tint = p.accentPrimary, modifier = Modifier.size(14.dp)) }
+                            } else null,
+                            onClick = { moreToolsMenuOpen = false; onInfoHint(s.keyboard); onToggleKeyboard() }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    s.toggleInfoBar,
+                                    color = if (showInfoBar) p.accentPrimary else p.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (showInfoBar) FontWeight.SemiBold else FontWeight.Medium,
+                                    style = CompactTransportTextStyle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.Info, null, tint = if (showInfoBar) p.accentPrimary else p.textSecondary, modifier = Modifier.size(16.dp))
+                            },
+                            trailingIcon = if (showInfoBar) {
+                                { Icon(Icons.Default.Check, null, tint = p.accentPrimary, modifier = Modifier.size(14.dp)) }
+                            } else null,
+                            onClick = { moreToolsMenuOpen = false; onToggleInfoBar() }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    s.fileMenu,
+                                    color = if (showFilePopover) p.accentPrimary else p.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (showFilePopover) FontWeight.SemiBold else FontWeight.Medium,
+                                    style = CompactTransportTextStyle,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(Icons.Default.IosShare, null, tint = if (showFilePopover) p.accentPrimary else p.textSecondary, modifier = Modifier.size(16.dp))
+                            },
+                            trailingIcon = if (showFilePopover) {
+                                { Icon(Icons.Default.Check, null, tint = p.accentPrimary, modifier = Modifier.size(14.dp)) }
+                            } else null,
+                            onClick = { moreToolsMenuOpen = false; onInfoHint(s.exportTitle); onToggleFilePopover() }
+                        )
+                    }
+                }
             }
             IconToolButton(onClick = { onInfoHint(s.settings); onOpenSettings() }) { fg ->
                 Icon(Icons.Default.Tune, contentDescription = s.settings, tint = fg, modifier = Modifier.size(16.dp))
@@ -1193,7 +1435,7 @@ fun TransportBar(
     // implementations the single-row islands use, so the aggregate can never drift from them.
     val tempoAggregateIsland: @Composable () -> Unit = {
         Box {
-            StudioPillGroup(height = uiSpacing(36.dp)) {
+            StudioPillGroup(height = uiSpacing(StudioTokens.TopBarHeight)) {
                 Box(
                     modifier = Modifier
                         .height(uiSpacing(28.dp))
@@ -1207,6 +1449,7 @@ fun TransportBar(
                                 showTimeSigPopover = false
                                 showGlobalScalePopover = false
                                 metroMenuOpen = false
+                                moreToolsMenuOpen = false
                                 isEditingBpm = false
                             }
                         }
@@ -1297,7 +1540,9 @@ fun TransportBar(
                             color = if (tapFlash) p.onAccent else p.accentPrimary,
                             fontFamily = FontFamily.Monospace,
                             fontSize = 9.5.sp,
-                            fontWeight = FontWeight.Bold
+                            fontWeight = FontWeight.Bold,
+                            style = CompactTransportTextStyle,
+                            maxLines = 1
                         )
                     }
                     Spacer(Modifier.width(8.dp))
@@ -1382,7 +1627,7 @@ fun TransportBar(
                             cornerRadius = 7.dp,
                             active = globalScaleEnabled && globalScaleSnapEnabled,
                             activeColor = p.accentPlay,
-                            activeContentColor = Color(0xFF101218),
+                            activeContentColor = computeContrastingOnAccent(p.accentPlay),
                             onClick = {
                                 if (!globalScaleEnabled && !globalScaleSnapEnabled) {
                                     onGlobalScaleChange(true, globalScaleRoot, globalScaleType)
@@ -1412,7 +1657,9 @@ fun TransportBar(
                                 color = if (globalScaleEnabled) p.onAccent else p.textMuted,
                                 fontFamily = FontFamily.Monospace,
                                 fontSize = 9.5.sp,
-                                fontWeight = FontWeight.Bold
+                                fontWeight = FontWeight.Bold,
+                                style = CompactTransportTextStyle,
+                                maxLines = 1
                             )
                         }
                     }
@@ -1492,127 +1739,198 @@ fun TransportBar(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
-            .background(p.bgDeepest)
     ) {
+        val barAvailWidth = maxWidth
+        val barPadH = uiSpacing(StudioTokens.SpaceSm)
+        val compactPadH = uiSpacing(StudioTokens.SpaceXs)
+        val islandGap = uiSpacing(StudioTokens.SpaceXs)
+
         when {
-            compactTwoRow -> {
-                // Explicit narrow-screen two-row mode requested by the host:
-                // row 1 = navigation + one aggregated music control centre (BPM · meter · key ·
-                //         master, including the live master level meter + fader), + workspace;
-                // row 2 = the untouched play transport (RTZ / Play / Stop / REC / ...) + metronome.
-                // The dedicated `masterIsland` is intentionally NOT repeated on row 2: master is
-                // merged into row 1's aggregate popover, so only one master instance is visible.
-                // It stays in every other layout branch (compactTwoRow == false keeps it as-is).
-                // Vertical spacing scale: the gap between the two rows and the row padding scale
-                // with `uiSpacing(...)`; each row's height is carried by its `StudioPillGroup`
-                // (height = uiSpacing(36.dp)) and by the islands' vertically scaled button boxes,
-                // so both rows shrink together inside the limited landscape height.
-                Column(
+            !compactTwoRow && barAvailWidth >= 1040.dp -> {
+                // Wide Desktop / Large Tablet: symmetrical 3 islands — centered transport — 3 islands
+                val wideScroll = rememberScrollState()
+                val innerMinW = (barAvailWidth - barPadH * 2).coerceAtLeast(0.dp)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = uiSpacing(5.dp)),
-                    verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))
+                        .height(uiSpacing(40.dp))
+                        .padding(horizontal = barPadH)
+                        .horizontalEdgeFade(wideScroll)
+                        .horizontalScroll(wideScroll),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        navIsland()
-                        tempoAggregateIsland()
-                        workspaceIsland()
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        transportIsland()
-                        metroIsland()
-                    }
+                    SymmetricalTransportBarRow(
+                        minWidth = innerMinW,
+                        spacing = islandGap,
+                        left = {
+                            navIsland(false)
+                            tempoIsland()
+                            scaleIsland()
+                        },
+                        center = {
+                            transportIsland()
+                        },
+                        right = {
+                            metroIsland()
+                            masterIsland()
+                            workspaceIsland(false, false)
+                        }
+                    )
                 }
             }
-            maxWidth < 720.dp -> {
-                // Phone Portrait Compact 2-Row Transport Bar (zero clipping, instant access!)
-                Column(
+            !compactTwoRow && barAvailWidth >= 720.dp -> {
+                // Tablet Landscape / Split (720dp..1040dp): symmetrical 2 islands — centered transport — 2 islands
+                val collapseSecondary = barAvailWidth < 860.dp
+                val mediumScroll = rememberScrollState()
+                val innerMinW = (barAvailWidth - barPadH * 2).coerceAtLeast(0.dp)
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = uiSpacing(5.dp)),
-                    verticalArrangement = Arrangement.spacedBy(uiSpacing(5.dp))
+                        .height(uiSpacing(40.dp))
+                        .padding(horizontal = barPadH)
+                        .horizontalEdgeFade(mediumScroll)
+                        .horizontalScroll(mediumScroll),
+                    contentAlignment = Alignment.CenterStart
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        navIsland()
-                        workspaceIsland()
-                        tempoIsland()
-                    }
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        transportIsland()
-                        scaleIsland()
-                        metroIsland()
-                        masterIsland()
-                    }
-                }
-            }
-            maxWidth < 1080.dp -> {
-                // Phone Landscape / Compact Tablet: Horizontally Scrollable Single Row (zero squishing!)
-                // Single row: fixed (spacing-scaled) row height + `CenterVertically`. The row must
-                // not add vertical padding on top of that fixed height — the insets would eat into
-                // the island area and off-centre the buttons once `uiSpacing` shrinks the bar.
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(uiSpacing(50.dp))
-                        .horizontalScroll(rememberScrollState())
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
-                ) {
-                    navIsland()
-                    tempoIsland()
-                    scaleIsland()
-                    metroIsland()
-                    transportIsland()
-                    masterIsland()
-                    workspaceIsland()
+                    SymmetricalTransportBarRow(
+                        minWidth = innerMinW,
+                        spacing = islandGap,
+                        left = {
+                            navIsland(collapseSecondary)
+                            tempoAggregateIsland()
+                        },
+                        center = {
+                            transportIsland()
+                        },
+                        right = {
+                            metroIsland()
+                            workspaceIsland(collapseSecondary, collapseSecondary)
+                        }
+                    )
                 }
             }
             else -> {
-                // Full Tablet / Desktop Bar
-                Row(
+                // Compact Two-Row Mode / Phone Portrait:
+                // Row 1: nav (left) — aggregate control center (centered) — workspace (right)
+                // Row 2: transport + metronome centered horizontally
+                val collapseCompact = if (compactTwoRow) barAvailWidth < 520.dp else true
+                val rowInnerMinW = (barAvailWidth - compactPadH * 2).coerceAtLeast(0.dp)
+                val compactRow1Scroll = rememberScrollState()
+                val compactRow2Scroll = rememberScrollState()
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(uiSpacing(50.dp))
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(7.dp)
+                        .padding(horizontal = compactPadH, vertical = uiSpacing(StudioTokens.SpaceXxs)),
+                    verticalArrangement = Arrangement.spacedBy(uiSpacing(StudioTokens.SpaceXxs))
                 ) {
-                    navIsland()
-                    tempoIsland()
-                    scaleIsland()
-                    metroIsland()
-                    Spacer(Modifier.weight(1f))
-                    transportIsland()
-                    Spacer(Modifier.weight(1f))
-                    masterIsland()
-                    workspaceIsland()
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalEdgeFade(compactRow1Scroll)
+                            .horizontalScroll(compactRow1Scroll),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        SymmetricalTransportBarRow(
+                            minWidth = rowInnerMinW,
+                            spacing = islandGap,
+                            left = { navIsland(collapseCompact) },
+                            center = { tempoAggregateIsland() },
+                            right = { workspaceIsland(collapseCompact, collapseCompact) }
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalEdgeFade(compactRow2Scroll)
+                            .horizontalScroll(compactRow2Scroll),
+                        contentAlignment = Alignment.CenterStart
+                    ) {
+                        Row(
+                            modifier = Modifier.widthIn(min = rowInnerMinW),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(islandGap, Alignment.CenterHorizontally)
+                        ) {
+                            transportIsland()
+                            metroIsland()
+                        }
+                    }
                 }
             }
+        }
+    }
+}
+
+/**
+ * Three-slot layout that keeps the [center] slot geometrically centered across the bar whenever
+ * the three groups fit within [minWidth], never overlapping [left] or [right], and expanding
+ * naturally inside an outer horizontal scroll container when space is constrained.
+ */
+@Composable
+private fun SymmetricalTransportBarRow(
+    minWidth: Dp,
+    spacing: Dp,
+    modifier: Modifier = Modifier,
+    left: @Composable () -> Unit,
+    center: @Composable () -> Unit,
+    right: @Composable () -> Unit
+) {
+    Layout(
+        modifier = modifier,
+        content = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) { left() }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) { center() }
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(spacing)
+            ) { right() }
+        }
+    ) { measurables, constraints ->
+        val childConstraints = constraints.copy(
+            minWidth = 0,
+            maxWidth = Constraints.Infinity,
+            minHeight = 0
+        )
+        val leftPlaceable = measurables[0].measure(childConstraints)
+        val centerPlaceable = measurables[1].measure(childConstraints)
+        val rightPlaceable = measurables[2].measure(childConstraints)
+
+        val minW = minWidth.roundToPx().coerceAtLeast(0)
+        val gap = spacing.roundToPx().coerceAtLeast(0)
+        val naturalW = leftPlaceable.width + centerPlaceable.width + rightPlaceable.width + gap * 2
+        val layoutW = maxOf(minW, naturalW)
+        val rawH = maxOf(leftPlaceable.height, centerPlaceable.height, rightPlaceable.height)
+        val layoutH = if (constraints.hasBoundedHeight) {
+            rawH.coerceIn(constraints.minHeight, constraints.maxHeight)
+        } else {
+            maxOf(constraints.minHeight, rawH)
+        }
+
+        layout(layoutW, layoutH) {
+            val leftX: Int
+            val centerX: Int
+            val rightX: Int
+            if (naturalW <= layoutW) {
+                leftX = 0
+                rightX = layoutW - rightPlaceable.width
+                val idealCenterX = (layoutW - centerPlaceable.width) / 2
+                val minCenterX = leftPlaceable.width + gap
+                val maxCenterX = (rightX - gap - centerPlaceable.width).coerceAtLeast(minCenterX)
+                centerX = idealCenterX.coerceIn(minCenterX, maxCenterX)
+            } else {
+                leftX = 0
+                centerX = leftPlaceable.width + gap
+                rightX = centerX + centerPlaceable.width + gap
+            }
+
+            leftPlaceable.placeRelative(leftX, (layoutH - leftPlaceable.height) / 2)
+            centerPlaceable.placeRelative(centerX, (layoutH - centerPlaceable.height) / 2)
+            rightPlaceable.placeRelative(rightX, (layoutH - rightPlaceable.height) / 2)
         }
     }
 }
@@ -1633,6 +1951,18 @@ private fun StudioAnchoredPopover(
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
     val density = LocalDensity.current
+    val outerView = LocalView.current
+    val outerConfig = LocalConfiguration.current
+    var anchorWindowBottomY by remember { mutableFloatStateOf(0f) }
+
+    Box(
+        modifier = Modifier
+            .size(0.dp)
+            .onGloballyPositioned { coords ->
+                anchorWindowBottomY = coords.positionInWindow().y
+            }
+    )
+
     val visibleState = remember { MutableTransitionState(false) }
     visibleState.targetState = expanded
 
@@ -1641,38 +1971,106 @@ private fun StudioAnchoredPopover(
         // the popover stays proportionally below the (vertically scaled) top bar.
         val scaledAnchorY = uiSpacing(anchorYOffsetDp)
         val yOffsetPx = with(density) { scaledAnchorY.roundToPx() }
+        val visibleFrame = remember { android.graphics.Rect() }
+        outerView.getWindowVisibleDisplayFrame(visibleFrame)
+        val rootHeight = outerView.rootView?.height ?: 0
+        val windowBottomPx = when {
+            visibleFrame.height() > 0 && visibleFrame.top >= 0 && rootHeight > 0 ->
+                minOf(visibleFrame.bottom, rootHeight)
+            visibleFrame.height() > 0 -> visibleFrame.bottom
+            rootHeight > 0 -> rootHeight
+            else -> with(density) { outerConfig.screenHeightDp.dp.roundToPx() }
+        }
+        val fallbackTopPx = with(density) { 44.dp.toPx() }
+        val effectiveAnchorY = if (anchorWindowBottomY > 1f) anchorWindowBottomY else fallbackTopPx
+        val bottomSafePx = with(density) { 18.dp.toPx() }
+        val availablePx = (windowBottomPx - effectiveAnchorY - yOffsetPx - bottomSafePx)
+            .coerceAtLeast(with(density) { 120.dp.toPx() })
         val cardShape = StudioRoundedShape(18.dp)
         Popup(
             alignment = Alignment.TopStart,
             offset = IntOffset(0, yOffsetPx),
             onDismissRequest = onDismissRequest,
-            properties = PopupProperties(focusable = true)
+            properties = PopupProperties(focusable = true, clippingEnabled = true)
         ) {
+            ApplyNativeDialogWindowBlur(blurRadiusDp = (22f * p.glassSheenStrength).dp)
             // Global UI-scale aware: popover content scales with the user's interface scale.
-            com.irideswave.app.ui.theme.ScaledUiOverlay {
-            AnimatedVisibility(
-                visibleState = visibleState,
-                enter = StudioMotion.topAnchoredPopoverEnter(animSpeed),
-                exit = StudioMotion.topAnchoredPopoverExit(animSpeed)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .padding(
-                            top = uiSpacing(4.dp),
-                            start = 2.dp,
-                            end = 12.dp,
-                            bottom = uiSpacing(14.dp)
+            ScaledUiOverlay {
+                val scaledDensity = LocalDensity.current
+                val maxCardHeightDp = with(scaledDensity) { availablePx.toDp() }.coerceAtLeast(108.dp)
+                val popoverScroll = rememberScrollState()
+                AnimatedVisibility(
+                    visibleState = visibleState,
+                    enter = StudioMotion.topAnchoredPopoverEnter(animSpeed),
+                    exit = StudioMotion.topAnchoredPopoverExit(animSpeed)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .padding(
+                                top = uiSpacing(4.dp),
+                                start = 2.dp,
+                                end = 12.dp,
+                                bottom = uiSpacing(8.dp)
+                            )
+                            .width(width)
+                            .heightIn(max = maxCardHeightDp)
+                            .shadow(20.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
+                            .clip(cardShape)
+                            .background(p.bgElevated.copy(alpha = 0.97f))
+                            .glassBorder(cardShape)
+                    ) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .verticalScroll(popoverScroll)
+                                .padding(horizontal = 13.dp, vertical = uiSpacing(13.dp)),
+                            verticalArrangement = Arrangement.spacedBy(uiSpacing(10.dp)),
+                            content = content
                         )
-                        .width(width)
-                        .shadow(20.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
-                        .clip(cardShape)
-                        .background(p.bgElevated.copy(alpha = 0.97f))
-                        .glassBorder(cardShape)
-                        .padding(horizontal = 13.dp, vertical = uiSpacing(13.dp)),
-                    verticalArrangement = Arrangement.spacedBy(uiSpacing(10.dp)),
-                    content = content
-                )
-            }
+                        if (popoverScroll.canScrollBackward) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopCenter)
+                                    .fillMaxWidth()
+                                    .height(14.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                p.bgElevated.copy(alpha = 0.96f),
+                                                Color.Transparent
+                                            )
+                                        )
+                                    )
+                            )
+                        }
+                        if (popoverScroll.canScrollForward) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.BottomCenter)
+                                    .fillMaxWidth()
+                                    .height(18.dp)
+                                    .background(
+                                        Brush.verticalGradient(
+                                            colors = listOf(
+                                                Color.Transparent,
+                                                p.bgElevated.copy(alpha = 0.96f)
+                                            )
+                                        )
+                                    )
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomCenter)
+                                        .padding(bottom = 4.dp)
+                                        .width(28.dp)
+                                        .height(2.5.dp)
+                                        .clip(CircleShape)
+                                        .background(p.textMuted.copy(alpha = 0.42f))
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -1716,7 +2114,9 @@ private fun TransportTimeSigControls(
                     color = if (sel) p.onAccent else p.textPrimary,
                     fontFamily = FontFamily.Monospace,
                     fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold
+                    fontWeight = FontWeight.Bold,
+                    style = CompactTransportTextStyle,
+                    maxLines = 1
                 )
             }
         }
@@ -1797,7 +2197,9 @@ private fun TransportTimeSigControls(
                         color = if (sel) p.onAccent else p.textPrimary,
                         fontFamily = FontFamily.Monospace,
                         fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold
+                        fontWeight = FontWeight.Bold,
+                        style = CompactTransportTextStyle,
+                        maxLines = 1
                     )
                 }
             }
@@ -1844,11 +2246,11 @@ private fun TransportBpmControl(
             .then(
                 if (!editing) {
                     Modifier.pointerInput(Unit) {
-                        detectDragGestures(
+                        detectHorizontalDragGestures(
                             onDragStart = { startCb() },
-                            onDrag = { change, dragAmount ->
+                            onHorizontalDrag = { change, dragAmount ->
                                 change.consume()
-                                changeCb((latestBpm + dragAmount.x * 0.22).coerceIn(40.0, 240.0))
+                                changeCb((latestBpm + dragAmount * 0.22).coerceIn(40.0, 240.0))
                             }
                         )
                     }
@@ -1880,7 +2282,8 @@ private fun TransportBpmControl(
                     fontFamily = FontFamily.Monospace,
                     fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
-                    textAlign = TextAlign.Center
+                    textAlign = TextAlign.Center,
+                    platformStyle = PlatformTextStyle(includeFontPadding = false)
                 ),
                 cursorBrush = SolidColor(p.accentPrimary),
                 keyboardOptions = KeyboardOptions(
@@ -1899,7 +2302,9 @@ private fun TransportBpmControl(
                 color = p.textPrimary,
                 fontFamily = FontFamily.Monospace,
                 fontSize = 12.sp,
-                fontWeight = FontWeight.Bold
+                fontWeight = FontWeight.Bold,
+                style = CompactTransportTextStyle,
+                maxLines = 1
             )
         }
     }

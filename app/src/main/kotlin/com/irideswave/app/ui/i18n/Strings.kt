@@ -27,6 +27,7 @@ import com.irideswave.model.TrackHeightMode
 import com.irideswave.model.TrackType
 import com.irideswave.model.WaveformDetail
 import com.irideswave.model.WaveformStyle
+import com.irideswave.model.WorkspaceBackdropPreset
 
 interface AppStrings {
     val appName: String
@@ -553,8 +554,37 @@ interface AppStrings {
     val settingsCustomAccentActive: String
     val settingsThemeTuningTitle: String
     val settingsGlassOpacity: String
+    val settingsGlassGlow: String
     val settingsCornerRoundness: String
     val settingsSurfaceContrast: String
+    // Free Tone & Palette Studio
+    val settingsPrimaryAccentTitle: String
+    val settingsSecondaryAccentTitle: String
+    val settingsSecondaryAccentAuto: String
+    val settingsOpenColorPicker: String
+    val settingsCloseColorPicker: String
+    val settingsSurfaceToneTitle: String
+    val settingsSurfaceToneReset: String
+    val settingsSurfaceTintHue: String
+    val settingsSurfaceTintFollowSkin: String
+    val settingsSurfaceTintRestoreSkin: String
+    val settingsSurfaceTintStrength: String
+    val settingsSurfaceWarmth: String
+    val settingsSurfaceWarmthCool: String
+    val settingsSurfaceWarmthNeutral: String
+    val settingsSurfaceWarmthWarm: String
+    val settingsSurfaceBrightness: String
+    val settingsAccentSaturation: String
+    val settingsAccentSatMuted: String
+    val settingsAccentSatStandard: String
+    val settingsAccentSatVivid: String
+    val settingsDensityPresetsTitle: String
+    val settingsDensityCompact: String
+    val settingsDensityStandard: String
+    val settingsDensityRelaxed: String
+    val settingsDensityCompactHint: String
+    val settingsFixedColorPickerToggle: String
+    val settingsPreviewSemanticLabels: String
     val settingsCustomTrackHeight: String
     val settingsTrackHeightMicroHint: String
     val settingsMaxProjectSnapshots: String
@@ -712,6 +742,31 @@ interface AppStrings {
     val mixerScCurve: String
     val mixerScHistory: String
     val mixerScListenHint: String
+    // Workspace Backdrop (full-bleed studio backdrop beneath Liquid Glass surfaces)
+    val settingsBackdropTitle: String
+    val settingsBackdropDesc: String
+    val settingsBackdropColor1: String
+    val settingsBackdropColor2: String
+    val settingsBackdropPickImage: String
+    val settingsBackdropClearImage: String
+    val settingsBackdropDim: String
+    val settingsBackdropImageEmpty: String
+    val settingsBackdropBlur: String
+    val settingsBackdropSaturation: String
+    val settingsBackdropScale: String
+    val settingsPaneGlassOpacity: String
+    val settingsPaneGlassBlur: String
+    val settingsAtmospherePresets: String
+    val settingsAtmosphereMatte: String
+    val settingsAtmosphereLiquid: String
+    val settingsAtmosphereSharp: String
+    val settingsAtmosphereWallpaper: String
+    fun backdropPresetName(preset: WorkspaceBackdropPreset): String
+    // Toolbar overflow menus
+    val toolbarGridSnapMenu: String
+    val toolbarZoomViewMenu: String
+    val toolbarEditActionsMenu: String
+    val toolbarMoreToolsMenu: String
 }
 
 object ZhStrings : AppStrings {
@@ -1131,6 +1186,7 @@ object ZhStrings : AppStrings {
             GestureAction.TOGGLE_PIANO -> "显隐钢琴键盘"
             GestureAction.TOGGLE_BOTTOM_DOCK -> "显隐底栏"
             GestureAction.TOGGLE_BROWSER -> "显隐资源库"
+            GestureAction.TOGGLE_AI_ASSISTANT -> "显隐编曲助手"
         }
     }
     override val settingsRecordingSection: String = "录制与准备音"
@@ -1431,8 +1487,36 @@ object ZhStrings : AppStrings {
     override val settingsCustomAccentActive: String = "自定义"
     override val settingsThemeTuningTitle: String = "高级风格微调"
     override val settingsGlassOpacity: String = "液态玻璃通透度"
+    override val settingsGlassGlow: String = "液态玻璃发光"
     override val settingsCornerRoundness: String = "界面圆角风格"
     override val settingsSurfaceContrast: String = "边框与层次对比"
+    override val settingsPrimaryAccentTitle: String = "主强调色"
+    override val settingsSecondaryAccentTitle: String = "辅助强调色"
+    override val settingsSecondaryAccentAuto: String = "自动和谐派生"
+    override val settingsOpenColorPicker: String = "自由拾色"
+    override val settingsCloseColorPicker: String = "收起色盘"
+    override val settingsSurfaceToneTitle: String = "界面基底自由调色"
+    override val settingsSurfaceToneReset: String = "重置色调微调"
+    override val settingsSurfaceTintHue: String = "界面基底色相"
+    override val settingsSurfaceTintFollowSkin: String = "跟随皮肤原色"
+    override val settingsSurfaceTintRestoreSkin: String = "还原皮肤原色"
+    override val settingsSurfaceTintStrength: String = "着色强度"
+    override val settingsSurfaceWarmth: String = "冷暖色温"
+    override val settingsSurfaceWarmthCool: String = "冷调北欧"
+    override val settingsSurfaceWarmthNeutral: String = "中性"
+    override val settingsSurfaceWarmthWarm: String = "暖调模拟"
+    override val settingsSurfaceBrightness: String = "基底明暗"
+    override val settingsAccentSaturation: String = "强调色饱和度"
+    override val settingsAccentSatMuted: String = "柔和莫兰迪"
+    override val settingsAccentSatStandard: String = "工作室标准"
+    override val settingsAccentSatVivid: String = "鲜明现代"
+    override val settingsDensityPresetsTitle: String = "界面紧凑度预设"
+    override val settingsDensityCompact: String = "紧凑"
+    override val settingsDensityStandard: String = "标准"
+    override val settingsDensityRelaxed: String = "宽松"
+    override val settingsDensityCompactHint: String = "手机 / 高频编曲推荐"
+    override val settingsFixedColorPickerToggle: String = "自由选色"
+    override val settingsPreviewSemanticLabels: String = "语义色板"
     override val settingsCustomTrackHeight: String = "自定义音轨高度"
     override val settingsTrackHeightMicroHint: String = "≤ 38 dp 时自动切换为单行极窄总览条（适合大型多轨编排）"
     override val settingsMaxProjectSnapshots: String = "历史快照保存上限"
@@ -1584,6 +1668,37 @@ object ZhStrings : AppStrings {
     override val mixerScCurve: String = "压缩传递曲线"
     override val mixerScHistory: String = "增益衰减历史"
     override val mixerScListenHint: String = "试听只送入检测通路，不会混进这条总线的声音"
+    override val settingsBackdropTitle: String = "工作区背景"
+    override val settingsBackdropDesc: String = "全屏贯通的液态玻璃底层背景，可选纯净实底、质感预设、双色渐变或自定义图片"
+    override val settingsBackdropColor1: String = "起始色"
+    override val settingsBackdropColor2: String = "结束色"
+    override val settingsBackdropPickImage: String = "选择背景图片"
+    override val settingsBackdropClearImage: String = "清除图片"
+    override val settingsBackdropDim: String = "背景柔化暗度"
+    override val settingsBackdropImageEmpty: String = "尚未选择自定义图片"
+    override val settingsBackdropBlur: String = "背景模糊度"
+    override val settingsBackdropSaturation: String = "背景饱和度"
+    override val settingsBackdropScale: String = "背景缩放"
+    override val settingsPaneGlassOpacity: String = "窗口内背景不透明度"
+    override val settingsPaneGlassBlur: String = "窗口内背景模糊度"
+    override val settingsAtmospherePresets: String = "一键质感套装"
+    override val settingsAtmosphereMatte: String = "精密哑光"
+    override val settingsAtmosphereLiquid: String = "琉璃液态"
+    override val settingsAtmosphereSharp: String = "锐利晶格"
+    override val settingsAtmosphereWallpaper: String = "壁纸通透"
+    override fun backdropPresetName(preset: WorkspaceBackdropPreset): String = when (preset) {
+        WorkspaceBackdropPreset.NONE -> "纯净实底"
+        WorkspaceBackdropPreset.AURORA_SOFT -> "柔和极光"
+        WorkspaceBackdropPreset.STUDIO_MESH -> "声学微栅"
+        WorkspaceBackdropPreset.MIDNIGHT_SILK -> "静谧深海"
+        WorkspaceBackdropPreset.WARM_DUSK -> "暖调余晖"
+        WorkspaceBackdropPreset.CUSTOM_GRADIENT -> "双色渐变"
+        WorkspaceBackdropPreset.CUSTOM_IMAGE -> "自定义图片"
+    }
+    override val toolbarGridSnapMenu: String = "磁吸精度"
+    override val toolbarZoomViewMenu: String = "视图与缩放"
+    override val toolbarEditActionsMenu: String = "编辑与剪贴板"
+    override val toolbarMoreToolsMenu: String = "更多工具"
 }
 
 object EnStrings : AppStrings {
@@ -2003,6 +2118,7 @@ object EnStrings : AppStrings {
             GestureAction.TOGGLE_PIANO -> "Toggle Piano"
             GestureAction.TOGGLE_BOTTOM_DOCK -> "Toggle Dock"
             GestureAction.TOGGLE_BROWSER -> "Toggle Browser"
+            GestureAction.TOGGLE_AI_ASSISTANT -> "Toggle AI Assistant"
         }
     }
     override val settingsRecordingSection: String = "Recording & Count-In"
@@ -2303,8 +2419,36 @@ object EnStrings : AppStrings {
     override val settingsCustomAccentActive: String = "Custom"
     override val settingsThemeTuningTitle: String = "Style Tuning"
     override val settingsGlassOpacity: String = "Glass Opacity"
+    override val settingsGlassGlow: String = "Liquid Glass Glow"
     override val settingsCornerRoundness: String = "Corner Roundness"
     override val settingsSurfaceContrast: String = "Surface Contrast"
+    override val settingsPrimaryAccentTitle: String = "Primary Accent"
+    override val settingsSecondaryAccentTitle: String = "Secondary Accent"
+    override val settingsSecondaryAccentAuto: String = "Auto-harmonized"
+    override val settingsOpenColorPicker: String = "Color Picker"
+    override val settingsCloseColorPicker: String = "Collapse"
+    override val settingsSurfaceToneTitle: String = "Surface Tone & Atmosphere"
+    override val settingsSurfaceToneReset: String = "Reset Tone"
+    override val settingsSurfaceTintHue: String = "Surface Tint Hue"
+    override val settingsSurfaceTintFollowSkin: String = "Skin Default"
+    override val settingsSurfaceTintRestoreSkin: String = "Reset to Skin"
+    override val settingsSurfaceTintStrength: String = "Tint Strength"
+    override val settingsSurfaceWarmth: String = "Color Temperature"
+    override val settingsSurfaceWarmthCool: String = "Cool Nordic"
+    override val settingsSurfaceWarmthNeutral: String = "Neutral"
+    override val settingsSurfaceWarmthWarm: String = "Warm Analog"
+    override val settingsSurfaceBrightness: String = "Surface Brightness"
+    override val settingsAccentSaturation: String = "Accent Saturation"
+    override val settingsAccentSatMuted: String = "Morandi Soft"
+    override val settingsAccentSatStandard: String = "Studio Standard"
+    override val settingsAccentSatVivid: String = "Vivid Modern"
+    override val settingsDensityPresetsTitle: String = "Density Presets"
+    override val settingsDensityCompact: String = "Compact"
+    override val settingsDensityStandard: String = "Standard"
+    override val settingsDensityRelaxed: String = "Relaxed"
+    override val settingsDensityCompactHint: String = "Best for phones & dense editing"
+    override val settingsFixedColorPickerToggle: String = "Custom Picker"
+    override val settingsPreviewSemanticLabels: String = "Semantic Palette"
     override val settingsCustomTrackHeight: String = "Custom Track Height"
     override val settingsTrackHeightMicroHint: String = "Switches to single-strip overview mode at ≤ 38 dp for dense arrangements"
     override val settingsMaxProjectSnapshots: String = "Max Project Snapshots"
@@ -2456,6 +2600,37 @@ object EnStrings : AppStrings {
     override val mixerScCurve: String = "Compressor transfer"
     override val mixerScHistory: String = "Gain reduction"
     override val mixerScListenHint: String = "Audition feeds the detector only and never reaches the bus output"
+    override val settingsBackdropTitle: String = "Workspace Backdrop"
+    override val settingsBackdropDesc: String = "Full-bleed studio backdrop beneath Liquid Glass surfaces: clean solid, presets, custom gradient, or photo"
+    override val settingsBackdropColor1: String = "Start Color"
+    override val settingsBackdropColor2: String = "End Color"
+    override val settingsBackdropPickImage: String = "Choose Wallpaper"
+    override val settingsBackdropClearImage: String = "Clear Image"
+    override val settingsBackdropDim: String = "Backdrop Dimming"
+    override val settingsBackdropImageEmpty: String = "No custom image selected"
+    override val settingsBackdropBlur: String = "Backdrop Blur"
+    override val settingsBackdropSaturation: String = "Backdrop Saturation"
+    override val settingsBackdropScale: String = "Backdrop Zoom"
+    override val settingsPaneGlassOpacity: String = "Window Interior Opacity"
+    override val settingsPaneGlassBlur: String = "Window Interior Blur"
+    override val settingsAtmospherePresets: String = "Quick Atmosphere Presets"
+    override val settingsAtmosphereMatte: String = "Studio Matte"
+    override val settingsAtmosphereLiquid: String = "Liquid Glass"
+    override val settingsAtmosphereSharp: String = "Sharp Glass"
+    override val settingsAtmosphereWallpaper: String = "Wallpaper Clear"
+    override fun backdropPresetName(preset: WorkspaceBackdropPreset): String = when (preset) {
+        WorkspaceBackdropPreset.NONE -> "Clean Solid"
+        WorkspaceBackdropPreset.AURORA_SOFT -> "Soft Aurora"
+        WorkspaceBackdropPreset.STUDIO_MESH -> "Acoustic Grid"
+        WorkspaceBackdropPreset.MIDNIGHT_SILK -> "Midnight Silk"
+        WorkspaceBackdropPreset.WARM_DUSK -> "Warm Dusk"
+        WorkspaceBackdropPreset.CUSTOM_GRADIENT -> "Custom Gradient"
+        WorkspaceBackdropPreset.CUSTOM_IMAGE -> "Custom Image"
+    }
+    override val toolbarGridSnapMenu: String = "Grid Snap"
+    override val toolbarZoomViewMenu: String = "View & Zoom"
+    override val toolbarEditActionsMenu: String = "Edit & Clipboard"
+    override val toolbarMoreToolsMenu: String = "More Tools"
 }
 
 fun stringsFor(language: AppLanguage): AppStrings = when (language) {

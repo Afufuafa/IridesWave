@@ -1,6 +1,11 @@
 package com.irideswave.app.ui.components
 
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.RepeatMode
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.infiniteRepeatable
+import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
@@ -9,10 +14,10 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.detectDragGestures
-import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
@@ -24,15 +29,20 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredHeight
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.wrapContentHeight
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AspectRatio
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
+import androidx.compose.material.icons.filled.ChevronLeft
+import androidx.compose.material.icons.filled.ChevronRight
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.CloseFullscreen
 import androidx.compose.material.icons.filled.DragIndicator
@@ -53,6 +63,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
@@ -74,19 +85,33 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.irideswave.app.ui.theme.LocalAnimationSpeed
+import com.irideswave.app.ui.theme.LocalStudioAmbientBackdrop
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.LiquidGlassBox
+import com.irideswave.app.ui.theme.StudioBackdropState
+import com.irideswave.app.ui.theme.StudioMotion
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioTokens
+import com.irideswave.app.ui.theme.captureStudioBackdrop
+import com.irideswave.app.ui.theme.rememberStudioBackdropState
 import com.irideswave.model.DockDropZone
 import com.irideswave.model.DockFloatingWindow
 import com.irideswave.model.DockNode
@@ -99,8 +124,12 @@ import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.roundToInt
 
-private const val HEADER_HEIGHT_DP = 30
-private const val SPLITTER_THICKNESS_DP = 5
+private val COLLAPSED_STRIP_HEIGHT: Dp = StudioTokens.DockHeaderHeight + 2.dp
+private const val COLLAPSED_EXPAND_DRAG_DP = 28f
+private const val MIN_SPLIT_WIDTH_DP = 78f
+private const val MIN_SPLIT_HEIGHT_DP = 56f
+private const val SNAP_COLLAPSE_WIDTH_DP = 54f
+private const val SNAP_COLLAPSE_HEIGHT_DP = 42f
 private const val MIN_FLOATING_W_DP = 260f
 private const val MIN_FLOATING_H_DP = 150f
 
@@ -155,6 +184,175 @@ private sealed class DockDropTarget {
     ) : DockDropTarget()
 }
 
+private data class RailTabItem(
+    val key: Any,
+    val title: String,
+    val icon: ImageVector,
+    val accent: Color,
+    val active: Boolean,
+    val onClick: () -> Unit
+)
+
+/**
+ * Returns true if [node] at [path] is directly collapsed or is a Split whose entire subtree
+ * is collapsed. Supports TabGroup, PluginPane, and arbitrarily nested Split nodes.
+ */
+private fun isNodeCollapsed(
+    node: DockNode,
+    path: String,
+    collapsedPaths: Set<String>
+): Boolean {
+    if (path in collapsedPaths) return true
+    return when (node) {
+        is DockNode.TabGroup, is DockNode.PluginPane -> false
+        is DockNode.Split -> {
+            val firstPath = DockTreeOps.childPath(path, 0)
+            val secondPath = DockTreeOps.childPath(path, 1)
+            isNodeCollapsed(node.first, firstPath, collapsedPaths) &&
+                isNodeCollapsed(node.second, secondPath, collapsedPaths)
+        }
+    }
+}
+
+/** Collects every valid node path (Split, TabGroup, PluginPane) inside [node]. */
+private fun collectValidNodePaths(
+    node: DockNode,
+    path: String = "",
+    out: MutableSet<String> = mutableSetOf()
+): Set<String> {
+    out.add(path)
+    if (node is DockNode.Split) {
+        collectValidNodePaths(node.first, DockTreeOps.childPath(path, 0), out)
+        collectValidNodePaths(node.second, DockTreeOps.childPath(path, 1), out)
+    }
+    return out
+}
+
+/** Returns the sibling path under the same parent Split, or null for the root path. */
+private fun siblingPathOf(path: String): String? {
+    if (path.isEmpty()) return null
+    val siblingIndex = if (path.last() == '0') '1' else '0'
+    return path.dropLast(1) + siblingIndex
+}
+
+/** Removes [path] and any descendant path under it from [collapsedMap]. */
+private fun clearCollapsedSubtree(path: String, collapsedMap: MutableMap<String, Boolean>) {
+    if (path.isEmpty()) {
+        collapsedMap.clear()
+        return
+    }
+    collapsedMap.keys.filter { it == path || it.startsWith(path) }.forEach {
+        collapsedMap.remove(it)
+    }
+}
+
+/** Removes any collapsed Split ancestor above [path] so the node can become visible again. */
+private fun clearCollapsedAncestors(path: String, collapsedMap: MutableMap<String, Boolean>) {
+    var anc = path.dropLast(1)
+    while (anc.isNotEmpty()) {
+        collapsedMap.remove(anc)
+        anc = anc.dropLast(1)
+    }
+    collapsedMap.remove("")
+}
+
+/** Collects tree paths of every [DockNode.TabGroup] whose persisted `collapsed` flag is true. */
+private fun collectTreeCollapsedGroupPaths(
+    node: DockNode,
+    path: String = "",
+    out: MutableSet<String> = mutableSetOf()
+): Set<String> {
+    when (node) {
+        is DockNode.TabGroup -> if (node.collapsed) out.add(path)
+        is DockNode.PluginPane -> Unit
+        is DockNode.Split -> {
+            collectTreeCollapsedGroupPaths(node.first, DockTreeOps.childPath(path, 0), out)
+            collectTreeCollapsedGroupPaths(node.second, DockTreeOps.childPath(path, 1), out)
+        }
+    }
+    return out
+}
+
+/** Returns a copy of [node] with every [DockNode.TabGroup.collapsed] synced to [collapsedPaths]. */
+private fun applyCollapsedPathsToTree(
+    node: DockNode,
+    collapsedPaths: Set<String>,
+    path: String = "",
+    ancestorCollapsed: Boolean = false
+): DockNode = when (node) {
+    is DockNode.TabGroup -> {
+        val wantCollapsed = ancestorCollapsed || (path in collapsedPaths)
+        if (node.collapsed == wantCollapsed) node else node.copy(collapsed = wantCollapsed)
+    }
+    is DockNode.PluginPane -> node
+    is DockNode.Split -> {
+        val thisCollapsed = ancestorCollapsed || (path in collapsedPaths)
+        val nextFirst = applyCollapsedPathsToTree(node.first, collapsedPaths, DockTreeOps.childPath(path, 0), thisCollapsed)
+        val nextSecond = applyCollapsedPathsToTree(node.second, collapsedPaths, DockTreeOps.childPath(path, 1), thisCollapsed)
+        if (nextFirst === node.first && nextSecond === node.second) node
+        else node.copy(first = nextFirst, second = nextSecond)
+    }
+}
+
+/** Semantic collapse/expand arrow matching the parent split axis and side. */
+private fun collapseToggleIcon(
+    parentAxis: DockSplitAxis?,
+    isFirstChild: Boolean,
+    collapsed: Boolean
+): ImageVector = when (parentAxis) {
+    DockSplitAxis.HORIZONTAL -> {
+        if (isFirstChild) {
+            if (collapsed) Icons.Default.ChevronRight else Icons.Default.ChevronLeft
+        } else {
+            if (collapsed) Icons.Default.ChevronLeft else Icons.Default.ChevronRight
+        }
+    }
+    DockSplitAxis.VERTICAL -> {
+        if (isFirstChild) {
+            if (collapsed) Icons.Default.ExpandMore else Icons.Default.ExpandLess
+        } else {
+            if (collapsed) Icons.Default.ExpandLess else Icons.Default.ExpandMore
+        }
+    }
+    null -> Icons.Default.ExpandLess
+}
+
+/**
+ * Rotates a child composable ±90° while properly swapping measured width/height constraints so
+ * vertical side rails inside horizontal splits never clip or overlap text.
+ */
+private fun Modifier.rotateVertical(
+    counterClockwise: Boolean,
+    maxLengthPx: Int
+): Modifier = this.layout { measurable, constraints ->
+    val maxAlong = if (constraints.hasBoundedHeight) {
+        minOf(constraints.maxHeight, maxLengthPx)
+    } else {
+        maxLengthPx
+    }
+    val maxCross = if (constraints.hasBoundedWidth) {
+        constraints.maxWidth
+    } else {
+        constraints.maxHeight
+    }
+    val placeable = measurable.measure(
+        Constraints(
+            minWidth = 0,
+            maxWidth = maxAlong,
+            minHeight = 0,
+            maxHeight = maxCross
+        )
+    )
+    layout(placeable.height, placeable.width) {
+        placeable.placeWithLayer(
+            x = (placeable.height - placeable.width) / 2,
+            y = (placeable.width - placeable.height) / 2
+        ) {
+            rotationZ = if (counterClockwise) -90f else 90f
+        }
+    }
+}
+
 /** Icon used by dock tab strips, the panel menu and floating window title bars. */
 fun dockPanelIcon(panel: DockPanelId): ImageVector = when (panel) {
     DockPanelId.LIBRARY -> Icons.Default.FolderOpen
@@ -171,8 +369,7 @@ fun DockPanelEmptyHint(text: String) {
     val p = LocalStudioPalette.current
     Box(
         modifier = Modifier
-            .fillMaxSize()
-            .background(p.bgCanvas),
+            .fillMaxSize(),
         contentAlignment = Alignment.Center
     ) {
         Text(text = text, color = p.textMuted, fontSize = 11.5.sp)
@@ -237,7 +434,7 @@ fun ColumnScope.DockPanelsMenuContent(
         modifier = Modifier
             .fillMaxWidth()
             .padding(vertical = 3.dp, horizontal = 10.dp)
-            .height(0.6.dp)
+            .height(StudioTokens.BorderHairline)
             .background(p.borderHairline)
     )
     DropdownMenuItem(
@@ -285,9 +482,12 @@ private class DockMovers(
 
 /**
  * Browser-style dockable workspace host:
- *  - Dragging a tab into any dock/floating window's tab bar inserts & reorders it there (with vertical insertion cursor).
- *  - Dragging a tab near a window gutter highlights the narrow gap and splits a new pane right at that gap.
- *  - Dropping onto empty area / away from strips & gutters detaches into a tabbed floating window (remembering originPath).
+ *  - Bidirectional collapse: vertical splits fold to crisp 28dp horizontal strips; horizontal splits
+ *    fold to 30dp IDE vertical side rails with rotated tab labels and instant click-to-expand.
+ *  - Sibling guard ensures at least one pane under every parent split stays expanded (no dead void).
+ *  - Dragging a tab into any dock/floating window's tab bar inserts & reorders it there.
+ *  - Dragging a tab near a window gutter highlights the narrow gap and splits a new pane there.
+ *  - Dropping away from strips & gutters detaches into a tabbed floating window.
  *  - Double-clicking any docked tab temporarily maximizes/restores that panel.
  *  - AAP plugin native GUIs share the exact single-row header strip and window chrome.
  */
@@ -347,11 +547,16 @@ fun DockingWorkspace(
 
     var dragState by remember { mutableStateOf<DockDragPayload?>(null) }
     var maximizedPanel by remember { mutableStateOf<DockPanelId?>(null) }
-    // Panes minimized to just their tab strip ("minimize/collapse"): keyed by the dock-tree path of
-    // the TabGroup. Cleared per path; stale entries are harmless (a path only matches a TabGroup).
-    val collapsedStrips = remember { mutableStateMapOf<String, Boolean>() }
+    // Panes collapsed to a horizontal strip (vertical split) or vertical side rail (horizontal split),
+    // keyed by the dock-tree path of the TabGroup, PluginPane, or Split subtree.
+    val collapsedStrips = remember {
+        mutableStateMapOf<String, Boolean>().apply {
+            collectTreeCollapsedGroupPaths(snapshot.root).forEach { put(it, true) }
+        }
+    }
     var hostOrigin by remember { mutableStateOf(Offset.Zero) }
     var hostSize by remember { mutableStateOf(IntSize.Zero) }
+    val dockedTreeBackdrop = rememberStudioBackdropState()
 
     val groupRects = remember { mutableStateMapOf<String, Rect>() }
     val dockStripRects = remember { mutableStateMapOf<String, Rect>() }
@@ -373,21 +578,117 @@ fun DockingWorkspace(
         }
     }
 
+    // Synchronize local collapsedStrips with persisted TabGroup.collapsed flags in snapshot.root
+    // (handles shortcuts, layout presets, and external tree edits as a single source of truth).
+    LaunchedEffect(snapshot.root) {
+        val validNodePaths = collectValidNodePaths(snapshot.root)
+        val groupPaths = DockTreeOps.groupPaths(snapshot.root).toSet()
+        val treeCollapsedGroups = collectTreeCollapsedGroupPaths(snapshot.root)
+        collapsedStrips.keys.filter { it !in validNodePaths }.forEach { collapsedStrips.remove(it) }
+        for (gp in groupPaths) {
+            if (gp in treeCollapsedGroups) {
+                collapsedStrips[gp] = true
+            } else {
+                collapsedStrips.remove(gp)
+            }
+        }
+        collapsedStrips.keys
+            .filter { it !in groupPaths && DockTreeOps.nodeAt(snapshot.root, it) is DockNode.Split }
+            .forEach { splitPath ->
+                val hasExpandedDescendant = groupPaths.any { gp ->
+                    gp.startsWith(splitPath) && gp !in treeCollapsedGroups
+                }
+                if (hasExpandedDescendant) collapsedStrips.remove(splitPath)
+            }
+    }
+
+    fun expandCollapsedPath(targetPath: String, activatePanel: DockPanelId? = null) {
+        collapsedStrips.remove(targetPath)
+        clearCollapsedAncestors(targetPath, collapsedStrips)
+        val base = if (activatePanel != null) {
+            DockTreeOps.setGroupCollapsed(snapshot, targetPath, collapsed = false, activatePanel = activatePanel)
+        } else {
+            DockTreeOps.setGroupCollapsed(snapshot, targetPath, collapsed = false)
+        }
+        val syncedRoot = applyCollapsedPathsToTree(base.root, collapsedStrips.keys)
+        if (syncedRoot != snapshot.root || base.root != snapshot.root) {
+            onSnapshotChange(base.copy(root = syncedRoot))
+        }
+    }
+
+    fun toggleCollapse(targetPath: String) {
+        if (targetPath.isEmpty()) return // Cannot collapse the sole root node
+        val targetGroup = DockTreeOps.groupAt(snapshot.root, targetPath)
+        val currentlyCollapsed = collapsedStrips.containsKey(targetPath) || targetGroup?.collapsed == true
+        if (currentlyCollapsed) {
+            collapsedStrips.remove(targetPath)
+            clearCollapsedAncestors(targetPath, collapsedStrips)
+            val nextRoot = applyCollapsedPathsToTree(snapshot.root, collapsedStrips.keys)
+            if (nextRoot != snapshot.root) {
+                onSnapshotChange(snapshot.copy(root = nextRoot))
+            }
+            return
+        }
+        // Prevent both siblings under the same parent Split from collapsing simultaneously.
+        val sibPath = siblingPathOf(targetPath)
+        if (sibPath != null) {
+            val sibNode = DockTreeOps.nodeAt(snapshot.root, sibPath)
+            if (sibNode != null && isNodeCollapsed(sibNode, sibPath, collapsedStrips.keys)) {
+                clearCollapsedSubtree(sibPath, collapsedStrips)
+            }
+        }
+        // Guard ancestor splits so collapsing a nested branch never leaves a parent void.
+        var anc = targetPath.dropLast(1)
+        while (anc.isNotEmpty()) {
+            val parentNode = DockTreeOps.nodeAt(snapshot.root, anc)
+            if (parentNode is DockNode.Split) {
+                val leftP = DockTreeOps.childPath(anc, 0)
+                val rightP = DockTreeOps.childPath(anc, 1)
+                val tentative = collapsedStrips.keys + targetPath
+                val bothCollapsed = isNodeCollapsed(parentNode.first, leftP, tentative) &&
+                    isNodeCollapsed(parentNode.second, rightP, tentative)
+                if (bothCollapsed) {
+                    val parentSib = siblingPathOf(anc)
+                    if (parentSib != null) {
+                        clearCollapsedSubtree(parentSib, collapsedStrips)
+                    }
+                } else {
+                    break
+                }
+            }
+            anc = anc.dropLast(1)
+        }
+        collapsedStrips[targetPath] = true
+        val nextRoot = applyCollapsedPathsToTree(snapshot.root, collapsedStrips.keys)
+        if (nextRoot != snapshot.root) {
+            onSnapshotChange(snapshot.copy(root = nextRoot))
+        }
+    }
+
     fun commit(next: DockSnapshot?) {
         if (next == null || next.allPanels.isEmpty()) return
         val validGroups = DockTreeOps.groupPaths(next.root).toSet()
+        val validLeafPaths = (validGroups + DockTreeOps.pluginPanePaths(next.root)).toSet()
         val validSplits = DockTreeOps.splitPaths(next.root).toSet()
-        groupRects.keys.filter { it !in validGroups }.forEach { groupRects.remove(it) }
-        dockStripRects.keys.filter { it !in validGroups }.forEach { dockStripRects.remove(it) }
+        val validNodePaths = collectValidNodePaths(next.root)
+        groupRects.keys.filter { it !in validLeafPaths }.forEach { groupRects.remove(it) }
+        dockStripRects.keys.filter { it !in validLeafPaths }.forEach { dockStripRects.remove(it) }
         dockChipRects.keys.filter { it !in validGroups }.forEach { dockChipRects.remove(it) }
         gutterRects.keys.filter { it !in validSplits }.forEach { gutterRects.remove(it) }
+        collapsedStrips.keys.filter { it !in validNodePaths }.forEach { collapsedStrips.remove(it) }
         floatingStripRects.keys.filter { it >= next.floating.size }.forEach { floatingStripRects.remove(it) }
         floatingChipRects.keys.filter { it >= next.floating.size }.forEach { floatingChipRects.remove(it) }
         onSnapshotChange(next)
     }
 
     fun computeStripInsertion(stripRect: Rect, chips: List<TabChipBoundsInfo>, pointerX: Float): Pair<Int, Rect> {
-        val barW = with(density) { 2.8.dp.toPx() }
+        val barW = with(density) { 2.5.dp.toPx() }
+        // Collapsed vertical side rail: highlight cleanly across the rail center.
+        if (stripRect.height > stripRect.width * 1.4f) {
+            val h = with(density) { 3.dp.toPx() }
+            val y = (stripRect.top + stripRect.bottom - h) * 0.5f
+            return 0 to Rect(stripRect.left + 3f, y, stripRect.right - 3f, y + h)
+        }
         val sorted = chips.sortedBy { it.index }
         if (sorted.isEmpty()) {
             val x = stripRect.left + with(density) { 8.dp.toPx() }
@@ -411,12 +712,13 @@ fun DockingWorkspace(
         val outerEdgePx = with(density) { 20.dp.toPx() }
         val outerTopEdgePx = with(density) { 12.dp.toPx() }
 
-        // 0. Check TOP outer edge of the workspace/groups FIRST so dragging a tab to the very top edge
-        //    is never swallowed by the top tab strip's `strip.top - 4f` hit region!
+        // 0. Check TOP outer edge of expanded groups FIRST so dragging a tab to the very top edge
+        //    is never swallowed by the top tab strip hit region.
         if (payload.panel != null) {
             var bestTopGroup: Pair<String, Rect>? = null
             var bestTopArea = Float.MAX_VALUE
             for ((path, rect) in groupRects) {
+                if (path in collapsedStrips) continue
                 if (rect.contains(pointer) && rect.width > 8f && rect.height > 8f && (pointer.y - rect.top) <= outerTopEdgePx) {
                     val area = rect.width * rect.height
                     if (area < bestTopArea) {
@@ -431,7 +733,7 @@ fun DockingWorkspace(
                 val isOwnLoneGroup = (payload.source as? DockDragSource.FromDock)?.path == path &&
                     grp != null && grp.tabs.size == 1 && grp.tabs.first() == payload.panel
                 if (!isOwnLoneGroup) {
-                    val hlThickness = with(density) { 6.dp.toPx() }
+                    val hlThickness = with(density) { 5.dp.toPx() }
                     return DockDropTarget.GroupEdgeSplit(
                         path,
                         DockDropZone.TOP,
@@ -455,18 +757,22 @@ fun DockingWorkspace(
             }
         }
 
-        // 2. Dock group tab strips -> browser-style tab insert / reorder (works for BOTH core panels and plugin windows!)
+        // 2. Dock group tab strips (and collapsed side rails) -> browser-style tab insert / reorder
         for ((path, strip) in dockStripRects) {
-            val expanded = Rect(strip.left, strip.top, strip.right, strip.bottom + stripSlopY)
+            val isCollapsedRail = strip.height > strip.width * 1.4f
+            val expanded = if (isCollapsedRail) {
+                strip
+            } else {
+                Rect(strip.left, strip.top, strip.right, strip.bottom + stripSlopY)
+            }
             if (expanded.contains(pointer)) {
-                val chips = dockChipRects[path].orEmpty()
+                val chips = if (path in collapsedStrips) emptyList() else dockChipRects[path].orEmpty()
                 val (insIdx, indicator) = computeStripInsertion(strip, chips, pointer.x)
                 return DockDropTarget.DockTabStrip(path, insIdx, indicator)
             }
         }
 
         // 3. Existing window gutters (gaps between docked panes) -> highlight gap to split new pane there
-        //    (works for both core panels and plugin windows)
         run {
             var bestGutter: Pair<GutterBoundsInfo, Float>? = null
             for ((_, info) in gutterRects) {
@@ -496,6 +802,7 @@ fun DockingWorkspace(
         var bestGroup: Pair<String, Rect>? = null
         var bestArea = Float.MAX_VALUE
         for ((path, rect) in groupRects) {
+            if (path in collapsedStrips) continue
             if (rect.contains(pointer) && rect.width > 8f && rect.height > 8f) {
                 val area = rect.width * rect.height
                 if (area < bestArea) {
@@ -507,7 +814,6 @@ fun DockingWorkspace(
         if (bestGroup != null) {
             val (path, rect) = bestGroup
             if (payload.panel == null) {
-                // Plugin dropped on a pane edge -> split and give the plugin its own dedicated pane.
                 val edge = minOf(
                     pointer.x - rect.left,
                     rect.right - pointer.x,
@@ -521,7 +827,7 @@ fun DockingWorkspace(
                         pointer.y - rect.top -> DockDropZone.TOP
                         else -> DockDropZone.BOTTOM
                     }
-                    val hlThickness = with(density) { 6.dp.toPx() }
+                    val hlThickness = with(density) { 5.dp.toPx() }
                     val hlRect = when (zone) {
                         DockDropZone.LEFT -> Rect(rect.left, rect.top, rect.left + hlThickness, rect.bottom)
                         DockDropZone.RIGHT -> Rect(rect.right - hlThickness, rect.top, rect.right, rect.bottom)
@@ -530,8 +836,6 @@ fun DockingWorkspace(
                     }
                     return DockDropTarget.GroupEdgeSplit(path, zone, hlRect)
                 }
-                // Middle of the pane -> let the plugin float freely (tab-strip docking is already
-                // matched in step 2 when hovering the header strip itself).
                 return null
             }
             val grp = DockTreeOps.groupAt(snapshot.root, path)
@@ -550,7 +854,7 @@ fun DockingWorkspace(
                         dt -> DockDropZone.TOP
                         else -> DockDropZone.BOTTOM
                     }
-                    val hlThickness = with(density) { 6.dp.toPx() }
+                    val hlThickness = with(density) { 5.dp.toPx() }
                     val hlRect = when (zone) {
                         DockDropZone.LEFT -> Rect(rect.left, rect.top, rect.left + hlThickness, rect.bottom)
                         DockDropZone.RIGHT -> Rect(rect.right - hlThickness, rect.top, rect.right, rect.bottom)
@@ -629,12 +933,6 @@ fun DockingWorkspace(
         val target = resolveDropTarget(payload.pointer, payload)
         val pluginWin = payload.pluginWindow
         if (pluginWin != null) {
-            // A plugin key may own AT MOST one dedicated PluginPane: `pluginContentFor` composes one
-            // movableContentOf per plugin key, and composing that instance in two panes at once is
-            // illegal. Now that a PluginPane's own tab is draggable (docking it onto a gutter / pane
-            // edge would add a second pane for the same key, and detaching it would leave a pane with
-            // no window behind forever), strip the pane this plugin currently occupies first and apply
-            // the drop to that trimmed tree.
             val trimmedRoot = DockTreeOps.removePluginPane(snapshot.root, pluginWin.key) ?: snapshot.root
             var nextWin: DockPluginWindow? = null
             var nextRoot: DockNode? = null
@@ -644,20 +942,28 @@ fun DockingWorkspace(
                     val targetIsForeignPluginPane = target.groupPath != ownPath &&
                         DockTreeOps.nodeAt(snapshot.root, target.groupPath) is DockNode.PluginPane
                     if (targetIsForeignPluginPane) {
-                        // A plugin pane strip only renders its OWN plugin key; docking another plugin
-                        // there would hide it completely -> ignore the drop.
                         nextWin = null
                     } else if (target.groupPath == ownPath) {
-                        // Dropped back onto its own pane strip -> no structural change.
                         nextWin = pluginWin
                         nextRoot = snapshot.root
                     } else {
                         nextWin = pluginWin.copy(dockedGroupPath = target.groupPath)
                         nextRoot = trimmedRoot
                     }
+                    if (nextWin != null) {
+                        clearCollapsedAncestors(target.groupPath, collapsedStrips)
+                        collapsedStrips.remove(target.groupPath)
+                        val base = nextRoot ?: snapshot.root
+                        if (DockTreeOps.groupAt(base, target.groupPath)?.collapsed == true) {
+                            nextRoot = DockTreeOps.setGroupCollapsed(
+                                snapshot.copy(root = base),
+                                target.groupPath,
+                                collapsed = false
+                            ).root
+                        }
+                    }
                 }
                 is DockDropTarget.GutterSplit -> {
-                    // Dedicated plugin pane created right at that window gutter.
                     val res = DockTreeOps.insertPluginPaneAtGutter(
                         node = trimmedRoot,
                         splitPath = target.splitPath,
@@ -669,7 +975,6 @@ fun DockingWorkspace(
                     }
                 }
                 is DockDropTarget.GroupEdgeSplit -> {
-                    // Dedicated plugin pane split off that pane edge.
                     val res = DockTreeOps.splitGroupWithPluginPane(
                         node = trimmedRoot,
                         path = target.groupPath,
@@ -682,7 +987,6 @@ fun DockingWorkspace(
                     }
                 }
                 else -> {
-                    // Float / detach plugin window at drop pointer if dragged out of a dock tab strip
                     if (pluginWin.dockedGroupPath != null) {
                         val wPx = with(density) { pluginWin.widthDp.dp.toPx() }
                         val xPx = (payload.pointer.x - hostOrigin.x - wPx * 0.35f).coerceAtLeast(4f)
@@ -705,8 +1009,6 @@ fun DockingWorkspace(
             }
             val rootToCommit = nextRoot
             if (rootToCommit != null && rootToCommit != snapshot.root) {
-                // Commit tree + plugin windows in ONE atomic snapshot update so the plugin
-                // window never unmounts between separate root/window commits.
                 commit(
                     snapshot.copy(
                         root = rootToCommit,
@@ -722,13 +1024,26 @@ fun DockingWorkspace(
         when (target) {
             is DockDropTarget.DockTabStrip -> {
                 activeDockedPluginByGroup.remove(target.groupPath)
-                val next = DockTreeOps.moveAnyPanelToDock(
+                clearCollapsedAncestors(target.groupPath, collapsedStrips)
+                collapsedStrips.remove(target.groupPath)
+                localActiveByGroup[target.groupPath] = panel
+                val moved = DockTreeOps.moveAnyPanelToDock(
                     snapshot = snapshot,
                     panel = panel,
                     targetPath = target.groupPath,
                     zone = DockDropZone.CENTER,
                     insertIndex = target.insertIndex
                 )
+                val next = if (moved != null) {
+                    val landed = DockTreeOps.findDockedGroupPath(moved.root, setOf(panel))
+                    if (landed != null && landed.second.collapsed) {
+                        clearCollapsedAncestors(landed.first, collapsedStrips)
+                        collapsedStrips.remove(landed.first)
+                        DockTreeOps.setGroupCollapsed(moved, landed.first, collapsed = false, activatePanel = panel)
+                    } else {
+                        moved
+                    }
+                } else null
                 commit(next)
             }
             is DockDropTarget.FloatingTabStrip -> {
@@ -767,120 +1082,149 @@ fun DockingWorkspace(
 
     Box(
         modifier = modifier
-            .background(p.bgCanvas)
             .onGloballyPositioned {
                 hostOrigin = it.positionInRoot()
                 hostSize = it.size
             }
     ) {
-        val maxPanel = maximizedPanel
-        if (maxPanel != null && maxPanel in snapshot.root.panels) {
-            // Temporarily maximized panel view (double-click tab again to restore full split layout)
-            val shape = StudioRoundedShape(12.dp)
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(1.dp)
-                    .clip(shape)
-                    .background(p.bgPanel.copy(alpha = 0.45f))
-                    .border(0.6.dp, p.borderHairline, shape)
-            ) {
-                DockHeaderBar {
-                    DockTabChip(
-                        panel = maxPanel,
-                        index = 0,
-                        titleOf = titleOf,
-                        iconOf = iconOf,
-                        active = true,
-                        accent = p.accentPrimary,
-                        onActivate = {},
-                        onDoubleClick = { maximizedPanel = null },
-                        onDragStart = { _ -> },
-                        onDragDelta = {},
-                        onDragEnd = {},
-                        onDragCancel = {},
-                        onMeasured = {}
-                    )
-                    Spacer(modifier = Modifier.weight(1f))
-                    Icon(
-                        imageVector = Icons.Default.CloseFullscreen,
-                        contentDescription = null,
-                        tint = p.textMuted,
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(StudioRoundedShape(6.dp))
-                            .clickable { maximizedPanel = null }
-                            .padding(4.dp)
-                    )
+        // ---------- Layer 0: Docked split tree / maximized panel (captured for floating glass) ----------
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .captureStudioBackdrop(dockedTreeBackdrop)
+        ) {
+            val maxPanel = maximizedPanel
+            if (maxPanel != null && maxPanel in snapshot.root.panels) {
+                val shape = StudioRoundedShape(StudioTokens.RadiusMd)
+                val headerBg = p.bgPanel.copy(alpha = (p.paneGlassOpacity * 0.65f + 0.22f).coerceIn(0.35f, 0.96f))
+                LiquidGlassBox(
+                    modifier = Modifier.fillMaxSize(),
+                    shape = shape,
+                    cornerRadiusDp = StudioTokens.RadiusMd,
+                    backdrop = LocalStudioAmbientBackdrop.current,
+                    tintColor = p.bgCanvas.copy(alpha = p.paneGlassOpacity.coerceIn(0.25f, 1.0f)),
+                    blurRadiusDp = p.paneGlassBlurDp.dp,
+                    refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+                    dispersionDp = if (p.glassSheenStrength > 0.02f) 0.8.dp else 0.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = p.borderHairline
+                ) {
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        DockHeaderBar(backgroundColor = headerBg) {
+                            UnifiedDockTabChip(
+                                chipKey = maxPanel,
+                                title = titleOf(maxPanel),
+                                icon = iconOf(maxPanel),
+                                active = true,
+                                accent = p.accentPrimary,
+                                onActivate = {},
+                                onDoubleClick = { maximizedPanel = null }
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            DockHeaderIconButton(
+                                icon = Icons.Default.CloseFullscreen,
+                                contentDescription = "还原面板",
+                                onClick = { maximizedPanel = null }
+                            )
+                        }
+                        DockHairlineDivider()
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                            movers.render(maxPanel)
+                        }
+                    }
                 }
-                Box(modifier = Modifier.weight(1f).fillMaxWidth().background(p.bgCanvas)) {
-                    movers.render(maxPanel)
-                }
+            } else {
+                DockNodeView(
+                    node = snapshot.root,
+                    path = "",
+                    parentAxis = null,
+                    isFirstChild = true,
+                    collapsedPaths = collapsedStrips.keys.toSet(),
+                    onToggleCollapse = ::toggleCollapse,
+                    movers = movers,
+                    activeByPath = localActiveByGroup,
+                    titleOf = titleOf,
+                    iconOf = iconOf,
+                    dockedPluginWindows = pluginWindows.filter { it.dockedGroupPath != null },
+                    activeDockedPluginByGroup = activeDockedPluginByGroup,
+                    pluginTitle = pluginTitle,
+                    pluginIcon = pluginIcon,
+                    pluginHeaderActions = pluginHeaderActions,
+                    pluginContentFor = { win -> pluginMoverFor(win)() },
+                    onActivatePluginInGroup = { path, winKey ->
+                        val grp = DockTreeOps.groupAt(snapshot.root, path)
+                        val isCollapsedNow = path in collapsedStrips || grp?.collapsed == true ||
+                            (path.isNotEmpty() && generateSequence(path.dropLast(1)) { it.dropLast(1) }
+                                .takeWhile { it.isNotEmpty() }.any { it in collapsedStrips })
+                        activeDockedPluginByGroup[path] = winKey
+                        if (isCollapsedNow) {
+                            expandCollapsedPath(path)
+                        }
+                    },
+                    onPluginDragStart = { win, pointer ->
+                        dragState = DockDragPayload(null, win, pointer, DockDragSource.FromPlugin(win.key))
+                    },
+                    onPluginClose = onPluginWindowClose,
+                    onActivate = { path, panel ->
+                        val grp = DockTreeOps.groupAt(snapshot.root, path)
+                        val isCollapsedNow = path in collapsedStrips || grp?.collapsed == true ||
+                            (path.isNotEmpty() && generateSequence(path.dropLast(1)) { it.dropLast(1) }
+                                .takeWhile { it.isNotEmpty() }.any { it in collapsedStrips })
+                        localActiveByGroup[path] = panel
+                        activeDockedPluginByGroup.remove(path)
+                        if (isCollapsedNow) {
+                            expandCollapsedPath(path, activatePanel = panel)
+                        }
+                    },
+                    onDoubleClickTab = { panel ->
+                        maximizedPanel = if (maximizedPanel == panel) null else panel
+                    },
+                    onDragStart = { panel, pointer, originPath ->
+                        dragState = DockDragPayload(panel, null, pointer, DockDragSource.FromDock(originPath))
+                    },
+                    onDragDelta = { delta ->
+                        dragState = dragState?.let { it.copy(pointer = it.pointer + delta) }
+                    },
+                    onDragEnd = { finishDrag() },
+                    onDragCancel = { dragState = null },
+                    onRatioCommit = { path, ratio ->
+                        commit(snapshot.copy(root = DockTreeOps.setRatio(snapshot.root, path, ratio)))
+                    },
+                    onFloat = { panel, originPath ->
+                        val center = Offset(hostOrigin.x + hostSize.width * 0.45f, hostOrigin.y + hostSize.height * 0.4f)
+                        floatPanelAt(panel, center, originPath, snapshot)
+                    },
+                    onRegisterBounds = { path, rect -> groupRects[path] = rect },
+                    onRegisterStripBounds = { path, rect -> dockStripRects[path] = rect },
+                    onRegisterChips = { path, chips -> dockChipRects[path] = chips },
+                    onRegisterGutter = { splitPath, axis, rect ->
+                        gutterRects[splitPath] = GutterBoundsInfo(splitPath, axis, rect)
+                    },
+                    accent = p.accentPrimary,
+                    secondary = p.accentSecondary
+                )
             }
-        } else {
-            DockNodeView(
-                node = snapshot.root,
-                path = "",
-                collapsedPaths = collapsedStrips.keys.toSet(),
-                onToggleCollapse = { pth -> if (collapsedStrips.containsKey(pth)) collapsedStrips.remove(pth) else collapsedStrips[pth] = true },
-                movers = movers,
-                activeByPath = localActiveByGroup,
-                titleOf = titleOf,
-                iconOf = iconOf,
-                dockedPluginWindows = pluginWindows.filter { it.dockedGroupPath != null },
-                activeDockedPluginByGroup = activeDockedPluginByGroup,
-                pluginTitle = pluginTitle,
-                pluginIcon = pluginIcon,
-                pluginHeaderActions = pluginHeaderActions,
-                pluginContentFor = { win -> pluginMoverFor(win)() },
-                onActivatePluginInGroup = { path, winKey ->
-                    activeDockedPluginByGroup[path] = winKey
-                },
-                onPluginDragStart = { win, pointer ->
-                    dragState = DockDragPayload(null, win, pointer, DockDragSource.FromPlugin(win.key))
-                },
-                onPluginClose = onPluginWindowClose,
-                onActivate = { path, panel ->
-                    // Local-only switch: instant UI, zero snapshot churn.
-                    localActiveByGroup[path] = panel
-                    activeDockedPluginByGroup.remove(path)
-                },
-                onDoubleClickTab = { panel ->
-                    maximizedPanel = if (maximizedPanel == panel) null else panel
-                },
-                onDragStart = { panel, pointer, originPath ->
-                    dragState = DockDragPayload(panel, null, pointer, DockDragSource.FromDock(originPath))
-                },
-                onDragDelta = { delta ->
-                    dragState = dragState?.let { it.copy(pointer = it.pointer + delta) }
-                },
-                onDragEnd = { finishDrag() },
-                onDragCancel = { dragState = null },
-                onRatioCommit = { path, ratio ->
-                    commit(snapshot.copy(root = DockTreeOps.setRatio(snapshot.root, path, ratio)))
-                },
-                onFloat = { panel, originPath ->
-                    val center = Offset(hostOrigin.x + hostSize.width * 0.45f, hostOrigin.y + hostSize.height * 0.4f)
-                    floatPanelAt(panel, center, originPath, snapshot)
-                },
-                onRegisterBounds = { path, rect -> groupRects[path] = rect },
-                onRegisterStripBounds = { path, rect -> dockStripRects[path] = rect },
-                onRegisterChips = { path, chips -> dockChipRects[path] = chips },
-                onRegisterGutter = { splitPath, axis, rect ->
-                    gutterRects[splitPath] = GutterBoundsInfo(splitPath, axis, rect)
-                },
-                accent = p.accentPrimary,
-                secondary = p.accentSecondary
-            )
         }
 
-        // ---------- Free floating workspace panels (tabbed, draggable, resizable, returnable to origin) ----------
+        // ---------- Free floating workspace panels ----------
+        val dockablePaths = remember(snapshot.root) {
+            (DockTreeOps.groupPaths(snapshot.root) + DockTreeOps.pluginPanePaths(snapshot.root)).toSet()
+        }
+        val floatingPluginWindows = pluginWindows.filter {
+            it.dockedGroupPath == null || it.dockedGroupPath !in dockablePaths
+        }
+        val highestFloatingZ = maxOf(
+            snapshot.floating.maxOfOrNull { it.zIndex } ?: Int.MIN_VALUE,
+            floatingPluginWindows.maxOfOrNull { it.zIndex } ?: Int.MIN_VALUE
+        )
         snapshot.floating.forEachIndexed { winIdx, window ->
             key(winIdx, window.tabs.firstOrNull()) {
                 DockFloatingPanel(
                     window = window,
                     windowIndex = winIdx,
                     hostSize = hostSize,
+                    backdrop = dockedTreeBackdrop,
+                    isFocused = window.zIndex == highestFloatingZ,
                     titleOf = titleOf,
                     iconOf = iconOf,
                     content = { movers.render(window.active) },
@@ -926,15 +1270,14 @@ fun DockingWorkspace(
             }
         }
 
-        // ---------- AAP plugin native GUI windows (unified single-row tab bar chrome + draggable tab to dock!) ----------
-        val dockablePaths = remember(snapshot.root) {
-            (DockTreeOps.groupPaths(snapshot.root) + DockTreeOps.pluginPanePaths(snapshot.root)).toSet()
-        }
-        pluginWindows.filter { it.dockedGroupPath == null || it.dockedGroupPath !in dockablePaths }.forEach { window ->
+        // ---------- AAP plugin native GUI windows ----------
+        floatingPluginWindows.forEach { window ->
             key("plugin", window.trackIndex, window.slotIndex) {
                 DockPluginWindowFrame(
                     window = window,
                     hostSize = hostSize,
+                    backdrop = dockedTreeBackdrop,
+                    isFocused = window.zIndex == highestFloatingZ,
                     title = pluginTitle(window),
                     icon = pluginIcon,
                     snapPosition = ::snapFloatingPosition,
@@ -961,27 +1304,28 @@ fun DockingWorkspace(
             }
         }
 
-        // ---------- Browser-style drop preview + finger-centered drag ghost ----------
+        // ---------- Drop preview + finger-centered drag ghost ----------
         val payload = dragState
         if (payload != null) {
             val dropTarget = resolveDropTarget(payload.pointer, payload)
+            val dropAccent = if (payload.pluginWindow != null) p.accentPluginAap else p.accentPrimary
             when (dropTarget) {
                 is DockDropTarget.DockTabStrip -> {
-                    DockTabInsertCursor(rect = dropTarget.indicatorRect, hostOrigin = hostOrigin, accent = p.accentPrimary)
+                    DockTabInsertCursor(rect = dropTarget.indicatorRect, hostOrigin = hostOrigin, accent = dropAccent)
                 }
                 is DockDropTarget.FloatingTabStrip -> {
-                    DockTabInsertCursor(rect = dropTarget.indicatorRect, hostOrigin = hostOrigin, accent = p.accentPrimary)
+                    DockTabInsertCursor(rect = dropTarget.indicatorRect, hostOrigin = hostOrigin, accent = dropAccent)
                 }
                 is DockDropTarget.GutterSplit -> {
                     DockGutterHighlight(
                         rect = dropTarget.rect,
                         axis = dropTarget.axis,
                         hostOrigin = hostOrigin,
-                        accent = p.accentPrimary
+                        accent = dropAccent
                     )
                 }
                 is DockDropTarget.GroupEdgeSplit -> {
-                    DockEdgeHighlight(rect = dropTarget.rect, hostOrigin = hostOrigin, accent = p.accentPrimary)
+                    DockEdgeHighlight(rect = dropTarget.rect, hostOrigin = hostOrigin, accent = dropAccent)
                 }
                 null -> Unit
             }
@@ -989,9 +1333,45 @@ fun DockingWorkspace(
                 pointer = payload.pointer,
                 hostOrigin = hostOrigin,
                 label = payload.pluginWindow?.let { pluginTitle(it) } ?: payload.panel?.let { titleOf(it) } ?: "",
-                accent = if (payload.pluginWindow != null) p.accentSecondary else p.accentPrimary
+                accent = dropAccent
             )
         }
+    }
+}
+
+@Composable
+private fun DockHairlineDivider() {
+    val p = LocalStudioPalette.current
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(StudioTokens.BorderHairline)
+            .background(p.borderHairline)
+    )
+}
+
+@Composable
+private fun DockHeaderIconButton(
+    icon: ImageVector,
+    contentDescription: String?,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    tint: Color = LocalStudioPalette.current.textMuted,
+    size: Dp = 20.dp
+) {
+    Box(
+        modifier = modifier
+            .size(size)
+            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = tint,
+            modifier = Modifier.size(13.dp)
+        )
     }
 }
 
@@ -999,37 +1379,152 @@ fun DockingWorkspace(
 @Composable
 private fun DockHeaderBar(
     modifier: Modifier = Modifier,
+    fillHeight: Boolean = false,
+    backgroundColor: Color = LocalStudioPalette.current.bgPanel,
     content: @Composable RowScope.() -> Unit
 ) {
-    val p = LocalStudioPalette.current
+    val heightModifier = if (fillHeight) {
+        Modifier.fillMaxHeight()
+    } else {
+        Modifier.height(StudioTokens.DockHeaderHeight)
+    }
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(HEADER_HEIGHT_DP.dp)
-            .background(p.bgPanel)
-            .padding(start = 5.dp, end = 4.dp),
+            .then(heightModifier)
+            .background(backgroundColor)
+            .padding(start = StudioTokens.SpaceXs, end = StudioTokens.SpaceXxs),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXxs),
         content = content
     )
 }
 
 /**
- * Whole-title-bar window drag for the free floating panel window and the plugin window frames.
- *
- * Previously `detectDragGestures` was hung on the header Row, but nearly the whole bar is covered by
- * the tab strip Row (which itself owns a `horizontalScroll`) and by the action / close buttons, so the
- * recognizer was starved (or cancelled by a child that took the gesture over): "the window never moves".
- *
- * This recognizer is mounted on the header Row and:
- *  - only takes over a press that no tab / button consumed (`awaitFirstDown(requireUnconsumed = true)`),
- *  - bails out as soon as a child consumes the movement (`change.isConsumed`) while still below slop,
- *    so tab taps, tab drags, strip scrolling and the close button keep working untouched,
- *  - after `touchSlop` feeds raw pixel deltas to [onDragPx] every frame, starting with the whole
- *    accumulated delta (no pre-slop movement is lost, so the frame follows the finger 1:1),
- *  - calls [onDragEnd] once the gesture that actually dragged ends (release, or the pointer input
- *    being restarted / the window disposed, in which case the loop simply exits).
- * That makes every blank pixel of the title bar - not just a tiny grip - move the window.
+ * IDE-style vertical side rail rendered when a pane inside a horizontal split is collapsed.
+ * Clicking the expand arrow, blank rail space, or any tab item immediately restores the pane.
+ */
+@Composable
+private fun DockCollapsedSideRail(
+    path: String,
+    isFirstChild: Boolean,
+    items: List<RailTabItem>,
+    borderColor: Color,
+    onExpand: () -> Unit,
+    onRegisterBounds: (String, Rect) -> Unit,
+    onRegisterStripBounds: (String, Rect) -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val density = LocalDensity.current
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
+    val maxLabelPx = with(density) { 104.dp.roundToPx() }
+    val expandIcon = collapseToggleIcon(DockSplitAxis.HORIZONTAL, isFirstChild, collapsed = true)
+
+    LiquidGlassBox(
+        modifier = Modifier
+            .fillMaxSize()
+            .onGloballyPositioned { coords ->
+                val bounds = coords.boundsInRoot()
+                onRegisterBounds(path, bounds)
+                onRegisterStripBounds(path, bounds)
+            },
+        shape = shape,
+        cornerRadiusDp = StudioTokens.RadiusMd,
+        backdrop = LocalStudioAmbientBackdrop.current,
+        tintColor = p.bgPanel.copy(alpha = p.paneGlassOpacity.coerceIn(0.35f, 1.0f)),
+        blurRadiusDp = p.paneGlassBlurDp.dp,
+        refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+        dispersionDp = if (p.glassSheenStrength > 0.02f) 0.8.dp else 0.dp,
+        strokeWidth = StudioTokens.BorderHairline,
+        borderColor = borderColor
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .clickable(onClick = onExpand)
+                .padding(vertical = StudioTokens.SpaceXxs),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+        DockHeaderIconButton(
+            icon = expandIcon,
+            contentDescription = "展开面板",
+            tint = p.textSecondary,
+            size = 24.dp,
+            onClick = onExpand
+        )
+        Spacer(modifier = Modifier.height(StudioTokens.SpaceXxs))
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 5.dp)
+                .height(StudioTokens.BorderHairline)
+                .background(p.borderHairline)
+        )
+        Column(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
+                .padding(top = StudioTokens.SpaceXs, bottom = StudioTokens.SpaceXs),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
+        ) {
+            items.forEach { item ->
+                key(item.key) {
+                    val itemShape = StudioRoundedShape(StudioTokens.RadiusSm)
+                    val fg = if (item.active) item.accent else p.textSecondary
+                    Column(
+                        modifier = Modifier
+                            .width(24.dp)
+                            .clip(itemShape)
+                            .background(
+                                if (item.active) item.accent.copy(alpha = 0.16f) else Color.Transparent
+                            )
+                            .border(
+                                width = StudioTokens.BorderHairline,
+                                color = if (item.active) item.accent.copy(alpha = 0.45f) else Color.Transparent,
+                                shape = itemShape
+                            )
+                            .clickable(onClick = item.onClick)
+                            .padding(vertical = StudioTokens.SpaceSm),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
+                    ) {
+                        Icon(
+                            imageVector = item.icon,
+                            contentDescription = item.title,
+                            tint = fg,
+                            modifier = Modifier.size(11.dp)
+                        )
+                        Box(
+                            modifier = Modifier.rotateVertical(
+                                counterClockwise = isFirstChild,
+                                maxLengthPx = maxLabelPx
+                            ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = item.title,
+                                color = fg,
+                                style = DockTabLabelStyle,
+                                fontWeight = if (item.active) FontWeight.SemiBold else FontWeight.Normal,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                softWrap = false
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        }
+    }
+}
+
+/**
+ * Whole-title-bar window drag for floating panel windows and plugin window frames.
+ * Only claims presses no child consumed, bails if a child claims motion below touchSlop,
+ * and computes host coordinates from the live window origin to avoid feedback jitter.
  */
 @Composable
 private fun rememberHeaderWindowDrag(
@@ -1045,9 +1540,6 @@ private fun rememberHeaderWindowDrag(
         val slopPx = viewConfiguration.touchSlop
         awaitEachGesture {
             val down = awaitFirstDown(requireUnconsumed = true)
-            // Compute absolute position in HOST coordinates = currentWindowOriginPx + localPosition!
-            // Because we re-evaluate `latestGetOrigin()` on every event, moving the window does NOT
-            // inject a `-boxDelta` feedback loop (zero 0.5x lag, zero jitter/flicker, 1:1 with finger)!
             val startOrigin = latestGetOrigin()
             val startHostFinger = startOrigin + down.position
             var dragging = false
@@ -1078,6 +1570,8 @@ private fun rememberHeaderWindowDrag(
 private fun DockNodeView(
     node: DockNode,
     path: String,
+    parentAxis: DockSplitAxis?,
+    isFirstChild: Boolean,
     movers: DockMovers,
     activeByPath: Map<String, DockPanelId>,
     titleOf: (DockPanelId) -> String,
@@ -1105,15 +1599,18 @@ private fun DockNodeView(
     onRegisterGutter: (String, DockSplitAxis, Rect) -> Unit,
     accent: Color,
     secondary: Color,
-    /** TabGroup paths that are collapsed to only their tab strip. */
     collapsedPaths: Set<String> = emptySet(),
     onToggleCollapse: (String) -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
+    val density = LocalDensity.current
+
     when (node) {
         is DockNode.TabGroup -> DockTabGroupView(
             group = node,
             path = path,
+            parentAxis = parentAxis,
+            isFirstChild = isFirstChild,
             movers = movers,
             activePanelOverride = activeByPath[path],
             titleOf = titleOf,
@@ -1138,133 +1635,124 @@ private fun DockNodeView(
             onRegisterStripBounds = onRegisterStripBounds,
             onRegisterChips = onRegisterChips,
             accent = accent,
-            secondary = secondary,
+            secondary = p.accentPluginAap,
             collapsed = collapsedPaths.contains(path),
             onToggleCollapse = { onToggleCollapse(path) }
         )
 
         is DockNode.PluginPane -> {
             val pWin = dockedPluginWindows.firstOrNull { it.key == node.pluginKey }
-            val paneShape = StudioRoundedShape(12.dp)
-            val pluginTabShape = StudioRoundedShape(8.dp)
-            // Live handles so a long drag can never capture a stale window / callback lambda.
-            val latestPWin by rememberUpdatedState(pWin)
-            val latestOnPluginDragStart by rememberUpdatedState(onPluginDragStart)
-            val latestOnDragDelta by rememberUpdatedState(onDragDelta)
-            val latestOnDragEnd by rememberUpdatedState(onDragEnd)
-            var pluginChipRoot by remember(node.pluginKey) { mutableStateOf(Offset.Zero) }
-            var pluginChipPressed by remember(node.pluginKey) { mutableStateOf(false) }
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(1.dp)
-                    .clip(paneShape)
-                    .background(p.bgPanel.copy(alpha = 0.55f))
-                    .border(0.8.dp, p.accentSecondary.copy(alpha = 0.45f), paneShape)
-                    .onGloballyPositioned { coords -> onRegisterBounds(path, coords.boundsInRoot()) }
-            ) {
-                DockHeaderBar(
-                    modifier = Modifier.onGloballyPositioned { onRegisterStripBounds(path, it.boundsInRoot()) }
-                ) {
-                    // Dedicated plugin pane tab: same 22dp chip geometry as [DockTabChip]
-                    // (rounded, icon + title) so it reads as a real tab instead of a static caption.
-                    //  - tap  -> no side effect, but visible press feedback (`pluginChipPressed`)
-                    //  - hold (>=180ms) + move -> drag the plugin out of this pane as a free floating
-                    //    window, reusing the exact shared drag pipeline of DockTabChip:
-                    //    onPluginDragStart(win, pointer) / onDragDelta / onDragEnd.
-                    Row(
-                        modifier = Modifier
-                            .onGloballyPositioned { pluginChipRoot = it.positionInRoot() }
-                            .height(22.dp)
-                            .clip(pluginTabShape)
-                            .background(
-                                p.accentSecondary.copy(alpha = if (pluginChipPressed) 0.32f else 0.16f)
-                            )
-                            .border(0.8.dp, p.accentSecondary.copy(alpha = 0.55f), pluginTabShape)
-                            .pointerInput(node.pluginKey) {
-                                val holdMs = 180L
-                                val slopPx = 6.dp.toPx()
-                                awaitEachGesture {
-                                    val down = awaitFirstDown(requireUnconsumed = true)
-                                    val downTime = android.os.SystemClock.uptimeMillis()
-                                    val downPos = down.position
-                                    var started = false
-                                    var lastPos = downPos
-                                    pluginChipPressed = true
-                                    try {
-                                        while (true) {
-                                            val ev = awaitPointerEvent(PointerEventPass.Main)
-                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                            if (!started) {
-                                                val held = android.os.SystemClock.uptimeMillis() - downTime
-                                                val moved = (ch.position - downPos).getDistance()
-                                                val win = latestPWin
-                                                if (win != null && held >= holdMs && moved > slopPx) {
-                                                    started = true
-                                                    // Anchor the drag at the LIVE finger position (not the
-                                                    // down point) so the ghost does not trail the launch
-                                                    // movement, and seed lastPos with it.
-                                                    latestOnPluginDragStart(win, pluginChipRoot + ch.position)
-                                                    lastPos = ch.position
-                                                }
-                                            } else {
-                                                ch.consume()
-                                                val delta = ch.position - lastPos
-                                                lastPos = ch.position
-                                                if (delta != Offset.Zero) latestOnDragDelta(delta)
-                                            }
-                                            if (!ch.pressed) {
-                                                if (started) latestOnDragEnd()
-                                                break
-                                            }
-                                        }
-                                    } finally {
-                                        pluginChipPressed = false
-                                    }
-                                }
-                            }
-                            .padding(horizontal = 7.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Icon(
-                            imageVector = pluginIcon,
-                            contentDescription = null,
-                            tint = p.accentSecondary,
-                            modifier = Modifier.size(11.dp)
-                        )
-                        Text(
-                            text = pWin?.let { pluginTitle(it) } ?: node.pluginKey,
-                            color = p.accentSecondary,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.widthIn(max = 150.dp)
-                        )
-                    }
-                    Spacer(modifier = Modifier.weight(1f))
-                    if (pWin != null) {
-                        pluginHeaderActions(pWin)
-                        Icon(
-                            imageVector = Icons.Default.Close,
-                            contentDescription = null,
-                            tint = p.textMuted,
-                            modifier = Modifier
-                                .size(20.dp)
-                                .clip(StudioRoundedShape(5.dp))
-                                .clickable { onPluginClose(pWin) }
-                                .padding(4.dp)
-                        )
-                    }
+            val isCollapsed = collapsedPaths.contains(path)
+            val resolvedTitle = pWin?.let { pluginTitle(it) } ?: node.pluginKey
+            val pluginAccent = p.accentPluginAap
+            val paneShape = StudioRoundedShape(StudioTokens.RadiusMd)
+
+            if (isCollapsed && parentAxis == DockSplitAxis.HORIZONTAL) {
+                LaunchedEffect(path) {
+                    onRegisterChips(path, emptyList())
                 }
-                Box(
+                DockCollapsedSideRail(
+                    path = path,
+                    isFirstChild = isFirstChild,
+                    items = listOf(
+                        RailTabItem(
+                            key = "plugin_pane:${node.pluginKey}",
+                            title = resolvedTitle,
+                            icon = pluginIcon,
+                            accent = pluginAccent,
+                            active = true,
+                            onClick = { onToggleCollapse(path) }
+                        )
+                    ),
+                    borderColor = p.borderHairline,
+                    onExpand = { onToggleCollapse(path) },
+                    onRegisterBounds = onRegisterBounds,
+                    onRegisterStripBounds = onRegisterStripBounds
+                )
+            } else {
+                val latestPWin by rememberUpdatedState(pWin)
+                val latestOnPluginDragStart by rememberUpdatedState(onPluginDragStart)
+                val latestOnDragDelta by rememberUpdatedState(onDragDelta)
+                val latestOnDragEnd by rememberUpdatedState(onDragEnd)
+                val latestOnDragCancel by rememberUpdatedState(onDragCancel)
+                val headerBg = if (isCollapsed) {
+                    Color.Transparent
+                } else {
+                    p.bgPanel.copy(alpha = (p.paneGlassOpacity * 0.65f + 0.22f).coerceIn(0.35f, 0.96f))
+                }
+
+                LiquidGlassBox(
                     modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth()
-                        .background(Color(0xFF0C0E13))
+                        .fillMaxSize()
+                        .onGloballyPositioned { coords -> onRegisterBounds(path, coords.boundsInRoot()) },
+                    shape = paneShape,
+                    cornerRadiusDp = StudioTokens.RadiusMd,
+                    backdrop = LocalStudioAmbientBackdrop.current,
+                    tintColor = (if (isCollapsed) p.bgPanel else p.bgCanvas).copy(alpha = p.paneGlassOpacity.coerceIn(0.25f, 1.0f)),
+                    blurRadiusDp = p.paneGlassBlurDp.dp,
+                    refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+                    dispersionDp = if (p.glassSheenStrength > 0.02f) 0.8.dp else 0.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = p.borderHairline
                 ) {
-                    if (pWin != null) pluginContentFor(pWin) else DockPanelEmptyHint(node.pluginKey)
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        DockHeaderBar(
+                            fillHeight = isCollapsed,
+                            backgroundColor = headerBg,
+                            modifier = Modifier
+                                .onGloballyPositioned { onRegisterStripBounds(path, it.boundsInRoot()) }
+                                .then(
+                                    if (isCollapsed) Modifier.clickable { onToggleCollapse(path) } else Modifier
+                                )
+                        ) {
+                            UnifiedDockTabChip(
+                                chipKey = "plugin_pane:${node.pluginKey}",
+                                title = resolvedTitle,
+                                icon = pluginIcon,
+                                active = true,
+                                accent = pluginAccent,
+                                maxTitleWidth = 150.dp,
+                                dragHoldMs = 180L,
+                                onActivate = if (isCollapsed) ({ onToggleCollapse(path) }) else null,
+                                onDragStart = { pointer ->
+                                    val win = latestPWin ?: return@UnifiedDockTabChip
+                                    latestOnPluginDragStart(win, pointer)
+                                },
+                                onDragDelta = { latestOnDragDelta(it) },
+                                onDragEnd = { latestOnDragEnd() },
+                                onDragCancel = { latestOnDragCancel() }
+                            )
+                            Spacer(modifier = Modifier.weight(1f))
+                            if (!isCollapsed && pWin != null) {
+                                pluginHeaderActions(pWin)
+                            }
+                            if (parentAxis != null) {
+                                DockHeaderIconButton(
+                                    icon = collapseToggleIcon(parentAxis, isFirstChild, isCollapsed),
+                                    contentDescription = if (isCollapsed) "展开面板" else "折叠面板",
+                                    onClick = { onToggleCollapse(path) }
+                                )
+                            }
+                            if (pWin != null) {
+                                DockHeaderIconButton(
+                                    icon = Icons.Default.Close,
+                                    contentDescription = "关闭插件窗口",
+                                    onClick = { onPluginClose(pWin) }
+                                )
+                            }
+                        }
+                        if (!isCollapsed) {
+                            DockHairlineDivider()
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxWidth()
+                                    .background(p.bgDeepest)
+                            ) {
+                                if (pWin != null) pluginContentFor(pWin) else DockPanelEmptyHint(node.pluginKey)
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1273,14 +1761,101 @@ private fun DockNodeView(
             // Key by path (NOT node) so dragging the gutter or changing tabs inside a child
             // doesn't reset previewRatio or destroy child states!
             var previewRatio by remember(path) { mutableFloatStateOf(node.ratio) }
-            LaunchedEffect(path, node.ratio) { previewRatio = node.ratio }
+            var dragStartRatio by remember(path) { mutableFloatStateOf(node.ratio) }
+            var unclampedRatio by remember(path) { mutableFloatStateOf(node.ratio) }
+            var snapCollapseSide by remember(path) { mutableIntStateOf(0) } // 0=none, -1=first, +1=second
+            var isDraggingSplit by remember(path) { mutableStateOf(false) }
+            LaunchedEffect(path, node.ratio) {
+                if (!isDraggingSplit) {
+                    previewRatio = node.ratio
+                    dragStartRatio = node.ratio
+                    unclampedRatio = node.ratio
+                }
+            }
             var containerSpan by remember(path) { mutableFloatStateOf(1f) }
             val horizontal = node.axis == DockSplitAxis.HORIZONTAL
-            val firstWeight = DockTreeOps.clampRatio(previewRatio)
-        val firstChildPath = DockTreeOps.childPath(path, 0)
-        val secondChildPath = DockTreeOps.childPath(path, 1)
-        val firstCollapsed = collapsedPaths.contains(firstChildPath) && node.first is DockNode.TabGroup
-        val secondCollapsed = collapsedPaths.contains(secondChildPath) && node.second is DockNode.TabGroup
+            val minPanelPx = with(density) { (if (horizontal) MIN_SPLIT_WIDTH_DP else MIN_SPLIT_HEIGHT_DP).dp.toPx() }
+            val collapseThresholdPx = with(density) {
+                (if (horizontal) SNAP_COLLAPSE_WIDTH_DP else SNAP_COLLAPSE_HEIGHT_DP).dp.toPx()
+            }
+            val dynamicMinRatio = if (containerSpan > 1f) {
+                (minPanelPx / containerSpan).coerceIn(DockTreeOps.MIN_RATIO, 0.35f)
+            } else {
+                DockTreeOps.MIN_RATIO
+            }
+            val dynamicMaxRatio = (1f - dynamicMinRatio).coerceAtLeast(dynamicMinRatio)
+            val firstWeight = if (containerSpan > 1f) {
+                previewRatio.coerceIn(dynamicMinRatio, dynamicMaxRatio)
+            } else {
+                DockTreeOps.clampRatio(previewRatio)
+            }
+            val firstChildPath = DockTreeOps.childPath(path, 0)
+            val secondChildPath = DockTreeOps.childPath(path, 1)
+            val rawFirstCollapsed = isNodeCollapsed(node.first, firstChildPath, collapsedPaths)
+            val rawSecondCollapsed = isNodeCollapsed(node.second, secondChildPath, collapsedPaths)
+            // Defensive safety: never render both siblings collapsed simultaneously.
+            val firstCollapsed = rawFirstCollapsed && !rawSecondCollapsed
+            val secondCollapsed = rawSecondCollapsed && !rawFirstCollapsed
+            val anyCollapsed = firstCollapsed || secondCollapsed
+            val expandDragThresholdPx = with(density) { COLLAPSED_EXPAND_DRAG_DP.dp.toPx() }
+            val isSnapFirst = isDraggingSplit && !anyCollapsed && snapCollapseSide == -1
+            val isSnapSecond = isDraggingSplit && !anyCollapsed && snapCollapseSide == 1
+            val handleDragStart: () -> Unit = {
+                isDraggingSplit = true
+                dragStartRatio = firstWeight
+                unclampedRatio = firstWeight
+                snapCollapseSide = 0
+            }
+            val handleDragDelta: (Float) -> Unit = { delta ->
+                val span = containerSpan.coerceAtLeast(1f)
+                val nextUnclamped = (unclampedRatio + delta / span).coerceIn(0f, 1f)
+                unclampedRatio = nextUnclamped
+                val minR = (minPanelPx / span).coerceIn(DockTreeOps.MIN_RATIO, 0.35f)
+                val maxR = (1f - minR).coerceAtLeast(minR)
+                previewRatio = nextUnclamped.coerceIn(minR, maxR)
+                val canSnapCollapse = !anyCollapsed && !rawFirstCollapsed && !rawSecondCollapsed &&
+                    span > collapseThresholdPx * 2.2f
+                snapCollapseSide = if (!canSnapCollapse) {
+                    0
+                } else {
+                    when {
+                        (nextUnclamped * span) < collapseThresholdPx -> -1
+                        ((1f - nextUnclamped) * span) < collapseThresholdPx -> 1
+                        else -> 0
+                    }
+                }
+            }
+            val handleDragEnd: () -> Unit = {
+                val side = snapCollapseSide
+                val restoreRatio = dragStartRatio
+                snapCollapseSide = 0
+                isDraggingSplit = false
+                if (side == -1 && !anyCollapsed && !rawFirstCollapsed) {
+                    previewRatio = restoreRatio
+                    unclampedRatio = restoreRatio
+                    onToggleCollapse(firstChildPath)
+                } else if (side == 1 && !anyCollapsed && !rawSecondCollapsed) {
+                    previewRatio = restoreRatio
+                    unclampedRatio = restoreRatio
+                    onToggleCollapse(secondChildPath)
+                } else {
+                    unclampedRatio = previewRatio
+                    onRatioCommit(path, previewRatio)
+                }
+            }
+            val handleDragCancel: () -> Unit = {
+                val side = snapCollapseSide
+                val restoreRatio = dragStartRatio
+                snapCollapseSide = 0
+                isDraggingSplit = false
+                if (side != 0) {
+                    previewRatio = restoreRatio
+                    unclampedRatio = restoreRatio
+                } else {
+                    unclampedRatio = previewRatio
+                    onRatioCommit(path, previewRatio)
+                }
+            }
 
             Box(
                 modifier = Modifier
@@ -1289,67 +1864,141 @@ private fun DockNodeView(
             ) {
                 if (horizontal) {
                     Row(modifier = Modifier.fillMaxSize()) {
-                        Box(modifier = if (firstCollapsed) Modifier.width(44.dp).fillMaxHeight() else Modifier.weight(firstWeight).fillMaxHeight()) {
+                        val firstMod = when {
+                            firstCollapsed -> Modifier.width(StudioTokens.DockRailWidth).fillMaxHeight()
+                            secondCollapsed -> Modifier.weight(1f).fillMaxHeight()
+                            else -> Modifier.weight(firstWeight).fillMaxHeight()
+                        }
+                        val secondMod = when {
+                            secondCollapsed -> Modifier.width(StudioTokens.DockRailWidth).fillMaxHeight()
+                            firstCollapsed -> Modifier.weight(1f).fillMaxHeight()
+                            else -> Modifier.weight(1f - firstWeight).fillMaxHeight()
+                        }
+                        Box(modifier = firstMod) {
                             DockNodeView(
-                                node.first, DockTreeOps.childPath(path, 0), movers, activeByPath, titleOf, iconOf,
+                                node.first, firstChildPath, node.axis, true, movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
                                 accent, secondary, collapsedPaths, onToggleCollapse
                             )
+                            DockSnapCollapseOverlay(
+                                visible = isSnapFirst,
+                                axis = node.axis,
+                                isFirstChild = true,
+                                accent = accent,
+                                modifier = Modifier.matchParentSize()
+                            )
                         }
                         DockGutter(
                             horizontal = true,
-                            onDelta = { delta ->
-                                val span = containerSpan.coerceAtLeast(1f)
-                                previewRatio = DockTreeOps.clampRatio(previewRatio + delta / span)
+                            anyCollapsed = anyCollapsed,
+                            snapCollapsing = isSnapFirst || isSnapSecond,
+                            expandDragThresholdPx = expandDragThresholdPx,
+                            onDragStart = handleDragStart,
+                            onDelta = handleDragDelta,
+                            onDragEnd = handleDragEnd,
+                            onDragCancel = handleDragCancel,
+                            onCollapsedDrag = { totalDelta ->
+                                if (firstCollapsed && totalDelta >= expandDragThresholdPx) {
+                                    onToggleCollapse(firstChildPath)
+                                    true
+                                } else if (secondCollapsed && totalDelta <= -expandDragThresholdPx) {
+                                    onToggleCollapse(secondChildPath)
+                                    true
+                                } else {
+                                    false
+                                }
                             },
-                            onCommit = { onRatioCommit(path, previewRatio) },
                             onRegistered = { rect -> onRegisterGutter(path, node.axis, rect) },
-                            accent = secondary
+                            accent = accent
                         )
-                        Box(modifier = if (secondCollapsed) Modifier.width(44.dp).fillMaxHeight() else Modifier.weight(1f - firstWeight).fillMaxHeight()) {
+                        Box(modifier = secondMod) {
                             DockNodeView(
-                                node.second, DockTreeOps.childPath(path, 1), movers, activeByPath, titleOf, iconOf,
+                                node.second, secondChildPath, node.axis, false, movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
                                 accent, secondary, collapsedPaths, onToggleCollapse
+                            )
+                            DockSnapCollapseOverlay(
+                                visible = isSnapSecond,
+                                axis = node.axis,
+                                isFirstChild = false,
+                                accent = accent,
+                                modifier = Modifier.matchParentSize()
                             )
                         }
                     }
                 } else {
                     Column(modifier = Modifier.fillMaxSize()) {
-                        Box(modifier = if (firstCollapsed) Modifier.height(HEADER_HEIGHT_DP.dp).fillMaxWidth() else Modifier.weight(firstWeight).fillMaxWidth()) {
+                        val firstMod = when {
+                            firstCollapsed -> Modifier.height(COLLAPSED_STRIP_HEIGHT).fillMaxWidth()
+                            secondCollapsed -> Modifier.weight(1f).fillMaxWidth()
+                            else -> Modifier.weight(firstWeight).fillMaxWidth()
+                        }
+                        val secondMod = when {
+                            secondCollapsed -> Modifier.height(COLLAPSED_STRIP_HEIGHT).fillMaxWidth()
+                            firstCollapsed -> Modifier.weight(1f).fillMaxWidth()
+                            else -> Modifier.weight(1f - firstWeight).fillMaxWidth()
+                        }
+                        Box(modifier = firstMod) {
                             DockNodeView(
-                                node.first, DockTreeOps.childPath(path, 0), movers, activeByPath, titleOf, iconOf,
+                                node.first, firstChildPath, node.axis, true, movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
                                 accent, secondary, collapsedPaths, onToggleCollapse
                             )
+                            DockSnapCollapseOverlay(
+                                visible = isSnapFirst,
+                                axis = node.axis,
+                                isFirstChild = true,
+                                accent = accent,
+                                modifier = Modifier.matchParentSize()
+                            )
                         }
                         DockGutter(
                             horizontal = false,
-                            onDelta = { delta ->
-                                val span = containerSpan.coerceAtLeast(1f)
-                                previewRatio = DockTreeOps.clampRatio(previewRatio + delta / span)
+                            anyCollapsed = anyCollapsed,
+                            snapCollapsing = isSnapFirst || isSnapSecond,
+                            expandDragThresholdPx = expandDragThresholdPx,
+                            onDragStart = handleDragStart,
+                            onDelta = handleDragDelta,
+                            onDragEnd = handleDragEnd,
+                            onDragCancel = handleDragCancel,
+                            onCollapsedDrag = { totalDelta ->
+                                if (firstCollapsed && totalDelta >= expandDragThresholdPx) {
+                                    onToggleCollapse(firstChildPath)
+                                    true
+                                } else if (secondCollapsed && totalDelta <= -expandDragThresholdPx) {
+                                    onToggleCollapse(secondChildPath)
+                                    true
+                                } else {
+                                    false
+                                }
                             },
-                            onCommit = { onRatioCommit(path, previewRatio) },
                             onRegistered = { rect -> onRegisterGutter(path, node.axis, rect) },
-                            accent = secondary
+                            accent = accent
                         )
-                        Box(modifier = if (secondCollapsed) Modifier.height(HEADER_HEIGHT_DP.dp).fillMaxWidth() else Modifier.weight(1f - firstWeight).fillMaxWidth()) {
+                        Box(modifier = secondMod) {
                             DockNodeView(
-                                node.second, DockTreeOps.childPath(path, 1), movers, activeByPath, titleOf, iconOf,
+                                node.second, secondChildPath, node.axis, false, movers, activeByPath, titleOf, iconOf,
                                 dockedPluginWindows, activeDockedPluginByGroup, pluginTitle, pluginIcon,
                                 pluginHeaderActions, pluginContentFor, onActivatePluginInGroup, onPluginDragStart, onPluginClose,
                                 onActivate, onDoubleClickTab, onDragStart, onDragDelta, onDragEnd, onDragCancel,
                                 onRatioCommit, onFloat, onRegisterBounds, onRegisterStripBounds, onRegisterChips, onRegisterGutter,
                                 accent, secondary, collapsedPaths, onToggleCollapse
+                            )
+                            DockSnapCollapseOverlay(
+                                visible = isSnapSecond,
+                                axis = node.axis,
+                                isFirstChild = false,
+                                accent = accent,
+                                modifier = Modifier.matchParentSize()
                             )
                         }
                     }
@@ -1360,45 +2009,227 @@ private fun DockNodeView(
 }
 
 @Composable
+private fun DockSnapCollapseOverlay(
+    visible: Boolean,
+    axis: DockSplitAxis,
+    isFirstChild: Boolean,
+    accent: Color,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val animSpeed = LocalAnimationSpeed.current
+    val s = com.irideswave.app.ui.i18n.LocalStrings.current
+    val alpha by animateFloatAsState(
+        targetValue = if (visible) 1f else 0f,
+        animationSpec = tween(StudioMotion.durationMs(120, animSpeed)),
+        label = "dockSnapCollapseAlpha"
+    )
+    if (!visible && alpha <= 0.01f) return
+
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
+    val icon = collapseToggleIcon(axis, isFirstChild, collapsed = false)
+    val snapLabel = remember(s.dockWorkspacePanelsMenu) {
+        if (s.dockWorkspacePanelsMenu.any { it.code >= 0x4E00 }) "松手折叠" else "Collapse"
+    }
+    val edgeAlignment = when (axis) {
+        DockSplitAxis.HORIZONTAL -> if (isFirstChild) Alignment.CenterEnd else Alignment.CenterStart
+        DockSplitAxis.VERTICAL -> if (isFirstChild) Alignment.BottomCenter else Alignment.TopCenter
+    }
+
+    BoxWithConstraints(
+        modifier = modifier
+            .zIndex(10f)
+            .graphicsLayer { this.alpha = alpha }
+            .clip(shape)
+            .background(accent.copy(alpha = 0.16f))
+            .border(StudioTokens.BorderFocus, accent.copy(alpha = 0.58f), shape),
+        contentAlignment = Alignment.Center
+    ) {
+        val edgeBarModifier = if (axis == DockSplitAxis.HORIZONTAL) {
+            Modifier.width(3.dp).fillMaxHeight()
+        } else {
+            Modifier.height(3.dp).fillMaxWidth()
+        }
+        Box(
+            modifier = edgeBarModifier
+                .align(edgeAlignment)
+                .background(accent.copy(alpha = 0.85f))
+        )
+        val showLabel = maxWidth >= 68.dp && maxHeight >= 28.dp
+        val pillShape = CircleShape
+        if (showLabel) {
+            val compact = maxWidth < 104.dp || maxHeight < 42.dp
+            Row(
+                modifier = Modifier
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+                    .clip(pillShape)
+                    .background(accent.copy(alpha = 0.90f))
+                    .border(StudioTokens.BorderHairline, Color.White.copy(alpha = 0.28f), pillShape)
+                    .padding(
+                        horizontal = if (compact) 5.dp else 8.dp,
+                        vertical = if (compact) 3.dp else 4.dp
+                    ),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(if (compact) 2.dp else 4.dp)
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = snapLabel,
+                    tint = p.onAccent,
+                    modifier = Modifier.size(if (compact) 11.dp else 13.dp)
+                )
+                Text(
+                    text = snapLabel,
+                    color = p.onAccent,
+                    fontSize = if (compact) 9.sp else 10.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    style = DockTabLabelStyle
+                )
+            }
+        } else {
+            Box(
+                modifier = Modifier
+                    .size(24.dp)
+                    .clip(pillShape)
+                    .background(accent.copy(alpha = 0.92f))
+                    .border(StudioTokens.BorderHairline, Color.White.copy(alpha = 0.30f), pillShape),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = icon,
+                    contentDescription = snapLabel,
+                    tint = p.onAccent,
+                    modifier = Modifier.size(14.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun DockGutter(
     horizontal: Boolean,
+    anyCollapsed: Boolean,
+    snapCollapsing: Boolean = false,
+    expandDragThresholdPx: Float,
+    onDragStart: () -> Unit,
     onDelta: (Float) -> Unit,
-    onCommit: () -> Unit,
+    onDragEnd: () -> Unit,
+    onDragCancel: () -> Unit,
+    onCollapsedDrag: (Float) -> Boolean,
     onRegistered: (Rect) -> Unit,
     accent: Color
 ) {
     val p = LocalStudioPalette.current
     var dragging by remember { mutableStateOf(false) }
+    val latestOnDragStart by rememberUpdatedState(onDragStart)
     val latestOnDelta by rememberUpdatedState(onDelta)
-    val latestOnCommit by rememberUpdatedState(onCommit)
-    val modifier = if (horizontal) {
-        Modifier.width(SPLITTER_THICKNESS_DP.dp).fillMaxHeight()
+    val latestOnDragEnd by rememberUpdatedState(onDragEnd)
+    val latestOnDragCancel by rememberUpdatedState(onDragCancel)
+    val latestOnCollapsedDrag by rememberUpdatedState(onCollapsedDrag)
+    val pulseAlpha = if (snapCollapsing && !anyCollapsed) {
+        val transition = rememberInfiniteTransition(label = "dockGutterSnapPulse")
+        transition.animateFloat(
+            initialValue = 0.55f,
+            targetValue = 1.0f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 420, easing = FastOutSlowInEasing),
+                repeatMode = RepeatMode.Reverse
+            ),
+            label = "dockGutterSnapPulseAlpha"
+        ).value
     } else {
-        Modifier.height(SPLITTER_THICKNESS_DP.dp).fillMaxWidth()
+        1f
+    }
+    val slotModifier = if (horizontal) {
+        Modifier.width(StudioTokens.DockSplitterGap).fillMaxHeight()
+    } else {
+        Modifier.height(StudioTokens.DockSplitterGap).fillMaxWidth()
+    }
+    val hitModifier = if (horizontal) {
+        Modifier.requiredWidth(9.dp).fillMaxHeight()
+    } else {
+        Modifier.requiredHeight(9.dp).fillMaxWidth()
     }
     Box(
-        modifier = modifier
+        modifier = slotModifier
             .onGloballyPositioned { onRegistered(it.boundsInRoot()) }
-            .background(if (dragging) accent.copy(alpha = 0.16f) else Color.Transparent)
-            .pointerInput(horizontal) {
-                detectDragGestures(
-                    onDragStart = { dragging = true },
-                    onDragEnd = { dragging = false; latestOnCommit() },
-                    onDragCancel = { dragging = false; latestOnCommit() },
-                    onDrag = { change, amount ->
-                        change.consume()
-                        latestOnDelta(if (horizontal) amount.x else amount.y)
-                    }
-                )
-            },
+            .zIndex(2f),
         contentAlignment = Alignment.Center
     ) {
         Box(
-            modifier = Modifier
-                .let { if (horizontal) it.width(2.5.dp).height(28.dp) else it.width(28.dp).height(2.5.dp) }
-                .clip(CircleShape)
-                .background(if (dragging) accent.copy(alpha = 0.7f) else p.textMuted.copy(alpha = 0.22f))
-        )
+            modifier = hitModifier
+                .background(
+                    when {
+                        snapCollapsing && !anyCollapsed -> accent.copy(alpha = 0.26f * pulseAlpha)
+                        dragging && !anyCollapsed -> accent.copy(alpha = 0.16f)
+                        else -> Color.Transparent
+                    }
+                )
+                .pointerInput(horizontal, anyCollapsed, expandDragThresholdPx) {
+                    if (anyCollapsed) {
+                        var accum = 0f
+                        var expanded = false
+                        detectDragGestures(
+                            onDragStart = {
+                                dragging = true
+                                accum = 0f
+                                expanded = false
+                            },
+                            onDragEnd = {
+                                dragging = false
+                                accum = 0f
+                                expanded = false
+                            },
+                            onDragCancel = {
+                                dragging = false
+                                accum = 0f
+                                expanded = false
+                            },
+                            onDrag = { change, amount ->
+                                change.consume()
+                                accum += if (horizontal) amount.x else amount.y
+                                if (!expanded) {
+                                    expanded = latestOnCollapsedDrag(accum)
+                                }
+                            }
+                        )
+                    } else {
+                        detectDragGestures(
+                            onDragStart = { dragging = true; latestOnDragStart() },
+                            onDragEnd = { dragging = false; latestOnDragEnd() },
+                            onDragCancel = { dragging = false; latestOnDragCancel() },
+                            onDrag = { change, amount ->
+                                change.consume()
+                                latestOnDelta(if (horizontal) amount.x else amount.y)
+                            }
+                        )
+                    }
+                },
+            contentAlignment = Alignment.Center
+        ) {
+            if (!anyCollapsed) {
+                val handleMod = if (horizontal) {
+                    Modifier.width(if (snapCollapsing) 3.5.dp else 2.dp).height(if (snapCollapsing) 36.dp else 24.dp)
+                } else {
+                    Modifier.width(if (snapCollapsing) 36.dp else 24.dp).height(if (snapCollapsing) 3.5.dp else 2.dp)
+                }
+                Box(
+                    modifier = handleMod
+                        .clip(CircleShape)
+                        .background(
+                            when {
+                                snapCollapsing -> accent.copy(alpha = pulseAlpha)
+                                dragging -> accent.copy(alpha = 0.80f)
+                                else -> p.textMuted.copy(alpha = 0.34f)
+                            }
+                        )
+                )
+            }
+        }
     }
 }
 
@@ -1406,6 +2237,8 @@ private fun DockGutter(
 private fun DockTabGroupView(
     group: DockNode.TabGroup,
     path: String,
+    parentAxis: DockSplitAxis?,
+    isFirstChild: Boolean,
     movers: DockMovers,
     activePanelOverride: DockPanelId?,
     titleOf: (DockPanelId) -> String,
@@ -1435,34 +2268,16 @@ private fun DockTabGroupView(
     onToggleCollapse: () -> Unit = {}
 ) {
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(12.dp)
-    val tabShape = StudioRoundedShape(8.dp)
-    // ==== Tab-switch cost, re-measured on this exact code path (keep-alive already reverted) ====
-    // 1. The switch itself is LOCAL only: `onActivate` writes `localActiveByGroup[path]` and never
-    //    calls `commit(...)` / `onSnapshotChange(...)`, so there is no snapshot copy, no layout
-    //    codec encode, no settings write and no re-layout of the tree. Keep it that way.
-    // 2. That one SnapshotStateMap write still invalidates every `activeByPath[path]` reader,
-    //    because a state map tracks the whole map record rather than a single key, so every
-    //    TabGroup in the tree runs its body once. That floor is cheap: a strip is a few chips.
-    // 3. The REAL residual cost is the CONTENT AREA, i.e. `movers.render(effectiveActive)`:
-    //    with single-active rendering the incoming panel (ArrangementView / PianoRollEditor /
-    //    DeviceRack) is composed from scratch and the outgoing one disposed. That panel-body
-    //    composition dominates the switch, not the tab strip. Keep-alive removed it but let AAP
-    //    SurfaceView GUIs bleed through, so single-active stays; what is safe to remove is the
-    //    extra churn around it:
-    //      * chip callbacks are remembered -> stable identities, `key(panel)` chips can skip;
-    //      * `chipMap` is keyed on `path` ONLY (never on `group.tabs`: a list whose identity
-    //        changes on every structural edit, which needlessly rebuilt the measurement map);
-    //      * every chip's `titleOf(panel)` / `iconOf(panel)` lookup is resolved once per panel
-    //        inside [DockTabChip] instead of on every strip recomposition.
-    // =============================================================================================
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
     val chipMap = remember(path) { mutableStateMapOf<DockPanelId, TabChipBoundsInfo>() }
+    LaunchedEffect(group.tabs) {
+        val valid = group.tabs.toSet()
+        chipMap.keys.filter { it !in valid }.forEach { chipMap.remove(it) }
+    }
     val activePlugin = dockedPlugins.firstOrNull { it.key == activeDockedPluginKey }
     // Local-only active tab so switching is instantaneous (no snapshot/persist churn).
     val effectiveActive = activePanelOverride?.takeIf { it in group.tabs } ?: group.active
 
-    // Live handles: remembered chip lambdas keep a stable identity (so `key(panel)` chips can skip
-    // recomposition) while still always invoking the newest callback instances.
     val latestOnActivate = rememberUpdatedState(onActivate)
     val latestOnDoubleClick = rememberUpdatedState(onDoubleClickTab)
     val latestOnDragStart = rememberUpdatedState(onDragStart)
@@ -1471,188 +2286,168 @@ private fun DockTabGroupView(
     val latestOnDragCancel = rememberUpdatedState(onDragCancel)
     val latestOnRegisterChips = rememberUpdatedState(onRegisterChips)
     val latestTabs = rememberUpdatedState(group.tabs)
-    // Panel independent -> one instance per group, shared by every chip.
     val chipDragDelta: (Offset) -> Unit = remember { { delta: Offset -> latestOnDragDelta.value(delta) } }
     val chipDragEnd: () -> Unit = remember { { latestOnDragEnd.value() } }
     val chipDragCancel: () -> Unit = remember { { latestOnDragCancel.value() } }
 
-    Column(
+    // Collapsed inside a horizontal split -> sleek vertical side rail with rotated tab labels.
+    if (collapsed && parentAxis == DockSplitAxis.HORIZONTAL) {
+        LaunchedEffect(path) {
+            onRegisterChips(path, emptyList())
+        }
+        val railItems = buildList {
+            group.tabs.forEach { panel ->
+                add(
+                    RailTabItem(
+                        key = panel,
+                        title = titleOf(panel),
+                        icon = iconOf(panel),
+                        accent = accent,
+                        active = activePlugin == null && effectiveActive == panel,
+                        onClick = { onActivate(path, panel) }
+                    )
+                )
+            }
+            dockedPlugins.forEach { pWin ->
+                add(
+                    RailTabItem(
+                        key = "docked_plugin:${pWin.key}",
+                        title = pluginTitle(pWin),
+                        icon = pluginIcon,
+                        accent = secondary,
+                        active = activePlugin?.key == pWin.key,
+                        onClick = { onActivatePlugin(pWin.key) }
+                    )
+                )
+            }
+        }
+        DockCollapsedSideRail(
+            path = path,
+            isFirstChild = isFirstChild,
+            items = railItems,
+            borderColor = p.borderHairline,
+            onExpand = onToggleCollapse,
+            onRegisterBounds = onRegisterBounds,
+            onRegisterStripBounds = onRegisterStripBounds
+        )
+        return
+    }
+
+    val headerBg = if (collapsed) {
+        Color.Transparent
+    } else {
+        p.bgPanel.copy(alpha = (p.paneGlassOpacity * 0.65f + 0.22f).coerceIn(0.35f, 0.96f))
+    }
+
+    LiquidGlassBox(
         modifier = Modifier
             .fillMaxSize()
-            .padding(1.dp)
-            .clip(shape)
-            .background(p.bgPanel.copy(alpha = 0.40f))
-            .border(0.6.dp, p.borderHairline, shape)
-            .onGloballyPositioned { coords -> onRegisterBounds(path, coords.boundsInRoot()) }
+            .onGloballyPositioned { coords -> onRegisterBounds(path, coords.boundsInRoot()) },
+        shape = shape,
+        cornerRadiusDp = StudioTokens.RadiusMd,
+        backdrop = LocalStudioAmbientBackdrop.current,
+        tintColor = (if (collapsed) p.bgPanel else p.bgCanvas).copy(alpha = p.paneGlassOpacity.coerceIn(0.25f, 1.0f)),
+        blurRadiusDp = p.paneGlassBlurDp.dp,
+        refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+        dispersionDp = if (p.glassSheenStrength > 0.02f) 0.8.dp else 0.dp,
+        strokeWidth = StudioTokens.BorderHairline,
+        borderColor = p.borderHairline
     ) {
+        Column(modifier = Modifier.fillMaxSize()) {
         DockHeaderBar(
-            modifier = Modifier.onGloballyPositioned { onRegisterStripBounds(path, it.boundsInRoot()) }
+            fillHeight = collapsed,
+            backgroundColor = headerBg,
+            modifier = Modifier
+                .onGloballyPositioned { onRegisterStripBounds(path, it.boundsInRoot()) }
+                .then(if (collapsed) Modifier.clickable(onClick = onToggleCollapse) else Modifier)
         ) {
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
             ) {
                 group.tabs.forEachIndexed { idx, panel ->
                     key(panel) {
-                        // Stable per (path, panel): every one of these used to be a fresh lambda on
-                        // each strip recomposition, which invalidated the chip's parameters.
+                        val title = remember(panel, titleOf) { titleOf(panel) }
+                        val icon = remember(panel, iconOf) { iconOf(panel) }
                         val chipOnActivate: () -> Unit = remember(path, panel) {
                             { latestOnActivate.value(path, panel) }
                         }
-                        val chipOnDoubleClick: () -> Unit = remember(path, panel) {
+                        val chipOnDoubleClick: () -> Unit = remember(panel) {
                             { latestOnDoubleClick.value(panel) }
                         }
                         val chipOnDragStart: (Offset) -> Unit = remember(path, panel) {
                             { pointer: Offset -> latestOnDragStart.value(panel, pointer, path) }
                         }
-                        val chipOnMeasured: (TabChipBoundsInfo) -> Unit = remember(path, panel) {
-                            { info: TabChipBoundsInfo ->
-                                chipMap[panel] = info
+                        val chipOnMeasured: (Offset, Rect) -> Unit = remember(path, panel, idx) {
+                            { _, bounds ->
+                                chipMap[panel] = TabChipBoundsInfo(panel, idx, bounds)
                                 latestOnRegisterChips.value(path, latestTabs.value.mapNotNull { chipMap[it] })
                             }
                         }
-                        DockTabChip(
-                            panel = panel,
-                            index = idx,
-                            titleOf = titleOf,
-                            iconOf = iconOf,
+                        UnifiedDockTabChip(
+                            chipKey = panel,
+                            title = title,
+                            icon = icon,
                             active = activePlugin == null && effectiveActive == panel,
                             accent = accent,
+                            maxTitleWidth = 148.dp,
                             onActivate = chipOnActivate,
                             onDoubleClick = chipOnDoubleClick,
                             onDragStart = chipOnDragStart,
                             onDragDelta = chipDragDelta,
                             onDragEnd = chipDragEnd,
                             onDragCancel = chipDragCancel,
-                            onMeasured = chipOnMeasured
+                            onMeasuredBounds = chipOnMeasured
                         )
                     }
                 }
                 dockedPlugins.forEach { pWin ->
                     key("docked_plugin", pWin.key) {
                         val isPluginActive = activePlugin?.key == pWin.key
-                        var pluginChipRoot by remember { mutableStateOf(Offset.Zero) }
+                        val latestPWin by rememberUpdatedState(pWin)
                         val latestPluginDragStart by rememberUpdatedState(onPluginDragStart)
-                        val latestDragDelta by rememberUpdatedState(onDragDelta)
-                        val latestDragEnd by rememberUpdatedState(onDragEnd)
-                        val latestDragCancel by rememberUpdatedState(onDragCancel)
                         val latestOnActivatePlugin by rememberUpdatedState(onActivatePlugin)
-                        val tabKey = "docked_plugin:${pWin.key}"
-                        Row(
-                            modifier = Modifier
-                                .onGloballyPositioned { pluginChipRoot = it.positionInRoot() }
-                                .height(22.dp)
-                                .clip(tabShape)
-                                .background(if (isPluginActive) secondary.copy(alpha = 0.18f) else p.bgSurface.copy(alpha = 0.7f))
-                                .border(
-                                    width = if (isPluginActive) 0.8.dp else 0.5.dp,
-                                    color = if (isPluginActive) secondary.copy(alpha = 0.5f) else Color.Transparent,
-                                    shape = tabShape
-                                )
-                                .pointerInput(tabKey) {
-                                    // Zero-delay single-tap activation + time-threshold tab drag.
-                                    val holdMs = 220L
-                                    val slopPx = 8.dp.toPx()
-                                    val maxTapMs = (viewConfiguration.longPressTimeoutMillis - 20L).coerceIn(280L, 420L)
-                                    awaitEachGesture {
-                                        val down = awaitFirstDown(requireUnconsumed = false)
-                                        val downTime = android.os.SystemClock.uptimeMillis()
-                                        val downPos = down.position
-                                        var started = false
-                                        var movedBeyondSlop = false
-                                        var lastPos = downPos
-                                        while (true) {
-                                            val ev = awaitPointerEvent(PointerEventPass.Main)
-                                            val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
-                                            val held = android.os.SystemClock.uptimeMillis() - downTime
-                                            val moved = (ch.position - downPos).getDistance()
-                                            if (moved > slopPx) movedBeyondSlop = true
-                                            if (!started) {
-                                                if (held >= holdMs && moved > slopPx) {
-                                                    started = true
-                                                    latestPluginDragStart(pWin, pluginChipRoot + ch.position)
-                                                    lastPos = ch.position
-                                                }
-                                            } else {
-                                                ch.consume()
-                                                val delta = ch.position - lastPos
-                                                lastPos = ch.position
-                                                if (delta != Offset.Zero) latestDragDelta(delta)
-                                            }
-                                            if (!ch.pressed) {
-                                                if (started) {
-                                                    latestDragEnd()
-                                                } else if (!movedBeyondSlop && !ch.isConsumed && held < maxTapMs) {
-                                                    ch.consume()
-                                                    latestOnActivatePlugin(pWin.key)
-                                                }
-                                                break
-                                            }
-                                        }
-                                    }
-                                }
-                                .padding(horizontal = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            Icon(pluginIcon, null, tint = if (isPluginActive) secondary else p.textSecondary, modifier = Modifier.size(11.dp))
-                            Text(
-                                text = pluginTitle(pWin),
-                                color = if (isPluginActive) secondary else p.textSecondary,
-                                fontSize = 10.5.sp,
-                                fontWeight = if (isPluginActive) FontWeight.SemiBold else FontWeight.Normal,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.widthIn(max = 120.dp)
-                            )
-                            Icon(
-                                imageVector = Icons.Default.Close,
-                                contentDescription = null,
-                                tint = p.textMuted,
-                                modifier = Modifier
-                                    .size(13.dp)
-                                    .clickable { onPluginClose(pWin) }
-                            )
-                        }
+                        UnifiedDockTabChip(
+                            chipKey = "docked_plugin:${pWin.key}",
+                            title = pluginTitle(pWin),
+                            icon = pluginIcon,
+                            active = isPluginActive,
+                            accent = secondary,
+                            maxTitleWidth = 120.dp,
+                            showClose = true,
+                            onClose = { onPluginClose(latestPWin) },
+                            onActivate = { latestOnActivatePlugin(latestPWin.key) },
+                            onDragStart = { pointer -> latestPluginDragStart(latestPWin, pointer) },
+                            onDragDelta = chipDragDelta,
+                            onDragEnd = chipDragEnd,
+                            onDragCancel = chipDragCancel
+                        )
                     }
                 }
             }
-            if (activePlugin != null) {
+            if (!collapsed && activePlugin != null) {
                 pluginHeaderActions(activePlugin)
             }
-            // Minimize the whole pane to just this tab strip; tap again to expand.
-            Icon(
-                imageVector = if (collapsed) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
-                contentDescription = if (collapsed) "展开面板" else "折叠到标签栏",
-                tint = p.textMuted,
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(StudioRoundedShape(6.dp))
-                    .clickable { onToggleCollapse() }
-                    .padding(4.dp)
-            )
-            // NOTE: the per-pane "float this panel" button was removed by request
-            // (free-window detaching is still available by dragging the tab out).
+            if (parentAxis != null) {
+                DockHeaderIconButton(
+                    icon = collapseToggleIcon(parentAxis, isFirstChild, collapsed),
+                    contentDescription = if (collapsed) "展开面板" else "折叠面板",
+                    onClick = onToggleCollapse
+                )
+            }
         }
-        // Keep-alive cache for visited NON-PLUGIN core panels inside this group (so switching between
-        // Arrangement / Piano Roll / Library / AI is instant without re-composing heavy trees from
-        // scratch), WHILE keeping AAP plugin content strictly single-active:
-        //  * `activePlugin != null`: only `pluginContentFor(activePlugin)` is composed (and core tabs
-        //    are NOT composed behind it, or vice versa, so AAP SurfaceView GUIs can NEVER bleed through
-        //    on top of other tabs!).
-        //  * `DeviceRack` / `BottomDock` may itself embed an inline AAP SurfaceView when
-        //    `autoEmbedAapGuiInRack` is on; therefore `DEVICE_RACK` and `BOTTOM_DOCK` are NEVER kept
-        //    alive in the background at alpha=0.
-        //  * When switching from a keep-alive core tab to `DEVICE_RACK`/`BOTTOM_DOCK`, keep the other
-        //    visited core tabs composed behind it at alpha=0 (they have no SurfaceView, and `movers`
-        //    can only be invoked once per active panel!), and only unmount keep-alive when a docked
-        //    plugin tab (`activePlugin != null`) is active or a panel leaves `group.tabs`.
+
+        // Keep-alive cache for visited NON-PLUGIN core panels inside this group while keeping
+        // AAP plugin content and DEVICE_RACK / BOTTOM_DOCK strictly single-active so SurfaceViews
+        // can never bleed through on top of other tabs.
         val visitedKeepAliveTabs = remember(path) { mutableStateListOf<DockPanelId>() }
         LaunchedEffect(effectiveActive, group.tabs, activePlugin) {
-            visitedKeepAliveTabs.removeAll { it !in group.tabs || it == DockPanelId.DEVICE_RACK || it == DockPanelId.BOTTOM_DOCK }
+            visitedKeepAliveTabs.removeAll {
+                it !in group.tabs || it == DockPanelId.DEVICE_RACK || it == DockPanelId.BOTTOM_DOCK
+            }
             if (activePlugin == null &&
                 effectiveActive in group.tabs &&
                 effectiveActive != DockPanelId.DEVICE_RACK &&
@@ -1663,88 +2458,121 @@ private fun DockTabGroupView(
             }
         }
         val activeIsSurfaceSafe = effectiveActive != DockPanelId.DEVICE_RACK && effectiveActive != DockPanelId.BOTTOM_DOCK
-        if (!collapsed) Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .background(p.bgCanvas)
-        ) {
-            if (activePlugin != null) {
-                pluginContentFor(activePlugin)
-            } else {
-                val keepAlivePanels = visitedKeepAliveTabs.filter { it in group.tabs }
-                if (!activeIsSurfaceSafe) {
-                    // DEVICE_RACK / BOTTOM_DOCK may contain an inline AAP SurfaceView; render strictly
-                    // single-active without background siblings so nothing competes with the SurfaceView
-                    // and switching back out disposes it cleanly.
-                    key(effectiveActive) {
-                        movers.render(effectiveActive)
-                    }
+        if (!collapsed) {
+            DockHairlineDivider()
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+            ) {
+                if (activePlugin != null) {
+                    pluginContentFor(activePlugin)
                 } else {
-                    keepAlivePanels.forEach { panel ->
-                        key(panel) {
-                            val isShown = panel == effectiveActive
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .then(
-                                        if (isShown) {
-                                            Modifier
-                                        } else {
-                                            Modifier
-                                                .graphicsLayer { alpha = 0f }
-                                                .zIndex(-1f)
-                                                .pointerInput(Unit) {
-                                                    awaitPointerEventScope {
-                                                        while (true) {
-                                                            awaitPointerEvent(PointerEventPass.Initial).changes.forEach { it.consume() }
-                                                        }
-                                                    }
-                                                }
-                                        }
-                                    )
-                            ) {
-                                movers.render(panel, isShown)
-                            }
-                        }
-                    }
-                    if (effectiveActive !in keepAlivePanels) {
+                    val keepAlivePanels = visitedKeepAliveTabs.filter { it in group.tabs }
+                    if (!activeIsSurfaceSafe) {
                         key(effectiveActive) {
                             movers.render(effectiveActive)
+                        }
+                    } else {
+                        keepAlivePanels.forEach { panel ->
+                            key(panel) {
+                                val isShown = panel == effectiveActive
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .then(
+                                            if (isShown) {
+                                                Modifier
+                                            } else {
+                                                Modifier
+                                                    .graphicsLayer { alpha = 0f }
+                                                    .zIndex(-1f)
+                                                    .pointerInput(Unit) {
+                                                        awaitPointerEventScope {
+                                                            while (true) {
+                                                                awaitPointerEvent(PointerEventPass.Initial)
+                                                                    .changes.forEach { it.consume() }
+                                                            }
+                                                        }
+                                                    }
+                                            }
+                                        )
+                                ) {
+                                    movers.render(panel, isShown)
+                                }
+                            }
+                        }
+                        if (effectiveActive !in keepAlivePanels) {
+                            key(effectiveActive) {
+                                movers.render(effectiveActive)
+                            }
                         }
                     }
                 }
             }
         }
+        }
     }
 }
 
-/** Compact tab chip matching the classic Device Rack / Piano Roll tab style. */
+/**
+ * Compact label style for dock tab chips and rotated side-rail labels. Disabling the platform's
+ * extra font padding and trimming/centering the line box keeps the glyphs optically centered
+ * inside the 20dp tab chip instead of being pushed down by Android's default ascent/descent padding.
+ */
+private val DockTabLabelStyle = TextStyle(
+    fontSize = 10.sp,
+    lineHeight = 12.sp,
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both
+    )
+)
+
+/**
+ * Single unified tab chip shared across docked core tabs, docked plugin tabs, dedicated
+ * PluginPane headers, floating core panel windows, and floating plugin window frames.
+ */
 @Composable
-private fun DockTabChip(
-    panel: DockPanelId,
-    index: Int,
-    titleOf: (DockPanelId) -> String,
-    iconOf: (DockPanelId) -> ImageVector,
+private fun UnifiedDockTabChip(
+    chipKey: Any,
+    title: String,
+    icon: ImageVector,
     active: Boolean,
     accent: Color,
-    onActivate: () -> Unit,
-    onDoubleClick: () -> Unit = {},
-    onDragStart: (Offset) -> Unit,
-    onDragDelta: (Offset) -> Unit,
-    onDragEnd: () -> Unit,
-    onDragCancel: () -> Unit,
-    onMeasured: (TabChipBoundsInfo) -> Unit
+    maxTitleWidth: Dp = 144.dp,
+    showClose: Boolean = false,
+    onClose: (() -> Unit)? = null,
+    onActivate: (() -> Unit)? = null,
+    onDoubleClick: (() -> Unit)? = null,
+    dragHoldMs: Long = 220L,
+    immediateDrag: Boolean = false,
+    onDragStart: (Offset) -> Unit = {},
+    onDragDelta: (Offset) -> Unit = {},
+    onDragEnd: () -> Unit = {},
+    onDragCancel: () -> Unit = {},
+    onMeasuredBounds: ((positionInRoot: Offset, boundsInRoot: Rect) -> Unit)? = null
 ) {
     val p = LocalStudioPalette.current
+    val animSpeed = LocalAnimationSpeed.current
+    val chipShape = StudioRoundedShape(StudioTokens.RadiusSm)
     var chipRoot by remember { mutableStateOf(Offset.Zero) }
-    val chipShape = StudioRoundedShape(8.dp)
-    val bgAlpha by animateFloatAsState(if (active) 0.16f else 0.05f, tween(120), label = "dockTabBg")
+    var pressed by remember(chipKey) { mutableStateOf(false) }
+
+    val targetBgAlpha = when {
+        active && pressed -> 0.28f
+        active -> 0.16f
+        pressed -> 0.14f
+        else -> 0.0f
+    }
+    val bgAlpha by animateFloatAsState(
+        targetValue = targetBgAlpha,
+        animationSpec = tween(StudioMotion.durationMs(120, animSpeed)),
+        label = "unifiedDockTabBg"
+    )
+    val bgColor = if (active || pressed) accent.copy(alpha = bgAlpha) else p.bgSurface.copy(alpha = 0.58f)
     val fg = if (active) accent else p.textSecondary
-    // A title may be assembled by string concatenation in `titleOf`; resolve it once per panel
-    // (and only again if the lookup itself changes) instead of on every strip recomposition.
-    val title = remember(panel, titleOf) { titleOf(panel) }
-    val icon = remember(panel, iconOf) { iconOf(panel) }
 
     val latestOnActivate by rememberUpdatedState(onActivate)
     val latestOnDoubleClick by rememberUpdatedState(onDoubleClick)
@@ -1752,40 +2580,43 @@ private fun DockTabChip(
     val latestOnDragDelta by rememberUpdatedState(onDragDelta)
     val latestOnDragEnd by rememberUpdatedState(onDragEnd)
     val latestOnDragCancel by rememberUpdatedState(onDragCancel)
+    var lastTapMs by remember(chipKey) { mutableLongStateOf(0L) }
 
-    var lastTapMs by remember(panel) { mutableLongStateOf(0L) }
-
-    Row(
-        modifier = Modifier
-            .onGloballyPositioned { coords ->
-                chipRoot = coords.positionInRoot()
-                onMeasured(TabChipBoundsInfo(panel, index, coords.boundsInRoot()))
-            }
-            .height(22.dp)
-            .clip(chipShape)
-            .background(if (active) accent.copy(alpha = bgAlpha) else p.bgSurface.copy(alpha = 0.7f))
-            .border(
-                width = if (active) 0.8.dp else 0.5.dp,
-                color = if (active) accent.copy(alpha = 0.45f) else Color.Transparent,
-                shape = chipShape
+    val gestureModifier = if (immediateDrag) {
+        Modifier.pointerInput(chipKey) {
+            detectDragGestures(
+                onDragStart = { offset ->
+                    pressed = true
+                    latestOnDragStart(chipRoot + offset)
+                },
+                onDragEnd = {
+                    pressed = false
+                    latestOnDragEnd()
+                },
+                onDragCancel = {
+                    pressed = false
+                    latestOnDragCancel()
+                },
+                onDrag = { change, amount ->
+                    change.consume()
+                    latestOnDragDelta(amount)
+                }
             )
-            .pointerInput(panel) {
-                // Zero-delay single-tap activation + time-threshold tab drag:
-                //  - Do NOT use detectTapGestures(onDoubleTap = ...) because Compose waits ~300ms
-                //    before firing onTap, making tab switching feel sluggish.
-                //  - Instead, fire onActivate() immediately on finger-up and trigger onDoubleClick()
-                //    if a second clean tap arrives within 320ms.
-                //  - A quick horizontal swipe lets the strip scroll; holding >=220ms + move starts drag.
-                val holdMs = 220L
-                val slopPx = 8.dp.toPx()
-                val maxTapMs = (viewConfiguration.longPressTimeoutMillis - 20L).coerceIn(280L, 420L)
-                awaitEachGesture {
-                    val down = awaitFirstDown(requireUnconsumed = false)
-                    val downTime = android.os.SystemClock.uptimeMillis()
-                    val downPos = down.position
-                    var started = false
-                    var movedBeyondSlop = false
-                    var lastPos = downPos
+        }
+    } else {
+        Modifier.pointerInput(chipKey, dragHoldMs) {
+            // Zero-delay single-tap activation + hold-then-move drag (never blocks strip scrolling).
+            val slopPx = 8.dp.toPx()
+            val maxTapMs = (viewConfiguration.longPressTimeoutMillis - 20L).coerceIn(280L, 420L)
+            awaitEachGesture {
+                val down = awaitFirstDown(requireUnconsumed = false)
+                val downTime = android.os.SystemClock.uptimeMillis()
+                val downPos = down.position
+                var started = false
+                var movedBeyondSlop = false
+                var lastPos = downPos
+                pressed = true
+                try {
                     while (true) {
                         val ev = awaitPointerEvent(PointerEventPass.Main)
                         val ch = ev.changes.firstOrNull { it.id == down.id } ?: break
@@ -1793,12 +2624,8 @@ private fun DockTabChip(
                         val moved = (ch.position - downPos).getDistance()
                         if (moved > slopPx) movedBeyondSlop = true
                         if (!started) {
-                            if (held >= holdMs && moved > slopPx) {
+                            if (held >= dragHoldMs && moved > slopPx) {
                                 started = true
-                                // Anchor the drag at the LIVE finger position: by the time the hold
-                                // threshold is reached the finger has already travelled away from
-                                // `downPos`, and anchoring there made the ghost/drop point trail the
-                                // finger by exactly that launch distance (worse the faster you start).
                                 latestOnDragStart(chipRoot + ch.position)
                                 lastPos = ch.position
                             }
@@ -1814,10 +2641,10 @@ private fun DockTabChip(
                             } else if (!movedBeyondSlop && !ch.isConsumed && held < maxTapMs) {
                                 ch.consume()
                                 val now = android.os.SystemClock.uptimeMillis()
-                                latestOnActivate()
-                                if (now - lastTapMs in 1L..320L) {
+                                latestOnActivate?.invoke()
+                                if (latestOnDoubleClick != null && now - lastTapMs in 1L..320L) {
                                     lastTapMs = 0L
-                                    latestOnDoubleClick()
+                                    latestOnDoubleClick?.invoke()
                                 } else {
                                     lastTapMs = now
                                 }
@@ -1825,22 +2652,56 @@ private fun DockTabChip(
                             break
                         }
                     }
+                } finally {
+                    pressed = false
                 }
             }
-            .padding(horizontal = 8.dp),
+        }
+    }
+
+    Row(
+        modifier = Modifier
+            .onGloballyPositioned { coords ->
+                val pos = coords.positionInRoot()
+                chipRoot = pos
+                onMeasuredBounds?.invoke(pos, coords.boundsInRoot())
+            }
+            .height(StudioTokens.DockTabHeight)
+            .clip(chipShape)
+            .background(bgColor)
+            .border(
+                width = StudioTokens.BorderHairline,
+                color = if (active) accent.copy(alpha = 0.50f) else Color.Transparent,
+                shape = chipShape
+            )
+            .then(gestureModifier)
+            .padding(start = StudioTokens.SpaceSm, end = if (showClose) StudioTokens.SpaceXs else StudioTokens.SpaceSm)
+            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(5.dp)
+        horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs, Alignment.CenterHorizontally)
     ) {
         Icon(imageVector = icon, contentDescription = null, tint = fg, modifier = Modifier.size(11.dp))
         Text(
             text = title,
             color = fg,
-            fontSize = 10.5.sp,
+            style = DockTabLabelStyle,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.widthIn(max = 150.dp)
+            modifier = Modifier.widthIn(max = maxTitleWidth)
         )
+        if (showClose && onClose != null) {
+            Icon(
+                imageVector = Icons.Default.Close,
+                contentDescription = "关闭",
+                tint = p.textMuted,
+                modifier = Modifier
+                    .size(13.dp)
+                    .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                    .clickable(onClick = onClose)
+                    .padding(1.dp)
+            )
+        }
     }
 }
 
@@ -1850,6 +2711,8 @@ private fun DockFloatingPanel(
     window: DockFloatingWindow,
     windowIndex: Int,
     hostSize: IntSize,
+    backdrop: StudioBackdropState? = null,
+    isFocused: Boolean = false,
     titleOf: (DockPanelId) -> String,
     iconOf: (DockPanelId) -> ImageVector,
     content: @Composable () -> Unit,
@@ -1867,9 +2730,7 @@ private fun DockFloatingPanel(
 ) {
     val p = LocalStudioPalette.current
     val density = LocalDensity.current
-    val shape = StudioRoundedShape(12.dp)
-    // Keyed on `windowIndex` ONLY: keying this on `window.tabs` (a list whose identity changes on
-    // every structural edit) rebuilt the chip measurement map for nothing.
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
     val chipMap = remember(windowIndex) { mutableStateMapOf<DockPanelId, TabChipBoundsInfo>() }
     val latestTabs = rememberUpdatedState(window.tabs)
     LaunchedEffect(window.tabs) {
@@ -1903,8 +2764,6 @@ private fun DockFloatingPanel(
         if (window.heightDp != sizeH) sizeH = window.heightDp
     }
 
-    // Live handles + stable chip callbacks (same reasoning as in DockTabGroupView): remembered
-    // lambda instances keep `key(panel)` chips skippable while still calling the newest callbacks.
     val latestOnActivateTab = rememberUpdatedState(onActivateTab)
     val latestOnTabDragStart = rememberUpdatedState(onTabDragStart)
     val latestOnTabDragDelta = rememberUpdatedState(onTabDragDelta)
@@ -1917,18 +2776,15 @@ private fun DockFloatingPanel(
     val chipOnDragEnd: () -> Unit = remember { { latestOnTabDragEnd.value() } }
     val chipOnDragCancel: () -> Unit = remember { { latestOnTabDragCancel.value() } }
 
-    Box(
+    val floatingTint = p.bgFloating.copy(alpha = p.bgFloating.alpha.coerceAtLeast(0.84f))
+    val shadowElevation = if (isFocused) 14.dp else 8.dp
+    LiquidGlassBox(
         modifier = Modifier
-            // Plain layout offset driven by the real dp position: every drag frame moves the window
-            // itself (posX/posY), exactly like the original simple implementation.
             .offset { IntOffset(with(density) { posX.dp.toPx() }.roundToInt(), with(density) { posY.dp.toPx() }.roundToInt()) }
             .width(sizeW.coerceAtMost(maxWindowWidthDp).dp)
             .height(sizeH.dp)
             .zIndex(window.zIndex.toFloat())
-            .shadow(16.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
-            .clip(shape)
-            .background(p.bgElevated)
-            .border(1.dp, p.accentPrimary.copy(alpha = 0.38f), shape)
+            .shadow(shadowElevation, shape, ambientColor = Color.Black, spotColor = Color.Black)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -1936,14 +2792,22 @@ private fun DockFloatingPanel(
                         if (event.type == PointerEventType.Press) onFocus()
                     }
                 }
-            }
+            },
+        shape = shape,
+        cornerRadiusDp = StudioTokens.RadiusMd,
+        backdrop = backdrop,
+        tintColor = floatingTint,
+        blurRadiusDp = 24.dp,
+        refractionDp = 8.dp,
+        dispersionDp = 1.2.dp,
+        strokeWidth = StudioTokens.BorderHairline,
+        borderColor = p.borderSubtle
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             DockHeaderBar(
+                backgroundColor = Color.Transparent,
                 modifier = Modifier
                     .onGloballyPositioned { onRegisterStripBounds(it.boundsInRoot()) }
-                    // Whole-title-bar move: blank header pixels (outside the tab chips and the
-                    // fullscreen button) drag the window; the chips/button keep consuming their own.
                     .then(
                         rememberHeaderWindowDrag(
                             key = windowIndex,
@@ -1953,10 +2817,10 @@ private fun DockFloatingPanel(
                             onMoveToOriginPx = { originPx ->
                                 val rawX = with(density) { originPx.x.toDp().value }
                                 val rawY = with(density) { originPx.y.toDp().value }
-                                val hostWDp = with(density) { hostSize.width.toDp().value }.coerceAtLeast(sizeW)
-                                val hostHDp = with(density) { hostSize.height.toDp().value }.coerceAtLeast(sizeH)
-                                posX = rawX.coerceIn(0f, (hostWDp - 72f).coerceAtLeast(0f))
-                                posY = rawY.coerceIn(0f, (hostHDp - 40f).coerceAtLeast(0f))
+                                val hostWDpNow = with(density) { hostSize.width.toDp().value }.coerceAtLeast(sizeW)
+                                val hostHDpNow = with(density) { hostSize.height.toDp().value }.coerceAtLeast(sizeH)
+                                posX = rawX.coerceIn(0f, (hostWDpNow - 72f).coerceAtLeast(0f))
+                                posY = rawY.coerceIn(0f, (hostHDpNow - 40f).coerceAtLeast(0f))
                             },
                             onDragEnd = {
                                 val (sx, sy) = snapPosition(posX, posY, sizeW, sizeH)
@@ -1967,11 +2831,6 @@ private fun DockFloatingPanel(
                         )
                     )
             ) {
-                // Full-width strip container + CONTENT-SIZED scrollable chip row: the empty space to
-                // the right of the last chip must belong to the title bar (not to the scrollable Row),
-                // otherwise `horizontalScroll` - whose canDrag only excludes the mouse, even when
-                // there is nothing to scroll - would swallow every touch drag started there and the
-                // window would never move.
                 Row(
                     modifier = Modifier.weight(1f),
                     verticalAlignment = Alignment.CenterVertically
@@ -1981,63 +2840,61 @@ private fun DockFloatingPanel(
                             .weight(1f, fill = false)
                             .horizontalScroll(rememberScrollState()),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
                     ) {
                         window.tabs.forEachIndexed { idx, panel ->
                             key(panel) {
-                                // Stable per panel: these were fresh lambdas on every recomposition.
+                                val title = remember(panel, titleOf) { titleOf(panel) }
+                                val icon = remember(panel, iconOf) { iconOf(panel) }
                                 val chipOnActivate: () -> Unit = remember(panel) {
                                     { latestOnActivateTab.value(panel) }
                                 }
                                 val chipOnDragStart: (Offset) -> Unit = remember(panel) {
                                     { pointer: Offset -> latestOnTabDragStart.value(panel, pointer) }
                                 }
-                                val chipOnMeasured: (TabChipBoundsInfo) -> Unit = remember(panel) {
-                                    { info: TabChipBoundsInfo ->
-                                        chipMap[panel] = info
+                                val chipOnMeasured: (Offset, Rect) -> Unit = remember(panel, idx) {
+                                    { _, bounds ->
+                                        chipMap[panel] = TabChipBoundsInfo(panel, idx, bounds)
                                         latestOnRegisterChips.value(latestTabs.value.mapNotNull { chipMap[it] })
                                     }
                                 }
-                                DockTabChip(
-                                    panel = panel,
-                                    index = idx,
-                                    titleOf = titleOf,
-                                    iconOf = iconOf,
+                                UnifiedDockTabChip(
+                                    chipKey = panel,
+                                    title = title,
+                                    icon = icon,
                                     active = window.active == panel,
                                     accent = p.accentPrimary,
+                                    maxTitleWidth = 148.dp,
                                     onActivate = chipOnActivate,
                                     onDoubleClick = chipOnDockBack,
                                     onDragStart = chipOnDragStart,
                                     onDragDelta = chipOnDragDelta,
                                     onDragEnd = chipOnDragEnd,
                                     onDragCancel = chipOnDragCancel,
-                                    onMeasured = chipOnMeasured
+                                    onMeasuredBounds = chipOnMeasured
                                 )
                             }
                         }
                     }
                 }
-                Icon(
-                    imageVector = Icons.Default.Fullscreen,
-                    contentDescription = null,
-                    tint = p.textMuted,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(StudioRoundedShape(5.dp))
-                        .clickable { onDockBack() }
-                        .padding(4.dp)
+                DockHeaderIconButton(
+                    icon = Icons.Default.Fullscreen,
+                    contentDescription = "停靠回工作区",
+                    onClick = onDockBack
                 )
             }
+            DockHairlineDivider()
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(p.bgCanvas)
             ) {
                 content()
             }
         }
+        // Aligned cleanly to bottom-right (fixes historical top-left overlap bug).
         DockResizeGrip(
+            modifier = Modifier.align(Alignment.BottomEnd),
             onResize = { dx, dy ->
                 val maxH = with(density) { hostSize.height.toDp().value }
                 sizeW = (sizeW + dx).coerceIn(minFloatingW, maxWindowWidthDp)
@@ -2048,11 +2905,13 @@ private fun DockFloatingPanel(
     }
 }
 
-/** AAP plugin GUI window rendered with the unified single-row tab bar chrome + draggable tab to dock + unoccluded resize grip. */
+/** AAP plugin GUI window rendered with unified single-row tab bar chrome and unoccluded resize grip. */
 @Composable
 private fun DockPluginWindowFrame(
     window: DockPluginWindow,
     hostSize: IntSize,
+    backdrop: StudioBackdropState? = null,
+    isFocused: Boolean = false,
     title: String,
     icon: ImageVector,
     snapPosition: (Float, Float, Float, Float) -> Pair<Float, Float>,
@@ -2068,16 +2927,13 @@ private fun DockPluginWindowFrame(
 ) {
     val p = LocalStudioPalette.current
     val density = LocalDensity.current
-    val shape = StudioRoundedShape(12.dp)
-    val tabShape = StudioRoundedShape(8.dp)
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
+    val pluginAccent = p.accentPluginAap
 
     var posX by remember(window.key) { mutableFloatStateOf(window.xDp) }
     var posY by remember(window.key) { mutableFloatStateOf(window.yDp) }
     var sizeW by remember(window.key) { mutableFloatStateOf(window.widthDp) }
     var sizeH by remember(window.key) { mutableFloatStateOf(window.heightDp) }
-    // A re-summoned plugin window may carry a width far wider than the host should show: cap it at
-    // 80% of the host width, never below MIN_FLOATING_W_DP. `hostSize` is IntSize.Zero on the very
-    // first frame, and `coerceAtLeast` is what keeps that 0f cap from crushing the window to minimum.
     val maxWindowWidthDp = (with(density) { hostSize.width.toDp().value } * 0.8f)
         .coerceAtLeast(MIN_FLOATING_W_DP)
     LaunchedEffect(window.xDp, window.yDp, window.widthDp, window.heightDp) {
@@ -2088,19 +2944,16 @@ private fun DockPluginWindowFrame(
         if (window.heightDp != sizeH) sizeH = window.heightDp
     }
 
-    var pluginTabRoot by remember { mutableStateOf(Offset.Zero) }
     val latestTabDragStart by rememberUpdatedState(onTabDragStart)
     val latestTabDragDelta by rememberUpdatedState(onTabDragDelta)
     val latestTabDragEnd by rememberUpdatedState(onTabDragEnd)
     val latestTabDragCancel by rememberUpdatedState(onTabDragCancel)
 
-    Box(
+    val floatingTint = p.bgFloating.copy(alpha = p.bgFloating.alpha.coerceAtLeast(0.84f))
+    val shadowElevation = if (isFocused) 14.dp else 8.dp
+    LiquidGlassBox(
         modifier = Modifier
-            // Plain placement offset driven by the real dp position: a drag frame writes posX/posY,
-            // exactly like the original simple implementation. (A `graphicsLayer` translation is not
-            // used here on purpose: this frame hosts an AAP plugin's native GUI, a real SurfaceView
-            // that is laid out by the View system and does not follow Compose render-node /
-            // `graphicsLayer` transforms, so it would be left behind while only the chrome moved.)
+            // Plain placement offset so native AAP SurfaceView follows the frame 1:1.
             .offset {
                 IntOffset(
                     with(density) { posX.dp.toPx() }.roundToInt(),
@@ -2110,10 +2963,7 @@ private fun DockPluginWindowFrame(
             .width(sizeW.coerceAtMost(maxWindowWidthDp).dp)
             .height(sizeH.dp)
             .zIndex(window.zIndex.toFloat())
-            .shadow(18.dp, shape, ambientColor = Color.Black, spotColor = Color.Black)
-            .clip(shape)
-            .background(p.bgElevated)
-            .border(1.dp, p.accentSecondary.copy(alpha = 0.45f), shape)
+            .shadow(shadowElevation, shape, ambientColor = Color.Black, spotColor = Color.Black)
             .pointerInput(window.key) {
                 awaitPointerEventScope {
                     while (true) {
@@ -2121,98 +2971,80 @@ private fun DockPluginWindowFrame(
                         if (event.type == PointerEventType.Press) onFocus()
                     }
                 }
-            }
+            },
+        shape = shape,
+        cornerRadiusDp = StudioTokens.RadiusMd,
+        backdrop = backdrop,
+        tintColor = floatingTint,
+        blurRadiusDp = 24.dp,
+        refractionDp = 8.dp,
+        dispersionDp = 1.2.dp,
+        strokeWidth = StudioTokens.BorderHairline,
+        borderColor = p.borderSubtle
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             DockHeaderBar(
-                modifier = Modifier
-                    // Whole-title-bar move: the Spacer / gaps between the tab, the header actions and
-                    // the close button all drag the window; the tab and the buttons keep their gestures.
-                    .then(
-                        rememberHeaderWindowDrag(
-                            key = window.key,
-                            getWindowOriginPx = {
-                                with(density) { Offset(posX.dp.toPx(), posY.dp.toPx()) }
-                            },
-                            onMoveToOriginPx = { originPx ->
-                                val rawX = with(density) { originPx.x.toDp().value }
-                                val rawY = with(density) { originPx.y.toDp().value }
-                                val hostWDp = with(density) { hostSize.width.toDp().value }.coerceAtLeast(sizeW)
-                                val hostHDp = with(density) { hostSize.height.toDp().value }.coerceAtLeast(sizeH)
-                                posX = rawX.coerceIn(0f, (hostWDp - 72f).coerceAtLeast(0f))
-                                posY = rawY.coerceIn(0f, (hostHDp - 40f).coerceAtLeast(0f))
-                            },
-                            onDragEnd = {
-                                val (sx, sy) = snapPosition(posX, posY, sizeW, sizeH)
-                                posX = sx
-                                posY = sy
-                                onCommit(sx, sy, sizeW, sizeH)
-                            }
-                        )
-                    )
-            ) {
-                // Draggable plugin tab chip: drag onto any workspace pane tab strip to dock/merge!
-                Row(
-                    modifier = Modifier
-                        .onGloballyPositioned { pluginTabRoot = it.positionInRoot() }
-                        .height(22.dp)
-                        .clip(tabShape)
-                        .background(p.accentSecondary.copy(alpha = 0.16f))
-                        .border(0.8.dp, p.accentSecondary.copy(alpha = 0.45f), tabShape)
-                        .pointerInput(window.key) {
-                            detectDragGestures(
-                                onDragStart = { offset -> latestTabDragStart(pluginTabRoot + offset) },
-                                onDragEnd = { latestTabDragEnd() },
-                                onDragCancel = { latestTabDragCancel() },
-                                onDrag = { change, amount ->
-                                    change.consume()
-                                    latestTabDragDelta(amount)
-                                }
-                            )
+                backgroundColor = Color.Transparent,
+                modifier = Modifier.then(
+                    rememberHeaderWindowDrag(
+                        key = window.key,
+                        getWindowOriginPx = {
+                            with(density) { Offset(posX.dp.toPx(), posY.dp.toPx()) }
+                        },
+                        onMoveToOriginPx = { originPx ->
+                            val rawX = with(density) { originPx.x.toDp().value }
+                            val rawY = with(density) { originPx.y.toDp().value }
+                            val hostWDpNow = with(density) { hostSize.width.toDp().value }.coerceAtLeast(sizeW)
+                            val hostHDpNow = with(density) { hostSize.height.toDp().value }.coerceAtLeast(sizeH)
+                            posX = rawX.coerceIn(0f, (hostWDpNow - 72f).coerceAtLeast(0f))
+                            posY = rawY.coerceIn(0f, (hostHDpNow - 40f).coerceAtLeast(0f))
+                        },
+                        onDragEnd = {
+                            val (sx, sy) = snapPosition(posX, posY, sizeW, sizeH)
+                            posX = sx
+                            posY = sy
+                            onCommit(sx, sy, sizeW, sizeH)
                         }
-                        .padding(horizontal = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(5.dp)
-                ) {
-                    Icon(icon, null, tint = p.accentSecondary, modifier = Modifier.size(11.dp))
-                    Text(
-                        text = title,
-                        color = p.accentSecondary,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.widthIn(max = 130.dp)
                     )
-                }
+                )
+            ) {
+                UnifiedDockTabChip(
+                    chipKey = window.key,
+                    title = title,
+                    icon = icon,
+                    active = true,
+                    accent = pluginAccent,
+                    maxTitleWidth = 130.dp,
+                    immediateDrag = true,
+                    onDragStart = { pointer -> latestTabDragStart(pointer) },
+                    onDragDelta = { latestTabDragDelta(it) },
+                    onDragEnd = { latestTabDragEnd() },
+                    onDragCancel = { latestTabDragCancel() }
+                )
                 Spacer(modifier = Modifier.weight(1f))
                 headerActions()
-                Icon(
-                    imageVector = Icons.Default.Close,
-                    contentDescription = null,
-                    tint = p.textMuted,
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(StudioRoundedShape(5.dp))
-                        .clickable { onClose() }
-                        .padding(4.dp)
+                DockHeaderIconButton(
+                    icon = Icons.Default.Close,
+                    contentDescription = "关闭插件窗口",
+                    onClick = onClose
                 )
             }
+            DockHairlineDivider()
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .background(Color(0xFF0C0E13))
+                    .background(p.bgDeepest)
             ) {
                 content()
             }
+            DockHairlineDivider()
             // Dedicated 16dp bottom footer strip strictly OUTSIDE the SurfaceView region so
-            // AudioPluginSurfaceView's `setZOrderOnTop(true)` never occludes the bottom-right resize grip!
+            // AudioPluginSurfaceView's `setZOrderOnTop(true)` never occludes the resize grip.
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(16.dp)
-                    .background(p.bgPanel),
+                    .height(16.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 Spacer(modifier = Modifier.weight(1f))
@@ -2332,29 +3164,29 @@ private fun DockDragGhost(
     accent: Color
 ) {
     val p = LocalStudioPalette.current
+    val ghostShape = StudioRoundedShape(StudioTokens.RadiusSm)
     val x = pointer.x - hostOrigin.x
     val y = pointer.y - hostOrigin.y
     Box(
         modifier = Modifier
             .offset { IntOffset(x.roundToInt(), y.roundToInt()) }
             .zIndex(999f)
-            // Center the ghost directly above the finger tip so there is no bottom-right offset drift
             .graphicsLayer {
                 translationX = -size.width * 0.5f
                 translationY = -size.height * 0.5f
             }
-            .shadow(10.dp, StudioRoundedShape(8.dp))
-            .clip(StudioRoundedShape(8.dp))
-            .background(p.bgFloating.copy(alpha = 0.96f))
-            .border(1.dp, accent.copy(alpha = 0.85f), StudioRoundedShape(8.dp))
-            .padding(horizontal = 8.dp, vertical = 4.dp)
+            .shadow(10.dp, ghostShape, ambientColor = Color.Black, spotColor = Color.Black)
+            .clip(ghostShape)
+            .background(p.surfaceOverlay)
+            .border(StudioTokens.BorderFocus, accent.copy(alpha = 0.85f), ghostShape)
+            .padding(horizontal = StudioTokens.SpaceMd, vertical = StudioTokens.SpaceXs)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
             Icon(Icons.Default.DragIndicator, null, tint = accent, modifier = Modifier.size(11.dp))
             Text(
                 text = label,
                 color = p.textPrimary,
-                fontSize = 10.5.sp,
+                fontSize = 10.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,

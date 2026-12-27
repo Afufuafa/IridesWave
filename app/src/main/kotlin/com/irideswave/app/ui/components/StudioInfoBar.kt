@@ -17,7 +17,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.PlatformTextStyle
@@ -31,6 +30,7 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioTokens
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -136,31 +136,25 @@ fun StudioInfoBar(
         else -> p.accentPlay
     }
 
-    val barShape = StudioRoundedShape(14.dp)
-    val chipShape = StudioRoundedShape(10.dp)
-    val glassFill = Brush.verticalGradient(
-        colors = listOf(
-            p.bgElevated.copy(alpha = if (p.isLight) 0.90f else 0.78f),
-            p.bgPanel.copy(alpha = if (p.isLight) 0.95f else 0.90f)
-        )
-    )
+    val barShape = StudioRoundedShape(StudioTokens.RadiusMd)
+    val chipShape = StudioRoundedShape(StudioTokens.RadiusSm)
 
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .height(28.dp)
-            .shadow(if (p.isLight) 4.dp else 8.dp, barShape, ambientColor = Color.Black.copy(alpha = 0.25f))
+            .height(24.dp)
+            .shadow(if (p.isLight) 2.dp else 4.dp, barShape, ambientColor = Color.Black.copy(alpha = 0.20f))
             .clip(barShape)
-            .background(glassFill)
-            .glassBorder(barShape)
-            .padding(start = 10.dp, end = 6.dp),
+            .background(p.bgPanel)
+            .glassBorder(barShape, strokeWidth = StudioTokens.BorderHairline)
+            .padding(start = 8.dp, end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
         Row(
             modifier = Modifier.weight(1f),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             if (!activeTaskLabel.isNullOrBlank()) {
                 val taskColor = activeTaskAccent ?: p.accentPrimary
@@ -225,18 +219,18 @@ fun StudioInfoBar(
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
             Row(
                 modifier = Modifier
-                    .width(68.dp)
-                    .height(20.dp)
+                    .widthIn(min = 66.dp)
+                    .height(18.dp)
                     .clip(chipShape)
                     .background(p.bgSurface.copy(alpha = if (p.isLight) 0.82f else 0.72f))
-                    .glassBorder(chipShape, strokeWidth = 0.5.dp)
-                    .padding(horizontal = 7.dp),
+                    .glassBorder(chipShape, strokeWidth = StudioTokens.BorderHairline)
+                    .padding(horizontal = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Box(
                     modifier = Modifier
@@ -264,13 +258,13 @@ fun StudioInfoBar(
 
             Row(
                 modifier = Modifier
-                    .height(20.dp)
+                    .height(18.dp)
                     .clip(chipShape)
                     .background(p.bgSurface.copy(alpha = if (p.isLight) 0.82f else 0.72f))
-                    .glassBorder(chipShape, strokeWidth = 0.5.dp)
-                    .padding(horizontal = 8.dp),
+                    .glassBorder(chipShape, strokeWidth = StudioTokens.BorderHairline)
+                    .padding(horizontal = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                horizontalArrangement = Arrangement.spacedBy(5.dp)
             ) {
                 Box(
                     modifier = Modifier

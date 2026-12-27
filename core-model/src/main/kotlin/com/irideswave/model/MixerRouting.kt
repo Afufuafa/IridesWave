@@ -45,7 +45,9 @@ data class MixRoute(val output: String? = null, val sends: List<MixSend> = empty
 data class MixBus(
     val id: String, val name: String, val kind: MixBusKind, val route: MixRoute = MixRoute(),
     val volume: Float = 1f, val pan: Float = 0f, val muted: Boolean = false, val solo: Boolean = false,
-    val devices: List<DeviceModel> = emptyList()
+    val devices: List<DeviceModel> = emptyList(),
+    val colorHex: Long = 0xFFA296D4L,
+    val collapsed: Boolean = false
 )
 
 object MixerRouting {
@@ -108,7 +110,9 @@ object MixerRouting {
                 pan = g.pan,
                 muted = g.muted,
                 solo = g.solo,
-                devices = g.devices.filter { it.backend == DeviceBackend.BUILTIN_FX }.sortedBy { it.slotIndex }
+                devices = g.devices.filter { it.backend == DeviceBackend.BUILTIN_FX }.sortedBy { it.slotIndex },
+                colorHex = g.colorHex,
+                collapsed = g.groupCollapsed
             )
         }
         val tracks = project.tracks.filterNot { it.isGroupTrack }.map { t ->

@@ -17,7 +17,7 @@ data class ProjectDecodeReport(
 object ProjectSerializer {
 
     const val CURRENT_SCHEMA_VERSION = 8
-    const val APP_VERSION_TAG = "0.5.0dev56"
+    const val APP_VERSION_TAG = "0.5.0"
     private const val MAX_PERSISTED_HISTORY_ENTRIES = 24
 
     private val KNOWN_PROJECT_ROOT_KEYS = setOf(
@@ -76,7 +76,8 @@ object ProjectSerializer {
             if (i > 0) append(",")
             append("{\"id\":${jsonStr(bus.id)},\"name\":${jsonStr(bus.name)},\"kind\":${jsonStr(bus.kind.name)},")
             append("\"route\":${routeJson(bus.route)},\"volume\":${bus.volume},\"pan\":${bus.pan},")
-            append("\"muted\":${bus.muted},\"solo\":${bus.solo},\"devices\":[")
+            append("\"muted\":${bus.muted},\"solo\":${bus.solo},")
+            append("\"colorHex\":${bus.colorHex},\"collapsed\":${bus.collapsed},\"devices\":[")
             appendDeviceItems(bus.devices); append("]}")
         }
         append("],\"tracks\":[")
@@ -558,7 +559,8 @@ object ProjectSerializer {
             val b = item as Map<*, *>
             MixBus(b["id"] as String, b["name"] as String, MixBusKind.valueOf(b["kind"] as String),
                 decodeRoute(b["route"]), b["volume"].asFloat(1f), b["pan"].asFloat(0f),
-                b["muted"].asBool(false), b["solo"].asBool(false), decodeDevices(b["devices"]))
+                b["muted"].asBool(false), b["solo"].asBool(false), decodeDevices(b["devices"]),
+                b["colorHex"].asLong(0xFFA296D4L), b["collapsed"].asBool(false))
         }
         require(MixerRouting.orderedBuses(buses, tracks.map { it.mixRoute }) != null) { "Invalid mixer routing" }
         val unknownExts = LinkedHashMap<String, String>()
@@ -675,8 +677,25 @@ object ProjectSerializer {
         append("\"useDynamicMonetColor\":${s.useDynamicMonetColor},")
         if (s.customAccentColorHex != null) append("\"customAccentColorHex\":${s.customAccentColorHex},")
         append("\"glassOpacity\":${s.glassOpacity},")
+        append("\"glassGlowIntensity\":${s.glassGlowIntensity},")
         append("\"cornerRadiusScale\":${s.cornerRadiusScale},")
         append("\"surfaceContrast\":${s.surfaceContrast},")
+        append("\"surfaceTintHue\":${s.surfaceTintHue},")
+        append("\"surfaceTintStrength\":${s.surfaceTintStrength},")
+        append("\"surfaceWarmth\":${s.surfaceWarmth},")
+        append("\"surfaceBrightness\":${s.surfaceBrightness},")
+        append("\"accentSaturation\":${s.accentSaturation},")
+        if (s.customSecondaryAccentHex != null) append("\"customSecondaryAccentHex\":${s.customSecondaryAccentHex},")
+        append("\"backdropPreset\":${jsonStr(s.backdropPreset.name)},")
+        append("\"customBackdropColor1Hex\":${s.customBackdropColor1Hex},")
+        append("\"customBackdropColor2Hex\":${s.customBackdropColor2Hex},")
+        append("\"customBackdropImagePath\":${jsonStr(s.customBackdropImagePath)},")
+        append("\"backdropDimOpacity\":${s.backdropDimOpacity},")
+        append("\"backdropBlurDp\":${s.backdropBlurDp},")
+        append("\"backdropSaturation\":${s.backdropSaturation},")
+        append("\"backdropScale\":${s.backdropScale},")
+        append("\"paneGlassOpacity\":${s.paneGlassOpacity},")
+        append("\"paneGlassBlurDp\":${s.paneGlassBlurDp},")
         append("\"uiScale\":${s.uiScale},")
         append("\"uiButtonScale\":${s.uiButtonScale},")
         append("\"uiSpacingScale\":${s.uiSpacingScale},")
@@ -874,8 +893,27 @@ object ProjectSerializer {
             useDynamicMonetColor = m["useDynamicMonetColor"].asBool(false),
             customAccentColorHex = (m["customAccentColorHex"] as? Number)?.toLong(),
             glassOpacity = m["glassOpacity"].asFloat(0.88f).coerceIn(0.55f, 1.0f),
-            cornerRadiusScale = m["cornerRadiusScale"].asFloat(1.0f).coerceIn(0.40f, 1.40f),
-            surfaceContrast = m["surfaceContrast"].asFloat(1.0f).coerceIn(0.80f, 1.25f),
+            glassGlowIntensity = m["glassGlowIntensity"].asFloat(0.38f).coerceIn(0.0f, 1.0f),
+            cornerRadiusScale = m["cornerRadiusScale"].asFloat(1.0f).coerceIn(0.0f, 1.50f),
+            surfaceContrast = m["surfaceContrast"].asFloat(1.0f).coerceIn(0.60f, 1.50f),
+            surfaceTintHue = m["surfaceTintHue"].asFloat(-1f).let { h ->
+                if (!h.isFinite() || h < 0f) -1f else h.coerceIn(0f, 360f)
+            },
+            surfaceTintStrength = m["surfaceTintStrength"].asFloat(0.0f).coerceIn(0f, 1.0f),
+            surfaceWarmth = m["surfaceWarmth"].asFloat(0.0f).coerceIn(-1.0f, 1.0f),
+            surfaceBrightness = m["surfaceBrightness"].asFloat(0.0f).coerceIn(-0.25f, 0.25f),
+            accentSaturation = m["accentSaturation"].asFloat(1.0f).coerceIn(0.35f, 1.45f),
+            customSecondaryAccentHex = (m["customSecondaryAccentHex"] as? Number)?.toLong(),
+            backdropPreset = runCatching { WorkspaceBackdropPreset.valueOf(m["backdropPreset"] as String) }.getOrDefault(WorkspaceBackdropPreset.AURORA_SOFT),
+            customBackdropColor1Hex = m["customBackdropColor1Hex"].asLong(0xFF1D2842L),
+            customBackdropColor2Hex = m["customBackdropColor2Hex"].asLong(0xFF13151FL),
+            customBackdropImagePath = (m["customBackdropImagePath"] as? String) ?: "",
+            backdropDimOpacity = m["backdropDimOpacity"].asFloat(0.45f).coerceIn(0.0f, 0.85f),
+            backdropBlurDp = m["backdropBlurDp"].asFloat(0f).coerceIn(0f, 36f),
+            backdropSaturation = m["backdropSaturation"].asFloat(1.0f).coerceIn(0.0f, 1.6f),
+            backdropScale = m["backdropScale"].asFloat(1.0f).coerceIn(1.0f, 1.4f),
+            paneGlassOpacity = m["paneGlassOpacity"].asFloat(0.84f).coerceIn(0.25f, 1.0f),
+            paneGlassBlurDp = m["paneGlassBlurDp"].asFloat(16f).coerceIn(0f, 32f),
             uiScale = m["uiScale"].asFloat(1.0f).coerceIn(0.60f, 1.25f),
             uiButtonScale = m["uiButtonScale"].asFloat(1.0f).coerceIn(0.70f, 1.20f),
             uiSpacingScale = m["uiSpacingScale"].asFloat(1.0f).coerceIn(0.60f, 1.20f),

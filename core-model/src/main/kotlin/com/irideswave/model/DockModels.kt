@@ -66,7 +66,9 @@ sealed class DockNode {
 
     data class TabGroup(
         val tabs: List<DockPanelId>,
-        val active: DockPanelId
+        val active: DockPanelId,
+        /** When true only the tab strip stays visible and the group's content is minimized. */
+        val collapsed: Boolean = false
     ) : DockNode() {
         init {
             require(tabs.isNotEmpty()) { "TabGroup must contain at least one panel" }
@@ -158,10 +160,10 @@ data class DockLayoutPreset(
  */
 object DockTreeOps {
 
-    const val MIN_RATIO = 0.12f
-    const val MAX_RATIO = 0.88f
+    const val MIN_RATIO = 0.06f
+    const val MAX_RATIO = 0.94f
 
-    fun clampRatio(raw: Float): Float = raw.coerceIn(MIN_RATIO, MAX_RATIO)
+    fun clampRatio(raw: Float): Float = if (raw.isNaN()) 0.5f else raw.coerceIn(MIN_RATIO, MAX_RATIO)
 
     fun childPath(parent: String, index: Int): String =
         if (parent.isEmpty()) index.toString() else "$parent$index"
@@ -325,6 +327,40 @@ object DockTreeOps {
             current = if (ch == '0') split.first else split.second
         }
         return current as? DockNode.TabGroup
+    }
+
+    /**
+     * Finds the first [DockNode.TabGroup] in render order that hosts any of [panels] and returns
+     * its path inside [root] together with the group itself, or `null` when none matches.
+     */
+    fun findDockedGroupPath(root: DockNode, panels: Set<DockPanelId>): Pair<String, DockNode.TabGroup>? {
+        if (panels.isEmpty()) return null
+        for (path in groupPaths(root)) {
+            val group = groupAt(root, path) ?: continue
+            if (group.tabs.any { it in panels }) return path to group
+        }
+        return null
+    }
+
+    /**
+     * Sets the [DockNode.TabGroup.collapsed] flag of the group at [path]. When expanding with a
+     * non-null [activatePanel] that lives in the group's tabs, that panel also becomes active.
+     */
+    fun setGroupCollapsed(
+        snapshot: DockSnapshot,
+        path: String,
+        collapsed: Boolean,
+        activatePanel: DockPanelId? = null
+    ): DockSnapshot {
+        val group = groupAt(snapshot.root, path) ?: return snapshot
+        val nextActive = if (!collapsed && activatePanel != null && activatePanel in group.tabs) {
+            activatePanel
+        } else {
+            group.active
+        }
+        if (group.collapsed == collapsed && group.active == nextActive) return snapshot
+        val updated = group.copy(collapsed = collapsed, active = nextActive)
+        return snapshot.copy(root = replaceGroup(snapshot.root, path, updated))
     }
 
     /** Removes [panel] from every group / floating list. Returns `null` if the tree becomes empty. */
@@ -868,7 +904,7 @@ object DockTreeOps {
 /**
  * Compact, human readable codec for [DockSnapshot].
  *
- * Group : `T{panel1,panel2}#{activeIndex}`
+ * Group : `T{panel1,panel2}#{activeIndex}` (trailing `!` marks a collapsed group)
  * Split : `S{H|V}{ratio3f}[{first}][{second}]`
  * Float : appended after `|F:` as `PANEL,x,y,w,h,z;...`
  */
@@ -930,6 +966,7 @@ object DockLayoutCodec {
             node.tabs.joinTo(this, ",") { it.name }
             append('#')
             append(node.tabs.indexOf(node.active).coerceAtLeast(0))
+            if (node.collapsed) append('!')
         }
         is DockNode.Split -> buildString {
             append('S')
@@ -1028,7 +1065,9 @@ object DockLayoutCodec {
                     cursor++
                 }
                 val activeIndex = digits.toString().toIntOrNull()?.coerceIn(0, tabs.lastIndex) ?: 0
-                DockNode.TabGroup(tabs, tabs[activeIndex]) to cursor
+                val collapsed = text.getOrNull(cursor) == '!'
+                if (collapsed) cursor++
+                DockNode.TabGroup(tabs, tabs[activeIndex], collapsed) to cursor
             }
             'S' -> {
                 val axis = when (text.getOrNull(1)) {

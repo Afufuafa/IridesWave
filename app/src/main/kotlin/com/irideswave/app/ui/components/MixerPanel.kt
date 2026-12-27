@@ -15,14 +15,19 @@ import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.ArrowDropDown
+import androidx.compose.material.icons.filled.ClearAll
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderCopy
 import androidx.compose.material.icons.filled.GraphicEq
+import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.Piano
 import androidx.compose.material.icons.filled.RecordVoiceOver
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
@@ -48,9 +53,12 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInRoot
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
@@ -62,6 +70,7 @@ import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.roundedShape
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.app.ui.theme.uiButton
 import com.irideswave.app.ui.theme.uiSpacing
 import com.irideswave.model.*
@@ -168,6 +177,14 @@ private val builtinFx: List<String> = with(DemoProjectFactory) {
         BUILTIN_FILTER_PLUGIN_ID, BUILTIN_CHORUS_PLUGIN_ID, BUILTIN_DRIVE_PLUGIN_ID)
 }
 
+private val MixerCompactTextStyle = TextStyle(
+    platformStyle = PlatformTextStyle(includeFontPadding = false),
+    lineHeightStyle = LineHeightStyle(
+        alignment = LineHeightStyle.Alignment.Center,
+        trim = LineHeightStyle.Trim.Both
+    )
+)
+
 @Composable
 internal fun MixPill(text: String, active: Boolean = false, onClick: () -> Unit) {
     val p = LocalStudioPalette.current
@@ -182,7 +199,15 @@ internal fun MixPill(text: String, active: Boolean = false, onClick: () -> Unit)
             .padding(horizontal = uiSpacing(9.dp)),
         contentAlignment = Alignment.Center
     ) {
-        Text(text, color = if (active) p.textPrimary else p.textSecondary, fontSize = 11.sp, fontWeight = FontWeight.Medium, maxLines = 1)
+        Text(
+            text = text,
+            color = if (active) p.textPrimary else p.textSecondary,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            style = MixerCompactTextStyle,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 
@@ -235,7 +260,7 @@ private fun MixKnob(
     LaunchedEffect(value) { if (!dragging) draft = value }
     val shown = if (dragging) draft else value
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(caption, color = p.textMuted, fontSize = 7.sp, fontWeight = FontWeight.Medium, maxLines = 1, letterSpacing = 0.3.sp)
+        Text(caption, color = p.textMuted, fontSize = 8.5.sp, fontWeight = FontWeight.Medium, maxLines = 1, letterSpacing = 0.2.sp)
         Box(
             modifier = Modifier
                 .size(knobSize)
@@ -432,7 +457,7 @@ private fun MixerFader(
                     Offset(grooveLeft, capY), Size(trackW, bottom - capY), CornerRadius(trackW / 2f))
             }
             // Scale: ticks hug the groove, numbers sit left of them, 0 dB is the bright reference.
-            labelPaint.textSize = 7.5.sp.toPx()
+            labelPaint.textSize = 8.5.sp.toPx()
             val tickRight = grooveLeft - 5.dp.toPx()
             val labelRight = tickRight - 12.dp.toPx()
             val unityY = yOfDb(0f)
@@ -515,9 +540,9 @@ private fun MixerMeter(meters: State<FloatArray>, channel: Int, modifier: Modifi
 @Composable
 private fun StripSection(title: String, content: @Composable ColumnScope.() -> Unit) {
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(8.dp)
+    val shape = StudioRoundedShape(StudioTokens.RadiusSm)
     Column(
-        modifier = Modifier.fillMaxWidth().clip(shape).background(p.bgDeepest.copy(alpha = 0.32f)).padding(4.dp),
+        modifier = Modifier.fillMaxWidth().clip(shape).background(p.bgDeepest.copy(alpha = 0.32f)).padding(StudioTokens.SpaceXs),
         verticalArrangement = Arrangement.spacedBy(3.dp)
     ) {
         Text(title, color = p.textMuted, fontSize = 8.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1)
@@ -573,7 +598,7 @@ private fun ChannelStrip(
             .clip(shape)
             .background(
                 if (selected) strip.color.copy(alpha = if (p.isLight) 0.14f else 0.13f)
-                else p.bgCanvas.copy(alpha = if (p.isLight) 0.7f else 0.55f)
+                else p.bgPanel.copy(alpha = (p.bgPanel.alpha * 0.62f).coerceIn(0.32f, 0.94f))
             )
             .onGloballyPositioned { onBounds(it.boundsInRoot()) }
             .border(
@@ -589,7 +614,7 @@ private fun ChannelStrip(
                 },
                 shape = shape
             )
-            .padding(horizontal = 6.dp, vertical = 6.dp)
+            .padding(horizontal = StudioTokens.SpaceSm, vertical = StudioTokens.SpaceXs)
     ) {
         // Buses and Master are marked by a thin accent line, never by a filled card, so tapping the
         // header again really clears the selection highlight.
@@ -603,10 +628,10 @@ private fun ChannelStrip(
             Spacer(Modifier.width(4.dp))
             Text(strip.name, color = p.textPrimary, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f))
             if (scBadge) {
-                Text("SC", color = if (scGr < -0.15f) p.accentAmber else p.textMuted, fontSize = 7.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text("SC", color = if (scGr < -0.15f) p.accentAmber else p.textMuted, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                 Spacer(Modifier.width(3.dp))
             }
-            if (strip.badge.isNotEmpty()) Text(strip.badge, color = if (strip.kind == StripKind.TRACK) p.textMuted else strip.color, fontSize = 8.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+            if (strip.badge.isNotEmpty()) Text(strip.badge, color = if (strip.kind == StripKind.TRACK) p.textMuted else strip.color, fontSize = 8.5.sp, fontWeight = FontWeight.Bold, maxLines = 1)
             Box(Modifier.size(28.dp).clickable { onOpenSettings() }, contentAlignment = Alignment.Center) {
                 Icon(Icons.Default.Tune, s.mixerInserts, tint = p.textMuted, modifier = Modifier.size(15.dp))
             }
@@ -1252,6 +1277,8 @@ internal fun MixerPanel(
         meters.value = FloatArray(0)
     }
     var settingsFor by remember { mutableStateOf<String?>(null) }
+    var compactBusMenuOpen by remember { mutableStateOf(false) }
+    val isZh = s.cancel == "取消"
 
     // Native meter slots follow the same topological order the engine compiled from this snapshot.
     val ordered = remember(project.mixBuses, project.tracks) {
@@ -1282,7 +1309,7 @@ internal fun MixerPanel(
             t.devices.filter { it.backend == DeviceBackend.BUILTIN_FX }.sortedBy { it.slotIndex }, t.index, icon, tint, tag)
     } + project.mixBuses.map { b ->
         val group = b.kind == MixBusKind.GROUP
-        val color = if (group) p.accentSecondary else p.accentAmber
+        val color = if (group) Color(b.colorHex.toInt()) else p.accentAmber
         Strip(b.id, b.name, color, if (group) StripKind.GROUP else StripKind.RETURN, b.route, b.volume, b.pan, b.muted, b.solo,
             b.devices.sortedBy { it.slotIndex }, project.tracks.size + busIndex.getOrElse(b.id) { 0 },
             if (group) Icons.Default.FolderCopy else Icons.Default.Tune, color, if (group) s.mixerKindGroup else s.mixerKindReturn)
@@ -1290,32 +1317,176 @@ internal fun MixerPanel(
     val master = Strip("master", s.mixerMaster, p.accentPrimary, StripKind.MASTER, MixRoute(), project.masterVolume, 0f, false, false,
         project.masterInserts.sortedBy { it.slotIndex }, project.tracks.size + project.mixBuses.size,
         Icons.Default.GraphicEq, p.accentPrimary, s.mixerKindMaster)
+    val defaultGroupColors = listOf(0xFFA296D4L, 0xFF5FA8D3L, 0xFF6BC9A3L, 0xFFE5A461L, 0xFFD97C98L, 0xFF7D9ADBL)
     fun addBus(kind: MixBusKind) {
         val base = if (kind == MixBusKind.GROUP) s.mixerKindGroup else s.mixerKindReturn
-        val bus = MixBus(UUID.randomUUID().toString(), "$base ${project.mixBuses.count { it.kind == kind } + 1}", kind)
+        val existingCount = project.mixBuses.count { it.kind == kind }
+        val bus = MixBus(
+            id = UUID.randomUUID().toString(),
+            name = "$base ${existingCount + 1}",
+            kind = kind,
+            colorHex = if (kind == MixBusKind.GROUP) defaultGroupColors[existingCount % defaultGroupColors.size] else 0xFFD9A05BL,
+            collapsed = false
+        )
         onEdit(project.copy(mixBuses = project.mixBuses + bus), "Add $base")
         onSelectStrip(bus.id)
     }
 
-    val containerShape = p.roundedShape(18.dp)
-    BoxWithConstraints(modifier.fillMaxSize().clip(containerShape).background(p.bgPanel).glassBorder(containerShape)) {
+    BoxWithConstraints(modifier.fillMaxSize().background(Color.Transparent)) {
+        val availW = maxWidth
+        val isCompactHeader = availW < 540.dp
+        val isTinyHeader = availW < 340.dp
+        val hasAnySolo = project.tracks.any { it.solo } || project.mixBuses.any { it.solo }
+        val channelBadgeLabel = if (isZh) "${strips.size} 轨" else "${strips.size} CH"
         Column(Modifier.fillMaxSize()) {
             Row(
-                Modifier.fillMaxWidth().background(p.bgPanel).padding(horizontal = uiSpacing(8.dp), vertical = uiSpacing(6.dp)),
+                Modifier.fillMaxWidth()
+                    .background(p.bgPanel.copy(alpha = (p.bgPanel.alpha * 0.72f).coerceIn(0.32f, 0.90f)))
+                    .padding(
+                        horizontal = uiSpacing(if (isCompactHeader) StudioTokens.SpaceXs else StudioTokens.SpaceSm),
+                        vertical = uiSpacing(StudioTokens.SpaceXs)
+                    ),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
+                horizontalArrangement = Arrangement.spacedBy(uiSpacing(if (isCompactHeader) StudioTokens.SpaceXs else StudioTokens.SpaceSm))
             ) {
-                MixPill(s.mixerAddGroup) { addBus(MixBusKind.GROUP) }
-                MixPill(s.mixerAddReturn) { addBus(MixBusKind.RETURN) }
+                // High-priority left channel count badge
+                Box(
+                    modifier = Modifier
+                        .height(uiButton(24.dp))
+                        .clip(StudioRoundedShape(12.dp))
+                        .background(p.bgSurface.copy(alpha = 0.65f))
+                        .padding(horizontal = uiSpacing(if (isTinyHeader) 6.dp else 8.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = if (isTinyHeader) "${strips.size}" else channelBadgeLabel,
+                        color = p.textMuted,
+                        fontFamily = FontFamily.Monospace,
+                        fontSize = 10.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        style = MixerCompactTextStyle,
+                        maxLines = 1
+                    )
+                }
+                if (!isCompactHeader) {
+                    MixPill(s.mixerAddGroup) { addBus(MixBusKind.GROUP) }
+                    MixPill(s.mixerAddReturn) { addBus(MixBusKind.RETURN) }
+                } else {
+                    Box {
+                        val pillShape = StudioRoundedShape(13.dp)
+                        Row(
+                            modifier = Modifier
+                                .height(uiButton(26.dp))
+                                .clip(pillShape)
+                                .background(
+                                    if (compactBusMenuOpen) p.accentPrimary.copy(alpha = 0.22f)
+                                    else p.bgSurface.copy(alpha = 0.85f)
+                                )
+                                .glassBorder(pillShape)
+                                .clickable { compactBusMenuOpen = true }
+                                .padding(horizontal = uiSpacing(if (isTinyHeader) 6.dp else 8.dp)),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (isTinyHeader) Icons.Default.MoreHoriz else Icons.Default.Add,
+                                contentDescription = if (isZh) "添加总线" else "Add Bus",
+                                tint = if (compactBusMenuOpen) p.accentPrimary else p.textSecondary,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            if (!isTinyHeader) {
+                                Text(
+                                    text = if (isZh) "总线" else "Bus",
+                                    color = if (compactBusMenuOpen) p.textPrimary else p.textSecondary,
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    style = MixerCompactTextStyle,
+                                    maxLines = 1
+                                )
+                                Icon(
+                                    imageVector = Icons.Default.ArrowDropDown,
+                                    contentDescription = null,
+                                    tint = if (compactBusMenuOpen) p.accentPrimary else p.textMuted,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
+                        }
+                        StudioDropdownMenu(
+                            expanded = compactBusMenuOpen,
+                            onDismissRequest = { compactBusMenuOpen = false }
+                        ) {
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.mixerAddGroup,
+                                        color = p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        style = MixerCompactTextStyle,
+                                        maxLines = 1
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.FolderCopy, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp))
+                                },
+                                onClick = { compactBusMenuOpen = false; addBus(MixBusKind.GROUP) }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        s.mixerAddReturn,
+                                        color = p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        style = MixerCompactTextStyle,
+                                        maxLines = 1
+                                    )
+                                },
+                                leadingIcon = {
+                                    Icon(Icons.Default.Tune, null, tint = p.accentAmber, modifier = Modifier.size(16.dp))
+                                },
+                                onClick = { compactBusMenuOpen = false; addBus(MixBusKind.RETURN) }
+                            )
+                            if (hasAnySolo && availW < 400.dp) {
+                                HorizontalDivider(color = p.borderHairline)
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            s.mixerClearSolo,
+                                            color = p.accentPrimary,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MixerCompactTextStyle,
+                                            maxLines = 1
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(Icons.Default.ClearAll, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp))
+                                    },
+                                    onClick = {
+                                        compactBusMenuOpen = false
+                                        onEdit(
+                                            project.copy(
+                                                tracks = project.tracks.map { it.copy(solo = false) },
+                                                mixBuses = project.mixBuses.map { it.copy(solo = false) }
+                                            ),
+                                            "Clear solo"
+                                        )
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.weight(1f))
                 headerActions()
-                if (project.tracks.any { it.solo } || project.mixBuses.any { it.solo }) {
+                if (hasAnySolo && availW >= 400.dp) {
                     MixPill(s.mixerClearSolo, active = true) {
                         onEdit(project.copy(tracks = project.tracks.map { it.copy(solo = false) }, mixBuses = project.mixBuses.map { it.copy(solo = false) }), "Clear solo")
                     }
                 }
             }
-            Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
+            Box(Modifier.fillMaxWidth().height(StudioTokens.BorderHairline).background(p.borderHairline))
             BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
             val stripHeight = (maxHeight - 4.dp).coerceAtLeast(236.dp)
             Row(Modifier.fillMaxSize()) {
@@ -1326,8 +1497,8 @@ internal fun MixerPanel(
                 } else {
                     LazyRow(
                         modifier = Modifier.weight(1f).fillMaxHeight(),
-                        contentPadding = PaddingValues(horizontal = uiSpacing(8.dp)),
-                        horizontalArrangement = Arrangement.spacedBy(uiSpacing(6.dp))
+                        contentPadding = PaddingValues(horizontal = uiSpacing(StudioTokens.SpaceSm)),
+                        horizontalArrangement = Arrangement.spacedBy(uiSpacing(StudioTokens.SpaceXs))
                     ) {
                         items(strips, key = { it.id }) { strip ->
                             ChannelStrip(project, strip, meters, stripHeight, selectedStripId == strip.id, previewGain, previewPan, previewSend, onEdit,
@@ -1339,14 +1510,14 @@ internal fun MixerPanel(
                         }
                     }
                 }
-                Spacer(Modifier.width(uiSpacing(6.dp)))
+                Spacer(Modifier.width(uiSpacing(StudioTokens.SpaceXs)))
                 ChannelStrip(project, master, meters, stripHeight, selectedStripId == master.id, previewGain, previewPan, previewSend, onEdit,
                     onBusParam, pollGainReduction, onDetectorListen,
                     dropHighlighted = dropStripId == master.id,
                     onBounds = { rect -> onStripHit(MixerStripHit(master.id, false, -1, rect)) },
                     onSelect = { onSelectStrip(if (selectedStripId == master.id) null else master.id) },
                     onOpenSettings = { settingsFor = master.id })
-                Spacer(Modifier.width(uiSpacing(8.dp)))
+                Spacer(Modifier.width(uiSpacing(StudioTokens.SpaceSm)))
             }
             }
         }

@@ -32,6 +32,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
@@ -43,10 +44,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
@@ -54,6 +58,7 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.model.AppLanguage
 import com.irideswave.model.ClipDoubleTapAction
 import com.irideswave.model.DemoProjectFactory
@@ -66,6 +71,7 @@ import com.irideswave.model.PluginNoteKeys
 import com.irideswave.model.ProjectFolder
 import com.irideswave.model.ResourceCategory
 import com.irideswave.model.ResourceItem
+import com.irideswave.model.ReverbPresetCatalog
 import com.irideswave.model.SavedProjectMeta
 import com.irideswave.model.SoundFontCatalog
 import com.irideswave.model.SoundFontCategory
@@ -82,6 +88,8 @@ private fun formatPreviewMs(ms: Int): String {
     val sec = totalSec % 60
     return "%d:%02d".format(m, sec)
 }
+
+private fun Color.toHexLong(): Long = toArgb().toLong() and 0xFFFFFFFFL
 
 private val LIBRARY_COLOR_SWATCHES = listOf(
     0xFF879ED1L, // Morandi Blue
@@ -231,7 +239,7 @@ fun ResourceBrowserPanel(
 
     // Build all non-project resource items with per-item custom colors applied
     val allItems = remember(
-        s, discoveredAapPlugins, discoveredClapPlugins, discoveredLanPlugins,
+        s, p, isZhUi, discoveredAapPlugins, discoveredClapPlugins, discoveredLanPlugins,
         vocalVoicebanks, importedAudioFiles, resourceCustomColors, importedSoundFonts
     ) {
         val list = mutableListOf<ResourceItem>()
@@ -275,7 +283,7 @@ fun ResourceBrowserPanel(
                         name = preset.name,
                         subtitle = "${font.displayName} · ${if (preset.bank >= 128) "鼓组" else "音色"} ${preset.program}",
                         category = ResourceCategory.INSTRUMENTS,
-                        accentHex = col(id, if (preset.bank >= 128) 0xFFC8929A else 0xFFCBB590),
+                        accentHex = col(id, if (preset.bank >= 128) p.accentVocal.toHexLong() else p.accentAmber.toHexLong()),
                         builtinInstrumentId = DemoProjectFactory.BUILTIN_SOUNDFONT_PLUGIN_ID,
                         soundFontBank = preset.bank,
                         soundFontProgram = preset.program,
@@ -312,14 +320,53 @@ fun ResourceBrowserPanel(
             )
         }
 
-        // 3. Built-in Insert Audio Effects (7 real C++ DSP FX)
-        list.add(ResourceItem("fx_builtin_filter", s.fxFilterTitle, "LP / HP / BP · SVF", ResourceCategory.EFFECTS, col("fx_builtin_filter", 0xFF879ED1L), fxPluginId = DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID))
-        list.add(ResourceItem("fx_builtin_eq3", s.fxEq3Title, "Low / Mid / High · EQ", ResourceCategory.EFFECTS, col("fx_builtin_eq3", 0xFF7FA8B4L), fxPluginId = DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID))
-        list.add(ResourceItem("fx_builtin_comp", s.fxCompTitle, "Stereo VCA Dynamics", ResourceCategory.EFFECTS, col("fx_builtin_comp", 0xFFCBB590L), fxPluginId = DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID))
-        list.add(ResourceItem("fx_builtin_chorus", s.fxChorusTitle, "Stereo BBD Modulator", ResourceCategory.EFFECTS, col("fx_builtin_chorus", 0xFF88A89BL), fxPluginId = DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID))
-        list.add(ResourceItem("fx_builtin_drive", s.fxDriveTitle, "Tube Sat & Lo-Fi Crush", ResourceCategory.EFFECTS, col("fx_builtin_drive", 0xFFC8929AL), fxPluginId = DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID))
-        list.add(ResourceItem("fx_builtin_reverb", s.fxReverbTitle, "Stereo Reverb · Insert", ResourceCategory.EFFECTS, col("fx_builtin_reverb", 0xFF88A89BL), fxPluginId = DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID))
-        list.add(ResourceItem("fx_builtin_delay", s.fxDelayTitle, "Ping-Pong · Insert", ResourceCategory.EFFECTS, col("fx_builtin_delay", 0xFFA596C4L), fxPluginId = DemoProjectFactory.BUILTIN_DELAY_PLUGIN_ID))
+        // 3. Built-in Insert Audio Effects (21 real C++ DSP FX)
+        list.add(ResourceItem("fx_builtin_filter", s.fxFilterTitle, "LP / HP / BP · SVF", ResourceCategory.EFFECTS, col("fx_builtin_filter", p.accentFx.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_eq3", s.fxEq3Title, "Low / Mid / High · EQ", ResourceCategory.EFFECTS, col("fx_builtin_eq3", p.accentFx.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_eq8", if (isZhUi) "专业均衡 Pro EQ 8" else "Pro EQ 8", if (isZhUi) "6段参量均衡 · 高低切" else "6-Band Parametric · HP/LP Cut", ResourceCategory.EFFECTS, col("fx_builtin_eq8", p.accentFx.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_autofilter", if (isZhUi) "自动滤波 Auto Filter" else "Auto Filter", if (isZhUi) "LFO+包络多模滤波" else "LFO + Env Multi-Mode Filter", ResourceCategory.EFFECTS, col("fx_builtin_autofilter", p.accentSynth.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_comp", s.fxCompTitle, "Stereo VCA Dynamics", ResourceCategory.EFFECTS, col("fx_builtin_comp", p.accentAmber.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_gate", if (isZhUi) "噪声门 Noise Gate" else "Noise Gate", if (isZhUi) "迟滞噪声门/扩展器" else "Hysteresis Gate / Expander", ResourceCategory.EFFECTS, col("fx_builtin_gate", p.accentPluginClap.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_limiter", if (isZhUi) "母带限幅 Limiter" else "Mastering Limiter", if (isZhUi) "前瞻母带硬限+软削波" else "Lookahead Brickwall + Soft Clip", ResourceCategory.EFFECTS, col("fx_builtin_limiter", p.accentArm.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_ott", if (isZhUi) "三段压缩 OTT" else "OTT Multiband", if (isZhUi) "三段双向动态压缩" else "3-Band Up/Down Dynamics", ResourceCategory.EFFECTS, col("fx_builtin_ott", p.accentNeural.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_drive", s.fxDriveTitle, "Tube Sat & Lo-Fi Crush", ResourceCategory.EFFECTS, col("fx_builtin_drive", p.accentArm.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_vinyl", if (isZhUi) "黑胶磁带 Tape & Vinyl" else "Tape & Vinyl Lo-Fi", if (isZhUi) "磁带饱和+抖颤+黑胶爆豆" else "Tape Sat · Wow/Flut · Crackle", ResourceCategory.EFFECTS, col("fx_builtin_vinyl", p.accentLanBridge.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_chorus", s.fxChorusTitle, "Stereo BBD Modulator", ResourceCategory.EFFECTS, col("fx_builtin_chorus", p.accentPlay.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_phaser", if (isZhUi) "喷射移相" else "Jet Phaser", "All-Pass Sweep · Phaser", ResourceCategory.EFFECTS, col("fx_builtin_phaser", p.accentNeural.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_flanger", if (isZhUi) "磁带镶边" else "Tape Flanger", "Metallic Comb · Flanger", ResourceCategory.EFFECTS, col("fx_builtin_flanger", p.accentPluginClap.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_tremolo", if (isZhUi) "自动声像颤音" else "Auto-Pan & Tremolo", "Stereo LFO · Tremolo", ResourceCategory.EFFECTS, col("fx_builtin_tremolo", p.accentLanBridge.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_reverb", s.fxReverbTitle, "Stereo Reverb · Insert", ResourceCategory.EFFECTS, col("fx_builtin_reverb", p.accentSecondary.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_plate", if (isZhUi) "金属板混响" else "Studio Plate", if (isZhUi) "EMT 密度金属板 · 空间" else "EMT Dense Plate · Space", ResourceCategory.EFFECTS, col("fx_builtin_plate", p.accentAmber.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_spring", if (isZhUi) "复古弹簧" else "Vintage Spring", if (isZhUi) "色散螺旋弹簧槽 · 复古" else "Dispersive Coil Tank · Space", ResourceCategory.EFFECTS, col("fx_builtin_spring", p.accentLanBridge.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_fdn", if (isZhUi) "云雾混响" else "Cloud FDN Reverb", if (isZhUi) "8路星云穹顶扩散 · 空间" else "8-Ch Diffusion Cloud · Space", ResourceCategory.EFFECTS, col("fx_builtin_fdn", p.accentSynth.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_shimmer", if (isZhUi) "辉光混响" else "Shimmer Reverb", "Octave Pitch Halo · Space", ResourceCategory.EFFECTS, col("fx_builtin_shimmer", p.accentPluginAap.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_delay", s.fxDelayTitle, "Ping-Pong · Insert", ResourceCategory.EFFECTS, col("fx_builtin_delay", p.accentPluginClap.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_DELAY_PLUGIN_ID))
+        list.add(ResourceItem("fx_builtin_widener", if (isZhUi) "立体声扩宽" else "Stereo Imager", "M/S Width · Bass Mono", ResourceCategory.EFFECTS, col("fx_builtin_widener", p.accentFx.toHexLong()), fxPluginId = DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID))
+
+        // 3b. Curated Reverb Presets (21 one-click / drag-to-track presets across all 5 reverbs)
+        ReverbPresetCatalog.allPresets.forEach { spec ->
+            val itemId = "fx_preset_${spec.id}"
+            val displayName = if (isZhUi) spec.nameZh else spec.nameEn
+            val accentLong = when (spec.pluginId) {
+                DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID -> p.accentAmber.toHexLong()
+                DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID -> p.accentLanBridge.toHexLong()
+                DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID -> p.accentSynth.toHexLong()
+                DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID -> p.accentPluginAap.toHexLong()
+                else -> p.accentSecondary.toHexLong()
+            }
+            list.add(
+                ResourceItem(
+                    id = itemId,
+                    name = displayName,
+                    subtitle = if (isZhUi) spec.subtitleZh else spec.subtitleEn,
+                    category = ResourceCategory.EFFECTS,
+                    accentHex = col(itemId, accentLong),
+                    fxPluginId = spec.pluginId,
+                    fxPresetParams = spec.paramValues,
+                    fxPresetName = displayName
+                )
+            )
+        }
 
         // 4. OpenUtau Vocal Voicebanks
         vocalVoicebanks.forEach { vb ->
@@ -350,7 +397,7 @@ fun ResourceBrowserPanel(
                     name = clap.displayName,
                     subtitle = "CLAP 1.2 · ${if (clap.isInstrument) s.aapInstrument else s.aapEffect} · ${clap.vendor}",
                     category = ResourceCategory.AAP_PLUGINS,
-                    accentHex = col(id, if (clap.isInstrument) 0xFF7FA8B4L else 0xFFA596C4L),
+                    accentHex = col(id, if (clap.isInstrument) p.accentPluginClap.toHexLong() else p.accentNeural.toHexLong()),
                     clapPlugin = clap
                 )
             )
@@ -363,7 +410,7 @@ fun ResourceBrowserPanel(
                     name = lan.displayName,
                     subtitle = "PC ${lan.formatLabel} · ${if (lan.isInstrument) s.aapInstrument else s.aapEffect} · ${lan.serverName.ifBlank { lan.serverHost }}",
                     category = ResourceCategory.AAP_PLUGINS,
-                    accentHex = col(id, if (lan.isInstrument) 0xFFD4A276L else 0xFFC8929AL),
+                    accentHex = col(id, if (lan.isInstrument) p.accentLanBridge.toHexLong() else p.accentVocal.toHexLong()),
                     lanPlugin = lan
                 )
             )
@@ -376,7 +423,7 @@ fun ResourceBrowserPanel(
                     name = plug.displayName,
                     subtitle = "AAP · ${if (plug.isInstrument) s.aapInstrument else s.aapEffect}",
                     category = ResourceCategory.AAP_PLUGINS,
-                    accentHex = col(id, if (plug.isInstrument) 0xFF879ED1L else 0xFFCBB590L),
+                    accentHex = col(id, if (plug.isInstrument) p.accentPluginAap.toHexLong() else p.accentAmber.toHexLong()),
                     aapPlugin = plug
                 )
             )
@@ -391,7 +438,7 @@ fun ResourceBrowserPanel(
                     name = f.nameWithoutExtension,
                     subtitle = f.extension.uppercase(),
                     category = ResourceCategory.AUDIO_SAMPLES,
-                    accentHex = col(id, 0xFF88A89BL),
+                    accentHex = col(id, p.accentSynth.toHexLong()),
                     audioFilePath = f.absolutePath
                 )
             )
@@ -457,6 +504,7 @@ fun ResourceBrowserPanel(
                 "grp_openutau_vocal",
                 "fx_tone",
                 "fx_dyn",
+                "fx_mod",
                 "fx_space",
                 "plug_clap",
                 "plug_aap",
@@ -639,8 +687,6 @@ fun ResourceBrowserPanel(
         onDragCancel()
     }
 
-    val panelShape = StudioRoundedShape(18.dp)
-
     Box(
         modifier = modifier
             .fillMaxHeight()
@@ -666,49 +712,102 @@ fun ResourceBrowserPanel(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .clip(panelShape)
-            .background(p.bgPanel)
-            .glassBorder(panelShape)
-            .padding(8.dp),
-        verticalArrangement = Arrangement.spacedBy(7.dp)
+            .background(Color.Transparent)
+            .padding(StudioTokens.SpaceSm),
+        verticalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
     ) {
-        // 1. Horizontal 5-Tab Pill Bar (Projects / Synths / FX / Plugins / Audio — equal width!)
-        Row(
+        // 1. Adaptive 5-Tab Pill Bar (icon-only on narrow sidebars < 54.dp/tab, icon + short label on wider panels)
+        BoxWithConstraints(
             modifier = Modifier
                 .fillMaxWidth()
-                .clip(StudioRoundedShape(11.dp))
+                .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                 .background(p.bgSurface)
-                .padding(2.dp),
-            horizontalArrangement = Arrangement.spacedBy(2.dp)
+                .padding(StudioTokens.SpaceXxs)
         ) {
-            ResourceCategory.entries.forEach { cat ->
-                val active = activeCategory == cat
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(26.dp)
-                        .clip(StudioRoundedShape(9.dp))
-                        .background(if (active) p.bgSurfaceHover else Color.Transparent)
-                        .clickable {
-                            focusManager.clearFocus()
-                            keyboardController?.hide()
-                            if (activeCategory != cat) {
-                                activeCategory = cat
-                                checkedItemIds = emptySet()
-                                checkedProjectFiles = emptySet()
-                                selectionMode = false
+            val perTabWidth = (maxWidth - StudioTokens.SpaceXxs * 8) / ResourceCategory.entries.size
+            val iconOnly = perTabWidth < 54.dp
+            val compactLabel = perTabWidth < 74.dp
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXxs)
+            ) {
+                ResourceCategory.entries.forEach { cat ->
+                    val active = activeCategory == cat
+                    val catIcon = when (cat) {
+                        ResourceCategory.PROJECTS -> Icons.Default.FolderCopy
+                        ResourceCategory.INSTRUMENTS -> Icons.Default.Piano
+                        ResourceCategory.EFFECTS -> Icons.Default.AutoFixHigh
+                        ResourceCategory.AAP_PLUGINS -> Icons.Default.Extension
+                        ResourceCategory.AUDIO_SAMPLES -> Icons.Default.AudioFile
+                    }
+                    val fullLabel = s.browserCategoryName(cat)
+                    val displayLabel = if (compactLabel) {
+                        when (cat) {
+                            ResourceCategory.PROJECTS -> if (isZhUi) "工程" else "Prj"
+                            ResourceCategory.INSTRUMENTS -> if (isZhUi) "乐器" else "Syn"
+                            ResourceCategory.EFFECTS -> if (isZhUi) "效果" else "FX"
+                            ResourceCategory.AAP_PLUGINS -> if (isZhUi) "插件" else "Plg"
+                            ResourceCategory.AUDIO_SAMPLES -> if (isZhUi) "音频" else "Aud"
+                        }
+                    } else {
+                        fullLabel
+                    }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .height(StudioTokens.DockHeaderHeight)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                            .background(if (active) p.accentPrimary.copy(alpha = 0.18f) else Color.Transparent)
+                            .clickable {
+                                focusManager.clearFocus()
+                                keyboardController?.hide()
+                                if (activeCategory != cat) {
+                                    activeCategory = cat
+                                    checkedItemIds = emptySet()
+                                    checkedProjectFiles = emptySet()
+                                    selectionMode = false
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (iconOnly) {
+                            Icon(
+                                imageVector = catIcon,
+                                contentDescription = fullLabel,
+                                tint = if (active) p.accentPrimary else p.textMuted,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(2.dp),
+                                modifier = Modifier.padding(horizontal = 2.dp)
+                            ) {
+                                Icon(
+                                    imageVector = catIcon,
+                                    contentDescription = null,
+                                    tint = if (active) p.accentPrimary else p.textMuted,
+                                    modifier = Modifier.size(11.dp)
+                                )
+                                Text(
+                                    text = displayLabel,
+                                    color = if (active) p.accentPrimary else p.textMuted,
+                                    fontSize = 9.sp,
+                                    fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                                    maxLines = 1,
+                                    softWrap = false,
+                                    textAlign = TextAlign.Center,
+                                    style = TextStyle(
+                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                        lineHeightStyle = LineHeightStyle(
+                                            alignment = LineHeightStyle.Alignment.Center,
+                                            trim = LineHeightStyle.Trim.Both
+                                        )
+                                    )
+                                )
                             }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = s.browserCategoryName(cat),
-                        color = if (active) p.accentPrimary else p.textMuted,
-                        fontSize = 9.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
+                        }
+                    }
                 }
             }
         }
@@ -724,7 +823,7 @@ fun ResourceBrowserPanel(
                     .weight(1f)
                     .height(28.dp)
                     .onGloballyPositioned { searchBoxBounds = it.boundsInRoot() }
-                    .clip(StudioRoundedShape(14.dp))
+                    .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                     .background(p.bgSurface)
                     .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -776,8 +875,8 @@ fun ResourceBrowserPanel(
                 width = 26.dp,
                 height = 26.dp,
                 active = favoritesOnly,
-                activeColor = Color(0xFFE5B567L).copy(alpha = 0.22f),
-                activeContentColor = Color(0xFFE5B567L),
+                activeColor = p.accentFavorite.copy(alpha = 0.22f),
+                activeContentColor = p.accentFavorite,
                 onClick = { favoritesOnly = !favoritesOnly }
             ) { fg ->
                 Icon(
@@ -912,7 +1011,15 @@ fun ResourceBrowserPanel(
                             color = if (sel) p.accentPrimary else p.textSecondary,
                             fontSize = 9.sp,
                             fontWeight = if (sel) FontWeight.SemiBold else FontWeight.Normal,
-                            maxLines = 1
+                            maxLines = 1,
+                            textAlign = TextAlign.Center,
+                            style = TextStyle(
+                                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                lineHeightStyle = LineHeightStyle(
+                                    alignment = LineHeightStyle.Alignment.Center,
+                                    trim = LineHeightStyle.Trim.Both
+                                )
+                            )
                         )
                     }
                 }
@@ -931,7 +1038,7 @@ fun ResourceBrowserPanel(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .clip(StudioRoundedShape(10.dp))
+                    .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                     .background(p.accentPrimary.copy(alpha = 0.14f))
                     .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -951,7 +1058,7 @@ fun ResourceBrowserPanel(
                     Icon(
                         if (allFav) Icons.Default.Star else Icons.Default.StarOutline,
                         contentDescription = null,
-                        tint = Color(0xFFE5B567L),
+                        tint = p.accentFavorite,
                         modifier = Modifier.size(13.dp)
                     )
                 }
@@ -1042,7 +1149,7 @@ fun ResourceBrowserPanel(
                                     LibraryProjectRow(
                                         meta = meta,
                                         isCurrentProject = meta.projectName == currentProjectName,
-                                        accentHex = resourceCustomColors["prj_${meta.fileName}"] ?: (meta.trackColors.firstOrNull() ?: 0xFF879ED1L),
+                                        accentHex = resourceCustomColors["prj_${meta.fileName}"] ?: (meta.trackColors.firstOrNull() ?: p.accentPrimary.toHexLong()),
                                         isFavorite = "prj_${meta.fileName}" in resourceFavorites,
                                         showCheckbox = selectionMode || meta.fileName in activeCheckedProjectFiles,
                                         isChecked = meta.fileName in activeCheckedProjectFiles,
@@ -1146,7 +1253,7 @@ fun ResourceBrowserPanel(
                                     LibraryProjectRow(
                                         meta = meta,
                                         isCurrentProject = meta.projectName == currentProjectName,
-                                        accentHex = resourceCustomColors["prj_${meta.fileName}"] ?: (meta.trackColors.firstOrNull() ?: 0xFF879ED1L),
+                                        accentHex = resourceCustomColors["prj_${meta.fileName}"] ?: (meta.trackColors.firstOrNull() ?: p.accentPrimary.toHexLong()),
                                         isFavorite = "prj_${meta.fileName}" in resourceFavorites,
                                         showCheckbox = selectionMode || meta.fileName in activeCheckedProjectFiles,
                                         isChecked = meta.fileName in activeCheckedProjectFiles,
@@ -1331,7 +1438,7 @@ fun ResourceBrowserPanel(
                                     SoundFontCategory.WORLD_MALLET -> if (isZhUi) "民族与打击" else "World & Mallet"
                                     SoundFontCategory.DRUMS -> if (isZhUi) "真实架子鼓" else "Real Drum Kits"
                                 }
-                                val catAccent = Color(catSpecs.firstOrNull()?.accentHex ?: 0xFF88A89BL)
+                                val catAccent = catSpecs.firstOrNull()?.let { Color(it.accentHex) } ?: p.accentSynth
                                 item(key = "hdr_$subKey") {
                                     InstrumentLayerGroupHeader(catLabel, "${catSpecs.size}", catAccent, subExpanded, 1, false) {
                                         toggleGroupExpanded(subKey)
@@ -1409,7 +1516,7 @@ fun ResourceBrowserPanel(
                                     SynthPresetCategory.FM_PAD -> if (isZhUi) "FM与氛围" else "FM & Pad"
                                     SynthPresetCategory.DRUMS -> if (isZhUi) "合成鼓组" else "Synth Drums"
                                 }
-                                val catAccent = Color(catSpecs.firstOrNull()?.accentHex ?: 0xFF879ED1L)
+                                val catAccent = catSpecs.firstOrNull()?.let { Color(it.accentHex) } ?: p.accentSynth
                                 item(key = "hdr_$subKey") {
                                     InstrumentLayerGroupHeader(catLabel, "${catSpecs.size}", catAccent, subExpanded, 1, false) {
                                         toggleGroupExpanded(subKey)
@@ -1466,7 +1573,7 @@ fun ResourceBrowserPanel(
                             InstrumentLayerGroupHeader(
                                 title = if (isZhUi) "OpenUtau 歌声合成引擎" else "OpenUtau Vocal Engine",
                                 badge = "UTAU/DS · ${vocalItems.size}",
-                                accent = Color(0xFFD492B4L),
+                                accent = p.accentVocal,
                                 expanded = "grp_openutau_vocal" in expandedGroups,
                                 indentLevel = 0,
                                 isRootBank = true,
@@ -1478,7 +1585,7 @@ fun ResourceBrowserPanel(
                                 PinnedEntryBanner(
                                     title = if (isZhUi) "下载开源 DiffSinger 神经声库 / 声码器" else "Download Open-Source DiffSinger Banks",
                                     subtitle = if (isZhUi) "真人生唱 ONNX 管线 · 支持 .zip / .oudep 导入" else "Real neural ONNX singing · .zip / .oudep",
-                                    accent = Color(0xFFD492B4L),
+                                    accent = p.accentVocal,
                                     icon = Icons.Default.CloudDownload
                                 ) { onOpenDiffSingerHub() }
                             }
@@ -1530,7 +1637,7 @@ fun ResourceBrowserPanel(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
-                                    Icon(Icons.Default.Add, null, tint = Color(0xFFD492B4L), modifier = Modifier.size(13.dp))
+                                    Icon(Icons.Default.Add, null, tint = p.accentVocal, modifier = Modifier.size(13.dp))
                                     Text(
                                         text = if (isZhUi) "导入 OpenUtau 声库 (.zip / .onnx)" else "Import OpenUtau Bank (.zip / .onnx)",
                                         color = p.textSecondary,
@@ -1587,22 +1694,62 @@ fun ResourceBrowserPanel(
                     }
                 } else if (searchQuery.isBlank() && !favoritesOnly) {
                     val fxGroups = listOf(
-                        Triple("fx_tone", if (isZhUi) "滤波与均衡" else "Tone & EQ", listOf("fx_builtin_filter", "fx_builtin_eq3")) to 0xFF879ED1L,
-                        Triple("fx_dyn", if (isZhUi) "动态与失真" else "Dynamics & Drive", listOf("fx_builtin_comp", "fx_builtin_drive")) to 0xFFCBB590L,
-                        Triple("fx_space", if (isZhUi) "空间与调制" else "Space & Mod", listOf("fx_builtin_chorus", "fx_builtin_reverb", "fx_builtin_delay")) to 0xFF88A89BL
+                        Triple(
+                            "fx_tone",
+                            if (isZhUi) "滤波与均衡" else "Tone & EQ",
+                            listOf("fx_builtin_filter", "fx_builtin_autofilter", "fx_builtin_eq3", "fx_builtin_eq8")
+                        ) to p.accentFx,
+                        Triple(
+                            "fx_dyn",
+                            if (isZhUi) "动态与失真" else "Dynamics & Drive",
+                            listOf(
+                                "fx_builtin_comp",
+                                "fx_builtin_gate",
+                                "fx_builtin_limiter",
+                                "fx_builtin_ott",
+                                "fx_builtin_drive",
+                                "fx_builtin_vinyl"
+                            )
+                        ) to p.accentAmber,
+                        Triple("fx_mod", if (isZhUi) "调制与律动" else "Modulation", listOf("fx_builtin_chorus", "fx_builtin_phaser", "fx_builtin_flanger", "fx_builtin_tremolo")) to p.accentNeural
                     )
                     val itemById = remember(filteredItems) { filteredItems.associateBy { it.id } }
+                    val reverbSubGroups = remember(itemById, p) {
+                        listOf(
+                            Triple("fx_reverb_grp_hall", DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID, "fx_builtin_reverb") to p.accentSecondary,
+                            Triple("fx_reverb_grp_plate", DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID, "fx_builtin_plate") to p.accentAmber,
+                            Triple("fx_reverb_grp_spring", DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID, "fx_builtin_spring") to p.accentLanBridge,
+                            Triple("fx_reverb_grp_fdn", DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID, "fx_builtin_fdn") to p.accentSynth,
+                            Triple("fx_reverb_grp_shimmer", DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID, "fx_builtin_shimmer") to p.accentPluginAap
+                        ).mapNotNull { (meta, grpAccent) ->
+                            val (subKey, pluginId, defaultId) = meta
+                            val defaultItem = itemById[defaultId]
+                            val presetItems = ReverbPresetCatalog.presetsForPlugin(pluginId)
+                                .mapNotNull { itemById["fx_preset_${it.id}"] }
+                            if (defaultItem == null && presetItems.isEmpty()) null
+                            else Triple(subKey, defaultItem, presetItems) to grpAccent
+                        }
+                    }
+                    val directSpaceItems = remember(itemById) {
+                        listOf("fx_builtin_delay", "fx_builtin_widener").mapNotNull { itemById[it] }
+                    }
+                    val spaceMemberCount = remember(reverbSubGroups, directSpaceItems) {
+                        reverbSubGroups.sumOf { (entry, _) ->
+                            val (_, defaultItem, presetItems) = entry
+                            (if (defaultItem != null) 1 else 0) + presetItems.size
+                        } + directSpaceItems.size
+                    }
                     LazyColumn(
                         modifier = Modifier.weight(1f).fillMaxWidth(),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        fxGroups.forEach { (triple, grpAccentHex) ->
+                        fxGroups.forEach { (triple, grpAccent) ->
                             val (gKey, gTitle, ids) = triple
                             val members = ids.mapNotNull { itemById[it] }
                             if (members.isNotEmpty()) {
                                 val exp = gKey in expandedGroups
                                 item(key = "hdr_$gKey") {
-                                    InstrumentLayerGroupHeader(gTitle, "${members.size}", Color(grpAccentHex), exp, 0, true) {
+                                    InstrumentLayerGroupHeader(gTitle, "${members.size}", grpAccent, exp, 0, true) {
                                         toggleGroupExpanded(gKey)
                                     }
                                 }
@@ -1642,6 +1789,151 @@ fun ResourceBrowserPanel(
                                             onDragCancel = onDragCancel
                                         )
                                     }
+                                }
+                            }
+                        }
+
+                        if (spaceMemberCount > 0) {
+                            val spaceExpanded = "fx_space" in expandedGroups
+                            item(key = "hdr_fx_space") {
+                                InstrumentLayerGroupHeader(
+                                    title = if (isZhUi) "空间与混响" else "Space & Reverb",
+                                    badge = "$spaceMemberCount",
+                                    accent = p.accentPluginAap,
+                                    expanded = spaceExpanded,
+                                    indentLevel = 0,
+                                    isRootBank = true,
+                                    onToggle = { toggleGroupExpanded("fx_space") }
+                                )
+                            }
+                            if (spaceExpanded) {
+                                reverbSubGroups.forEach { (entry, grpAccent) ->
+                                    val (subKey, defaultItem, presetItems) = entry
+                                    val subExpanded = subKey in expandedGroups
+                                    val subTitle = defaultItem?.name ?: presetItems.firstOrNull()?.name.orEmpty()
+                                    item(key = "hdr_$subKey") {
+                                        InstrumentLayerGroupHeader(
+                                            title = subTitle,
+                                            badge = "${presetItems.size}",
+                                            accent = grpAccent,
+                                            expanded = subExpanded,
+                                            indentLevel = 1,
+                                            isRootBank = false,
+                                            onToggle = { toggleGroupExpanded(subKey) }
+                                        )
+                                    }
+                                    if (subExpanded) {
+                                        if (defaultItem != null) {
+                                            val defaultDisplayItem = defaultItem.copy(
+                                                name = "${defaultItem.name} · ${if (isZhUi) "默认" else "Default"}"
+                                            )
+                                            item(key = "${subKey}_default") {
+                                                IndentedResourceItem(
+                                                    item = defaultDisplayItem,
+                                                    indentDp = 20,
+                                                    barColor = Color(defaultItem.accentHex),
+                                                    userNote = defaultItem.resolveUserNote(pluginNotes),
+                                                    isFavorite = defaultItem.id in resourceFavorites,
+                                                    showCheckbox = selectionMode || defaultItem.id in activeCheckedIds,
+                                                    isChecked = defaultItem.id in activeCheckedIds,
+                                                    isAudioItem = false,
+                                                    canPreview = false,
+                                                    isPreviewPlaying = false,
+                                                    isPreviewLoading = false,
+                                                    doubleTapAction = doubleTapAction,
+                                                    onToggleChecked = {
+                                                        checkedItemIds = if (defaultItem.id in checkedItemIds) checkedItemIds - defaultItem.id else checkedItemIds + defaultItem.id
+                                                    },
+                                                    onToggleFavorite = { onToggleFavorite(defaultItem.id) },
+                                                    onChangeColor = { colorPickerTarget = Triple(defaultItem.id, defaultItem.name, resourceCustomColors[defaultItem.id]) },
+                                                    onTogglePreview = {},
+                                                    onMoveAudioToFolder = {},
+                                                    onRenameAudio = {},
+                                                    onDeleteAudio = {},
+                                                    onEditNote = { defaultItem.resolveNoteKey()?.let { k -> editingNoteTarget = k to defaultItem.name } },
+                                                    onApplyToTrack = { onQuickApplyItem(defaultItem) },
+                                                    onCreateTrackWith = { onCreateTrackWithItem(defaultItem) },
+                                                    onDragStart = { rootPos ->
+                                                        view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                                        onDragStart(defaultItem, rootPos)
+                                                    },
+                                                    onDragMove = onDragMove,
+                                                    onDragEnd = onDragEnd,
+                                                    onDragCancel = onDragCancel
+                                                )
+                                            }
+                                        }
+                                        items(presetItems, key = { it.id }) { item ->
+                                            IndentedResourceItem(
+                                                item = item,
+                                                indentDp = 20,
+                                                barColor = Color(item.accentHex),
+                                                userNote = item.resolveUserNote(pluginNotes),
+                                                isFavorite = item.id in resourceFavorites,
+                                                showCheckbox = selectionMode || item.id in activeCheckedIds,
+                                                isChecked = item.id in activeCheckedIds,
+                                                isAudioItem = false,
+                                                canPreview = false,
+                                                isPreviewPlaying = false,
+                                                isPreviewLoading = false,
+                                                doubleTapAction = doubleTapAction,
+                                                onToggleChecked = {
+                                                    checkedItemIds = if (item.id in checkedItemIds) checkedItemIds - item.id else checkedItemIds + item.id
+                                                },
+                                                onToggleFavorite = { onToggleFavorite(item.id) },
+                                                onChangeColor = { colorPickerTarget = Triple(item.id, item.name, resourceCustomColors[item.id]) },
+                                                onTogglePreview = {},
+                                                onMoveAudioToFolder = {},
+                                                onRenameAudio = {},
+                                                onDeleteAudio = {},
+                                                onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
+                                                onApplyToTrack = { onQuickApplyItem(item) },
+                                                onCreateTrackWith = { onCreateTrackWithItem(item) },
+                                                onDragStart = { rootPos ->
+                                                    view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                                    onDragStart(item, rootPos)
+                                                },
+                                                onDragMove = onDragMove,
+                                                onDragEnd = onDragEnd,
+                                                onDragCancel = onDragCancel
+                                            )
+                                        }
+                                    }
+                                }
+                                items(directSpaceItems, key = { it.id }) { item ->
+                                    IndentedResourceItem(
+                                        item = item,
+                                        indentDp = 10,
+                                        barColor = Color(item.accentHex),
+                                        userNote = item.resolveUserNote(pluginNotes),
+                                        isFavorite = item.id in resourceFavorites,
+                                        showCheckbox = selectionMode || item.id in activeCheckedIds,
+                                        isChecked = item.id in activeCheckedIds,
+                                        isAudioItem = false,
+                                        canPreview = false,
+                                        isPreviewPlaying = false,
+                                        isPreviewLoading = false,
+                                        doubleTapAction = doubleTapAction,
+                                        onToggleChecked = {
+                                            checkedItemIds = if (item.id in checkedItemIds) checkedItemIds - item.id else checkedItemIds + item.id
+                                        },
+                                        onToggleFavorite = { onToggleFavorite(item.id) },
+                                        onChangeColor = { colorPickerTarget = Triple(item.id, item.name, resourceCustomColors[item.id]) },
+                                        onTogglePreview = {},
+                                        onMoveAudioToFolder = {},
+                                        onRenameAudio = {},
+                                        onDeleteAudio = {},
+                                        onEditNote = { item.resolveNoteKey()?.let { k -> editingNoteTarget = k to item.name } },
+                                        onApplyToTrack = { onQuickApplyItem(item) },
+                                        onCreateTrackWith = { onCreateTrackWithItem(item) },
+                                        onDragStart = { rootPos ->
+                                            view.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
+                                            onDragStart(item, rootPos)
+                                        },
+                                        onDragMove = onDragMove,
+                                        onDragEnd = onDragEnd,
+                                        onDragCancel = onDragCancel
+                                    )
                                 }
                             }
                         }
@@ -1749,7 +2041,7 @@ fun ResourceBrowserPanel(
                         if (clapItems.isNotEmpty()) {
                             val exp = "plug_clap" in expandedGroups
                             item(key = "hdr_plug_clap") {
-                                InstrumentLayerGroupHeader("CLAP v1.2", "${clapItems.size}", Color(0xFF7FA8B4L), exp, 0, true) {
+                                InstrumentLayerGroupHeader("CLAP v1.2", "${clapItems.size}", p.accentPluginClap, exp, 0, true) {
                                     toggleGroupExpanded("plug_clap")
                                 }
                             }
@@ -1760,7 +2052,7 @@ fun ResourceBrowserPanel(
                         if (aapItems.isNotEmpty()) {
                             val aapExp = "plug_aap" in expandedGroups
                             item(key = "hdr_plug_aap") {
-                                InstrumentLayerGroupHeader("AAP v0.12", "${aapItems.size}", Color(0xFF879ED1L), aapExp, 0, true) {
+                                InstrumentLayerGroupHeader("AAP v0.12", "${aapItems.size}", p.accentPluginAap, aapExp, 0, true) {
                                     toggleGroupExpanded("plug_aap")
                                 }
                             }
@@ -1772,7 +2064,7 @@ fun ResourceBrowserPanel(
                                         InstrumentLayerGroupHeader(
                                             title = appLabel,
                                             badge = "${pkgItems.size}",
-                                            accent = Color(0xFF9BB0DFL),
+                                            accent = p.accentPluginAap.copy(alpha = 0.85f),
                                             expanded = subExp,
                                             indentLevel = 1,
                                             isRootBank = false
@@ -1792,7 +2084,7 @@ fun ResourceBrowserPanel(
                                 InstrumentLayerGroupHeader(
                                     if (isZhUi) "PC 桥接插件" else "PC Bridge",
                                     "${lanItems.size}",
-                                    Color(0xFFD4A276L),
+                                    p.accentLanBridge,
                                     exp,
                                     0,
                                     true
@@ -2764,7 +3056,7 @@ private fun LibraryProjectRow(
                 Icon(
                     imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarOutline,
                     contentDescription = null,
-                    tint = if (isFavorite) Color(0xFFE5B567L) else p.textMuted.copy(alpha = 0.45f),
+                    tint = if (isFavorite) p.accentFavorite else p.textMuted.copy(alpha = 0.45f),
                     modifier = Modifier
                         .size(15.dp)
                         .clickable { onToggleFavorite() }
@@ -3352,7 +3644,7 @@ private fun ResourceDraggableRow(
                 Icon(
                     imageVector = if (isFavorite) Icons.Default.Star else Icons.Default.StarOutline,
                     contentDescription = null,
-                    tint = if (isFavorite) Color(0xFFE5B567L) else p.textMuted.copy(alpha = 0.42f),
+                    tint = if (isFavorite) p.accentFavorite else p.textMuted.copy(alpha = 0.42f),
                     modifier = Modifier
                         .size(14.dp)
                         .clickable { onToggleFavorite() }
@@ -3410,8 +3702,8 @@ private fun ResourceDraggableRow(
                 onClick = { menuExpanded = false; onCreateTrackWith() }
             )
             DropdownMenuItem(
-                text = { Text(if (isFavorite) (if (s.cancel == "取消") "取消收藏" else "Unfavorite") else s.libraryFavoritesFilter, color = Color(0xFFE5B567L), fontSize = 12.sp) },
-                leadingIcon = { Icon(if (isFavorite) Icons.Default.Star else Icons.Default.StarOutline, null, tint = Color(0xFFE5B567L), modifier = Modifier.size(15.dp)) },
+                text = { Text(if (isFavorite) (if (s.cancel == "取消") "取消收藏" else "Unfavorite") else s.libraryFavoritesFilter, color = p.accentFavorite, fontSize = 12.sp) },
+                leadingIcon = { Icon(if (isFavorite) Icons.Default.Star else Icons.Default.StarOutline, null, tint = p.accentFavorite, modifier = Modifier.size(15.dp)) },
                 onClick = { menuExpanded = false; onToggleFavorite() }
             )
             DropdownMenuItem(

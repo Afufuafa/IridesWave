@@ -10,20 +10,28 @@
 
 namespace irideswave::wavetable {
 
-constexpr int32_t kMaxPolyphony    = 16;
-constexpr int32_t kMaxUnisonVoices = 7;
+constexpr int32_t kMaxPolyphony      = 16;
+constexpr int32_t kMaxUnisonVoices   = 7;
+constexpr int32_t kNumFactoryPresets = 10;
 
 enum class FactoryPreset : int32_t {
-    InitSaw       = 0,
-    SupersawLead  = 1,
-    DeepSubBass   = 2,
-    FormantPad    = 3,
-    GlassPluck    = 4
+    InitSaw        = 0,
+    SupersawLead   = 1,
+    DeepSubBass    = 2,
+    FormantPad     = 3,
+    GlassPluck     = 4,
+    HyperSawAnthem = 5,
+    Acid303Bass    = 6,
+    EtherealChoir  = 7,
+    CrystalFmBell  = 8,
+    MonoGlideLead  = 9
 };
 
 /**
- * Vital-inspired 16-voice polyphonic Wavetable Synthesizer.
- * Zero heap allocation during process(), full parameter automation & binary state support.
+ * Vital-inspired 16-voice polyphonic Wavetable Synthesizer (v2).
+ * Band-limited mipmapped wavetables, phase warp, stereo noise, filter drive,
+ * portamento/mono legato, multi-shape LFO, CC64 sustain, and non-destructive CC1 mod wheel.
+ * Zero heap allocation during process(), full parameter automation & v1/v2 state support.
  */
 class WavetableSynth final : public AudioNode {
 public:
@@ -79,12 +87,21 @@ private:
         float ic1R{0.0f}, ic2R{0.0f};
         IRIDES_RT_SAFE void reset() noexcept { ic1L = ic2L = ic1R = ic2R = 0.0f; }
         IRIDES_RT_SAFE void processStereo(float& l, float& r, float cutoffHz, float res,
-                                        int32_t mode, float sampleRate) noexcept;
+                                          int32_t mode, float sampleRate) noexcept;
+    };
+
+    struct HeldNote {
+        uint8_t channel{0};
+        uint8_t note{0};
+        float velocity{0.0f};
     };
 
     struct Voice {
         bool active{false};
+        bool keyHeld{false};
+        bool sustained{false};
         int32_t note{-1};
+        float currentNote{60.0f};
         uint8_t channel{0};
         float velocity{0.0f};
         float aftertouch{0.0f};
@@ -92,6 +109,10 @@ private:
         float osc1Phase[kMaxUnisonVoices]{};
         float osc2Phase{0.0f};
         float subPhase{0.0f};
+        uint32_t rngL{0x12345678u};
+        uint32_t rngR{0x87654321u};
+        float noiseLpL{0.0f};
+        float noiseLpR{0.0f};
         Adsr ampEnv;
         Adsr modEnv;
         ZdfSvf filter;
@@ -100,17 +121,30 @@ private:
     IRIDES_RT_SAFE void handleMidiEvent(const MidiEvent& ev) noexcept;
     IRIDES_RT_SAFE void noteOn(uint8_t channel, uint8_t note, float velocity) noexcept;
     IRIDES_RT_SAFE void noteOff(uint8_t channel, uint8_t note) noexcept;
+    IRIDES_RT_SAFE void pushMonoNote(uint8_t channel, uint8_t note, float velocity) noexcept;
+    IRIDES_RT_SAFE void removeMonoNote(uint8_t channel, uint8_t note) noexcept;
+    IRIDES_RT_SAFE void releaseSustainedVoices() noexcept;
     IRIDES_RT_SAFE void renderSlice(StereoBufferView& audio, int32_t startFrame, int32_t endFrame) noexcept;
 
     double sampleRate_{kDefaultSampleRate};
     float invSampleRate_{1.0f / 48000.0f};
     uint64_t voiceAgeCounter_{0};
+    float lastPlayedNote_{-1.0f};
+
     float pitchBendSemitones_{0.0f};
     float channelPressure_{0.0f};
     float cc74Brightness_{0.0f};
+    float modWheel_{0.0f};
+    bool sustainPedal_{false};
+
     float lfoPhase_{0.0f};
+    float lfoShValue_{0.0f};
+    uint32_t lfoRngState_{0xA341316Cu};
 
     std::array<Voice, kMaxPolyphony> voices_{};
+    std::array<HeldNote, kMaxPolyphony> monoStack_{};
+    int32_t monoStackSize_{0};
+
     std::array<std::atomic<float>, kParamCount> params_{};
 
     // Lightweight stereo chorus delay line

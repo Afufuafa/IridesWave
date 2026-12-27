@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioTokens
 
 /** Optional icon toggle rendered left of the Clear button (device automation enable/disable). */
 data class EnvelopeBarToggle(
@@ -82,8 +83,8 @@ internal fun EnvelopeParamBar(
     val isZh = s.cancel == "取消"
     var menuOpen by remember { mutableStateOf(false) }
     Column(modifier.fillMaxWidth()) {
-        Box(Modifier.fillMaxWidth().height(0.5.dp).background(p.borderHairline))
-        Row(Modifier.fillMaxWidth().height(38.dp).background(p.bgPanel)) {
+        Box(Modifier.fillMaxWidth().height(StudioTokens.BorderHairline).background(p.borderHairline))
+        Row(Modifier.fillMaxWidth().height(32.dp).background(p.bgPanel)) {
             Box(
                 modifier = Modifier.width(iconLeadingWidth).fillMaxHeight().background(p.bgCanvasAlt),
                 contentAlignment = Alignment.Center
@@ -93,18 +94,18 @@ internal fun EnvelopeParamBar(
             Row(
                 modifier = Modifier.weight(1f).fillMaxHeight()
                     .background(p.bgCanvasAlt.copy(alpha = 0.55f))
-                    .padding(horizontal = 12.dp),
+                    .padding(horizontal = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Box {
                     Row(
                         modifier = Modifier
-                            .height(26.dp)
-                            .clip(StudioRoundedShape(10.dp))
+                            .height(24.dp)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                             .background(p.bgSurface)
                             .clickable { menuOpen = true }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 8.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                     ) {
@@ -128,7 +129,7 @@ internal fun EnvelopeParamBar(
                                     Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                         Text(
                                             text = choice.label,
-                                            color = if (choice.id == paramLabel || false) itemAccent else p.textPrimary,
+                                            color = if (choice.label == paramLabel) itemAccent else p.textPrimary,
                                             fontSize = 12.sp,
                                             fontWeight = if (choice.label == paramLabel) FontWeight.Bold else FontWeight.Normal,
                                             maxLines = 1, overflow = TextOverflow.Ellipsis
@@ -145,8 +146,8 @@ internal fun EnvelopeParamBar(
                 // Sub-mode: control points vs freehand draw — icon-only buttons (no text labels).
                 Row(
                     modifier = Modifier
-                        .height(26.dp)
-                        .clip(StudioRoundedShape(13.dp))
+                        .height(24.dp)
+                        .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                         .background(p.bgSurface)
                         .padding(2.dp),
                     verticalAlignment = Alignment.CenterVertically,
@@ -155,9 +156,9 @@ internal fun EnvelopeParamBar(
                     IconToolButton(
                         active = !freehand,
                         activeColor = p.accentPlay,
-                        width = 25.dp,
-                        height = 22.dp,
-                        cornerRadius = 11.dp,
+                        width = 26.dp,
+                        height = 20.dp,
+                        cornerRadius = StudioTokens.RadiusXs,
                         onClick = { onFreehandChange(false); onInfoHint(s.envSubPoints) }
                     ) { fg ->
                         Icon(Icons.Default.Timeline, contentDescription = s.envSubPoints, tint = fg, modifier = Modifier.size(13.dp))
@@ -165,9 +166,9 @@ internal fun EnvelopeParamBar(
                     IconToolButton(
                         active = freehand,
                         activeColor = p.accentPlay,
-                        width = 25.dp,
-                        height = 22.dp,
-                        cornerRadius = 11.dp,
+                        width = 26.dp,
+                        height = 20.dp,
+                        cornerRadius = StudioTokens.RadiusXs,
                         onClick = { onFreehandChange(true); onInfoHint("${s.envSubDraw} · $gridLabel") }
                     ) { fg ->
                         Icon(Icons.Default.Gesture, contentDescription = s.envSubDraw, tint = fg, modifier = Modifier.size(13.dp))
@@ -187,9 +188,9 @@ internal fun EnvelopeParamBar(
                     IconToolButton(
                         active = toggle.enabled,
                         activeColor = p.accentPlay,
-                        width = 25.dp,
-                        height = 22.dp,
-                        cornerRadius = 11.dp,
+                        width = 26.dp,
+                        height = 24.dp,
+                        cornerRadius = StudioTokens.RadiusSm,
                         onClick = toggle.onToggle
                     ) { fg ->
                         Icon(Icons.Default.PowerSettingsNew, contentDescription = toggle.contentDescription, tint = fg, modifier = Modifier.size(13.dp))
@@ -199,11 +200,11 @@ internal fun EnvelopeParamBar(
                 if (pointCount > 0 && onClear != null) {
                     Box(
                         modifier = Modifier
-                            .height(26.dp)
-                            .clip(StudioRoundedShape(10.dp))
+                            .height(24.dp)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
                             .background(p.accentArm.copy(alpha = 0.16f))
                             .clickable { onClear() }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 8.dp),
                         contentAlignment = Alignment.Center
                     ) {
                         Text(s.envClear, color = p.accentArm, fontSize = 10.sp, fontWeight = FontWeight.SemiBold)

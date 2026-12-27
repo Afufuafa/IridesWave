@@ -10,6 +10,8 @@ import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -75,10 +77,19 @@ import com.irideswave.app.ui.components.*
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.i18n.stringsFor
 import com.irideswave.app.ui.theme.IridesStudioTheme
+import com.irideswave.app.ui.theme.LiquidGlassBox
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
+import com.irideswave.app.ui.theme.LocalStudioAmbientBackdrop
+import com.irideswave.app.ui.theme.LocalStudioContentBackdrop
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.StudioBackdropState
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
+import com.irideswave.app.ui.theme.captureStudioBackdrop
+import com.irideswave.app.ui.theme.liquidGlassTintAlpha
+import com.irideswave.app.ui.theme.rememberStudioBackdropState
+import com.irideswave.app.ui.theme.uiSpacing
 import com.irideswave.engine.AapHostManager
 import com.irideswave.engine.AudioDeviceCatalog
 import com.irideswave.engine.AudioExportFormat
@@ -96,8 +107,37 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.FileOutputStream
 import java.io.File
+import java.util.UUID
+import kotlin.math.max
 import kotlin.math.roundToInt
+
+private val DEFAULT_GROUP_BUS_COLORS = longArrayOf(
+    0xFFA296D4L, 0xFF5FA8D3L, 0xFF6BC9A3L, 0xFFE5A461L, 0xFFD97C98L, 0xFF7D9ADBL
+)
+
+private fun resolveDefaultGroupBusColor(existingGroupCount: Int): Long =
+    DEFAULT_GROUP_BUS_COLORS[existingGroupCount.coerceAtLeast(0) % DEFAULT_GROUP_BUS_COLORS.size]
+
+private fun isDockSubtreeAllCollapsed(node: DockNode): Boolean = when (node) {
+    is DockNode.TabGroup -> node.collapsed
+    is DockNode.PluginPane -> false
+    is DockNode.Split -> isDockSubtreeAllCollapsed(node.first) && isDockSubtreeAllCollapsed(node.second)
+}
+
+private fun expandFirstDockLeaf(snapshot: DockSnapshot, path: String): DockSnapshot {
+    val node = DockTreeOps.nodeAt(snapshot.root, path) ?: return snapshot
+    return when (node) {
+        is DockNode.TabGroup -> if (node.collapsed) DockTreeOps.setGroupCollapsed(snapshot, path, collapsed = false) else snapshot
+        is DockNode.PluginPane -> snapshot
+        is DockNode.Split -> {
+            val firstPath = DockTreeOps.childPath(path, 0)
+            val expanded = expandFirstDockLeaf(snapshot, firstPath)
+            if (expanded != snapshot) expanded else expandFirstDockLeaf(snapshot, DockTreeOps.childPath(path, 1))
+        }
+    }
+}
 
 private enum class AppScreen {
     HOME,
@@ -247,6 +287,8 @@ fun DawWorkspaceScreen(
     // Track index at the moment the strip was picked; if the arrangement selects another track the
     // rack must fall back to that track instead of staying on the bus.
     var mixerSelectionTrackIdx by remember { mutableStateOf(-1) }
+    // Selected unified Group Bus ID shared between ArrangementView and MixerPanel.
+    var selectedGroupBusId by remember { mutableStateOf<String?>(null) }
     // Root-space strip geometry reported by the mixer, used to drop library items on a channel.
     val mixerStripHits = remember { HashMap<String, MixerStripHit>() }
     var mixerDropStripId by remember { mutableStateOf<String?>(null) }
@@ -288,6 +330,7 @@ fun DawWorkspaceScreen(
     var showHistoryPopover by remember { mutableStateOf(false) }
     val showAiCopilot = settings.layout.showAiAssistant
     var assistantPanelWidthDp by remember { mutableFloatStateOf(336f) }
+    var draggingAssistantWidthDp by remember { mutableStateOf<Float?>(null) }
     var currentProjectSessionKey by remember { mutableStateOf("${initialProject.createdAtMs}_${initialProject.name}") }
 
     fun toSavedAiMessages(list: List<AiCopilotMessage>): List<SavedAiChatMessage> = list.map { m ->
@@ -400,6 +443,12 @@ fun DawWorkspaceScreen(
     // Mirrors whether the IDE docking workspace is currently active (published from the studio layout),
     // used by root-level overlays such as plugin GUI host windows.
     var dockingWorkspaceActive by remember { mutableStateOf(false) }
+    // Preserves floating window bounds when hidden via shortcut so re-opening restores position/size.
+    val hiddenFloatingByShortcut = remember { mutableStateMapOf<DockPanelId, DockFloatingWindow>() }
+    // Bridges gesture and hardware keyboard shortcuts into the Studio layout's live dockSnapshot scope.
+    val dockShortcutHandlerRef = remember {
+        arrayOfNulls<(Set<DockPanelId>, DockPanelId, Boolean, () -> Unit) -> Unit>(1)
+    }
     LaunchedEffect(settings.aapMultiWindowEnabled) {
         if (!settings.aapMultiWindowEnabled && activeAapGuiTargets.size > 1) {
             activeAapGuiTargets = listOf(activeAapGuiTargets.last())
@@ -1224,7 +1273,28 @@ fun DawWorkspaceScreen(
         }
     }
 
-    fun addBuiltinFxToTrack(targetTrackIdx: Int, pluginId: String) {
+    fun applyFxPresetOverrides(
+        baseDev: DeviceModel,
+        presetParams: Map<Int, Float>?,
+        presetName: String?
+    ): DeviceModel {
+        if (presetParams == null && presetName.isNullOrBlank()) return baseDev
+        return baseDev.copy(
+            displayName = presetName?.takeIf { it.isNotBlank() } ?: baseDev.displayName,
+            parameters = if (presetParams != null) {
+                baseDev.parameters.map { pm ->
+                    presetParams[pm.id]?.let { v -> pm.copy(value = v.coerceIn(pm.minValue, pm.maxValue)) } ?: pm
+                }
+            } else baseDev.parameters
+        )
+    }
+
+    fun addBuiltinFxToTrack(
+        targetTrackIdx: Int,
+        pluginId: String,
+        presetParams: Map<Int, Float>? = null,
+        presetName: String? = null
+    ) {
         val curProj = latestProject
         val track = curProj.tracks.getOrNull(targetTrackIdx) ?: return
         val hasInstrument = track.devices.any { it.isInstrument }
@@ -1232,7 +1302,11 @@ fun DawWorkspaceScreen(
         val firstFreeSlot = (if (hasInstrument || track.isMidiTrack) 1 else 0).let { start ->
             (start..7).firstOrNull { it !in usedSlots }
         } ?: return
-        val fxDevice = DemoProjectFactory.createBuiltinFxDevice(firstFreeSlot, pluginId)
+        val fxDevice = applyFxPresetOverrides(
+            DemoProjectFactory.createBuiltinFxDevice(firstFreeSlot, pluginId),
+            presetParams = presetParams,
+            presetName = presetName
+        )
         val updated = curProj.copy(
             tracks = curProj.tracks.map { t ->
                 if (t.index != targetTrackIdx) t else t.copy(
@@ -2850,7 +2924,7 @@ fun DawWorkspaceScreen(
             }
 
             item.fxPluginId != null -> {
-                addBuiltinFxToTrack(targetTrackIdx, item.fxPluginId!!)
+                addBuiltinFxToTrack(targetTrackIdx, item.fxPluginId!!, item.fxPresetParams, item.fxPresetName)
             }
 
             item.fxDelayAmount != null || item.fxReverbAmount != null -> {
@@ -3280,12 +3354,9 @@ fun DawWorkspaceScreen(
             val live = micRecorder.getLiveWaveform()
             val bpmNow = latestProject.bpm.coerceIn(20.0, 400.0)
             val secPerBeat = 60.0 / bpmNow
-            // Latency compensation: the armed transport beat is not the beat of the first captured
-            // sample (AudioRecord must spin up and fill its ring buffer first). Shifting the take by
-            // that measured, per-take-constant offset removes the trailing gap before the playhead
-            // without ever jittering.
-            val offsetBeats = micRecorder.getCaptureStartOffsetSec() / secPerBeat
-            val previewStartBeat = audioRecStartBeat + offsetBeats
+            // Latency compensation is baked into frame 0 of the WAV via leading silence frames,
+            // so the preview clip aligns directly to the exact armed beat shared with MidiRecorder.
+            val previewStartBeat = audioRecStartBeat
             val writtenBeats = live.durationSec / secPerBeat
             // Box width uses the hardware "captured so far" position so its right edge tracks the
             // playhead continuously instead of stepping once per read block. Only the box is driven
@@ -3383,16 +3454,12 @@ fun DawWorkspaceScreen(
                         val trkNow = curProj.tracks.getOrNull(audioIdx)
                         if (trkNow != null && trkNow.isAudioTrack) {
                             val durBeats = (decoded.durationSec * curProj.bpm / 60.0).coerceAtLeast(0.5)
-                            // Latency compensation: the first captured microphone sample is always a bit
-                            // later than the armed transport beat, so shift the clip by that measured
-                            // offset. This keeps the finished take in sync with what was played/sung.
-                            val latencyBeats = recorded.captureStartOffsetSec * (curProj.bpm / 60.0)
                             val clipId = "mic_${audioIdx}_${System.currentTimeMillis()}"
                             val audioClip = MidiClipModel(
                                 id = clipId,
                                 name = "Mic #${trkNow.clips.size + 1}",
                                 colorHex = trkNow.colorHex,
-                                startBeat = (recorded.startBeat + latencyBeats).coerceAtLeast(0.0),
+                                startBeat = recorded.startBeat.coerceAtLeast(0.0),
                                 lengthBeats = durBeats,
                                 loopLengthBeats = durBeats,
                                 looping = false,
@@ -3591,6 +3658,9 @@ fun DawWorkspaceScreen(
         mediaCheckVersion++
         importedAudioFiles = storage.listImportedAudioFiles()
         val trackIdx = initialTrack.coerceIn(0, (targetProject.tracks.size - 1).coerceAtLeast(0))
+        selectedGroupBusId = null
+        mixerSelectedStripId = null
+        mixerSelectionTrackIdx = -1
         selectedTrackIndex = trackIdx
         selectedClipId = targetProject.tracks.getOrNull(trackIdx)?.clips?.firstOrNull()?.id
         engine.loadProject(targetProject, resetTransport = true)
@@ -3990,12 +4060,43 @@ fun DawWorkspaceScreen(
                 infoBarHint = strings.keyboard
             }
             GestureAction.TOGGLE_BOTTOM_DOCK -> {
-                updateSettings(settings.copy(layout = settings.layout.copy(showBottomDock = !settings.layout.showBottomDock)))
+                val defaultToggle = {
+                    updateSettings(settings.copy(layout = settings.layout.copy(showBottomDock = !settings.layout.showBottomDock)))
+                }
+                val targetPanels = setOf(DockPanelId.BOTTOM_DOCK, DockPanelId.DEVICE_RACK, DockPanelId.PIANO_ROLL)
+                val handler = dockShortcutHandlerRef[0]
+                if (handler != null) {
+                    handler(targetPanels, DockPanelId.DEVICE_RACK, false, defaultToggle)
+                } else {
+                    defaultToggle()
+                }
                 infoBarHint = strings.toggleBottomDock
             }
             GestureAction.TOGGLE_BROWSER -> {
-                updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = !settings.layout.showResourceBrowser)))
+                val defaultToggle = {
+                    updateSettings(settings.copy(layout = settings.layout.copy(showResourceBrowser = !settings.layout.showResourceBrowser)))
+                }
+                val handler = dockShortcutHandlerRef[0]
+                if (handler != null) {
+                    handler(setOf(DockPanelId.LIBRARY), DockPanelId.LIBRARY, true, defaultToggle)
+                } else {
+                    defaultToggle()
+                }
                 infoBarHint = strings.resourceBrowser
+            }
+            GestureAction.TOGGLE_AI_ASSISTANT -> {
+                if (settings.aiConfig.enabled) {
+                    val defaultToggle = {
+                        updateSettings(settings.copy(layout = settings.layout.copy(showAiAssistant = !settings.layout.showAiAssistant)))
+                    }
+                    val handler = dockShortcutHandlerRef[0]
+                    if (handler != null) {
+                        handler(setOf(DockPanelId.AI_ASSISTANT), DockPanelId.AI_ASSISTANT, true, defaultToggle)
+                    } else {
+                        defaultToggle()
+                    }
+                    infoBarHint = strings.aiTitle
+                }
             }
             GestureAction.NONE -> Unit
         }
@@ -4474,6 +4575,73 @@ fun DawWorkspaceScreen(
         }
     }
 
+    // Custom workspace backdrop image picker (downsampled & persisted into app-private filesDir)
+    val pickBackdropImageLauncher = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val savedPath = withContext(Dispatchers.IO) {
+                runCatching {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, bounds)
+                    }
+                    val rawW = bounds.outWidth
+                    val rawH = bounds.outHeight
+                    if (rawW <= 0 || rawH <= 0) return@runCatching null
+
+                    val maxEdge = 1920
+                    var sample = 1
+                    while (max(rawW / sample, rawH / sample) > maxEdge) {
+                        sample *= 2
+                    }
+                    val decodeOpts = BitmapFactory.Options().apply {
+                        inSampleSize = sample.coerceAtLeast(1)
+                        inPreferredConfig = Bitmap.Config.ARGB_8888
+                    }
+                    val decoded = context.contentResolver.openInputStream(uri)?.use { stream ->
+                        BitmapFactory.decodeStream(stream, null, decodeOpts)
+                    } ?: return@runCatching null
+
+                    val scaled = if (max(decoded.width, decoded.height) > maxEdge) {
+                        val ratio = maxEdge.toFloat() / max(decoded.width, decoded.height).toFloat()
+                        val tw = (decoded.width * ratio).roundToInt().coerceAtLeast(1)
+                        val th = (decoded.height * ratio).roundToInt().coerceAtLeast(1)
+                        Bitmap.createScaledBitmap(decoded, tw, th, true).also {
+                            if (it !== decoded) decoded.recycle()
+                        }
+                    } else {
+                        decoded
+                    }
+
+                    // Remove previous backdrop copies so storage stays clean while ensuring fresh path key
+                    context.filesDir.listFiles()?.forEach { f ->
+                        if (f.name == "custom_backdrop.jpg" || (f.name.startsWith("custom_backdrop_") && f.name.endsWith(".jpg"))) {
+                            runCatching { f.delete() }
+                        }
+                    }
+                    val destFile = File(context.filesDir, "custom_backdrop_${System.currentTimeMillis()}.jpg")
+                    FileOutputStream(destFile).use { out ->
+                        scaled.compress(Bitmap.CompressFormat.JPEG, 88, out)
+                    }
+                    scaled.recycle()
+                    destFile.absolutePath
+                }.getOrNull()
+            }
+            val isZh = settings.language == AppLanguage.ZH_CN
+            if (!savedPath.isNullOrBlank()) {
+                updateSettings(
+                    settings.copy(
+                        backdropPreset = WorkspaceBackdropPreset.CUSTOM_IMAGE,
+                        customBackdropImagePath = savedPath
+                    )
+                )
+                statusBanner = if (isZh) "已应用自定义背景图片" else "Custom backdrop image applied"
+            } else {
+                statusBanner = if (isZh) "读取背景图片失败" else "Failed to load backdrop image"
+            }
+        }
+    }
+
     // Irides Chat Multimodal File Attachment Picker (Sheet Music Images / MIDI / Audio)
     val aiAttachFileLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri == null) return@rememberLauncherForActivityResult
@@ -4926,12 +5094,34 @@ fun DawWorkspaceScreen(
                 Modifier.displayCutoutPadding()
             }
 
+            val ambientBackdrop = rememberStudioBackdropState()
+            val contentBackdrop = rememberStudioBackdropState()
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(p.bgDeepest)
-                    .then(cutoutPaddingModifier)
-                    .onPreviewKeyEvent { keyEvent ->
+            ) {
+                // Layer 0: Empty leaf ambient backdrop (no children -> structurally impossible to recurse!)
+                StudioWorkspaceBackdrop(
+                    preset = settings.backdropPreset,
+                    customColor1Hex = settings.customBackdropColor1Hex,
+                    customColor2Hex = settings.customBackdropColor2Hex,
+                    customImagePath = settings.customBackdropImagePath,
+                    dimOpacity = settings.backdropDimOpacity,
+                    blurDp = settings.backdropBlurDp,
+                    saturation = settings.backdropSaturation,
+                    scale = settings.backdropScale,
+                    palette = p,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .captureStudioBackdrop(ambientBackdrop)
+                )
+                CompositionLocalProvider(LocalStudioAmbientBackdrop provides ambientBackdrop) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .then(cutoutPaddingModifier)
+                            .onPreviewKeyEvent { keyEvent ->
                         if (currentScreen != AppScreen.STUDIO) return@onPreviewKeyEvent false
                         if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
                         when {
@@ -4947,6 +5137,24 @@ fun DawWorkspaceScreen(
                             keyEvent.isCtrlPressed && keyEvent.key == Key.S -> {
                                 triggerManualSave()
                                 true
+                            }
+                            keyEvent.isCtrlPressed && keyEvent.isShiftPressed && keyEvent.key == Key.A && renameTarget == null && !showFilePopover && !showSettingsDialog -> {
+                                executeGestureAction(GestureAction.TOGGLE_AI_ASSISTANT); true
+                            }
+                            keyEvent.isAltPressed && !keyEvent.isCtrlPressed && keyEvent.key == Key.A && renameTarget == null && !showFilePopover && !showSettingsDialog -> {
+                                executeGestureAction(GestureAction.TOGGLE_AI_ASSISTANT); true
+                            }
+                            keyEvent.isCtrlPressed && !keyEvent.isShiftPressed && keyEvent.key == Key.B && renameTarget == null && !showFilePopover && !showSettingsDialog -> {
+                                executeGestureAction(GestureAction.TOGGLE_BROWSER); true
+                            }
+                            keyEvent.isAltPressed && !keyEvent.isCtrlPressed && keyEvent.key == Key.L && renameTarget == null && !showFilePopover && !showSettingsDialog -> {
+                                executeGestureAction(GestureAction.TOGGLE_BROWSER); true
+                            }
+                            keyEvent.isCtrlPressed && !keyEvent.isShiftPressed && keyEvent.key == Key.D && renameTarget == null && !showFilePopover && !showSettingsDialog -> {
+                                executeGestureAction(GestureAction.TOGGLE_BOTTOM_DOCK); true
+                            }
+                            keyEvent.isAltPressed && !keyEvent.isCtrlPressed && keyEvent.key == Key.D && renameTarget == null && !showFilePopover && !showSettingsDialog -> {
+                                executeGestureAction(GestureAction.TOGGLE_BOTTOM_DOCK); true
                             }
                             keyEvent.key == Key.R && renameTarget == null && !showFilePopover && !showSettingsDialog && !showAiCopilot -> {
                                 toggleRecording(); true
@@ -5260,6 +5468,83 @@ fun DawWorkspaceScreen(
                                     val next = DockTreeOps.togglePanel(dockSnapshot, panel) ?: return
                                     commitDockSnapshot(next)
                                 }
+                                fun toggleWorkspaceAreaByShortcut(
+                                    targetPanels: Set<DockPanelId>,
+                                    primaryPanel: DockPanelId,
+                                    isPortraitDrawerTarget: Boolean,
+                                    defaultToggle: () -> Unit
+                                ) {
+                                    if (!useDockingWorkspace || (isPortraitDrawerTarget && isPortraitDrawerMode)) {
+                                        defaultToggle()
+                                        return
+                                    }
+                                    // 1. Docked pane group -> collapse/expand the entire docked group.
+                                    val docked = DockTreeOps.findDockedGroupPath(dockSnapshot.root, targetPanels)
+                                    if (docked != null) {
+                                        hiddenFloatingByShortcut.remove(primaryPanel)
+                                        val (path, group) = docked
+                                        if (group.collapsed) {
+                                            val activate = group.tabs.firstOrNull { it in targetPanels }
+                                            commitDockSnapshot(
+                                                DockTreeOps.setGroupCollapsed(dockSnapshot, path, collapsed = false, activatePanel = activate)
+                                            )
+                                        } else {
+                                            if (path.isEmpty()) return // Cannot collapse the sole root node
+                                            var nextSnap = dockSnapshot
+                                            val sibPath = path.dropLast(1) + if (path.last() == '0') '1' else '0'
+                                            val sibNode = DockTreeOps.nodeAt(nextSnap.root, sibPath)
+                                            if (sibNode != null && isDockSubtreeAllCollapsed(sibNode)) {
+                                                nextSnap = expandFirstDockLeaf(nextSnap, sibPath)
+                                            }
+                                            var anc = path.dropLast(1)
+                                            while (anc.isNotEmpty()) {
+                                                val tentativelyCollapsed = DockTreeOps.setGroupCollapsed(nextSnap, path, collapsed = true)
+                                                val ancNode = DockTreeOps.nodeAt(tentativelyCollapsed.root, anc)
+                                                if (ancNode != null && isDockSubtreeAllCollapsed(ancNode)) {
+                                                    val parentSib = anc.dropLast(1) + if (anc.last() == '0') '1' else '0'
+                                                    val parentSibNode = DockTreeOps.nodeAt(nextSnap.root, parentSib)
+                                                    if (parentSibNode != null && isDockSubtreeAllCollapsed(parentSibNode)) {
+                                                        nextSnap = expandFirstDockLeaf(nextSnap, parentSib)
+                                                    }
+                                                }
+                                                anc = anc.dropLast(1)
+                                            }
+                                            commitDockSnapshot(DockTreeOps.setGroupCollapsed(nextSnap, path, collapsed = true))
+                                        }
+                                        return
+                                    }
+                                    // 2. Free-floating window -> stash bounds and hide it.
+                                    val floatIdx = dockSnapshot.floating.indexOfFirst { fw -> fw.tabs.any { it in targetPanels } }
+                                    if (floatIdx >= 0) {
+                                        hiddenFloatingByShortcut[primaryPanel] = dockSnapshot.floating[floatIdx]
+                                        commitDockSnapshot(
+                                            dockSnapshot.copy(floating = dockSnapshot.floating.filterIndexed { i, _ -> i != floatIdx })
+                                        )
+                                        return
+                                    }
+                                    // 3. Currently hidden -> restore cached floating window or reopen in dock tree.
+                                    val cached = hiddenFloatingByShortcut.remove(primaryPanel)
+                                    if (cached != null && cached.tabs.none { it in dockSnapshot.allPanels }) {
+                                        val maxZ = maxOf(
+                                            dockSnapshot.floating.maxOfOrNull { it.zIndex } ?: 0,
+                                            dockSnapshot.pluginWindows.maxOfOrNull { it.zIndex } ?: 0
+                                        )
+                                        commitDockSnapshot(
+                                            dockSnapshot.copy(floating = dockSnapshot.floating + cached.copy(zIndex = maxZ + 1))
+                                        )
+                                        return
+                                    }
+                                    val toggled = DockTreeOps.togglePanel(dockSnapshot, primaryPanel) ?: return
+                                    val reopenedDocked = DockTreeOps.findDockedGroupPath(toggled.root, setOf(primaryPanel))
+                                    val finalSnap = if (reopenedDocked != null && reopenedDocked.second.collapsed) {
+                                        DockTreeOps.setGroupCollapsed(toggled, reopenedDocked.first, collapsed = false, activatePanel = primaryPanel)
+                                    } else {
+                                        toggled
+                                    }
+                                    commitDockSnapshot(finalSnap)
+                                }
+                                SideEffect { dockShortcutHandlerRef[0] = ::toggleWorkspaceAreaByShortcut }
+                                DisposableEffect(Unit) { onDispose { dockShortcutHandlerRef[0] = null } }
                                 // Keep the legacy layout flags in sync with the dock snapshot while docking is active
                                 LaunchedEffect(useDockingWorkspace, settings.enableDockingWorkspace) {
                                     if (!useDockingWorkspace) return@LaunchedEffect
@@ -5667,12 +5952,28 @@ fun DawWorkspaceScreen(
                                     Row(modifier = Modifier.fillMaxHeight()) {
                                         if (showResizeSplitter) {
                                             VerticalResizeSplitter(
+                                                onDragStart = {
+                                                    draggingAssistantWidthDp = assistantPanelWidthDp.coerceIn(190f, 440f)
+                                                },
                                                 onDragDeltaPx = { deltaPx ->
                                                     val deltaDp = -deltaPx / density.density
-                                                    assistantPanelWidthDp = (assistantPanelWidthDp + deltaDp).coerceIn(210f, 480f)
+                                                    val base = draggingAssistantWidthDp ?: assistantPanelWidthDp
+                                                    draggingAssistantWidthDp = (base + deltaDp).coerceIn(88f, 440f)
+                                                },
+                                                onDragEnd = {
+                                                    val finalW = draggingAssistantWidthDp
+                                                    draggingAssistantWidthDp = null
+                                                    if (finalW != null) {
+                                                        if (finalW < 120f) {
+                                                            updateSettings(settings.copy(layout = settings.layout.copy(showAiAssistant = false)))
+                                                        } else {
+                                                            assistantPanelWidthDp = finalW.coerceIn(190f, 440f)
+                                                        }
+                                                    }
                                                 }
                                             )
                                         }
+                                        val assistantBody: @Composable () -> Unit = {
                                         IridesAssistantPanel(
                                             language = settings.language,
                                             aiConfig = settings.aiConfig,
@@ -5995,14 +6296,25 @@ fun DawWorkspaceScreen(
                                                 if (pcInfo != null) list.add(pcInfo)
                                                 list
                                             },
-                                            modifier = panelModifier
+                                            modifier = if (showResizeSplitter) Modifier.fillMaxSize() else panelModifier
                                         )
+                                        }
+                                        if (showResizeSplitter) {
+                                            StudioWorkspacePane(
+                                                modifier = panelModifier
+                                            ) {
+                                                assistantBody()
+                                            }
+                                        } else {
+                                            assistantBody()
+                                        }
                                     }
                                 }
                                 Column(
                                     modifier = Modifier.fillMaxSize()
                                 ) {
                                     // 1. Floating Glass Top Transport Bar (collects telemetryFlow internally!)
+                                    CompositionLocalProvider(LocalStudioContentBackdrop provides contentBackdrop) {
                                     TransportBar(
                                         telemetryFlow = engine.telemetry,
                                         timeSigNumerator = project.timeSigNumerator,
@@ -6265,6 +6577,7 @@ fun DawWorkspaceScreen(
                                         },
                                         onInfoHint = { hint -> infoBarHint = hint }
                                     )
+                                    }
 
     // 2. Main Studio Workspace Row:
                                     //    LEFT/CENTER: [Resource Browser | Arrangement View] + [Bottom Dock (Device Chain / Piano Roll)]
@@ -6276,6 +6589,7 @@ fun DawWorkspaceScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .fillMaxWidth()
+                                            .captureStudioBackdrop(contentBackdrop)
                                     ) {
                                         val totalWorkspacePx = constraints.maxHeight.toFloat().coerceAtLeast(1f)
                                         val showBottom = settings.layout.showBottomDock && selectedTrack != null
@@ -6298,9 +6612,14 @@ fun DawWorkspaceScreen(
                                         val bottomRatio = (draggingBottomRatio ?: savedRatioForActiveTab).coerceIn(0.15f, 1.0f)
                                         val bottomMaximized = showBottom && bottomRatio >= 0.94f
                                         val dockHeightDp = if (bottomMaximized) maxHeight else (maxHeight * bottomRatio)
-                                        val maxAssistDp = (maxWidth * 0.52f).coerceIn(210.dp, 480.dp)
-                                        val minAssistDp = 210.dp.coerceAtMost(maxAssistDp)
-                                        val clampedAssistW = assistantPanelWidthDp.dp.coerceIn(minAssistDp, maxAssistDp)
+                                        val maxAssistDp = (maxWidth * 0.52f).coerceIn(190.dp, 440.dp)
+                                        val minAssistDp = 190.dp.coerceAtMost(maxAssistDp)
+                                        val liveAssistW = draggingAssistantWidthDp
+                                        val clampedAssistW = if (liveAssistW != null) {
+                                            liveAssistW.dp.coerceIn(88.dp, maxAssistDp)
+                                        } else {
+                                            assistantPanelWidthDp.dp.coerceIn(minAssistDp, maxAssistDp)
+                                        }
                                         val missingAudioClipKeys = remember(project, mediaCheckVersion, clipLoadingProgress.size) {
                                             val out = HashSet<Pair<Int, String>>()
                                             project.tracks.forEach { t ->
@@ -6513,15 +6832,23 @@ fun DawWorkspaceScreen(
                                                                                     }
                                                                                     if (stripHit.id == "master") {
                                                                                         if (cur.masterInserts.size < 8) {
-                                                                                            val dev = DemoProjectFactory.createBuiltinFxDevice(slotOf(cur.masterInserts.map { it.slotIndex }.toSet()), pid)
-                                                                                            commitProject(cur.copy(masterInserts = (cur.masterInserts + dev).sortedBy { it.slotIndex }), label = "+ ${item.name}")
+                                                                                            val dev = applyFxPresetOverrides(
+                                                                                                DemoProjectFactory.createBuiltinFxDevice(slotOf(cur.masterInserts.map { it.slotIndex }.toSet()), pid),
+                                                                                                presetParams = item.fxPresetParams,
+                                                                                                presetName = item.fxPresetName
+                                                                                            )
+                                                                                            commitProject(cur.copy(masterInserts = sortDevicesBySlot(cur.masterInserts + dev)), label = "+ ${item.name}")
                                                                                         }
                                                                                     } else {
                                                                                         val bus = cur.mixBuses.firstOrNull { it.id == stripHit.id }
                                                                                         if (bus != null && bus.devices.size < 8) {
-                                                                                            val dev = DemoProjectFactory.createBuiltinFxDevice(slotOf(bus.devices.map { it.slotIndex }.toSet()), pid)
+                                                                                            val dev = applyFxPresetOverrides(
+                                                                                                DemoProjectFactory.createBuiltinFxDevice(slotOf(bus.devices.map { it.slotIndex }.toSet()), pid),
+                                                                                                presetParams = item.fxPresetParams,
+                                                                                                presetName = item.fxPresetName
+                                                                                            )
                                                                                             commitProject(
-                                                                                                cur.copy(mixBuses = cur.mixBuses.map { b -> if (b.id == stripHit.id) b.copy(devices = (b.devices + dev).sortedBy { d -> d.slotIndex }) else b }),
+                                                                                                cur.copy(mixBuses = cur.mixBuses.map { b -> if (b.id == stripHit.id) b.copy(devices = sortDevicesBySlot(b.devices + dev)) else b }),
                                                                                                 label = "+ ${item.name}"
                                                                                             )
                                                                                         }
@@ -6774,11 +7101,17 @@ fun DawWorkspaceScreen(
                                                                 )
                                                             },
                                                             onSelectTrack = { idx ->
+                                                                selectedGroupBusId = null
+                                                                mixerSelectedStripId = project.tracks.getOrNull(idx)?.trackUid
+                                                                mixerSelectionTrackIdx = -1
                                                                 selectedTrackIndex = idx
                                                                 selectedClipId = project.tracks.getOrNull(idx)?.clips?.firstOrNull()?.id
                                                                 project.tracks.getOrNull(idx)?.let { infoBarHint = "${it.name} · ${it.clips.size} clips" }
                                                             },
                                                             onSelectClip = { trackIdx, clipId ->
+                                                                selectedGroupBusId = null
+                                                                mixerSelectedStripId = project.tracks.getOrNull(trackIdx)?.trackUid
+                                                                mixerSelectionTrackIdx = -1
                                                                 selectedTrackIndex = trackIdx
                                                                 selectedClipId = clipId
                                                                 project.tracks.getOrNull(trackIdx)?.clips?.firstOrNull { it.id == clipId }?.let {
@@ -6786,9 +7119,24 @@ fun DawWorkspaceScreen(
                                                                 }
                                                             },
                                                             onOpenPianoRoll = { trackIdx, clipId ->
+                                                                selectedGroupBusId = null
+                                                                mixerSelectedStripId = project.tracks.getOrNull(trackIdx)?.trackUid
+                                                                mixerSelectionTrackIdx = -1
                                                                 selectedTrackIndex = trackIdx
                                                                 selectedClipId = clipId
                                                                 activeBottomTab = BottomDetailTab.PIANO_ROLL
+                                                                if (useDockingWorkspace) {
+                                                                    val prGroup = DockTreeOps.findDockedGroupPath(dockSnapshot.root, setOf(DockPanelId.PIANO_ROLL))
+                                                                    if (prGroup != null) {
+                                                                        val activated = DockTreeOps.setGroupCollapsed(
+                                                                            dockSnapshot,
+                                                                            prGroup.first,
+                                                                            collapsed = false,
+                                                                            activatePanel = DockPanelId.PIANO_ROLL
+                                                                        )
+                                                                        if (activated != dockSnapshot) commitDockSnapshot(activated)
+                                                                    }
+                                                                }
                                                                 if (!settings.layout.showBottomDock) {
                                                                     updateSettings(
                                                                         settings.copy(
@@ -6819,9 +7167,24 @@ fun DawWorkspaceScreen(
                                                                 )
                                                                 val resolved = ClipArrangementOps.resolveNonOverlapping(track.clips, listOf(newClip))
                                                                 updateTrackClips(trackIdx, resolved, recordHistory = true)
+                                                                selectedGroupBusId = null
+                                                                mixerSelectedStripId = track.trackUid
+                                                                mixerSelectionTrackIdx = -1
                                                                 selectedTrackIndex = trackIdx
                                                                 selectedClipId = newId
                                                                 activeBottomTab = BottomDetailTab.PIANO_ROLL
+                                                                if (useDockingWorkspace) {
+                                                                    val prGroup = DockTreeOps.findDockedGroupPath(dockSnapshot.root, setOf(DockPanelId.PIANO_ROLL))
+                                                                    if (prGroup != null) {
+                                                                        val activated = DockTreeOps.setGroupCollapsed(
+                                                                            dockSnapshot,
+                                                                            prGroup.first,
+                                                                            collapsed = false,
+                                                                            activatePanel = DockPanelId.PIANO_ROLL
+                                                                        )
+                                                                        if (activated != dockSnapshot) commitDockSnapshot(activated)
+                                                                    }
+                                                                }
                                                                 if (!settings.layout.showBottomDock) {
                                                                     updateSettings(
                                                                         settings.copy(
@@ -7138,53 +7501,81 @@ fun DawWorkspaceScreen(
                                                             onAssignTrackGroup = { trackIdx, groupUid ->
                                                                 val target = project.tracks.getOrNull(trackIdx) ?: return@ArrangementView
                                                                 if (target.isGroupTrack) return@ArrangementView
-                                                                val updatedList = project.tracks.map { t ->
-                                                                    when {
-                                                                        t.index == trackIdx -> t.copy(groupId = groupUid)
-                                                                        groupUid != null && t.trackUid == groupUid -> t.copy(groupCollapsed = false)
-                                                                        else -> t
-                                                                    }
+                                                                val resolvedBusId = groupUid?.takeIf { id ->
+                                                                    project.mixBuses.any { it.id == id && it.kind == MixBusKind.GROUP }
                                                                 }
-                                                                // Place track right below its target Group track for clean visual grouping
-                                                                val finalTracks = if (groupUid != null) {
-                                                                    val grpPos = updatedList.indexOfFirst { it.trackUid == groupUid }
-                                                                    val trkPos = updatedList.indexOfFirst { it.trackUid == target.trackUid }
-                                                                    if (grpPos >= 0 && trkPos >= 0 && trkPos != grpPos + 1) {
-                                                                        val destPos = if (trkPos < grpPos) grpPos else (grpPos + 1).coerceAtMost(updatedList.lastIndex)
-                                                                        ClipArrangementOps.reorderTracks(updatedList, trkPos, destPos)
-                                                                    } else updatedList
-                                                                } else updatedList
-                                                                val newSel = finalTracks.indexOfFirst { it.trackUid == target.trackUid }.coerceAtLeast(0)
-                                                                commitProject(project.copy(tracks = finalTracks), fullEngineReload = true, label = if (groupUid != null) strings.menuAssignGroup else strings.menuRemoveFromGroup)
-                                                                selectedTrackIndex = newSel
-                                                                checkedTrackIndices = emptySet()
-                                                                checkedClipKeys = emptySet()
+                                                                if (groupUid != null && resolvedBusId == null) return@ArrangementView
+                                                                val nextTracks = project.tracks.map { t ->
+                                                                    if (t.index == trackIdx) {
+                                                                        t.copy(
+                                                                            groupId = null,
+                                                                            groupCollapsed = false,
+                                                                            mixRoute = t.mixRoute.copy(output = resolvedBusId)
+                                                                        )
+                                                                    } else t
+                                                                }
+                                                                val nextBuses = if (resolvedBusId != null) {
+                                                                    project.mixBuses.map { b ->
+                                                                        if (b.id == resolvedBusId) b.copy(collapsed = false) else b
+                                                                    }
+                                                                } else project.mixBuses
+                                                                val nextProj = project.copy(tracks = nextTracks, mixBuses = nextBuses)
+                                                                if (MixerRouting.orderedBuses(nextProj.mixBuses, nextProj.tracks.map { it.mixRoute }) == null) {
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "编组路由冲突（可能形成环路）" else "Group routing conflict (cycle detected)"
+                                                                    return@ArrangementView
+                                                                }
+                                                                if (engine.syncMixGraph(nextProj)) {
+                                                                    engine.syncAllTrackMixers(nextProj)
+                                                                    commitProject(nextProj, fullEngineReload = true, label = if (resolvedBusId != null) strings.menuAssignGroup else strings.menuRemoveFromGroup)
+                                                                    selectedGroupBusId = null
+                                                                    mixerSelectedStripId = target.trackUid
+                                                                    mixerSelectionTrackIdx = -1
+                                                                    selectedTrackIndex = nextProj.tracks.indexOfFirst { it.trackUid == target.trackUid }.coerceAtLeast(0)
+                                                                    checkedTrackIndices = emptySet()
+                                                                    checkedClipKeys = emptySet()
+                                                                } else {
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能应用混音路由" else "Mixer routing was rejected"
+                                                                }
                                                             },
                                                             onAssignTracksGroupBatch = { trackIndices, groupUid ->
                                                                 val validNonGroup = trackIndices.filter { idx ->
                                                                     project.tracks.getOrNull(idx)?.isGroupTrack == false
                                                                 }.toSet()
                                                                 if (validNonGroup.isEmpty()) return@ArrangementView
-                                                                val updatedList = project.tracks.map { t ->
-                                                                    when {
-                                                                        t.index in validNonGroup -> t.copy(groupId = groupUid)
-                                                                        groupUid != null && t.trackUid == groupUid -> t.copy(groupCollapsed = false)
-                                                                        else -> t
-                                                                    }
+                                                                val resolvedBusId = groupUid?.takeIf { id ->
+                                                                    project.mixBuses.any { it.id == id && it.kind == MixBusKind.GROUP }
                                                                 }
-                                                                val finalTracks = if (groupUid != null) {
-                                                                    val grpPos = updatedList.indexOfFirst { it.trackUid == groupUid }
-                                                                    if (grpPos >= 0) {
-                                                                        ClipArrangementOps.reorderTracksBatch(
-                                                                            updatedList,
-                                                                            validNonGroup,
-                                                                            (grpPos + 1).coerceAtMost(updatedList.lastIndex)
+                                                                if (groupUid != null && resolvedBusId == null) return@ArrangementView
+                                                                val nextTracks = project.tracks.map { t ->
+                                                                    if (t.index in validNonGroup) {
+                                                                        t.copy(
+                                                                            groupId = null,
+                                                                            groupCollapsed = false,
+                                                                            mixRoute = t.mixRoute.copy(output = resolvedBusId)
                                                                         )
-                                                                    } else updatedList
-                                                                } else updatedList
-                                                                commitProject(project.copy(tracks = finalTracks), fullEngineReload = true, label = if (groupUid != null) strings.menuAssignGroup else strings.menuRemoveFromGroup)
-                                                                checkedTrackIndices = emptySet()
-                                                                checkedClipKeys = emptySet()
+                                                                    } else t
+                                                                }
+                                                                val nextBuses = if (resolvedBusId != null) {
+                                                                    project.mixBuses.map { b ->
+                                                                        if (b.id == resolvedBusId) b.copy(collapsed = false) else b
+                                                                    }
+                                                                } else project.mixBuses
+                                                                val nextProj = project.copy(tracks = nextTracks, mixBuses = nextBuses)
+                                                                if (MixerRouting.orderedBuses(nextProj.mixBuses, nextProj.tracks.map { it.mixRoute }) == null) {
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "编组路由冲突（可能形成环路）" else "Group routing conflict (cycle detected)"
+                                                                    return@ArrangementView
+                                                                }
+                                                                if (engine.syncMixGraph(nextProj)) {
+                                                                    engine.syncAllTrackMixers(nextProj)
+                                                                    commitProject(nextProj, fullEngineReload = true, label = if (resolvedBusId != null) strings.menuAssignGroup else strings.menuRemoveFromGroup)
+                                                                    selectedGroupBusId = null
+                                                                    mixerSelectedStripId = null
+                                                                    mixerSelectionTrackIdx = -1
+                                                                    checkedTrackIndices = emptySet()
+                                                                    checkedClipKeys = emptySet()
+                                                                } else {
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能应用混音路由" else "Mixer routing was rejected"
+                                                                }
                                                             },
                                                             onToggleGroupCollapsed = { trackIdx ->
                                                                 previewProject(
@@ -7205,14 +7596,35 @@ fun DawWorkspaceScreen(
                                                             },
                                                             onAddTrack = { trackType ->
                                                                 if (trackType == TrackType.GROUP) {
-                                                                    // Groups are buses now: the submix strip is created in the
-                                                                    // mixer and no track row is added to the arrangement.
+                                                                    // Groups are unified MixBus(GROUP) entities shared by ArrangementView and MixerPanel.
+                                                                    val groupCount = project.mixBuses.count { it.kind == MixBusKind.GROUP }
                                                                     val bus = MixBus(
-                                                                        "bus_${System.nanoTime()}",
-                                                                        "${strings.mixerKindGroup} ${project.mixBuses.count { it.kind == MixBusKind.GROUP } + 1}",
-                                                                        MixBusKind.GROUP
+                                                                        id = UUID.randomUUID().toString(),
+                                                                        name = "${strings.mixerKindGroup} ${groupCount + 1}",
+                                                                        kind = MixBusKind.GROUP,
+                                                                        colorHex = resolveDefaultGroupBusColor(groupCount),
+                                                                        collapsed = false
                                                                     )
-                                                                    commitProject(project.copy(mixBuses = project.mixBuses + bus), label = "+ ${bus.name}")
+                                                                    val selectedRegular = checkedTrackIndices.filter { idx ->
+                                                                        project.tracks.getOrNull(idx)?.isGroupTrack == false
+                                                                    }.toSet()
+                                                                    val nextTracks = if (selectedRegular.isEmpty()) project.tracks else {
+                                                                        project.tracks.map { t ->
+                                                                            if (t.index in selectedRegular) {
+                                                                                t.copy(
+                                                                                    groupId = null,
+                                                                                    groupCollapsed = false,
+                                                                                    mixRoute = t.mixRoute.copy(output = bus.id)
+                                                                                )
+                                                                            } else t
+                                                                        }
+                                                                    }
+                                                                    val nextProj = project.copy(tracks = nextTracks, mixBuses = project.mixBuses + bus)
+                                                                    commitProject(nextProj, fullEngineReload = true, label = "+ ${bus.name}")
+                                                                    selectedGroupBusId = bus.id
+                                                                    mixerSelectedStripId = bus.id
+                                                                    mixerSelectionTrackIdx = selectedTrackIndex
+                                                                    if (selectedRegular.isNotEmpty()) checkedTrackIndices = emptySet()
                                                                 } else {
                                                                 val nextIdx = project.tracks.size
                                                                 if (canAddMoreTracks(nextIdx)) {
@@ -7470,6 +7882,127 @@ fun DawWorkspaceScreen(
                                                                 val next = project.copy(tracks = project.tracks.map { t -> if (t.index == trackIndex) t.copy(mixRoute = t.mixRoute.copy(deviceLanes = lanes)) else t })
                                                                 commitProject(next, label = "Device Automation")
                                                             },
+                                                            selectedGroupBusId = selectedGroupBusId,
+                                                            onSelectGroupBus = { busId ->
+                                                                selectedGroupBusId = busId
+                                                                mixerSelectedStripId = busId
+                                                                mixerSelectionTrackIdx = selectedTrackIndex
+                                                                val cur = latestProject
+                                                                cur.mixBuses.firstOrNull { it.id == busId }?.let { bus ->
+                                                                    val memberCount = cur.tracks.count { !it.isGroupTrack && it.mixRoute.output == busId }
+                                                                    infoBarHint = "${bus.name} · $memberCount"
+                                                                }
+                                                            },
+                                                            onToggleGroupBusMute = { busId ->
+                                                                val cur = latestProject
+                                                                val next = cur.copy(
+                                                                    mixBuses = cur.mixBuses.map { b ->
+                                                                        if (b.id == busId) b.copy(muted = !b.muted) else b
+                                                                    }
+                                                                )
+                                                                if (engine.syncMixGraph(next)) {
+                                                                    commitProject(next, fullEngineReload = false, label = "Mute Group")
+                                                                }
+                                                            },
+                                                            onToggleGroupBusSolo = { busId ->
+                                                                val cur = latestProject
+                                                                val next = cur.copy(
+                                                                    mixBuses = cur.mixBuses.map { b ->
+                                                                        if (b.id == busId) b.copy(solo = !b.solo) else b
+                                                                    }
+                                                                )
+                                                                if (engine.syncMixGraph(next)) {
+                                                                    commitProject(next, fullEngineReload = false, label = "Solo Group")
+                                                                }
+                                                            },
+                                                            onChangeGroupBusVolume = { busId, volume, commit ->
+                                                                val cur = latestProject
+                                                                val clamped = volume.coerceIn(0f, 1.5f)
+                                                                val next = cur.copy(
+                                                                    mixBuses = cur.mixBuses.map { b ->
+                                                                        if (b.id == busId) b.copy(volume = clamped) else b
+                                                                    }
+                                                                )
+                                                                if (commit) {
+                                                                    if (engine.syncMixGraph(next)) {
+                                                                        commitProject(next, fullEngineReload = false, label = "Group Volume")
+                                                                    }
+                                                                } else {
+                                                                    engine.previewMixerGain(cur, busId, clamped)
+                                                                    previewProject(next)
+                                                                }
+                                                            },
+                                                            onChangeGroupBusPan = { busId, pan, commit ->
+                                                                val cur = latestProject
+                                                                val clamped = pan.coerceIn(-1f, 1f)
+                                                                val next = cur.copy(
+                                                                    mixBuses = cur.mixBuses.map { b ->
+                                                                        if (b.id == busId) b.copy(pan = clamped) else b
+                                                                    }
+                                                                )
+                                                                if (commit) {
+                                                                    if (engine.syncMixGraph(next)) {
+                                                                        commitProject(next, fullEngineReload = false, label = "Group Pan")
+                                                                    }
+                                                                } else {
+                                                                    engine.previewMixerPan(cur, busId, clamped)
+                                                                    previewProject(next)
+                                                                }
+                                                            },
+                                                            onRenameGroupBus = { busId, name ->
+                                                                val clean = name.trim()
+                                                                if (clean.isNotEmpty()) {
+                                                                    val cur = latestProject
+                                                                    val next = cur.copy(
+                                                                        mixBuses = cur.mixBuses.map { b ->
+                                                                            if (b.id == busId) b.copy(name = clean) else b
+                                                                        }
+                                                                    )
+                                                                    commitProject(next, fullEngineReload = false, label = "Rename Group")
+                                                                }
+                                                            },
+                                                            onChangeGroupBusColor = { busId, colorHex ->
+                                                                val cur = latestProject
+                                                                val next = cur.copy(
+                                                                    mixBuses = cur.mixBuses.map { b ->
+                                                                        if (b.id == busId) b.copy(colorHex = colorHex) else b
+                                                                    }
+                                                                )
+                                                                commitProject(next, fullEngineReload = false, label = "Group Color")
+                                                            },
+                                                            onDeleteGroupBus = { busId ->
+                                                                val cur = latestProject
+                                                                val target = cur.mixBuses.firstOrNull { it.id == busId } ?: return@ArrangementView
+                                                                val next = cur.copy(
+                                                                    mixBuses = cur.mixBuses
+                                                                        .filterNot { it.id == busId }
+                                                                        .map { it.copy(route = MixerRouting.withoutTarget(it.route, busId)) },
+                                                                    tracks = cur.tracks.map {
+                                                                        it.copy(
+                                                                            groupId = if (it.groupId == busId) null else it.groupId,
+                                                                            mixRoute = MixerRouting.withoutTarget(it.mixRoute, busId)
+                                                                        )
+                                                                    }
+                                                                )
+                                                                if (engine.syncMixGraph(next)) {
+                                                                    engine.syncAllTrackMixers(next)
+                                                                    commitProject(next, fullEngineReload = true, label = "Remove ${target.name}")
+                                                                    if (selectedGroupBusId == busId) selectedGroupBusId = null
+                                                                    if (mixerSelectedStripId == busId) mixerSelectedStripId = null
+                                                                } else {
+                                                                    statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能删除编组总线" else "Failed to remove group bus"
+                                                                }
+                                                            },
+                                                            onToggleGroupBusCollapsed = { busId ->
+                                                                val cur = latestProject
+                                                                previewProject(
+                                                                    cur.copy(
+                                                                        mixBuses = cur.mixBuses.map { b ->
+                                                                            if (b.id == busId) b.copy(collapsed = !b.collapsed) else b
+                                                                        }
+                                                                    )
+                                                                )
+                                                            },
                                                             modifier = m.onGloballyPositioned { coords -> arrangementBounds = coords.boundsInRoot() }
                                                         )
                                                     }
@@ -7518,22 +8051,41 @@ fun DawWorkspaceScreen(
                                                         )
                                                         }
 
-                                                        val dockShape = StudioRoundedShape(18.dp)
-                                                        Column(
-                                                            modifier = if (forcedTab == null) {
-                                                                Modifier
-                                                                    .weight(1f)
-                                                                    .fillMaxWidth()
-                                                                    .clip(dockShape)
-                                                                    .background(p.bgPanel)
-                                                                    .glassBorder(dockShape)
-                                                            } else {
-                                                                // Docked as its own panel: the workspace already draws the frame
-                                                                Modifier
-                                                                    .weight(1f)
-                                                                    .fillMaxWidth()
+                                                        val dockPaneMod = Modifier
+                                                            .weight(1f)
+                                                            .fillMaxWidth()
+                                                        val dockFrame: @Composable (@Composable () -> Unit) -> Unit = if (forcedTab == null) {
+                                                            { inner ->
+                                                                StudioWorkspacePane(
+                                                                    modifier = dockPaneMod
+                                                                ) {
+                                                                    inner()
+                                                                }
                                                             }
-                                                        ) {
+                                                        } else {
+                                                            // Docked as its own panel: DockTabGroupView already draws the frame
+                                                            { inner ->
+                                                                Box(modifier = dockPaneMod) { inner() }
+                                                            }
+                                                        }
+                                                        dockFrame {
+                                                        // Resolve bus/master rack override once so both the tab strip and body stay in sync.
+                                                        // A dedicated Piano Roll panel (`forcedTab == BottomDetailTab.PIANO_ROLL`) must NEVER
+                                                        // be hijacked by a selected bus's Device Rack.
+                                                        val stripSelectionLive = selectedTrackIndex == mixerSelectionTrackIdx
+                                                        val rackBus = if (stripSelectionLive) project.mixBuses.firstOrNull { it.id == mixerSelectedStripId } else null
+                                                        val rackIsMaster = stripSelectionLive && mixerSelectedStripId == "master"
+                                                        val rackChannelId: String? = when {
+                                                            rackIsMaster -> "master"
+                                                            rackBus != null -> rackBus.id
+                                                            else -> null
+                                                        }
+                                                        val effectiveDetailTab = when {
+                                                            forcedTab == BottomDetailTab.PIANO_ROLL -> BottomDetailTab.PIANO_ROLL
+                                                            rackChannelId != null || trk.isGroupTrack -> BottomDetailTab.DEVICE_CHAIN
+                                                            else -> effTab
+                                                        }
+                                                        Column(modifier = Modifier.fillMaxSize()) {
                                                             if (forcedTab == null) {
                                                             Row(
                                                                 modifier = Modifier
@@ -7546,8 +8098,8 @@ fun DawWorkspaceScreen(
                                                                 val isAudioDetailMode = trk.isAudioTrack || (selectedClip?.isAudioClip == true)
                                                                 DockTabButton(
                                                                     icon = { fg -> Icon(Icons.Default.Tune, null, tint = fg, modifier = Modifier.size(13.dp)) },
-                                                                    label = trk.name,
-                                                                    active = effTab == BottomDetailTab.DEVICE_CHAIN,
+                                                                    label = if (rackIsMaster) strings.mixerMaster else rackBus?.name ?: trk.name,
+                                                                    active = effectiveDetailTab == BottomDetailTab.DEVICE_CHAIN,
                                                                     accent = p.accentSecondary,
                                                                     onClick = { activeBottomTab = BottomDetailTab.DEVICE_CHAIN }
                                                                 )
@@ -7562,9 +8114,16 @@ fun DawWorkspaceScreen(
                                                                             )
                                                                         },
                                                                         label = selectedClip?.name ?: if (isAudioDetailMode) strings.tabAudioClip else strings.tabPianoRoll,
-                                                                        active = effTab == BottomDetailTab.PIANO_ROLL,
+                                                                        active = effectiveDetailTab == BottomDetailTab.PIANO_ROLL,
                                                                         accent = p.accentPrimary,
-                                                                        onClick = { activeBottomTab = BottomDetailTab.PIANO_ROLL }
+                                                                        onClick = {
+                                                                            selectedGroupBusId = null
+                                                                            if (rackChannelId != null) {
+                                                                                mixerSelectedStripId = trk.trackUid
+                                                                                mixerSelectionTrackIdx = -1
+                                                                            }
+                                                                            activeBottomTab = BottomDetailTab.PIANO_ROLL
+                                                                        }
                                                                     )
 
                                                                 }
@@ -7610,14 +8169,6 @@ fun DawWorkspaceScreen(
                                                                 // A selected bus (or the master) shows its own insert chain in the
                                                                 // same device rack: a virtual track carries the devices while every
                                                                 // device edit is routed back onto the bus instead of a track.
-                                                                val stripSelectionLive = selectedTrackIndex == mixerSelectionTrackIdx
-                                                                val rackBus = if (stripSelectionLive) project.mixBuses.firstOrNull { it.id == mixerSelectedStripId } else null
-                                                                val rackIsMaster = stripSelectionLive && mixerSelectedStripId == "master"
-                                                                val rackChannelId: String? = when {
-                                                                    rackIsMaster -> "master"
-                                                                    rackBus != null -> rackBus.id
-                                                                    else -> null
-                                                                }
                                                                 val rackDevices = when {
                                                                     rackIsMaster -> project.masterInserts
                                                                     rackBus != null -> rackBus.devices
@@ -7645,7 +8196,7 @@ fun DawWorkspaceScreen(
                                                                     while (slot in used) slot++
                                                                     return slot
                                                                 }
-                                                                when (if (rackChannelId != null || trk.isGroupTrack) BottomDetailTab.DEVICE_CHAIN else effTab) {
+                                                                when (effectiveDetailTab) {
                                                                     BottomDetailTab.DEVICE_CHAIN -> {
                                                                         DeviceRack(
                                                                             track = rackTrack,
@@ -7701,7 +8252,12 @@ fun DawWorkspaceScreen(
                                                                             onParameterChange = param@{ slotIdx, paramId, value ->
                                                                                 if (rackChannelId != null) {
                                                                                     engine.setBusDeviceParameter(project, rackChannelId, slotIdx, paramId, value)
-                                                                                    commitRackDevices(rackDevices.map { d ->
+                                                                                    val liveDevices = when {
+                                                                                        rackIsMaster -> project.masterInserts
+                                                                                        rackBus != null -> project.mixBuses.firstOrNull { it.id == rackBus.id }?.devices ?: rackDevices
+                                                                                        else -> rackDevices
+                                                                                    }
+                                                                                    commitRackDevices(liveDevices.map { d ->
                                                                                         if (d.slotIndex != slotIdx) d else d.copy(parameters = d.parameters.map { pm -> if (pm.id == paramId) pm.copy(value = value) else pm })
                                                                                     }, "Bus param")
                                                                                     return@param
@@ -7798,7 +8354,7 @@ fun DawWorkspaceScreen(
                                                                             },
                                                                             onReorderFx = reorder@{ fromFx, toFx ->
                                                                                 if (rackChannelId != null) {
-                                                                                    val fx = rackDevices.sortedBy { it.slotIndex }
+                                                                                    val fx = sortDevicesBySlot(rackDevices)
                                                                                     if (fromFx !in fx.indices || toFx !in fx.indices) return@reorder
                                                                                     val moved = fx.toMutableList().apply { add(toFx, removeAt(fromFx)) }
                                                                                     commitRackDevices(moved.mapIndexed { i, d -> d.copy(slotIndex = i) }, "Reorder FX")
@@ -8064,13 +8620,17 @@ fun DawWorkspaceScreen(
                                                                 }
                                                             }
                                                         }
+                                                        }
                                                 
                                                     }
                                                 }
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxSize()
-                                                .padding(start = 12.dp, end = if (isLandscape) 0.dp else 12.dp)
+                                                .padding(
+                                                    horizontal = uiSpacing(StudioTokens.SpaceXs),
+                                                    vertical = uiSpacing(StudioTokens.SpaceXxs)
+                                                )
                                         ) {
                                         if (useDockingWorkspace) {
                                             Box(
@@ -8242,6 +8802,9 @@ fun DawWorkspaceScreen(
                                                             selectedStripId = mixerSelectedStripId,
                                                             onSelectStrip = { stripId ->
                                                                 mixerSelectedStripId = stripId
+                                                                selectedGroupBusId = stripId?.takeIf { id ->
+                                                                    project.mixBuses.any { it.id == id && it.kind == MixBusKind.GROUP }
+                                                                }
                                                                 val idx = project.tracks.indexOfFirst { it.trackUid == stripId }
                                                                 if (idx >= 0) selectedTrackIndex = idx
                                                                 mixerSelectionTrackIdx = if (idx >= 0) idx else selectedTrackIndex
@@ -8253,6 +8816,9 @@ fun DawWorkspaceScreen(
                                                                     engine.syncAllTrackMixers(next)
                                                                     engine.setMasterVolume(next.masterVolume)
                                                                     commitProject(next, label = label)
+                                                                    if (selectedGroupBusId != null && next.mixBuses.none { it.id == selectedGroupBusId && it.kind == MixBusKind.GROUP }) {
+                                                                        selectedGroupBusId = null
+                                                                    }
                                                                 } else statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能应用混音路由" else "Mixer routing was rejected"
                                                             }
                                                         )
@@ -8316,28 +8882,48 @@ fun DawWorkspaceScreen(
                                                         exit = StudioMotion.leftPanelExit(animSpeed)
                                                     ) {
                                                         Row(modifier = Modifier.fillMaxHeight()) {
-                                                            renderLibraryPanel(Modifier.width((draggingResourceWidthDp ?: settings.layout.resourceBrowserWidthDp).coerceIn(160f, 340f).dp))
+                                                            val libWidthDp = (draggingResourceWidthDp ?: settings.layout.resourceBrowserWidthDp.coerceIn(108f, 360f))
+                                                                .coerceIn(48f, 360f).dp
+                                                            StudioWorkspacePane(
+                                                                modifier = Modifier.width(libWidthDp).fillMaxHeight()
+                                                            ) {
+                                                                renderLibraryPanel(Modifier.fillMaxSize())
+                                                            }
 
                                                             VerticalResizeSplitter(
                                                                 onDragStart = {
-                                                                    draggingResourceWidthDp = settings.layout.resourceBrowserWidthDp.coerceIn(160f, 340f)
+                                                                    draggingResourceWidthDp = settings.layout.resourceBrowserWidthDp.coerceIn(108f, 360f)
                                                                 },
                                                                 onDragDeltaPx = { deltaPx ->
                                                                     val deltaDp = with(density) { deltaPx.toDp().value }
                                                                     val base = draggingResourceWidthDp ?: settings.layout.resourceBrowserWidthDp
-                                                                    draggingResourceWidthDp = (base + deltaDp).coerceIn(160f, 340f)
+                                                                    draggingResourceWidthDp = (base + deltaDp).coerceIn(48f, 360f)
                                                                 },
                                                                 onDragEnd = {
                                                                     val finalW = draggingResourceWidthDp
                                                                     draggingResourceWidthDp = null
                                                                     if (finalW != null) {
-                                                                        updateSettings(settings.copy(layout = settings.layout.copy(resourceBrowserWidthDp = finalW.coerceIn(160f, 340f))))
+                                                                        if (finalW < 76f) {
+                                                                            updateSettings(
+                                                                                settings.copy(
+                                                                                    layout = settings.layout.copy(
+                                                                                        showResourceBrowser = false,
+                                                                                        resourceBrowserWidthDp = settings.layout.resourceBrowserWidthDp.coerceIn(108f, 360f)
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        } else {
+                                                                            updateSettings(settings.copy(layout = settings.layout.copy(resourceBrowserWidthDp = finalW.coerceIn(108f, 360f))))
+                                                                        }
                                                                     }
                                                                 }
                                                             )
                                                         }
                                                     }
 
+                                                    StudioWorkspacePane(
+                                                        modifier = Modifier.weight(1f).fillMaxHeight()
+                                                    ) {
                                                     if (classicMixerView) {
                                                         MixerPanel(
                                                             project = project,
@@ -8353,6 +8939,9 @@ fun DawWorkspaceScreen(
                                                             selectedStripId = mixerSelectedStripId,
                                                             onSelectStrip = { stripId ->
                                                                 mixerSelectedStripId = stripId
+                                                                selectedGroupBusId = stripId?.takeIf { id ->
+                                                                    project.mixBuses.any { it.id == id && it.kind == MixBusKind.GROUP }
+                                                                }
                                                                 val idx = project.tracks.indexOfFirst { it.trackUid == stripId }
                                                                 if (idx >= 0) selectedTrackIndex = idx
                                                                 mixerSelectionTrackIdx = if (idx >= 0) idx else selectedTrackIndex
@@ -8364,12 +8953,16 @@ fun DawWorkspaceScreen(
                                                                     engine.syncAllTrackMixers(next)
                                                                     engine.setMasterVolume(next.masterVolume)
                                                                     commitProject(next, label = label)
+                                                                    if (selectedGroupBusId != null && next.mixBuses.none { it.id == selectedGroupBusId && it.kind == MixBusKind.GROUP }) {
+                                                                        selectedGroupBusId = null
+                                                                    }
                                                                 } else statusBanner = if (settings.language == AppLanguage.ZH_CN) "未能应用混音路由" else "Mixer routing was rejected"
                                                             },
-                                                            modifier = Modifier.weight(1f).fillMaxHeight()
+                                                            modifier = Modifier.fillMaxSize()
                                                         )
                                                     } else {
-                                                        renderArrangementPanel(Modifier.weight(1f).fillMaxHeight())
+                                                        renderArrangementPanel(Modifier.fillMaxSize())
+                                                    }
                                                     }
                                                 }
                                             } else {
@@ -8420,8 +9013,8 @@ fun DawWorkspaceScreen(
                                             pluginApplyBusyLabel != null -> pluginApplyBusyLabel!! to p.accentSecondary
                                             convertingLabel != null -> convertingLabel!! to p.accentPrimary
                                             audioImportBusyMessage != null -> audioImportBusyMessage!! to p.accentSecondary
-                                            vocalBusyMessage != null -> (if (isZhBar) "正在渲染歌声：$vocalBusyMessage" else "Rendering vocal: $vocalBusyMessage") to Color(0xFFD492B4L)
-                                            mountingVoicebankLabel != null -> (if (isZhBar) "正在加载声库：$mountingVoicebankLabel…" else "Loading voicebank: $mountingVoicebankLabel…") to Color(0xFFD492B4L)
+                                            vocalBusyMessage != null -> (if (isZhBar) "正在渲染歌声：$vocalBusyMessage" else "Rendering vocal: $vocalBusyMessage") to p.accentVocal
+                                            mountingVoicebankLabel != null -> (if (isZhBar) "正在加载声库：$mountingVoicebankLabel…" else "Loading voicebank: $mountingVoicebankLabel…") to p.accentVocal
                                             else -> null
                                         }
                                     }
@@ -8430,16 +9023,18 @@ fun DawWorkspaceScreen(
                                         enter = StudioMotion.bottomDockEnter(animSpeed),
                                         exit = StudioMotion.bottomDockExit(animSpeed)
                                     ) {
+                                        CompositionLocalProvider(LocalStudioContentBackdrop provides contentBackdrop) {
                                         StudioInfoBar(
                                             hintText = infoBarHint,
                                             cpuLoadProvider = { engine.telemetry.value.cpuLoadPercent },
                                             activeTaskLabel = infoBarActiveTask?.first,
                                             activeTaskAccent = infoBarActiveTask?.second,
-                                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 6.dp, bottom = 6.dp)
+                                            modifier = Modifier.padding(horizontal = uiSpacing(StudioTokens.SpaceXs), vertical = uiSpacing(StudioTokens.SpaceXxs))
                                         )
+                                        }
                                     }
                                     if (!settings.layout.showInfoBar) {
-                                        Spacer(Modifier.height(8.dp))
+                                        Spacer(Modifier.height(uiSpacing(StudioTokens.SpaceXs)))
                                     }
                                 }
 
@@ -8480,12 +9075,25 @@ fun DawWorkspaceScreen(
                                             }
                                     )
                                     val drawerW = minOf(300.dp, (studioMaxWidth * 0.84f).coerceAtLeast(220.dp))
-                                    Box(
+                                    val libDrawerShape = StudioRoundedShape(StudioTokens.RadiusLg)
+                                    LiquidGlassBox(
                                         modifier = Modifier
                                             .align(Alignment.CenterStart)
                                             .width(drawerW)
                                             .fillMaxHeight()
                                             .padding(start = 8.dp, top = 54.dp, bottom = 10.dp)
+                                            .shadow(16.dp, libDrawerShape, ambientColor = Color.Black.copy(alpha = 0.28f)),
+                                        shape = libDrawerShape,
+                                        cornerRadiusDp = StudioTokens.RadiusLg,
+                                        backdrop = contentBackdrop,
+                                        tintColor = p.bgElevated.copy(
+                                            alpha = (0.82f + (1f - p.glassSheenStrength) * 0.16f).coerceIn(0.82f, 0.98f)
+                                        ),
+                                        blurRadiusDp = 24.dp,
+                                        refractionDp = 7.dp,
+                                        dispersionDp = 1.0.dp,
+                                        strokeWidth = StudioTokens.BorderSubtle,
+                                        borderColor = p.glassBorder
                                     ) {
                                         ResourceBrowserPanel(
                                             currentProjectName = project.name,
@@ -8678,12 +9286,25 @@ fun DawWorkspaceScreen(
                                             }
                                     )
                                     val aiDrawerW = minOf(360.dp, (studioMaxWidth * 0.88f).coerceAtLeast(240.dp))
-                                    Box(
+                                    val aiDrawerShape = StudioRoundedShape(StudioTokens.RadiusLg)
+                                    LiquidGlassBox(
                                         modifier = Modifier
                                             .align(Alignment.CenterEnd)
                                             .width(aiDrawerW)
                                             .fillMaxHeight()
                                             .padding(end = 8.dp, top = 54.dp, bottom = 10.dp)
+                                            .shadow(16.dp, aiDrawerShape, ambientColor = Color.Black.copy(alpha = 0.28f)),
+                                        shape = aiDrawerShape,
+                                        cornerRadiusDp = StudioTokens.RadiusLg,
+                                        backdrop = contentBackdrop,
+                                        tintColor = p.bgElevated.copy(
+                                            alpha = (0.82f + (1f - p.glassSheenStrength) * 0.16f).coerceIn(0.82f, 0.98f)
+                                        ),
+                                        blurRadiusDp = 24.dp,
+                                        refractionDp = 7.dp,
+                                        dispersionDp = 1.0.dp,
+                                        strokeWidth = StudioTokens.BorderSubtle,
+                                        borderColor = p.glassBorder
                                     ) {
                                         renderAiAssistantPanel(false, Modifier.fillMaxSize())
                                     }
@@ -9062,7 +9683,7 @@ fun DawWorkspaceScreen(
                     val pillAccent = when {
                         activeExportBusy != null -> p.accentPrimary
                         activePluginBusy != null || activeAudioImporting != null -> p.accentSecondary
-                        else -> Color(0xFFD492B4L)
+                        else -> p.accentVocal
                     }
                     Column(
                         modifier = Modifier
@@ -9430,6 +10051,25 @@ fun DawWorkspaceScreen(
                     visible = showSettingsDialog,
                     settings = settings,
                     initialCategory = settingsInitialCategory,
+                    glassBackdrop = if (currentScreen == AppScreen.STUDIO) contentBackdrop else ambientBackdrop,
+                    onPickBackdropImage = { pickBackdropImageLauncher.launch("image/*") },
+                    onClearBackdropImage = {
+                        val prevPath = settings.customBackdropImagePath
+                        scope.launch(Dispatchers.IO) {
+                            if (prevPath.isNotBlank()) runCatching { File(prevPath).delete() }
+                            context.filesDir.listFiles()?.forEach { f ->
+                                if (f.name == "custom_backdrop.jpg" || (f.name.startsWith("custom_backdrop_") && f.name.endsWith(".jpg"))) {
+                                    runCatching { f.delete() }
+                                }
+                            }
+                        }
+                        updateSettings(
+                            settings.copy(
+                                customBackdropImagePath = "",
+                                backdropPreset = WorkspaceBackdropPreset.AURORA_SOFT
+                            )
+                        )
+                    },
                     audioStats = audioStats,
                     hardwareTrackLimit = hardwareTrackLimit,
                     audioOutputDevices = audioOutputDevices,
@@ -10071,6 +10711,8 @@ fun DawWorkspaceScreen(
                             }
                         }
                     )
+                }
+                }
                 }
             }
         }

@@ -1076,16 +1076,16 @@ void GuitarPluckNode::process(StereoBufferView& audio, const ProcessContext& ctx
         slot->velocity = std::clamp(vel, 0.05f, 1.0f);
         slot->env = 1.0f;
         slot->energy = 1.0f;
-        slot->writeIdx = 0;
         slot->lpState = 0.0f;
         slot->bodyState1 = 0.0f;
         slot->bodyState2 = 0.0f;
+        slot->ring.fill(0.0f);
 
         const double pitchShift = (preset == 4) ? -12.0 : 0.0;
         const double freq = midiToHz(static_cast<double>(note) + pitchShift + pitchBendSemis_);
         const float delay = static_cast<float>(std::clamp(sr / std::max(30.0, freq), 16.0, static_cast<double>(kMaxDelay - 4)));
         slot->delaySamples = delay;
-        const int32_t len = std::clamp(static_cast<int32_t>(delay) + 2, 16, kMaxDelay);
+        const int32_t len = std::clamp(static_cast<int32_t>(std::ceil(delay)) + 1, 16, kMaxDelay - 2);
 
         // Excite string waveguide with pick-position comb-filtered noise burst
         const float pickPos = (preset == 1) ? 0.28f : (preset == 3 ? 0.34f : (0.12f + (1.0f - pluck) * 0.24f));
@@ -1100,6 +1100,16 @@ void GuitarPluckNode::process(StereoBufferView& audio, const ProcessContext& ctx
         for (int32_t i = len - 1; i >= combLag; --i) {
             slot->ring[i] -= slot->ring[i - combLag] * 0.55f;
         }
+        float dcSum = 0.0f;
+        for (int32_t i = 0; i < len; ++i) {
+            dcSum += slot->ring[i];
+        }
+        const float dcMean = dcSum / static_cast<float>(len);
+        for (int32_t i = 0; i < len; ++i) {
+            slot->ring[i] -= dcMean;
+        }
+        // Position write head just past the excitation burst so frame 0 reads ring[1..2]
+        slot->writeIdx = len % kMaxDelay;
     };
 
     auto handleEventsUpTo = [&](int32_t frame) noexcept {
@@ -1459,10 +1469,11 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                 slot->aftertouch = 0.0f;
                 slot->writeIdx = 0;
                 if (isPluckedWaveguide) {
+                    slot->ring.fill(0.0f);
                     const double freq = midiToHz(static_cast<double>(ev.noteOrCc) + pitchBendSemis_);
                     const float delay = static_cast<float>(std::clamp(sr / std::max(40.0, freq), 16.0, static_cast<double>(kMaxDelay - 4)));
                     slot->delaySamples = delay;
-                    const int32_t len = std::clamp(static_cast<int32_t>(delay) + 2, 16, kMaxDelay);
+                    const int32_t len = std::clamp(static_cast<int32_t>(std::ceil(delay)) + 1, 16, kMaxDelay - 2);
                     float prev = 0.0f;
                     const float lp = (preset == 1) ? 0.72f : (0.52f + tone * 0.35f);
                     for (int32_t k = 0; k < len; ++k) {
@@ -1472,6 +1483,16 @@ void WorldEthnicNode::process(StereoBufferView& audio, const ProcessContext& ctx
                         const float nail = (k < 18) ? ((1.0f - k / 18.0f) * expr * 0.55f) : 0.0f;
                         slot->ring[k] = (prev + nail * n) * slot->velocity;
                     }
+                    float dcSum = 0.0f;
+                    for (int32_t k = 0; k < len; ++k) {
+                        dcSum += slot->ring[k];
+                    }
+                    const float dcMean = dcSum / static_cast<float>(len);
+                    for (int32_t k = 0; k < len; ++k) {
+                        slot->ring[k] -= dcMean;
+                    }
+                    // Position write head just past the excitation burst so frame 0 reads ring[1..2]
+                    slot->writeIdx = len % kMaxDelay;
                 }
             } else if (ev.kind == UmpMessageKind::NoteOff || (ev.kind == UmpMessageKind::NoteOn && ev.value <= 0.0f)) {
                 for (auto& v : voices_) if (v.active && v.note == ev.noteOrCc) v.held = false;

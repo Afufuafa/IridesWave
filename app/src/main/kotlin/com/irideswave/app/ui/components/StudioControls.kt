@@ -1,10 +1,13 @@
 package com.irideswave.app.ui.components
 
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
@@ -24,7 +27,11 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.composed
+import androidx.compose.ui.draw.BlurredEdgeTreatment
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.CornerRadius
@@ -32,15 +39,25 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.ColorMatrix
+import androidx.compose.ui.graphics.Outline
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.PathEffect
 import androidx.compose.ui.graphics.Shape
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawOutline
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.isSecondaryPressed
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -53,21 +70,429 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.irideswave.app.ui.i18n.LocalStrings
+import com.irideswave.app.ui.theme.ApplyNativeDialogWindowBlur
+import com.irideswave.app.ui.theme.LiquidGlassBox
+import com.irideswave.app.ui.theme.LocalStudioAmbientBackdrop
+import com.irideswave.app.ui.theme.LocalStudioContentBackdrop
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.ScaledUiOverlay
+import com.irideswave.app.ui.theme.StudioBackdropState
+import com.irideswave.app.ui.theme.StudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
+import com.irideswave.app.ui.theme.StudioTokens
+import com.irideswave.app.ui.theme.computeContrastingOnAccent
+import com.irideswave.app.ui.theme.liquidGlassTintAlpha
 import com.irideswave.app.ui.theme.uiButton
 import com.irideswave.app.ui.theme.uiSpacing
+import com.irideswave.model.WorkspaceBackdropPreset
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 import kotlin.math.PI
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.log10
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.pow
 import kotlin.math.roundToInt
 import kotlin.math.sin
 
 /**
- * ReveriePaint-inspired directional specular glass rim.
+ * Decodes a local image file downsampled so its longest edge fits within [maxEdgePx],
+ * preventing OOM when rendering full-bleed custom workspace wallpapers.
+ */
+private fun decodeSampledBackdropBitmap(path: String, maxEdgePx: Int = 1920): androidx.compose.ui.graphics.ImageBitmap? {
+    if (path.isBlank()) return null
+    val file = File(path)
+    if (!file.exists() || !file.isFile) return null
+    return runCatching {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+        val rawW = bounds.outWidth
+        val rawH = bounds.outHeight
+        if (rawW <= 0 || rawH <= 0) return null
+        var sample = 1
+        while (max(rawW / sample, rawH / sample) > maxEdgePx) {
+            sample *= 2
+        }
+        val opts = BitmapFactory.Options().apply {
+            inSampleSize = sample.coerceAtLeast(1)
+            inPreferredConfig = android.graphics.Bitmap.Config.ARGB_8888
+        }
+        val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return null
+        bmp.asImageBitmap()
+    }.getOrNull()
+}
+
+/**
+ * Full-bleed continuous studio backdrop spanning edge-to-edge behind status bar, transport bar,
+ * workspace panes, and info bar. Eliminates top-bar cutoff seams and gives optical Liquid Glass
+ * surfaces smooth, tasteful depth to blur and refract.
+ */
+private fun Color.withBackdropSaturation(saturation: Float): Color {
+    if (abs(saturation - 1f) < 0.005f) return this
+    val luma = 0.2126f * red + 0.7152f * green + 0.0722f * blue
+    return Color(
+        red = (luma + (red - luma) * saturation).coerceIn(0f, 1f),
+        green = (luma + (green - luma) * saturation).coerceIn(0f, 1f),
+        blue = (luma + (blue - luma) * saturation).coerceIn(0f, 1f),
+        alpha = alpha
+    )
+}
+
+@Composable
+fun StudioWorkspaceBackdrop(
+    preset: WorkspaceBackdropPreset,
+    customColor1Hex: Long = 0xFF1D2842L,
+    customColor2Hex: Long = 0xFF13151FL,
+    customImagePath: String = "",
+    dimOpacity: Float = 0.45f,
+    palette: StudioPalette = LocalStudioPalette.current,
+    modifier: Modifier = Modifier,
+    blurDp: Float = 0f,
+    saturation: Float = 1.0f,
+    scale: Float = 1.0f
+) {
+    val isLight = palette.isLight
+    val baseBg = palette.bgDeepest
+    val clampedDim = dimOpacity.coerceIn(0f, 0.85f)
+    val clampedBlur = blurDp.coerceIn(0f, 36f)
+    val clampedSat = saturation.coerceIn(0f, 1.6f)
+    val clampedScale = scale.coerceIn(1.0f, 1.4f)
+    val blurOverscan = if (clampedBlur > 0.5f) 1.0f + (clampedBlur / 36f) * 0.08f else 1.0f
+    val effectiveScale = max(clampedScale, blurOverscan)
+    val imageColorFilter = remember(clampedSat) {
+        if (abs(clampedSat - 1f) < 0.005f) null
+        else ColorFilter.colorMatrix(ColorMatrix().apply { setToSaturation(clampedSat) })
+    }
+    val customBitmap by produceState<androidx.compose.ui.graphics.ImageBitmap?>(
+        initialValue = null,
+        key1 = preset,
+        key2 = customImagePath
+    ) {
+        value = if (preset == WorkspaceBackdropPreset.CUSTOM_IMAGE && customImagePath.isNotBlank()) {
+            withContext(Dispatchers.IO) {
+                decodeSampledBackdropBitmap(customImagePath, maxEdgePx = 1920)
+            }
+        } else {
+            null
+        }
+    }
+
+    Box(modifier = modifier.clipToBounds().background(baseBg)) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .graphicsLayer {
+                    scaleX = effectiveScale
+                    scaleY = effectiveScale
+                }
+                .then(
+                    if (clampedBlur > 0.5f) {
+                        Modifier.blur(
+                            radius = clampedBlur.dp,
+                            edgeTreatment = BlurredEdgeTreatment.Unbounded
+                        )
+                    } else {
+                        Modifier
+                    }
+                )
+        ) {
+        when (preset) {
+            WorkspaceBackdropPreset.NONE -> Unit
+            WorkspaceBackdropPreset.AURORA_SOFT -> {
+                val primaryGlow = palette.accentPrimary.withBackdropSaturation(clampedSat)
+                val secondaryGlow = palette.accentSecondary.withBackdropSaturation(clampedSat)
+                val midBlend = remember(isLight, palette.accentNeural, palette.accentSynth, clampedSat) {
+                    lerp(palette.accentNeural, palette.accentSynth, 0.45f).withBackdropSaturation(clampedSat)
+                }
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val maxDim = max(w, h).coerceAtLeast(1f)
+                    // Even, full-bleed diagonal gradient spanning edge-to-edge from top to bottom
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(
+                                lerp(baseBg, primaryGlow, if (isLight) 0.16f else 0.22f),
+                                lerp(baseBg, midBlend, if (isLight) 0.08f else 0.12f),
+                                lerp(baseBg, secondaryGlow, if (isLight) 0.15f else 0.20f)
+                            ),
+                            start = Offset.Zero,
+                            end = Offset(w, h)
+                        )
+                    )
+                    // Broad, velvety radial washes anchored well inside the full viewport
+                    val wash1 = Offset(w * 0.20f, h * 0.30f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to primaryGlow.copy(alpha = if (isLight) 0.20f else 0.24f),
+                            0.55f to primaryGlow.copy(alpha = if (isLight) 0.07f else 0.09f),
+                            1.0f to Color.Transparent,
+                            center = wash1,
+                            radius = maxDim * 0.68f
+                        ),
+                        radius = maxDim * 0.68f,
+                        center = wash1
+                    )
+                    val wash2 = Offset(w * 0.80f, h * 0.72f)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to secondaryGlow.copy(alpha = if (isLight) 0.18f else 0.22f),
+                            0.55f to secondaryGlow.copy(alpha = if (isLight) 0.06f else 0.08f),
+                            1.0f to Color.Transparent,
+                            center = wash2,
+                            radius = maxDim * 0.72f
+                        ),
+                        radius = maxDim * 0.72f,
+                        center = wash2
+                    )
+                }
+            }
+            WorkspaceBackdropPreset.STUDIO_MESH -> {
+                val dotColor = (if (isLight) Color(0xFF283042) else Color(0xFFC4CCD8)).withBackdropSaturation(clampedSat)
+                val accentWash = palette.accentPrimary.withBackdropSaturation(clampedSat)
+                val secondaryWash = palette.accentSecondary.withBackdropSaturation(clampedSat)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    // Subtle tonal base gradient so the grid breathes
+                    drawRect(
+                        brush = Brush.verticalGradient(
+                            colors = listOf(
+                                lerp(baseBg, accentWash, if (isLight) 0.07f else 0.10f),
+                                baseBg,
+                                lerp(baseBg, secondaryWash, if (isLight) 0.06f else 0.08f)
+                            )
+                        )
+                    )
+                    // Fine acoustic micro-grid + subtle intersection dots
+                    val stepPx = 24.dp.toPx().coerceAtLeast(16f)
+                    val lineAlpha = if (isLight) 0.055f else 0.045f
+                    val dotAlpha = if (isLight) 0.11f else 0.085f
+                    val dotR = 1.dp.toPx()
+                    var x = stepPx * 0.5f
+                    while (x < w) {
+                        drawLine(
+                            color = dotColor.copy(alpha = lineAlpha),
+                            start = Offset(x, 0f),
+                            end = Offset(x, h),
+                            strokeWidth = 0.6.dp.toPx()
+                        )
+                        x += stepPx
+                    }
+                    var y = stepPx * 0.5f
+                    while (y < h) {
+                        drawLine(
+                            color = dotColor.copy(alpha = lineAlpha),
+                            start = Offset(0f, y),
+                            end = Offset(w, y),
+                            strokeWidth = 0.6.dp.toPx()
+                        )
+                        y += stepPx
+                    }
+                    x = stepPx * 0.5f
+                    while (x < w) {
+                        y = stepPx * 0.5f
+                        while (y < h) {
+                            drawCircle(
+                                color = dotColor.copy(alpha = dotAlpha),
+                                radius = dotR,
+                                center = Offset(x, y)
+                            )
+                            y += stepPx
+                        }
+                        x += stepPx
+                    }
+                }
+            }
+            WorkspaceBackdropPreset.MIDNIGHT_SILK -> {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val cTop = (if (isLight) Color(0xFFD5DFEE) else Color(0xFF0E182B)).withBackdropSaturation(clampedSat)
+                    val cMid = (if (isLight) Color(0xFFDFE4F2) else Color(0xFF141B31)).withBackdropSaturation(clampedSat)
+                    val cBot = (if (isLight) Color(0xFFCAD4E8) else Color(0xFF0A0F1D)).withBackdropSaturation(clampedSat)
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(cTop, cMid, cBot),
+                            start = Offset.Zero,
+                            end = Offset(w * 0.9f, h)
+                        )
+                    )
+                    val silkGlow = (if (isLight) Color(0xFF7B9CD6) else Color(0xFF3E6199)).withBackdropSaturation(clampedSat)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to silkGlow.copy(alpha = if (isLight) 0.22f else 0.28f),
+                            0.60f to silkGlow.copy(alpha = if (isLight) 0.06f else 0.08f),
+                            1.0f to Color.Transparent,
+                            center = Offset(w * 0.72f, h * 0.34f),
+                            radius = max(w, h) * 0.65f
+                        ),
+                        radius = max(w, h) * 0.65f,
+                        center = Offset(w * 0.72f, h * 0.34f)
+                    )
+                }
+            }
+            WorkspaceBackdropPreset.WARM_DUSK -> {
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    val w = size.width
+                    val h = size.height
+                    val cTop = (if (isLight) Color(0xFFF0E0D4) else Color(0xFF281A24)).withBackdropSaturation(clampedSat)
+                    val cMid = (if (isLight) Color(0xFFEAD9DA) else Color(0xFF211722)).withBackdropSaturation(clampedSat)
+                    val cBot = (if (isLight) Color(0xFFE2D3C8) else Color(0xFF171116)).withBackdropSaturation(clampedSat)
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(cTop, cMid, cBot),
+                            start = Offset(0f, 0f),
+                            end = Offset(w, h)
+                        )
+                    )
+                    val amberGlow = (if (isLight) Color(0xFFE0A068) else Color(0xFFC27A48)).withBackdropSaturation(clampedSat)
+                    val plumGlow = (if (isLight) Color(0xFFB580A8) else Color(0xFF764878)).withBackdropSaturation(clampedSat)
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to amberGlow.copy(alpha = if (isLight) 0.24f else 0.25f),
+                            0.55f to amberGlow.copy(alpha = if (isLight) 0.08f else 0.08f),
+                            1.0f to Color.Transparent,
+                            center = Offset(w * 0.22f, h * 0.28f),
+                            radius = max(w, h) * 0.60f
+                        ),
+                        radius = max(w, h) * 0.60f,
+                        center = Offset(w * 0.22f, h * 0.28f)
+                    )
+                    drawCircle(
+                        brush = Brush.radialGradient(
+                            0.0f to plumGlow.copy(alpha = if (isLight) 0.20f else 0.26f),
+                            0.55f to plumGlow.copy(alpha = if (isLight) 0.06f else 0.08f),
+                            1.0f to Color.Transparent,
+                            center = Offset(w * 0.80f, h * 0.78f),
+                            radius = max(w, h) * 0.65f
+                        ),
+                        radius = max(w, h) * 0.65f,
+                        center = Offset(w * 0.80f, h * 0.78f)
+                    )
+                }
+            }
+            WorkspaceBackdropPreset.CUSTOM_GRADIENT -> {
+                val c1 = Color(customColor1Hex).withBackdropSaturation(clampedSat)
+                val c2 = Color(customColor2Hex).withBackdropSaturation(clampedSat)
+                Canvas(modifier = Modifier.fillMaxSize()) {
+                    drawRect(
+                        brush = Brush.linearGradient(
+                            colors = listOf(c1, lerp(c1, c2, 0.5f), c2),
+                            start = Offset.Zero,
+                            end = Offset(size.width, size.height)
+                        )
+                    )
+                }
+            }
+            WorkspaceBackdropPreset.CUSTOM_IMAGE -> {
+                val bmp = customBitmap
+                if (bmp != null) {
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        colorFilter = imageColorFilter,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                } else {
+                    // Clean fallback while image loads or when no image is chosen yet
+                    val fallbackPrimary = palette.accentPrimary.withBackdropSaturation(clampedSat)
+                    val fallbackSecondary = palette.accentSecondary.withBackdropSaturation(clampedSat)
+                    Canvas(modifier = Modifier.fillMaxSize()) {
+                        drawRect(
+                            brush = Brush.linearGradient(
+                                colors = listOf(
+                                    lerp(baseBg, fallbackPrimary, if (isLight) 0.10f else 0.14f),
+                                    baseBg,
+                                    lerp(baseBg, fallbackSecondary, if (isLight) 0.08f else 0.12f)
+                                ),
+                                start = Offset.Zero,
+                                end = Offset(size.width, size.height)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+        }
+        // Unified dimming veil keeping workspace panels calm and effortlessly readable
+        if (preset != WorkspaceBackdropPreset.NONE && clampedDim > 0.005f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(baseBg.copy(alpha = clampedDim))
+            )
+        }
+    }
+}
+
+/**
+ * Clean full-bleed ambient glow modifier kept for backward compatibility.
+ * Completely fades out to solid [StudioPalette.bgDeepest] when glass opacity is 100%.
+ */
+@Composable
+fun Modifier.studioAmbientGlassBackdrop(
+    palette: StudioPalette = LocalStudioPalette.current
+): Modifier {
+    val sheen = palette.glassSheenStrength.coerceIn(0f, 1f)
+    val isLight = palette.isLight
+    val baseBg = palette.bgDeepest
+    val primaryGlow = palette.accentPrimary
+    val secondaryGlow = palette.accentSecondary
+    val midBlend = remember(isLight, palette.accentNeural, palette.accentSynth) {
+        lerp(palette.accentNeural, palette.accentSynth, 0.45f)
+    }
+    return this
+        .background(baseBg)
+        .drawBehind {
+            if (sheen <= 0.01f) return@drawBehind
+            val w = size.width
+            val h = size.height
+            val maxDim = max(w, h).coerceAtLeast(1f)
+            drawRect(
+                brush = Brush.linearGradient(
+                    colors = listOf(
+                        lerp(baseBg, primaryGlow, (if (isLight) 0.14f else 0.18f) * sheen),
+                        lerp(baseBg, midBlend, (if (isLight) 0.06f else 0.09f) * sheen),
+                        lerp(baseBg, secondaryGlow, (if (isLight) 0.13f else 0.17f) * sheen)
+                    ),
+                    start = Offset.Zero,
+                    end = Offset(w, h)
+                )
+            )
+            val wash1 = Offset(w * 0.22f, h * 0.32f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0.0f to primaryGlow.copy(alpha = (if (isLight) 0.16f else 0.20f) * sheen),
+                    0.55f to primaryGlow.copy(alpha = (if (isLight) 0.05f else 0.07f) * sheen),
+                    1.0f to Color.Transparent,
+                    center = wash1,
+                    radius = maxDim * 0.65f
+                ),
+                radius = maxDim * 0.65f,
+                center = wash1
+            )
+            val wash2 = Offset(w * 0.78f, h * 0.72f)
+            drawCircle(
+                brush = Brush.radialGradient(
+                    0.0f to secondaryGlow.copy(alpha = (if (isLight) 0.14f else 0.18f) * sheen),
+                    0.55f to secondaryGlow.copy(alpha = (if (isLight) 0.05f else 0.06f) * sheen),
+                    1.0f to Color.Transparent,
+                    center = wash2,
+                    radius = maxDim * 0.68f
+                ),
+                radius = maxDim * 0.68f,
+                center = wash2
+            )
+        }
+}
+
+/**
+ * Precision optical hairline border with restrained directional shading (zero plastic white wash).
  */
 @Composable
 fun Modifier.glassBorder(
@@ -77,33 +502,71 @@ fun Modifier.glassBorder(
 ): Modifier {
     val palette = LocalStudioPalette.current
     val isLight = palette.isLight
-    val contrast = palette.surfaceContrast
-    val rimBrush = remember(isLight, contrast, highlightAlpha) {
+    val contrast = palette.surfaceContrast.coerceIn(0.60f, 1.50f)
+    val sheen = palette.glassSheenStrength.coerceIn(0f, 1f)
+    val glow = palette.glassGlowIntensity.coerceIn(0f, 1f)
+    val rimBrush = remember(isLight, contrast, sheen, highlightAlpha) {
         if (isLight) {
-            val topAlpha = (highlightAlpha ?: (0.72f * contrast)).coerceIn(0.25f, 0.96f)
+            val topAlpha = (highlightAlpha ?: ((0.45f + sheen * 0.18f) * contrast)).coerceIn(0.24f, 0.68f)
+            val sideAlpha = (0.055f * contrast).coerceIn(0.03f, 0.10f)
+            val botAlpha = ((0.06f + sheen * 0.06f) * contrast).coerceIn(0.05f, 0.14f)
             Brush.linearGradient(
                 colors = listOf(
                     Color.White.copy(alpha = topAlpha),
-                    Color.Black.copy(alpha = (0.06f * contrast).coerceIn(0.03f, 0.22f)),
-                    Color.Black.copy(alpha = (0.11f * contrast).coerceIn(0.05f, 0.30f))
+                    Color.Black.copy(alpha = sideAlpha),
+                    Color.Black.copy(alpha = botAlpha)
                 )
             )
         } else {
-            val topAlpha = (highlightAlpha ?: (0.22f * contrast)).coerceIn(0.08f, 0.45f)
+            val neutralEdge = Color(0xFFC4CCD8)
+            val topAlpha = (highlightAlpha ?: ((0.10f + sheen * 0.09f) * contrast)).coerceIn(0.08f, 0.22f)
+            val sideAlpha = ((0.04f + sheen * 0.03f) * contrast).coerceIn(0.03f, 0.08f)
+            val botAlpha = ((0.06f + sheen * 0.04f) * contrast).coerceIn(0.04f, 0.12f)
             Brush.linearGradient(
                 colors = listOf(
-                    Color.White.copy(alpha = topAlpha),
-                    Color.White.copy(alpha = (0.04f * contrast).coerceIn(0.02f, 0.14f)),
-                    Color.White.copy(alpha = (0.10f * contrast).coerceIn(0.04f, 0.24f))
+                    neutralEdge.copy(alpha = topAlpha),
+                    neutralEdge.copy(alpha = sideAlpha),
+                    neutralEdge.copy(alpha = botAlpha)
                 )
+            )
+        }
+    }
+    val glowBrush = remember(isLight, palette.accentPrimary, palette.accentSecondary, glow) {
+        if (glow <= 0.01f) null else {
+            val baseAlpha = (if (isLight) 0.34f else 0.48f) * glow
+            val pearl = if (isLight) Color(0xFFFFFFFF) else Color(0xFFEAF2FF)
+            val softPrimary = lerp(palette.accentPrimary, pearl, if (isLight) 0.25f else 0.34f)
+            val softSecondary = lerp(palette.accentSecondary, pearl, if (isLight) 0.30f else 0.38f)
+            val cStart = softPrimary.copy(alpha = (baseAlpha * 0.90f).coerceIn(0f, 0.85f))
+            Brush.sweepGradient(
+                0.00f to cStart,
+                0.22f to palette.accentPrimary.copy(alpha = (baseAlpha * 0.68f).coerceIn(0f, 0.85f)),
+                0.38f to pearl.copy(alpha = (baseAlpha * 0.46f).coerceIn(0f, 0.85f)),
+                0.54f to softSecondary.copy(alpha = (baseAlpha * 0.84f).coerceIn(0f, 0.85f)),
+                0.76f to palette.accentSecondary.copy(alpha = (baseAlpha * 0.60f).coerceIn(0f, 0.85f)),
+                1.00f to cStart
             )
         }
     }
     return this.drawWithContent {
         drawContent()
-        val px = strokeWidth.toPx().coerceAtLeast(1f)
         val outline = shape.createOutline(size, layoutDirection, this)
+        val px = strokeWidth.toPx().coerceAtLeast(1f)
         drawOutline(outline = outline, brush = rimBrush, style = Stroke(width = px))
+        val activeGlow = glowBrush
+        if (activeGlow != null && glow > 0.01f) {
+            val clipOutlinePath = when (outline) {
+                is Outline.Rectangle -> Path().apply { addRect(outline.rect) }
+                is Outline.Rounded -> Path().apply { addRoundRect(outline.roundRect) }
+                is Outline.Generic -> outline.path
+            }
+            val minDim = min(size.width, size.height).coerceAtLeast(1f)
+            val haloWidth = min(minDim * 0.22f, (2.6.dp + 2.2.dp * glow).toPx())
+            clipPath(clipOutlinePath) {
+                drawOutline(outline = outline, brush = activeGlow, alpha = 0.28f, style = Stroke(width = haloWidth))
+            }
+            drawOutline(outline = outline, brush = activeGlow, alpha = 0.68f, style = Stroke(width = max(px, 0.9.dp.toPx())))
+        }
     }
 }
 
@@ -210,11 +673,13 @@ fun NumericInputDialog(
 @Composable
 fun StudioPillGroup(
     modifier: Modifier = Modifier,
-    height: Dp = 36.dp,
+    height: Dp = 32.dp,
+    cornerRadius: Dp = 14.dp,
     content: @Composable RowScope.() -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(18.dp)
+    val shape = StudioRoundedShape(cornerRadius)
+    val preferredBackdrop = LocalStudioContentBackdrop.current ?: LocalStudioAmbientBackdrop.current
     // `height` is already spacing-scaled by the caller (`height = uiSpacing(36.dp)`), so it is
     // used verbatim: scaling it a second time (`uiButton(height)`) made the pill shrink below the
     // height of its own children, which then got clamped off-centre.
@@ -225,17 +690,66 @@ fun StudioPillGroup(
     // pill gets shorter than its contents the remaining space collapses asymmetrically and the
     // text drifts up/down. Removing the vertical inset keeps the content box centred and lets
     // the (rare) overflow be cropped evenly on both edges instead of clamping to one side.
-    Row(
+    LiquidGlassBox(
         modifier = modifier
             .height(height)
-            .shadow(if (p.isLight) 4.dp else 8.dp, shape, ambientColor = Color.Black.copy(alpha = 0.25f))
-            .clip(shape)
-            .background(p.bgPanel.copy(alpha = if (p.isLight) 0.94f else 0.92f))
-            .glassBorder(shape)
-            .padding(horizontal = uiSpacing(4.dp))
-            .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(uiSpacing(2.dp)),
+            .shadow(if (p.isLight) 3.dp else 6.dp, shape, ambientColor = Color.Black.copy(alpha = 0.22f)),
+        shape = shape,
+        cornerRadiusDp = cornerRadius,
+        backdrop = preferredBackdrop,
+        tintColor = p.bgPanel.copy(alpha = p.liquidGlassTintAlpha(isFloatingCapsule = true)),
+        blurRadiusDp = 18.dp,
+        refractionDp = 7.dp,
+        dispersionDp = 1.0.dp,
+        strokeWidth = StudioTokens.BorderHairline,
+        borderColor = p.glassBorder
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxHeight()
+                .padding(horizontal = uiSpacing(3.dp))
+                .wrapContentHeight(Alignment.CenterVertically, unbounded = true),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(uiSpacing(2.dp)),
+            content = content
+        )
+    }
+}
+
+/**
+ * Unified Studio workspace pane container used by the default (non-docking) workspace so every
+ * pane matches `DockTabGroupView` visually: `StudioTokens.RadiusMd` corners, optical Liquid Glass
+ * backing over the ambient light field, and a crisp single-layer `BorderHairline` + Fresnel rim.
+ */
+@Composable
+fun StudioWorkspacePane(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = StudioTokens.RadiusMd,
+    backdrop: StudioBackdropState? = LocalStudioAmbientBackdrop.current,
+    tintColor: Color? = null,
+    blurRadiusDp: Dp? = null,
+    refractionDp: Dp? = null,
+    dispersionDp: Dp? = null,
+    strokeWidth: Dp = StudioTokens.BorderHairline,
+    content: @Composable BoxScope.() -> Unit
+) {
+    val p = LocalStudioPalette.current
+    val shape = StudioRoundedShape(cornerRadius)
+    val resolvedTint = tintColor ?: p.bgCanvas.copy(alpha = p.paneGlassOpacity.coerceIn(0.25f, 1.0f))
+    val resolvedBlur = blurRadiusDp ?: p.paneGlassBlurDp.coerceIn(0f, 32f).dp
+    val resolvedRefraction = refractionDp ?: if (p.glassSheenStrength > 0.02f) 6.dp else 0.dp
+    val resolvedDispersion = dispersionDp ?: if (p.glassSheenStrength > 0.02f) 0.9.dp else 0.dp
+    LiquidGlassBox(
+        modifier = modifier,
+        shape = shape,
+        cornerRadiusDp = cornerRadius,
+        backdrop = backdrop,
+        tintColor = resolvedTint,
+        blurRadiusDp = resolvedBlur,
+        refractionDp = resolvedRefraction,
+        dispersionDp = resolvedDispersion,
+        strokeWidth = strokeWidth,
+        borderColor = p.borderHairline,
         content = content
     )
 }
@@ -258,7 +772,7 @@ fun IconToolButton(
 ) {
     val p = LocalStudioPalette.current
     val fillActive = activeColor ?: p.accentPrimary
-    val onAct = activeContentColor ?: p.onAccent
+    val onAct = activeContentColor ?: if (activeColor != null) computeContrastingOnAccent(activeColor) else p.onAccent
     val shape = StudioRoundedShape(uiButton(cornerRadius))
     val bg = when {
         !enabled -> Color.Transparent
@@ -310,7 +824,7 @@ fun ElevatedIconToolButton(
     }
     val fg = when {
         !enabled -> p.textMuted.copy(alpha = 0.4f)
-        active -> p.onAccent
+        active -> if (activeColor != null) computeContrastingOnAccent(activeColor) else p.onAccent
         else -> p.textPrimary
     }
     Box(
@@ -362,7 +876,7 @@ fun StudioHorizontalSlider(
                 }
             }
             .pointerInput(valueRange) {
-                detectDragGestures(
+                detectHorizontalDragGestures(
                     onDragEnd = { finishedCb?.invoke() },
                     onDragCancel = { finishedCb?.invoke() }
                 ) { change, _ ->
@@ -399,7 +913,7 @@ fun StudioHorizontalSlider(
                 center = Offset(thumbX, cy + 1.dp.toPx())
             )
             drawCircle(
-                color = if (p.isLight) Color.White else Color(0xFFF5F5F7),
+                color = if (p.isLight) Color.White else p.textPrimary,
                 radius = thumbR,
                 center = Offset(thumbX, cy)
             )
@@ -569,13 +1083,14 @@ fun StudioToggle(
     text: String,
     active: Boolean,
     activeColor: Color,
-    activeTextColor: Color = Color(0xFF14161D),
+    activeTextColor: Color? = null,
     width: Dp = 23.dp,
     height: Dp = 21.dp,
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val p = LocalStudioPalette.current
+    val resolvedActiveTextColor = activeTextColor ?: computeContrastingOnAccent(activeColor)
     val shape = StudioRoundedShape(uiButton(7.dp))
     Box(
         modifier = modifier
@@ -590,7 +1105,7 @@ fun StudioToggle(
     ) {
         Text(
             text = text,
-            color = if (active) activeTextColor else p.textSecondary,
+            color = if (active) resolvedActiveTextColor else p.textSecondary,
             fontSize = 9.sp,
             fontWeight = FontWeight.Bold
         )
@@ -634,9 +1149,9 @@ fun StudioLevelSlider(
                 )
             }
             .pointerInput(Unit) {
-                detectDragGestures(
+                detectHorizontalDragGestures(
                     onDragStart = { startCb() },
-                    onDrag = { change, _ ->
+                    onHorizontalDrag = { change, _ ->
                         change.consume()
                         val ratio = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         currentCb(ratio * maxVol)
@@ -667,7 +1182,7 @@ fun StudioLevelSlider(
             val handleX = (size.width * volFrac).coerceIn(padX, (size.width - padX).coerceAtLeast(padX))
             val hPadY = minOf(3.dp.toPx(), size.height * 0.25f)
             drawLine(
-                color = if (p.isLight) Color.White else Color(0xFFF5F5F7),
+                color = if (p.isLight) Color.White else p.textPrimary,
                 start = Offset(handleX, hPadY),
                 end = Offset(handleX, (size.height - hPadY).coerceAtLeast(hPadY)),
                 strokeWidth = 2.dp.toPx(),
@@ -754,9 +1269,9 @@ fun StudioPanSlider(
                 )
             }
             .pointerInput(Unit) {
-                detectDragGestures(
+                detectHorizontalDragGestures(
                     onDragStart = { startCb() },
-                    onDrag = { change, _ ->
+                    onHorizontalDrag = { change, _ ->
                         change.consume()
                         val ratio = (change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)
                         val v = (ratio * 2f - 1f)
@@ -958,15 +1473,26 @@ fun HorizontalResizeSplitter(
     val cb by rememberUpdatedState(onDragDeltaPx)
     val startCb by rememberUpdatedState(onDragStart)
     val endCb by rememberUpdatedState(onDragEnd)
+    var isDragging by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
             .fillMaxWidth()
-            .height(9.dp)
+            .height(StudioTokens.DockSplitterGap)
+            .background(if (isDragging) p.accentPrimary.copy(alpha = 0.16f) else Color.Transparent)
             .pointerInput(Unit) {
                 detectDragGestures(
-                    onDragStart = { startCb() },
-                    onDragEnd = { endCb() },
-                    onDragCancel = { endCb() },
+                    onDragStart = {
+                        isDragging = true
+                        startCb()
+                    },
+                    onDragEnd = {
+                        isDragging = false
+                        endCb()
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        endCb()
+                    },
                     onDrag = { change, dragAmount ->
                         change.consume()
                         cb(dragAmount.y)
@@ -975,12 +1501,20 @@ fun HorizontalResizeSplitter(
             },
         contentAlignment = Alignment.Center
     ) {
+        if (isDragging) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(0.5.dp)
+                    .background(p.accentPrimary.copy(alpha = 0.55f))
+            )
+        }
         Box(
             modifier = Modifier
-                .width(42.dp)
-                .height(3.5.dp)
+                .width(if (isDragging) 34.dp else 24.dp)
+                .height(2.dp)
                 .clip(CircleShape)
-                .background(p.textMuted.copy(alpha = 0.35f))
+                .background(if (isDragging) p.accentPrimary else p.textMuted.copy(alpha = 0.34f))
         )
     }
 }
@@ -996,15 +1530,26 @@ fun VerticalResizeSplitter(
     val cb by rememberUpdatedState(onDragDeltaPx)
     val startCb by rememberUpdatedState(onDragStart)
     val endCb by rememberUpdatedState(onDragEnd)
+    var isDragging by remember { mutableStateOf(false) }
     Box(
         modifier = modifier
-            .width(8.dp)
+            .width(StudioTokens.DockSplitterGap)
             .fillMaxHeight()
+            .background(if (isDragging) p.accentPrimary.copy(alpha = 0.16f) else Color.Transparent)
             .pointerInput(Unit) {
                 detectDragGestures(
-                    onDragStart = { startCb() },
-                    onDragEnd = { endCb() },
-                    onDragCancel = { endCb() },
+                    onDragStart = {
+                        isDragging = true
+                        startCb()
+                    },
+                    onDragEnd = {
+                        isDragging = false
+                        endCb()
+                    },
+                    onDragCancel = {
+                        isDragging = false
+                        endCb()
+                    },
                     onDrag = { change, dragAmount ->
                         change.consume()
                         cb(dragAmount.x)
@@ -1013,12 +1558,20 @@ fun VerticalResizeSplitter(
             },
         contentAlignment = Alignment.Center
     ) {
+        if (isDragging) {
+            Box(
+                modifier = Modifier
+                    .width(0.5.dp)
+                    .fillMaxHeight()
+                    .background(p.accentPrimary.copy(alpha = 0.55f))
+            )
+        }
         Box(
             modifier = Modifier
-                .width(3.5.dp)
-                .height(32.dp)
+                .width(2.dp)
+                .height(if (isDragging) 34.dp else 24.dp)
                 .clip(CircleShape)
-                .background(p.textMuted.copy(alpha = 0.35f))
+                .background(if (isDragging) p.accentPrimary else p.textMuted.copy(alpha = 0.34f))
         )
     }
 }
@@ -1035,17 +1588,25 @@ fun StudioDropdownMenu(
 ) {
     val p = LocalStudioPalette.current
     val shape = StudioRoundedShape(16.dp)
+    val maxMenuHeight = (LocalConfiguration.current.screenHeightDp.dp * 0.82f).coerceAtLeast(140.dp)
+    val menuBg = p.bgElevated.copy(
+        alpha = (0.90f + (1f - p.glassSheenStrength) * 0.09f).coerceIn(0.90f, 0.99f)
+    )
     DropdownMenu(
         expanded = expanded,
         onDismissRequest = onDismissRequest,
         shape = shape,
-        containerColor = p.bgElevated,
+        containerColor = menuBg,
         tonalElevation = 0.dp,
         shadowElevation = 18.dp,
         modifier = modifier
             .widthIn(min = 180.dp)
+            .heightIn(max = maxMenuHeight)
             .glassBorder(shape),
         content = {
+            ApplyNativeDialogWindowBlur(
+                blurRadiusDp = (22f * p.glassSheenStrength).dp
+            )
             // Long-press / context menus open inside their own popup window, which does not inherit
             // the studio body's scaled density — rebuild it here so the menu follows `uiScale`.
             ScaledUiOverlay {

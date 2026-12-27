@@ -3,10 +3,13 @@ package com.irideswave.app.ui.components
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.tween
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
@@ -29,10 +32,18 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.TextStyle
@@ -41,6 +52,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -50,22 +62,36 @@ import com.irideswave.app.R
 import com.irideswave.app.storage.DiagnosticLogger
 import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
+import com.irideswave.app.ui.theme.ApplyNativeDialogWindowBlur
+import com.irideswave.app.ui.theme.LiquidGlassBox
+import com.irideswave.app.ui.theme.LocalStudioAmbientBackdrop
+import com.irideswave.app.ui.theme.LocalStudioContentBackdrop
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.ScaledUiOverlay
+import com.irideswave.app.ui.theme.StudioBackdropState
+import com.irideswave.app.ui.theme.StudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.app.ui.theme.buildStudioPalette
+import com.irideswave.app.ui.theme.captureStudioBackdrop
 import com.irideswave.app.ui.theme.extractMonetPreviewSwatches
 import com.irideswave.app.ui.theme.glassBorderHighlightAlpha
 import com.irideswave.app.ui.theme.isMonetDynamicColorSupported
+import com.irideswave.app.ui.theme.liquidGlassTintAlpha
 import com.irideswave.app.ui.theme.rememberMonetColorScheme
+import com.irideswave.app.ui.theme.rememberStudioBackdropState
 import com.irideswave.app.ui.theme.scaledRadius
 import com.irideswave.app.ui.theme.uiSpacing
 import com.irideswave.engine.CountInSoundPlayer
 import com.irideswave.model.*
 import kotlinx.coroutines.launch
 import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
+import kotlin.math.sin
 
 enum class SettingsCategory {
     GENERAL,
@@ -130,6 +156,9 @@ fun SettingsDialog(
     onRescanMidiDevices: () -> Unit,
     onChooseStorageFolder: () -> Unit = {},
     onResetStorageFolder: () -> Unit = {},
+    glassBackdrop: StudioBackdropState? = null,
+    onPickBackdropImage: () -> Unit = {},
+    onClearBackdropImage: () -> Unit = {},
     onTestAiConnection: (suspend (LlmProviderProfile, String) -> Result<String>)? = null,
     onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
     onCopyDiagLogs: (String) -> Unit = {},
@@ -194,6 +223,12 @@ fun SettingsDialog(
         val isCompactPortrait = maxWidth < 620.dp
         val dialogWidth = if (isCompactPortrait) (maxWidth - 20.dp).coerceAtLeast(280.dp) else minOf(760.dp, (maxWidth - 24.dp).coerceAtLeast(320.dp))
         val dialogHeight = if (isCompactPortrait) (maxHeight - 36.dp).coerceAtLeast(320.dp) else minOf(530.dp, (maxHeight - 24.dp).coerceAtLeast(300.dp))
+        if (visible) {
+            ApplyNativeDialogWindowBlur(
+                blurRadiusDp = (26f * p.glassSheenStrength).dp,
+                dimAmount = if (p.isLight) 0.24f else 0.42f
+            )
+        }
 
         AnimatedVisibility(
             visible = visible,
@@ -232,20 +267,36 @@ fun SettingsDialog(
                 .width(dialogWidth)
                 .height(dialogHeight)
                 .shadow(26.dp, dialogShape, ambientColor = Color.Black.copy(alpha = 0.45f))
-                .clip(dialogShape)
-                .background(p.bgDeepest)
-                .glassBorder(dialogShape, highlightAlpha = p.glassBorderHighlightAlpha())
                 .clickable(
                     indication = null,
                     interactionSource = remember { MutableInteractionSource() }
                 ) {}
+            val dialogGlassTint = p.bgElevated.copy(
+                alpha = (0.84f + (1f - p.glassSheenStrength) * 0.14f).coerceIn(0.84f, 0.98f)
+            )
+            val railGlassTint = p.bgPanel.copy(
+                alpha = (0.58f + (1f - p.glassSheenStrength) * 0.36f).coerceIn(0.58f, 0.94f)
+            )
+            val effectiveBackdrop = glassBackdrop ?: LocalStudioContentBackdrop.current ?: LocalStudioAmbientBackdrop.current
 
+            LiquidGlassBox(
+                modifier = containerModifier,
+                shape = dialogShape,
+                cornerRadiusDp = 24.dp,
+                backdrop = effectiveBackdrop,
+                tintColor = dialogGlassTint,
+                blurRadiusDp = 26.dp,
+                refractionDp = 7.dp,
+                dispersionDp = 0.9.dp,
+                strokeWidth = StudioTokens.BorderSubtle,
+                borderColor = p.glassBorder
+            ) {
             if (isCompactPortrait) {
-                Column(modifier = containerModifier) {
+                Column(modifier = Modifier.fillMaxSize()) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(p.bgPanel)
+                            .background(railGlassTint)
                             .padding(start = 16.dp, end = 12.dp, top = uiSpacing(12.dp), bottom = uiSpacing(8.dp)),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.SpaceBetween
@@ -263,7 +314,7 @@ fun SettingsDialog(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .background(p.bgPanel)
+                            .background(railGlassTint)
                             .horizontalScroll(rememberScrollState())
                             .padding(start = 12.dp, end = 12.dp, bottom = uiSpacing(10.dp)),
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -338,6 +389,8 @@ fun SettingsDialog(
                         onRescanMidiDevices = onRescanMidiDevices,
                         onChooseStorageFolder = onChooseStorageFolder,
                         onResetStorageFolder = onResetStorageFolder,
+                        onPickBackdropImage = onPickBackdropImage,
+                        onClearBackdropImage = onClearBackdropImage,
                         onTestAiConnection = onTestAiConnection,
                         onFetchAiModels = onFetchAiModels,
                         onCopyDiagLogs = onCopyDiagLogs,
@@ -347,13 +400,13 @@ fun SettingsDialog(
                     )
                 }
             } else {
-            Row(modifier = containerModifier) {
+            Row(modifier = Modifier.fillMaxSize()) {
                 // ================= LEFT CATEGORY RAIL (LOGICAL GROUPS WITH SECTION DIVIDERS) =================
                 Column(
                     modifier = Modifier
                         .width(176.dp)
                         .fillMaxHeight()
-                        .background(p.bgPanel)
+                        .background(railGlassTint)
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 12.dp, vertical = uiSpacing(12.dp)),
                     verticalArrangement = Arrangement.spacedBy(uiSpacing(3.dp))
@@ -479,6 +532,8 @@ fun SettingsDialog(
                         onRescanMidiDevices = onRescanMidiDevices,
                         onChooseStorageFolder = onChooseStorageFolder,
                         onResetStorageFolder = onResetStorageFolder,
+                        onPickBackdropImage = onPickBackdropImage,
+                        onClearBackdropImage = onClearBackdropImage,
                         onTestAiConnection = onTestAiConnection,
                         onFetchAiModels = onFetchAiModels,
                         onCopyDiagLogs = onCopyDiagLogs,
@@ -487,6 +542,7 @@ fun SettingsDialog(
                         modifier = Modifier.weight(1f).fillMaxWidth()
                     )
                 }
+            }
             }
             }
         }
@@ -605,6 +661,8 @@ private fun SettingsCategoryContent(
     onRescanMidiDevices: () -> Unit,
     onChooseStorageFolder: () -> Unit = {},
     onResetStorageFolder: () -> Unit = {},
+    onPickBackdropImage: () -> Unit = {},
+    onClearBackdropImage: () -> Unit = {},
     onTestAiConnection: (suspend (LlmProviderProfile, String) -> Result<String>)? = null,
     onFetchAiModels: (suspend (LlmProviderProfile) -> Result<List<String>>)? = null,
     onCopyDiagLogs: (String) -> Unit = {},
@@ -870,6 +928,7 @@ private fun SettingsCategoryContent(
 
                                 // ---------- 2. THEME & DEFERRED UI SCALE ----------
                                 SettingsCategory.APPEARANCE -> {
+                                    val isZhTone = settings.language == AppLanguage.ZH_CN
                                     val monetSupported = remember { isMonetDynamicColorSupported() }
                                     val monetDark = rememberMonetColorScheme(isLight = false)
                                     val monetLight = rememberMonetColorScheme(isLight = true)
@@ -879,149 +938,482 @@ private fun SettingsCategoryContent(
                                     }
                                     val isMonetSkin = settings.surfaceSkin == SurfaceSkin.MONET_DARK ||
                                         settings.surfaceSkin == SurfaceSkin.MONET_LIGHT
+                                    var showPrimaryColorPicker by remember { mutableStateOf(false) }
+                                    var showSecondaryColorPicker by remember { mutableStateOf(false) }
+                                    var showBackdropColor1Picker by remember { mutableStateOf(false) }
+                                    var showBackdropColor2Picker by remember { mutableStateOf(false) }
 
-                                    // Live Theme Preview Banner
+                                    // Live Mini-DAW Theme Preview Card (WYSIWYG for every palette & tone slider)
                                     SettingsCard(title = s.settingsThemeLivePreview) {
-                                        val bannerShape = RoundedCornerShape(p.scaledRadius(14.dp))
-                                        Column(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clip(bannerShape)
-                                                .background(p.bgFloating)
-                                                .glassBorder(
-                                                    shape = bannerShape,
-                                                    highlightAlpha = p.glassBorderHighlightAlpha()
-                                                )
-                                                .padding(12.dp),
-                                            verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
+                                        MiniDawThemePreview(
+                                            palette = p,
+                                            skinLabel = s.skinName(settings.surfaceSkin),
+                                            isMonetBadge = p.isMonetActive,
+                                            isCustomAccentBadge = settings.customAccentColorHex != null || settings.customSecondaryAccentHex != null,
+                                            lightBadgeText = s.settingsThemeLightBadge,
+                                            darkBadgeText = s.settingsThemeDarkBadge,
+                                            monetBadgeText = s.settingsMonetActiveBadge,
+                                            customBadgeText = s.settingsCustomAccentActive,
+                                            semanticTitle = s.settingsPreviewSemanticLabels,
+                                            isZh = isZhTone,
+                                            backdropPreset = settings.backdropPreset,
+                                            customBackdropColor1Hex = settings.customBackdropColor1Hex,
+                                            customBackdropColor2Hex = settings.customBackdropColor2Hex,
+                                            customBackdropImagePath = settings.customBackdropImagePath,
+                                            backdropDimOpacity = settings.backdropDimOpacity,
+                                            backdropBlurDp = settings.backdropBlurDp,
+                                            backdropSaturation = settings.backdropSaturation,
+                                            backdropScale = settings.backdropScale,
+                                            paneGlassOpacity = settings.paneGlassOpacity,
+                                            paneGlassBlurDp = settings.paneGlassBlurDp,
+                                            cornerRadiusScale = settings.cornerRadiusScale,
+                                            glassGlowIntensity = settings.glassGlowIntensity
+                                        )
+                                        if (!monetSupported && (settings.useDynamicMonetColor || isMonetSkin)) {
+                                            Text(
+                                                text = s.settingsMonetUnavailableNote,
+                                                color = p.textMuted,
+                                                fontSize = 10.sp,
+                                                lineHeight = 13.5.sp
+                                            )
+                                        }
+                                    }
+
+                                    // One-tap Quick Atmosphere Presets (user can fine-tune any slider afterward)
+                                    SettingsCard(title = s.settingsAtmospherePresets) {
+                                        val matteActive = settings.backdropPreset == WorkspaceBackdropPreset.NONE &&
+                                            abs(settings.glassOpacity - 1.0f) < 0.02f &&
+                                            abs(settings.paneGlassOpacity - 1.0f) < 0.02f &&
+                                            settings.paneGlassBlurDp < 1f &&
+                                            settings.glassGlowIntensity < 0.03f &&
+                                            abs(settings.cornerRadiusScale - 0.25f) < 0.03f &&
+                                            abs(settings.surfaceContrast - 1.05f) < 0.03f
+                                        val liquidActive = settings.backdropPreset == WorkspaceBackdropPreset.AURORA_SOFT &&
+                                            abs(settings.glassOpacity - 0.72f) < 0.02f &&
+                                            abs(settings.paneGlassOpacity - 0.76f) < 0.02f &&
+                                            abs(settings.paneGlassBlurDp - 20f) < 1f &&
+                                            abs(settings.glassGlowIntensity - 0.55f) < 0.03f &&
+                                            abs(settings.cornerRadiusScale - 1.15f) < 0.03f &&
+                                            abs(settings.surfaceContrast - 1.0f) < 0.03f &&
+                                            abs(settings.backdropBlurDp - 8f) < 1f &&
+                                            abs(settings.backdropDimOpacity - 0.38f) < 0.02f
+                                        val sharpActive = settings.backdropPreset == WorkspaceBackdropPreset.STUDIO_MESH &&
+                                            abs(settings.glassOpacity - 0.78f) < 0.02f &&
+                                            abs(settings.paneGlassOpacity - 0.74f) < 0.02f &&
+                                            abs(settings.paneGlassBlurDp - 14f) < 1f &&
+                                            abs(settings.glassGlowIntensity - 0.45f) < 0.03f &&
+                                            settings.cornerRadiusScale < 0.03f &&
+                                            abs(settings.surfaceContrast - 1.25f) < 0.03f &&
+                                            settings.backdropBlurDp < 1f &&
+                                            abs(settings.backdropDimOpacity - 0.40f) < 0.02f
+                                        val wallpaperActive = settings.backdropPreset != WorkspaceBackdropPreset.NONE &&
+                                            abs(settings.glassOpacity - 0.74f) < 0.02f &&
+                                            abs(settings.paneGlassOpacity - 0.58f) < 0.02f &&
+                                            abs(settings.paneGlassBlurDp - 8f) < 1f &&
+                                            abs(settings.glassGlowIntensity - 0.35f) < 0.03f &&
+                                            abs(settings.cornerRadiusScale - 0.90f) < 0.03f &&
+                                            abs(settings.backdropBlurDp - 4f) < 1f &&
+                                            abs(settings.backdropDimOpacity - 0.30f) < 0.02f
+                                        val wallpaperSwatchPreset = if (settings.backdropPreset == WorkspaceBackdropPreset.NONE) {
+                                            WorkspaceBackdropPreset.AURORA_SOFT
+                                        } else {
+                                            settings.backdropPreset
+                                        }
+
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
                                         ) {
+                                            AtmospherePresetPill(
+                                                label = s.settingsAtmosphereMatte,
+                                                selected = matteActive,
+                                                cornerDp = 2.dp,
+                                                fillAlpha = 1.0f,
+                                                swatchPreset = WorkspaceBackdropPreset.NONE,
+                                                palette = p,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        glassOpacity = 1.0f,
+                                                        paneGlassOpacity = 1.0f,
+                                                        paneGlassBlurDp = 0f,
+                                                        glassGlowIntensity = 0.0f,
+                                                        cornerRadiusScale = 0.25f,
+                                                        surfaceContrast = 1.05f,
+                                                        backdropPreset = WorkspaceBackdropPreset.NONE
+                                                    )
+                                                )
+                                            }
+                                            AtmospherePresetPill(
+                                                label = s.settingsAtmosphereLiquid,
+                                                selected = liquidActive,
+                                                cornerDp = 8.dp,
+                                                fillAlpha = 0.72f,
+                                                swatchPreset = WorkspaceBackdropPreset.AURORA_SOFT,
+                                                palette = p,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        glassOpacity = 0.72f,
+                                                        paneGlassOpacity = 0.76f,
+                                                        paneGlassBlurDp = 20f,
+                                                        glassGlowIntensity = 0.55f,
+                                                        cornerRadiusScale = 1.15f,
+                                                        surfaceContrast = 1.0f,
+                                                        backdropPreset = WorkspaceBackdropPreset.AURORA_SOFT,
+                                                        backdropBlurDp = 8f,
+                                                        backdropDimOpacity = 0.38f
+                                                    )
+                                                )
+                                            }
+                                            AtmospherePresetPill(
+                                                label = s.settingsAtmosphereSharp,
+                                                selected = sharpActive,
+                                                cornerDp = 0.dp,
+                                                fillAlpha = 0.76f,
+                                                swatchPreset = WorkspaceBackdropPreset.STUDIO_MESH,
+                                                palette = p,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        glassOpacity = 0.78f,
+                                                        paneGlassOpacity = 0.74f,
+                                                        paneGlassBlurDp = 14f,
+                                                        glassGlowIntensity = 0.45f,
+                                                        cornerRadiusScale = 0.0f,
+                                                        surfaceContrast = 1.25f,
+                                                        backdropPreset = WorkspaceBackdropPreset.STUDIO_MESH,
+                                                        backdropBlurDp = 0f,
+                                                        backdropDimOpacity = 0.40f
+                                                    )
+                                                )
+                                            }
+                                            AtmospherePresetPill(
+                                                label = s.settingsAtmosphereWallpaper,
+                                                selected = wallpaperActive,
+                                                cornerDp = 6.dp,
+                                                fillAlpha = 0.58f,
+                                                swatchPreset = wallpaperSwatchPreset,
+                                                palette = p,
+                                                customBackdropColor1Hex = settings.customBackdropColor1Hex,
+                                                customBackdropColor2Hex = settings.customBackdropColor2Hex,
+                                                customBackdropImagePath = settings.customBackdropImagePath,
+                                                modifier = Modifier.weight(1f)
+                                            ) {
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        glassOpacity = 0.74f,
+                                                        paneGlassOpacity = 0.58f,
+                                                        paneGlassBlurDp = 8f,
+                                                        glassGlowIntensity = 0.35f,
+                                                        cornerRadiusScale = 0.90f,
+                                                        backdropBlurDp = 4f,
+                                                        backdropDimOpacity = 0.30f,
+                                                        backdropPreset = wallpaperSwatchPreset
+                                                    )
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Full-bleed Workspace Backdrop Preset & Custom Gradient/Image Card
+                                    SettingsCard(title = s.settingsBackdropTitle) {
+                                        Text(
+                                            text = s.settingsBackdropDesc,
+                                            color = p.textMuted,
+                                            fontSize = 10.sp,
+                                            lineHeight = 13.5.sp
+                                        )
+                                        val presetRows = remember { WorkspaceBackdropPreset.entries.chunked(4) }
+                                        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(StudioTokens.SpaceSm))) {
+                                            presetRows.forEach { rowPresets ->
+                                                Row(
+                                                    modifier = Modifier.fillMaxWidth(),
+                                                    horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
+                                                ) {
+                                                    rowPresets.forEach { preset ->
+                                                        val selected = settings.backdropPreset == preset
+                                                        val itemShape = StudioRoundedShape(StudioTokens.RadiusSm)
+                                                        Column(
+                                                            modifier = Modifier
+                                                                .weight(1f)
+                                                                .clip(itemShape)
+                                                                .background(if (selected) p.accentPrimary.copy(alpha = 0.14f) else p.bgSurface)
+                                                                .border(
+                                                                    width = if (selected) 1.2.dp else StudioTokens.BorderHairline,
+                                                                    color = if (selected) p.accentPrimary else p.borderSubtle,
+                                                                    shape = itemShape
+                                                                )
+                                                                .clickable {
+                                                                    onUpdateSettings(settings.copy(backdropPreset = preset))
+                                                                }
+                                                                .padding(StudioTokens.SpaceXs),
+                                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                                            verticalArrangement = Arrangement.spacedBy(3.dp)
+                                                        ) {
+                                                            Box(
+                                                                modifier = Modifier
+                                                                    .fillMaxWidth()
+                                                                    .height(26.dp)
+                                                                    .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                                                                    .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusXs))
+                                                            ) {
+                                                                StudioWorkspaceBackdrop(
+                                                                    preset = preset,
+                                                                    customColor1Hex = settings.customBackdropColor1Hex,
+                                                                    customColor2Hex = settings.customBackdropColor2Hex,
+                                                                    customImagePath = settings.customBackdropImagePath,
+                                                                    dimOpacity = if (preset == WorkspaceBackdropPreset.NONE) 0f else (settings.backdropDimOpacity * 0.55f),
+                                                                    palette = p,
+                                                                    modifier = Modifier.fillMaxSize()
+                                                                )
+                                                                if (preset == WorkspaceBackdropPreset.CUSTOM_IMAGE && settings.customBackdropImagePath.isBlank()) {
+                                                                    Icon(
+                                                                        imageVector = Icons.Default.Image,
+                                                                        contentDescription = null,
+                                                                        tint = p.textSecondary,
+                                                                        modifier = Modifier.align(Alignment.Center).size(13.dp)
+                                                                    )
+                                                                }
+                                                            }
+                                                            Text(
+                                                                text = s.backdropPresetName(preset),
+                                                                color = if (selected) p.accentPrimary else p.textPrimary,
+                                                                fontSize = 9.sp,
+                                                                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                                                                maxLines = 1,
+                                                                overflow = TextOverflow.Ellipsis
+                                                            )
+                                                        }
+                                                    }
+                                                    repeat(4 - rowPresets.size) {
+                                                        Spacer(modifier = Modifier.weight(1f))
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        if (settings.backdropPreset == WorkspaceBackdropPreset.CUSTOM_GRADIENT) {
+                                            val c1 = Color(settings.customBackdropColor1Hex)
+                                            val c2 = Color(settings.customBackdropColor2Hex)
+                                            val quickBackdropPairs = remember {
+                                                listOf(
+                                                    0xFF1D2842L to 0xFF13151FL,
+                                                    0xFF281D38L to 0xFF121824L,
+                                                    0xFF1A3336L to 0xFF111924L,
+                                                    0xFF3B2428L to 0xFF19151CL,
+                                                    0xFF3A2D1CL to 0xFF1B1618L
+                                                )
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                                                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                quickBackdropPairs.forEach { (h1, h2) ->
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(width = 34.dp, height = 20.dp)
+                                                            .clip(StudioRoundedShape(StudioTokens.RadiusXs))
+                                                            .background(Brush.linearGradient(listOf(Color(h1), Color(h2))))
+                                                            .border(
+                                                                width = if (settings.customBackdropColor1Hex == h1 && settings.customBackdropColor2Hex == h2) 1.5.dp else StudioTokens.BorderHairline,
+                                                                color = if (settings.customBackdropColor1Hex == h1 && settings.customBackdropColor2Hex == h2) p.accentPrimary else p.borderActive,
+                                                                shape = StudioRoundedShape(StudioTokens.RadiusXs)
+                                                            )
+                                                            .clickable {
+                                                                onUpdateSettings(
+                                                                    settings.copy(
+                                                                        customBackdropColor1Hex = h1,
+                                                                        customBackdropColor2Hex = h2
+                                                                    )
+                                                                )
+                                                            }
+                                                    )
+                                                }
+                                            }
                                             Row(
                                                 modifier = Modifier.fillMaxWidth(),
-                                                verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.SpaceBetween
+                                                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
                                             ) {
                                                 Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                                        .background(if (showBackdropColor1Picker) p.accentPrimary.copy(alpha = 0.14f) else p.bgSurface)
+                                                        .border(StudioTokens.BorderHairline, if (showBackdropColor1Picker) p.accentPrimary else p.borderSubtle, StudioRoundedShape(StudioTokens.RadiusSm))
+                                                        .clickable {
+                                                            showBackdropColor1Picker = !showBackdropColor1Picker
+                                                            if (showBackdropColor1Picker) showBackdropColor2Picker = false
+                                                        }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
                                                     verticalAlignment = Alignment.CenterVertically,
                                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                                 ) {
-                                                    Text(
-                                                        text = s.skinName(settings.surfaceSkin),
-                                                        color = p.textPrimary,
-                                                        fontSize = 12.5.sp,
-                                                        fontWeight = FontWeight.SemiBold
+                                                    Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(c1).border(StudioTokens.BorderHairline, p.borderActive, CircleShape))
+                                                    Text(s.settingsBackdropColor1, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                                }
+                                                Row(
+                                                    modifier = Modifier
+                                                        .weight(1f)
+                                                        .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                                                        .background(if (showBackdropColor2Picker) p.accentPrimary.copy(alpha = 0.14f) else p.bgSurface)
+                                                        .border(StudioTokens.BorderHairline, if (showBackdropColor2Picker) p.accentPrimary else p.borderSubtle, StudioRoundedShape(StudioTokens.RadiusSm))
+                                                        .clickable {
+                                                            showBackdropColor2Picker = !showBackdropColor2Picker
+                                                            if (showBackdropColor2Picker) showBackdropColor1Picker = false
+                                                        }
+                                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                ) {
+                                                    Box(modifier = Modifier.size(14.dp).clip(CircleShape).background(c2).border(StudioTokens.BorderHairline, p.borderActive, CircleShape))
+                                                    Text(s.settingsBackdropColor2, color = p.textPrimary, fontSize = 10.5.sp, fontWeight = FontWeight.Medium)
+                                                }
+                                            }
+                                            AnimatedVisibility(visible = showBackdropColor1Picker) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(StudioRoundedShape(StudioTokens.RadiusMd))
+                                                        .background(p.bgCanvasAlt)
+                                                        .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusMd))
+                                                        .padding(StudioTokens.SpaceMd)
+                                                ) {
+                                                    StudioHsvColorPicker(
+                                                        color = c1,
+                                                        onColorChange = { next ->
+                                                            val hex = 0xFF000000L or (next.toArgb().toLong() and 0xFFFFFFL)
+                                                            onUpdateSettings(settings.copy(customBackdropColor1Hex = hex))
+                                                        },
+                                                        showQuickSwatches = false,
+                                                        svCanvasHeight = 132.dp
                                                     )
-                                                    Box(
-                                                        modifier = Modifier
-                                                            .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
-                                                            .background(p.bgSurface)
-                                                            .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
-                                                    ) {
-                                                        Text(
-                                                            text = if (p.isLight) s.settingsThemeLightBadge else s.settingsThemeDarkBadge,
-                                                            color = p.textSecondary,
-                                                            fontSize = 9.5.sp,
-                                                            fontWeight = FontWeight.Medium
-                                                        )
-                                                    }
-                                                    if (p.isMonetActive) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
-                                                                .background(p.accentPrimary.copy(alpha = 0.18f))
-                                                                .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
-                                                        ) {
-                                                            Text(
-                                                                text = s.settingsMonetActiveBadge,
-                                                                color = p.accentPrimary,
-                                                                fontSize = 9.5.sp,
-                                                                fontWeight = FontWeight.SemiBold
-                                                            )
-                                                        }
-                                                    } else if (settings.customAccentColorHex != null) {
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .clip(RoundedCornerShape(p.scaledRadius(6.dp)))
-                                                                .background(p.accentPrimary.copy(alpha = 0.18f))
-                                                                .padding(horizontal = 6.dp, vertical = uiSpacing(2.dp))
-                                                        ) {
-                                                            Text(
-                                                                text = s.settingsCustomAccentActive,
-                                                                color = p.accentPrimary,
-                                                                fontSize = 9.5.sp,
-                                                                fontWeight = FontWeight.SemiBold
-                                                            )
-                                                        }
-                                                    }
-                                                }
-                                                Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
-                                                    listOf(
-                                                        p.accentPrimary,
-                                                        p.accentSecondary,
-                                                        p.accentPlay,
-                                                        p.accentAmber
-                                                    ).forEach { chipColor ->
-                                                        Box(
-                                                            modifier = Modifier
-                                                                .size(12.dp)
-                                                                .clip(CircleShape)
-                                                                .background(chipColor)
-                                                                .border(0.75.dp, p.borderActive, CircleShape)
-                                                        )
-                                                    }
                                                 }
                                             }
-                                            // Miniature DAW timeline strip preview responding live to skin/glass/radius/contrast
-                                            val laneShape = RoundedCornerShape(p.scaledRadius(9.dp))
-                                            val clipShape = RoundedCornerShape(p.scaledRadius(6.dp))
+                                            AnimatedVisibility(visible = showBackdropColor2Picker) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(StudioRoundedShape(StudioTokens.RadiusMd))
+                                                        .background(p.bgCanvasAlt)
+                                                        .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusMd))
+                                                        .padding(StudioTokens.SpaceMd)
+                                                ) {
+                                                    StudioHsvColorPicker(
+                                                        color = c2,
+                                                        onColorChange = { next ->
+                                                            val hex = 0xFF000000L or (next.toArgb().toLong() and 0xFFFFFFL)
+                                                            onUpdateSettings(settings.copy(customBackdropColor2Hex = hex))
+                                                        },
+                                                        showQuickSwatches = false,
+                                                        svCanvasHeight = 132.dp
+                                                    )
+                                                }
+                                            }
+                                        }
+
+                                        if (settings.backdropPreset == WorkspaceBackdropPreset.CUSTOM_IMAGE) {
+                                            val hasImage = settings.customBackdropImagePath.isNotBlank()
                                             Row(
-                                                modifier = Modifier
-                                                    .fillMaxWidth()
-                                                    .height(28.dp)
-                                                    .clip(laneShape)
-                                                    .background(p.bgCanvas)
-                                                    .border(0.75.dp, p.glassBorder, laneShape)
-                                                    .padding(horizontal = 6.dp, vertical = uiSpacing(4.dp)),
+                                                modifier = Modifier.fillMaxWidth(),
                                                 verticalAlignment = Alignment.CenterVertically,
-                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
                                             ) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .width(42.dp)
-                                                        .fillMaxHeight()
-                                                        .clip(clipShape)
-                                                        .background(p.bgPanel)
-                                                        .border(0.5.dp, p.borderHairline, clipShape)
+                                                ActionPill(
+                                                    text = s.settingsBackdropPickImage,
+                                                    accent = p.accentPrimary,
+                                                    onClick = onPickBackdropImage
                                                 )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(1.2f)
-                                                        .fillMaxHeight()
-                                                        .clip(clipShape)
-                                                        .background(p.accentPrimary.copy(alpha = 0.85f))
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(0.8f)
-                                                        .fillMaxHeight()
-                                                        .clip(clipShape)
-                                                        .background(p.accentSecondary.copy(alpha = 0.78f))
-                                                )
-                                                Box(
-                                                    modifier = Modifier
-                                                        .weight(0.6f)
-                                                        .fillMaxHeight()
-                                                        .clip(clipShape)
-                                                        .background(p.accentPlay.copy(alpha = 0.72f))
-                                                )
+                                                if (hasImage) {
+                                                    ActionPill(
+                                                        text = s.settingsBackdropClearImage,
+                                                        accent = p.accentArm,
+                                                        onClick = onClearBackdropImage
+                                                    )
+                                                }
                                             }
-                                            if (!monetSupported && (settings.useDynamicMonetColor || isMonetSkin)) {
-                                                Text(
-                                                    text = s.settingsMonetUnavailableNote,
-                                                    color = p.textMuted,
-                                                    fontSize = 10.sp,
-                                                    lineHeight = 13.5.sp
-                                                )
-                                            }
+                                            Text(
+                                                text = if (hasImage) {
+                                                    java.io.File(settings.customBackdropImagePath).name
+                                                } else {
+                                                    s.settingsBackdropImageEmpty
+                                                },
+                                                color = p.textMuted,
+                                                fontSize = 9.5.sp,
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis
+                                            )
+                                        }
+
+                                        if (settings.backdropPreset != WorkspaceBackdropPreset.NONE) {
+                                            val dimVal = settings.backdropDimOpacity.coerceIn(0f, 0.85f)
+                                            StudioCompactSlider(
+                                                icon = Icons.Default.Opacity,
+                                                label = s.settingsBackdropDim,
+                                                value = dimVal,
+                                                valueRange = 0f..0.85f,
+                                                step = 0.05f,
+                                                valueText = "${(dimVal * 100f).roundToInt()}%",
+                                                accentColor = p.accentPrimary,
+                                                defaultValue = 0.45f,
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0f, 0.85f)
+                                                    onUpdateSettings(settings.copy(backdropDimOpacity = snapped))
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            val blurVal = settings.backdropBlurDp.coerceIn(0f, 36f)
+                                            StudioCompactSlider(
+                                                icon = Icons.Default.BlurOn,
+                                                label = s.settingsBackdropBlur,
+                                                value = blurVal,
+                                                valueRange = 0f..36f,
+                                                step = 2f,
+                                                valueText = "${blurVal.roundToInt()} dp",
+                                                accentColor = p.accentPrimary,
+                                                defaultValue = 0f,
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw / 2f).roundToInt() * 2f).coerceIn(0f, 36f)
+                                                    onUpdateSettings(settings.copy(backdropBlurDp = snapped))
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            val bgSatVal = settings.backdropSaturation.coerceIn(0.0f, 1.60f)
+                                            StudioCompactSlider(
+                                                icon = Icons.Default.ColorLens,
+                                                label = s.settingsBackdropSaturation,
+                                                value = bgSatVal,
+                                                valueRange = 0.0f..1.60f,
+                                                step = 0.05f,
+                                                valueText = "${(bgSatVal * 100f).roundToInt()}%",
+                                                accentColor = p.accentSecondary,
+                                                defaultValue = 1.0f,
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.0f, 1.60f)
+                                                    onUpdateSettings(settings.copy(backdropSaturation = snapped))
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
+                                            val bgScaleVal = settings.backdropScale.coerceIn(1.0f, 1.40f)
+                                            StudioCompactSlider(
+                                                icon = Icons.Default.AspectRatio,
+                                                label = s.settingsBackdropScale,
+                                                value = bgScaleVal,
+                                                valueRange = 1.0f..1.40f,
+                                                step = 0.02f,
+                                                valueText = "${(bgScaleVal * 100f).roundToInt()}%",
+                                                accentColor = p.accentPrimary,
+                                                defaultValue = 1.0f,
+                                                onValueChange = { raw ->
+                                                    val snapped = ((raw * 50f).roundToInt() / 50f).coerceIn(1.0f, 1.40f)
+                                                    onUpdateSettings(settings.copy(backdropScale = snapped))
+                                                },
+                                                modifier = Modifier.fillMaxWidth()
+                                            )
                                         }
                                     }
 
@@ -1094,7 +1486,14 @@ private fun SettingsCategoryContent(
                                                             cornerRadiusScale = settings.cornerRadiusScale,
                                                             surfaceContrast = settings.surfaceContrast,
                                                             monetDarkScheme = monetDark,
-                                                            monetLightScheme = monetLight
+                                                            monetLightScheme = monetLight,
+                                                            surfaceTintHue = settings.surfaceTintHue,
+                                                            surfaceTintStrength = settings.surfaceTintStrength,
+                                                            surfaceWarmth = settings.surfaceWarmth,
+                                                            surfaceBrightness = settings.surfaceBrightness,
+                                                            accentSaturation = settings.accentSaturation,
+                                                            customSecondaryAccentHex = settings.customSecondaryAccentHex,
+                                                            glassGlowIntensity = settings.glassGlowIntensity
                                                         )
                                                         val selected = settings.surfaceSkin == skin
                                                         val cardShape = RoundedCornerShape(p.scaledRadius(12.dp))
@@ -1198,7 +1597,7 @@ private fun SettingsCategoryContent(
                                         }
                                     }
 
-                                    // Accent Presets + 12 Free Custom Accent Swatches
+                                    // Free Tone & Palette Studio: Primary + Secondary Accent HSV Pickers & Quick Swatches
                                     SettingsCard(title = s.settingsAccentColor) {
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
@@ -1245,10 +1644,11 @@ private fun SettingsCategoryContent(
                                         Box(
                                             modifier = Modifier
                                                 .fillMaxWidth()
-                                                .height(0.5.dp)
+                                                .height(StudioTokens.BorderHairline)
                                                 .background(p.borderHairline)
                                         )
 
+                                        // Primary Accent Free Picker Row
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             verticalAlignment = Alignment.CenterVertically,
@@ -1258,28 +1658,46 @@ private fun SettingsCategoryContent(
                                                 verticalAlignment = Alignment.CenterVertically,
                                                 horizontalArrangement = Arrangement.spacedBy(6.dp)
                                             ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(14.dp)
+                                                        .clip(CircleShape)
+                                                        .background(p.accentPrimary)
+                                                        .border(StudioTokens.BorderHairline, p.borderActive, CircleShape)
+                                                )
                                                 Text(
-                                                    text = s.settingsCustomAccentTitle,
+                                                    text = s.settingsPrimaryAccentTitle,
                                                     color = p.textPrimary,
                                                     fontSize = 11.5.sp,
                                                     fontWeight = FontWeight.Medium
                                                 )
-                                                settings.customAccentColorHex?.let { hex ->
-                                                    Text(
-                                                        text = "#%06X".format(hex and 0xFFFFFFL),
-                                                        color = p.accentPrimary,
-                                                        fontFamily = FontFamily.Monospace,
-                                                        fontSize = 10.sp,
-                                                        fontWeight = FontWeight.SemiBold
-                                                    )
-                                                }
+                                                val activeHex = settings.customAccentColorHex
+                                                    ?: (p.accentPrimary.toArgb().toLong() and 0xFFFFFFL)
+                                                Text(
+                                                    text = "#%06X".format(activeHex and 0xFFFFFFL),
+                                                    color = p.accentPrimary,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
                                             }
-                                            if (settings.customAccentColorHex != null) {
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                if (settings.customAccentColorHex != null) {
+                                                    ActionPill(
+                                                        text = s.settingsCustomAccentReset,
+                                                        accent = p.textSecondary
+                                                    ) {
+                                                        onUpdateSettings(settings.copy(customAccentColorHex = null))
+                                                    }
+                                                }
                                                 ActionPill(
-                                                    text = s.settingsCustomAccentReset,
-                                                    accent = p.accentSecondary
+                                                    text = if (showPrimaryColorPicker) s.settingsCloseColorPicker else s.settingsOpenColorPicker,
+                                                    accent = p.accentPrimary
                                                 ) {
-                                                    onUpdateSettings(settings.copy(customAccentColorHex = null))
+                                                    showPrimaryColorPicker = !showPrimaryColorPicker
                                                 }
                                             }
                                         }
@@ -1322,6 +1740,305 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
+
+                                        AnimatedVisibility(visible = showPrimaryColorPicker) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = uiSpacing(StudioTokens.SpaceXs))
+                                                    .clip(StudioRoundedShape(StudioTokens.RadiusMd))
+                                                    .background(p.bgCanvasAlt)
+                                                    .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusMd))
+                                                    .padding(StudioTokens.SpaceMd)
+                                            ) {
+                                                StudioHsvColorPicker(
+                                                    color = settings.customAccentColorHex?.let { Color(it) } ?: p.accentPrimary,
+                                                    onColorChange = { nextColor ->
+                                                        val hex = 0xFF000000L or (nextColor.toArgb().toLong() and 0xFFFFFFL)
+                                                        onUpdateSettings(settings.copy(customAccentColorHex = hex))
+                                                    },
+                                                    onReset = if (settings.customAccentColorHex != null) {
+                                                        { onUpdateSettings(settings.copy(customAccentColorHex = null)) }
+                                                    } else null,
+                                                    resetLabel = s.settingsCustomAccentReset,
+                                                    showQuickSwatches = false,
+                                                    svCanvasHeight = 136.dp
+                                                )
+                                            }
+                                        }
+
+                                        Box(
+                                            modifier = Modifier
+                                                .fillMaxWidth()
+                                                .height(StudioTokens.BorderHairline)
+                                                .background(p.borderHairline)
+                                        )
+
+                                        // Secondary Accent Free Picker Row (null = auto-harmonize with primary)
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .size(14.dp)
+                                                        .clip(CircleShape)
+                                                        .background(p.accentSecondary)
+                                                        .border(StudioTokens.BorderHairline, p.borderActive, CircleShape)
+                                                )
+                                                Text(
+                                                    text = s.settingsSecondaryAccentTitle,
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                val secHex = settings.customSecondaryAccentHex
+                                                Text(
+                                                    text = if (secHex != null) {
+                                                        "#%06X".format(secHex and 0xFFFFFFL)
+                                                    } else {
+                                                        s.settingsSecondaryAccentAuto
+                                                    },
+                                                    color = if (secHex != null) p.accentSecondary else p.textMuted,
+                                                    fontFamily = if (secHex != null) FontFamily.Monospace else FontFamily.Default,
+                                                    fontSize = 10.sp,
+                                                    fontWeight = if (secHex != null) FontWeight.SemiBold else FontWeight.Normal
+                                                )
+                                            }
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                if (settings.customSecondaryAccentHex != null) {
+                                                    ActionPill(
+                                                        text = s.settingsCustomAccentReset,
+                                                        accent = p.textSecondary
+                                                    ) {
+                                                        onUpdateSettings(settings.copy(customSecondaryAccentHex = null))
+                                                    }
+                                                }
+                                                ActionPill(
+                                                    text = if (showSecondaryColorPicker) s.settingsCloseColorPicker else s.settingsOpenColorPicker,
+                                                    accent = p.accentSecondary
+                                                ) {
+                                                    showSecondaryColorPicker = !showSecondaryColorPicker
+                                                }
+                                            }
+                                        }
+
+                                        AnimatedVisibility(visible = showSecondaryColorPicker) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(top = uiSpacing(StudioTokens.SpaceXs))
+                                                    .clip(StudioRoundedShape(StudioTokens.RadiusMd))
+                                                    .background(p.bgCanvasAlt)
+                                                    .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusMd))
+                                                    .padding(StudioTokens.SpaceMd)
+                                            ) {
+                                                StudioHsvColorPicker(
+                                                    color = settings.customSecondaryAccentHex?.let { Color(it) } ?: p.accentSecondary,
+                                                    onColorChange = { nextColor ->
+                                                        val hex = 0xFF000000L or (nextColor.toArgb().toLong() and 0xFFFFFFL)
+                                                        onUpdateSettings(settings.copy(customSecondaryAccentHex = hex))
+                                                    },
+                                                    onReset = if (settings.customSecondaryAccentHex != null) {
+                                                        { onUpdateSettings(settings.copy(customSecondaryAccentHex = null)) }
+                                                    } else null,
+                                                    resetLabel = s.settingsCustomAccentReset,
+                                                    showQuickSwatches = true,
+                                                    svCanvasHeight = 132.dp
+                                                )
+                                            }
+                                        }
+                                    }
+
+                                    // Free Surface Tone & Atmosphere Workshop
+                                    SettingsCard(title = s.settingsSurfaceToneTitle) {
+                                        val hasCustomTone = settings.surfaceTintHue >= 0f ||
+                                            settings.surfaceTintStrength > 0.005f ||
+                                            abs(settings.surfaceWarmth) > 0.005f ||
+                                            abs(settings.surfaceBrightness) > 0.005f ||
+                                            abs(settings.accentSaturation - 1.0f) > 0.005f
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.SpaceBetween
+                                        ) {
+                                            Text(
+                                                text = s.settingsSurfaceTintHue,
+                                                color = p.textPrimary,
+                                                fontSize = 11.5.sp,
+                                                fontWeight = FontWeight.Medium
+                                            )
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = if (settings.surfaceTintHue >= 0f) {
+                                                        "${settings.surfaceTintHue.roundToInt()}°"
+                                                    } else {
+                                                        s.settingsSurfaceTintFollowSkin
+                                                    },
+                                                    color = if (settings.surfaceTintHue >= 0f) p.accentPrimary else p.textMuted,
+                                                    fontSize = 10.sp,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.SemiBold
+                                                )
+                                                if (settings.surfaceTintHue >= 0f || settings.surfaceTintStrength > 0.005f) {
+                                                    ActionPill(
+                                                        text = s.settingsSurfaceTintRestoreSkin,
+                                                        accent = p.textSecondary
+                                                    ) {
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                surfaceTintHue = -1f,
+                                                                surfaceTintStrength = 0f
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+
+                                        SurfaceHueSliderBar(
+                                            hue = settings.surfaceTintHue,
+                                            onHueSelected = { nextHue ->
+                                                val nextStrength = if (settings.surfaceTintStrength <= 0.005f) {
+                                                    0.32f
+                                                } else {
+                                                    settings.surfaceTintStrength
+                                                }
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        surfaceTintHue = nextHue.coerceIn(0f, 360f),
+                                                        surfaceTintStrength = nextStrength
+                                                    )
+                                                )
+                                            }
+                                        )
+
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.Opacity,
+                                            label = s.settingsSurfaceTintStrength,
+                                            value = settings.surfaceTintStrength.coerceIn(0f, 1f),
+                                            valueRange = 0f..1f,
+                                            step = 0.02f,
+                                            valueText = "${(settings.surfaceTintStrength.coerceIn(0f, 1f) * 100f).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 50f).roundToInt() / 50f).coerceIn(0f, 1f)
+                                                val nextHue = if (snapped > 0.005f && settings.surfaceTintHue < 0f) {
+                                                    colorToHueDegrees(p.accentPrimary)
+                                                } else {
+                                                    settings.surfaceTintHue
+                                                }
+                                                onUpdateSettings(
+                                                    settings.copy(
+                                                        surfaceTintHue = nextHue,
+                                                        surfaceTintStrength = snapped
+                                                    )
+                                                )
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        val warmthVal = settings.surfaceWarmth.coerceIn(-1f, 1f)
+                                        val warmthPct = (warmthVal * 100f).roundToInt()
+                                        val warmthTag = when {
+                                            warmthPct <= -10 -> s.settingsSurfaceWarmthCool
+                                            warmthPct >= 10 -> s.settingsSurfaceWarmthWarm
+                                            else -> s.settingsSurfaceWarmthNeutral
+                                        }
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.Thermostat,
+                                            label = s.settingsSurfaceWarmth,
+                                            value = warmthVal,
+                                            valueRange = -1f..1f,
+                                            step = 0.05f,
+                                            valueText = "${if (warmthPct > 0) "+" else ""}${warmthPct}% · $warmthTag",
+                                            accentColor = when {
+                                                warmthPct < -5 -> p.accentPluginClap
+                                                warmthPct > 5 -> p.accentLanBridge
+                                                else -> p.accentPrimary
+                                            },
+                                            defaultValue = 0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(-1f, 1f)
+                                                onUpdateSettings(settings.copy(surfaceWarmth = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        val brightVal = settings.surfaceBrightness.coerceIn(-0.25f, 0.25f)
+                                        val brightPct = (brightVal * 100f).roundToInt()
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.BrightnessMedium,
+                                            label = s.settingsSurfaceBrightness,
+                                            value = brightVal,
+                                            valueRange = -0.25f..0.25f,
+                                            step = 0.01f,
+                                            valueText = "${if (brightPct > 0) "+" else ""}$brightPct%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 100f).roundToInt() / 100f).coerceIn(-0.25f, 0.25f)
+                                                onUpdateSettings(settings.copy(surfaceBrightness = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        val satVal = settings.accentSaturation.coerceIn(0.35f, 1.45f)
+                                        val satPct = (satVal * 100f).roundToInt()
+                                        val satTag = when {
+                                            satPct <= 82 -> s.settingsAccentSatMuted
+                                            satPct >= 118 -> s.settingsAccentSatVivid
+                                            else -> s.settingsAccentSatStandard
+                                        }
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.ColorLens,
+                                            label = s.settingsAccentSaturation,
+                                            value = satVal,
+                                            valueRange = 0.35f..1.45f,
+                                            step = 0.05f,
+                                            valueText = "$satPct% · $satTag",
+                                            accentColor = p.accentSecondary,
+                                            defaultValue = 1.0f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.35f, 1.45f)
+                                                onUpdateSettings(settings.copy(accentSaturation = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+
+                                        if (hasCustomTone) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End
+                                            ) {
+                                                ActionPill(
+                                                    text = s.settingsSurfaceToneReset,
+                                                    accent = p.accentAmber
+                                                ) {
+                                                    onUpdateSettings(
+                                                        settings.copy(
+                                                            surfaceTintHue = -1f,
+                                                            surfaceTintStrength = 0f,
+                                                            surfaceWarmth = 0f,
+                                                            surfaceBrightness = 0f,
+                                                            accentSaturation = 1.0f
+                                                        )
+                                                    )
+                                                }
+                                            }
+                                        }
                                     }
 
                                     // Deep Style Tuning: Glass Opacity, Corner Roundness, Surface Contrast
@@ -1341,17 +2058,71 @@ private fun SettingsCategoryContent(
                                             },
                                             modifier = Modifier.fillMaxWidth()
                                         )
+                                        val glowVal = settings.glassGlowIntensity.coerceIn(0.0f, 1.0f)
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.AutoAwesome,
+                                            label = s.settingsGlassGlow,
+                                            value = glowVal,
+                                            valueRange = 0.0f..1.0f,
+                                            step = 0.05f,
+                                            valueText = "${(glowVal * 100f).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 0.38f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.0f, 1.0f)
+                                                onUpdateSettings(settings.copy(glassGlowIntensity = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        val paneOpacityVal = settings.paneGlassOpacity.coerceIn(0.25f, 1.00f)
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.Layers,
+                                            label = s.settingsPaneGlassOpacity,
+                                            value = paneOpacityVal,
+                                            valueRange = 0.25f..1.00f,
+                                            step = 0.05f,
+                                            valueText = "${(paneOpacityVal * 100f).roundToInt()}%",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 0.84f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.25f, 1.00f)
+                                                onUpdateSettings(settings.copy(paneGlassOpacity = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        val paneBlurVal = settings.paneGlassBlurDp.coerceIn(0f, 32f)
+                                        StudioCompactSlider(
+                                            icon = Icons.Default.BlurOn,
+                                            label = s.settingsPaneGlassBlur,
+                                            value = paneBlurVal,
+                                            valueRange = 0f..32f,
+                                            step = 2f,
+                                            valueText = "${paneBlurVal.roundToInt()} dp",
+                                            accentColor = p.accentPrimary,
+                                            defaultValue = 16f,
+                                            onValueChange = { raw ->
+                                                val snapped = ((raw / 2f).roundToInt() * 2f).coerceIn(0f, 32f)
+                                                onUpdateSettings(settings.copy(paneGlassBlurDp = snapped))
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        )
+                                        val cornerVal = settings.cornerRadiusScale.coerceIn(0.0f, 1.50f)
+                                        val cornerLabel = if (cornerVal < 0.02f) {
+                                            if (isZhTone) "0% (方角)" else "0% (Square)"
+                                        } else {
+                                            "${(cornerVal * 100f).roundToInt()}%"
+                                        }
                                         StudioCompactSlider(
                                             icon = Icons.Default.RoundedCorner,
                                             label = s.settingsCornerRoundness,
-                                            value = settings.cornerRadiusScale.coerceIn(0.40f, 1.40f),
-                                            valueRange = 0.40f..1.40f,
-                                            step = 0.10f,
-                                            valueText = "${(settings.cornerRadiusScale.coerceIn(0.40f, 1.40f) * 100f).roundToInt()}%",
+                                            value = cornerVal,
+                                            valueRange = 0.0f..1.50f,
+                                            step = 0.05f,
+                                            valueText = cornerLabel,
                                             accentColor = p.accentPrimary,
                                             defaultValue = 1.00f,
                                             onValueChange = { raw ->
-                                                val snapped = ((raw * 10f).roundToInt() / 10f).coerceIn(0.40f, 1.40f)
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.0f, 1.50f)
                                                 onUpdateSettings(settings.copy(cornerRadiusScale = snapped))
                                             },
                                             modifier = Modifier.fillMaxWidth()
@@ -1359,14 +2130,14 @@ private fun SettingsCategoryContent(
                                         StudioCompactSlider(
                                             icon = Icons.Default.Contrast,
                                             label = s.settingsSurfaceContrast,
-                                            value = settings.surfaceContrast.coerceIn(0.80f, 1.25f),
-                                            valueRange = 0.80f..1.25f,
+                                            value = settings.surfaceContrast.coerceIn(0.60f, 1.50f),
+                                            valueRange = 0.60f..1.50f,
                                             step = 0.05f,
-                                            valueText = "${(settings.surfaceContrast.coerceIn(0.80f, 1.25f) * 100f).roundToInt()}%",
+                                            valueText = "${(settings.surfaceContrast.coerceIn(0.60f, 1.50f) * 100f).roundToInt()}%",
                                             accentColor = p.accentPrimary,
                                             defaultValue = 1.00f,
                                             onValueChange = { raw ->
-                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.80f, 1.25f)
+                                                val snapped = ((raw * 20f).roundToInt() / 20f).coerceIn(0.60f, 1.50f)
                                                 onUpdateSettings(settings.copy(surfaceContrast = snapped))
                                             },
                                             modifier = Modifier.fillMaxWidth()
@@ -1375,6 +2146,55 @@ private fun SettingsCategoryContent(
 
                                     // UI SCALE: Only commits on finger release / step click (onValueChangeFinished)!
                                     SettingsCard(title = s.settingsUiScale) {
+                                        // One-tap Density Presets (Compact / Standard / Relaxed)
+                                        Column(verticalArrangement = Arrangement.spacedBy(uiSpacing(StudioTokens.SpaceXs))) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Text(
+                                                    text = s.settingsDensityPresetsTitle,
+                                                    color = p.textPrimary,
+                                                    fontSize = 11.5.sp,
+                                                    fontWeight = FontWeight.Medium
+                                                )
+                                                Text(
+                                                    text = s.settingsDensityCompactHint,
+                                                    color = p.textMuted,
+                                                    fontSize = 9.5.sp
+                                                )
+                                            }
+                                            val densityPresets = listOf(
+                                                Triple(s.settingsDensityCompact, Triple(0.76f, 0.88f, 0.75f), "compact"),
+                                                Triple(s.settingsDensityStandard, Triple(1.0f, 1.0f, 1.0f), "standard"),
+                                                Triple(s.settingsDensityRelaxed, Triple(1.15f, 1.08f, 1.15f), "relaxed")
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)) {
+                                                densityPresets.forEach { (label, values, _) ->
+                                                    val (spScale, btnScale, rScale) = values
+                                                    val isActive = abs(settings.uiSpacingScale - spScale) < 0.03f &&
+                                                        abs(settings.uiButtonScale - btnScale) < 0.03f &&
+                                                        abs(settings.cornerRadiusScale - rScale) < 0.05f
+                                                    SegmentedChoice(
+                                                        text = label,
+                                                        selected = isActive,
+                                                        modifier = Modifier.weight(1f)
+                                                    ) {
+                                                        onDraftUiSpacingScaleChange(spScale)
+                                                        onDraftUiButtonScaleChange(btnScale)
+                                                        onUpdateSettings(
+                                                            settings.copy(
+                                                                uiSpacingScale = spScale,
+                                                                uiButtonScale = btnScale,
+                                                                cornerRadiusScale = rScale
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        HorizontalDivider(color = p.borderHairline, thickness = StudioTokens.BorderHairline)
                                         val latestDraftScaleRef = remember { floatArrayOf(draftUiScale) }
                                         SideEffect { latestDraftScaleRef[0] = draftUiScale }
                                         StudioCompactSlider(
@@ -1509,7 +2329,11 @@ private fun SettingsCategoryContent(
                                                 }
                                             }
                                         }
-                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = uiSpacing(4.dp)))
+                                        HorizontalDivider(
+                                            color = p.borderHairline,
+                                            thickness = StudioTokens.BorderHairline,
+                                            modifier = Modifier.padding(vertical = uiSpacing(4.dp))
+                                        )
                                         val isZhTheme = settings.language == AppLanguage.ZH_CN
                                         SettingsSwitchRow(
                                             label = if (isZhTheme) "回到开头与循环回绕平滑动画" else "Smooth Return-to-Start & Loop Wrap",
@@ -1523,7 +2347,11 @@ private fun SettingsCategoryContent(
                                             color = p.textMuted,
                                             fontSize = 10.sp
                                         )
-                                        HorizontalDivider(color = p.borderHairline, modifier = Modifier.padding(vertical = uiSpacing(4.dp)))
+                                        HorizontalDivider(
+                                            color = p.borderHairline,
+                                            thickness = StudioTokens.BorderHairline,
+                                            modifier = Modifier.padding(vertical = uiSpacing(4.dp))
+                                        )
                                         SettingsSwitchRow(
                                             label = if (isZhTheme) "独立记忆设备机架与钢琴卷帘高度" else "Independent Rack & Piano Roll Heights",
                                             checked = settings.independentDockHeights
@@ -1634,7 +2462,7 @@ private fun SettingsCategoryContent(
                                             fontSize = 10.sp,
                                             lineHeight = 14.sp
                                         )
-                                        HorizontalDivider(color = p.borderHairline.copy(alpha = 0.6f))
+                                        HorizontalDivider(color = p.borderHairline, thickness = StudioTokens.BorderHairline)
                                         SettingsRow(label = s.settingsRackLayoutOrientation) {
                                             Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                                 RackLayoutOrientation.entries.forEach { mode ->
@@ -1653,7 +2481,7 @@ private fun SettingsCategoryContent(
                                             fontSize = 10.sp,
                                             lineHeight = 14.sp
                                         )
-                                        HorizontalDivider(color = p.borderHairline.copy(alpha = 0.6f))
+                                        HorizontalDivider(color = p.borderHairline, thickness = StudioTokens.BorderHairline)
                                         Row(
                                             modifier = Modifier.fillMaxWidth(),
                                             horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -1777,6 +2605,7 @@ private fun SettingsCategoryContent(
                                         }
 
                                         if (settings.trackColorMode == TrackColorMode.FIXED) {
+                                            var showFixedTrackPicker by remember { mutableStateOf(false) }
                                             Row(
                                                 modifier = Modifier.fillMaxWidth().padding(top = uiSpacing(4.dp)),
                                                 horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -1795,6 +2624,56 @@ private fun SettingsCategoryContent(
                                                                 shape = CircleShape
                                                             )
                                                             .clickable { onUpdateSettings(settings.copy(fixedTrackColorHex = col)) }
+                                                    )
+                                                }
+                                            }
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.SpaceBetween,
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
+                                                ) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .size(12.dp)
+                                                            .clip(CircleShape)
+                                                            .background(Color(settings.fixedTrackColorHex))
+                                                            .border(StudioTokens.BorderHairline, p.borderActive, CircleShape)
+                                                    )
+                                                    Text(
+                                                        text = "#%06X".format(settings.fixedTrackColorHex and 0xFFFFFFL),
+                                                        color = p.textSecondary,
+                                                        fontFamily = FontFamily.Monospace,
+                                                        fontSize = 10.sp
+                                                    )
+                                                }
+                                                ActionPill(
+                                                    text = if (showFixedTrackPicker) s.settingsCloseColorPicker else s.settingsFixedColorPickerToggle,
+                                                    accent = Color(settings.fixedTrackColorHex)
+                                                ) {
+                                                    showFixedTrackPicker = !showFixedTrackPicker
+                                                }
+                                            }
+                                            AnimatedVisibility(visible = showFixedTrackPicker) {
+                                                Box(
+                                                    modifier = Modifier
+                                                        .fillMaxWidth()
+                                                        .clip(StudioRoundedShape(StudioTokens.RadiusMd))
+                                                        .background(p.bgCanvasAlt)
+                                                        .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusMd))
+                                                        .padding(StudioTokens.SpaceMd)
+                                                ) {
+                                                    StudioHsvColorPicker(
+                                                        color = Color(settings.fixedTrackColorHex),
+                                                        onColorChange = { nextColor ->
+                                                            val hex = 0xFF000000L or (nextColor.toArgb().toLong() and 0xFFFFFFL)
+                                                            onUpdateSettings(settings.copy(fixedTrackColorHex = hex))
+                                                        },
+                                                        showQuickSwatches = false,
+                                                        svCanvasHeight = 132.dp
                                                     )
                                                 }
                                             }
@@ -2471,7 +3350,7 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.Extension,
                                         title = s.settingsPluginsGroupLocal,
-                                        accent = Color(0xFF7FA8B4L),
+                                        accent = p.accentPluginClap,
                                         badge = s.betaBadge
                                     )
 
@@ -2494,7 +3373,7 @@ private fun SettingsCategoryContent(
                                             )
                                             ActionPill(
                                                 text = if (isZh) "导入 .clap" else "Import .clap",
-                                                accent = Color(0xFF7FA8B4L),
+                                                accent = p.accentPluginClap,
                                                 onClick = onImportClapPlugin
                                             )
                                             ActionPill(
@@ -2521,7 +3400,7 @@ private fun SettingsCategoryContent(
                                                 Icon(
                                                     if (clap.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
                                                     null,
-                                                    tint = Color(0xFF7FA8B4L),
+                                                    tint = p.accentPluginClap,
                                                     modifier = Modifier.size(15.dp)
                                                 )
                                                 Column(modifier = Modifier.weight(1f)) {
@@ -2530,7 +3409,7 @@ private fun SettingsCategoryContent(
                                                 }
                                                 Text(
                                                     text = if (clap.isInstrument) s.aapInstrument else s.aapEffect,
-                                                    color = Color(0xFF7FA8B4L),
+                                                    color = p.accentPluginClap,
                                                     fontSize = 10.sp,
                                                     fontWeight = FontWeight.Medium
                                                 )
@@ -2542,7 +3421,7 @@ private fun SettingsCategoryContent(
                                                 totalCount = discoveredClapPlugins.size,
                                                 hiddenCount = discoveredClapPlugins.size - 5,
                                                 isZh = isZh,
-                                                accent = Color(0xFF7FA8B4L),
+                                                accent = p.accentPluginClap,
                                                 onToggle = { clapExpanded = !clapExpanded }
                                             )
                                         }
@@ -2670,7 +3549,7 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.Lan,
                                         title = s.settingsPluginsGroupStudioLink,
-                                        accent = Color(0xFFD4A276L),
+                                        accent = p.accentLanBridge,
                                         badge = s.betaBadge
                                     )
 
@@ -2784,7 +3663,7 @@ private fun SettingsCategoryContent(
                                             )
                                             ActionPill(
                                                 text = if (isZh) "连接电脑" else "Connect",
-                                                accent = Color(0xFFD4A276L),
+                                                accent = p.accentLanBridge,
                                                 onClick = {
                                                     val h = draftHost.trim()
                                                     val pt = draftPort.toIntOrNull()?.coerceIn(1024, 65535) ?: 24860
@@ -2844,7 +3723,7 @@ private fun SettingsCategoryContent(
                                                         verticalAlignment = Alignment.CenterVertically,
                                                         horizontalArrangement = Arrangement.spacedBy(5.dp)
                                                     ) {
-                                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (isConn) p.accentPlay else Color(0xFFD4A276L)))
+                                                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (isConn) p.accentPlay else p.accentLanBridge))
                                                         Text(
                                                             text = "${srv.hostName} (${srv.host}) · ${srv.pluginCount}" +
                                                                 if (srv.rttMs > 0) " · ${srv.rttMs}ms" else "",
@@ -2900,7 +3779,7 @@ private fun SettingsCategoryContent(
                                                     Icon(
                                                         if (lp.isInstrument) Icons.Default.Piano else Icons.Default.AutoFixHigh,
                                                         null,
-                                                        tint = Color(0xFFD4A276L),
+                                                        tint = p.accentLanBridge,
                                                         modifier = Modifier.size(14.dp)
                                                     )
                                                     Column(modifier = Modifier.weight(1f)) {
@@ -2909,7 +3788,7 @@ private fun SettingsCategoryContent(
                                                     }
                                                     Text(
                                                         text = if (lp.isInstrument) s.aapInstrument else s.aapEffect,
-                                                        color = Color(0xFFD4A276L),
+                                                        color = p.accentLanBridge,
                                                         fontSize = 9.5.sp,
                                                         fontWeight = FontWeight.Medium
                                                     )
@@ -2921,7 +3800,7 @@ private fun SettingsCategoryContent(
                                                     totalCount = discoveredLanPlugins.size,
                                                     hiddenCount = discoveredLanPlugins.size - 5,
                                                     isZh = isZh,
-                                                    accent = Color(0xFFD4A276L),
+                                                    accent = p.accentLanBridge,
                                                     onToggle = { lanPluginsExpanded = !lanPluginsExpanded }
                                                 )
                                             }
@@ -3061,7 +3940,7 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.RecordVoiceOver,
                                         title = s.settingsPluginsGroupVocal,
-                                        accent = Color(0xFFD492B4L),
+                                        accent = p.accentVocal,
                                         badge = s.betaBadge
                                     )
 
@@ -3087,12 +3966,12 @@ private fun SettingsCategoryContent(
                                             )
                                             ActionPill(
                                                 text = if (isZh) "下载开源声库/声码器" else "Download Hub",
-                                                accent = Color(0xFFA596C4L),
+                                                accent = p.accentNeural,
                                                 onClick = onOpenDiffSingerHub
                                             )
                                             ActionPill(
                                                 text = if (isZh) "导入本地" else "Import",
-                                                accent = Color(0xFFD492B4L),
+                                                accent = p.accentVocal,
                                                 onClick = onImportVocalVoicebank
                                             )
                                         }
@@ -3324,7 +4203,7 @@ private fun SettingsCategoryContent(
                                     SettingsGroupBanner(
                                         icon = Icons.Default.GraphicEq,
                                         title = s.settingsPluginsGroupRecognition,
-                                        accent = Color(0xFF8AB4A8L),
+                                        accent = p.accentSynth,
                                         badge = s.betaBadge
                                     )
 
@@ -3362,7 +4241,7 @@ private fun SettingsCategoryContent(
                                             }
                                             ActionPill(
                                                 text = if (isZh) "下载/管理模型" else "Model Hub",
-                                                accent = Color(0xFF8AB4A8L),
+                                                accent = p.accentSynth,
                                                 onClick = onOpenRecognitionHub
                                             )
                                         }
@@ -3512,6 +4391,78 @@ private fun SettingsCategoryContent(
                                             accent = p.accentPrimary,
                                             onDismiss = { showChangelogModal = false }
                                         ) {
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0",
+                                                notes = if (isZh) {
+                                                    "0.5.0 正式版发布（汇总 0.5.0dev1–0.5.0dev64 全部开发成果）：① 原生 DAG 多总线混音引擎与全功能混音台（编组/返回总线、推子前/后发送、侧链压缩检测与衰减表、PDC 延迟补偿、总线插入机架编辑，以及编曲窗↔混音台编组 100% 双向统一）；② 轨道与设备参数自动化全链路（编曲窗包络模式、钢琴卷帘设备参数视图与底部参数车道、设备身份绑定休眠恢复）；③ SoundFont2 第三方音源导入、文件原生预设解析、64 槽位 LRU 内存预算池与统一试听浏览；④ 内置波表合成器升级 v2（10 组抗混叠波表/36 参数/4 页签机架）、内置工作室效果器扩充至 21 款（含 5 款混响 + 21 个混响预设）及 79 个精选乐器预设；⑤ 统一设计系统、液态玻璃光学引擎与虹彩发光、全屏自定义工作区/首页背景（模糊/饱和/缩放/相册壁纸）、独立磨砂圆角玻璃岛工作区、0%–150% 圆角与 4 套一键质感套装；⑥ 顶部走带栏对称居中、窄屏自适应菜单栏、矮屏弹窗垂直滚动、自由工作区快捷键显隐折叠，并根治音频重载失声、波导吉他/拨弦静音与多项 Clip 交互/录音/波形问题。"
+                                                } else {
+                                                    "IridesWave v0.5.0 Official Release (consolidating 0.5.0dev1–0.5.0dev64): 1) Native DAG multi-bus mixing engine & full Mixer (Group/Return buses, pre/post sends, sidechain compressor detection & GR metering, PDC latency compensation, bus insert rack editing, and 2-way Arrangement<->Mixer group unification); 2) Full Track & Device Parameter Automation across Arrangement Envelope Mode and Piano Roll (with device-identity dormant recovery); 3) Third-party SoundFont2 (.sf2) import with native preset parsing, 64-slot LRU memory-budget pool, and unified audition browser; 4) Wavetable Synth v2 (10 band-limited tables, 36 params, 4-tab rack), 21 built-in C++17 studio FX (including 5 reverbs + 21 reverb presets), and 79 curated instrument presets; 5) Unified Design System, AGSL Liquid Glass optics & iridescent glow, full-bleed custom workspace/home backdrop (blur/saturation/zoom/wallpaper), frosted glass island panes, 0%–150% corners, and 4 Atmosphere Presets; 6) Symmetrical centered Transport Bar, adaptive narrow toolbars, short-screen popover scrolling, Docking Workspace shortcuts, and critical fixes for audio reload silence, waveguide guitar/ethnic silence, and Clip trim/drag/recording waveform accuracy."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev64",
+                                                notes = if (isZh) {
+                                                    "① 修复退回主页重进工程/重启软件/更新恢复工程后所有音频失去声音的严重 Bug（主线程异步解码回填音频池 + 路径自动回退解析）；② 彻底根治 Clip 交互顽疾：修复左端修剪抽搐闪现、修复长 Clip 拖拽虚影与落点偏移、对齐音频与 MIDI 录制起点、实时录音波形改为像素锁定零抖动生长、音频修剪波形正确截断不再压缩拉伸、MIDI 修剪内部音符缩略定格不偏移；③ 快捷键显隐底栏/资源库/编曲助手完整适配自由工作区（吸附窗格整块折叠展开 / 自由窗口隐藏恢复）；④ 全面统一编曲窗轨道组与混音台编组（双向实时同步创建、归属、颜色、折叠、音量/静音/独奏与删除）。"
+                                                } else {
+                                                    "1) Fixed critical bug where all audio clips went silent after returning to Home, restarting the app, or restoring projects (async IO audio pool decode + auto path fallback); 2) Fixed 6 Clip interaction/waveform issues: eliminated left-edge trim jitter/flashing, fixed long-clip drag ghost offset, unified Audio & MIDI recording start positions via lead-in latency padding, eliminated live recording waveform jitter with pixel-locked columns, fixed audio trim cropping instead of stretching, and pinned MIDI note thumbnails to exact timeline beats; 3) Enabled Bottom Dock / Library / AI Assistant shortcuts in Docking Workspace (folding/expanding docked panes and hiding/restoring floating windows); 4) Unified Arrangement track groups with Mixer Group Buses with full 2-way sync."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev63",
+                                                notes = if (isZh) {
+                                                    "① 重构顶部走带栏为对称均匀三段布局，通过自定义几何居中容器保证核心播放控制在宽屏、平板与窄屏双行模式下尽量居中（宽屏左 3 岛—中央播放—右 3 岛，中屏左 2 岛—中央播放—右 2 岛）；② 修复竖直高度过矮（如横屏/分屏）时主控栏、拍号、调式、节拍器与工作区面板等弹窗菜单无法上下滑动的问题，支持真实可见高度自适应裁剪与丝滑垂直滚动；③ 修复水平滑块与 BPM 拖动误吞垂直滚动手势，并同步强化下拉菜单、历史快照与 AI 模型选择弹窗的矮屏滚动体验。"
+                                                } else {
+                                                    "1) Redesigned the top Transport Bar with a symmetrical 3-zone layout and geometric centering so core playback controls stay centered across desktop, tablet, and compact 2-row modes (3-left/center/3-right on wide screens, 2-left/center/2-right on medium screens); 2) Fixed vertical scrolling in short-height/landscape windows for Master Bar, Time Sig, Scale, Metronome, and Dock Panel popovers with live visible-frame height clamping and smooth scrolling; 3) Switched horizontal sliders and BPM drag controls to horizontal-only drag gestures so they no longer hijack vertical popover scrolling, and hardened short-height scrolling across dropdowns, HistoryPopover, and the AI model picker."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev62",
+                                                notes = if (isZh) {
+                                                    "① 修复液态玻璃通透度调节到/离开 100% 时，设置界面与工作区窗格滚动位置强制跳回最顶部的问题（重构 LiquidGlassBox / liquidGlassSurface 保持单一组合槽位）；② 修复波导吉他与民族拨弦物理建模合成器静音的问题；③ 新增可调节的「液态玻璃发光」（0%–100%）虹彩棱边微光与内缘焦散柔光效果（AGSL + 跨版本渐变双路径），并同步接入外观预览与 4 套质感套装；④ 优化全工作区菜单栏智能排序与窄屏自适应压缩。"
+                                                } else {
+                                                    "1) Fixed scroll position jumping back to top in Settings and workspace panes when toggling Liquid Glass opacity to/from 100% (unified LiquidGlassBox / liquidGlassSurface composition slots); 2) Fixed silent output bug in waveguide guitar and ethnic plucked physical modeling synths; 3) Added adjustable Liquid Glass Glow (0%–100%) with iridescent prism edge filaments and velvety inner caustic bloom (AGSL + universal gradient fallback), synced to the live Appearance preview and 4 atmosphere presets; 4) Improved smart workspace menu bar ordering and narrow-screen adaptive compression."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev61",
+                                                notes = if (isZh) {
+                                                    "① 工作区与主界面背景全面统一，新增背景模糊度（0–36dp）、饱和度（0–160%）与缩放（100–140%）自由调节；② 窗口内部背景支持独立调节不透明度（25–100%）与模糊度（0–32dp），并在外观实时预览卡中所见即所得；③ 自由工作区窗格升级为独立磨砂圆角岛 + 透明背景间隔与统一底栏把手；④ 圆角柔和度范围扩大至 0%–150%，0% 支持完全锐利方角；⑤ 新增 4 套一键质感氛围套装（精密哑光 / 琉璃液态 / 锐利晶格 / 壁纸通透），应用后仍可继续精调。"
+                                                } else {
+                                                    "1) Unified main and workspace backdrop with free controls for blur (0–36dp), saturation (0–160%), and zoom (100–140%); 2) Added independent window interior opacity (25–100%) and blur (0–32dp) sliders reflected live in the Appearance preview card; 3) Upgraded docking workspace panes into independent frosted rounded islands with transparent backdrop gaps and unified bottom-bar drag handles; 4) Expanded corner roundness range to 0%–150% with crisp 0% square corners; 5) Added 4 one-tap Quick Atmosphere Presets (Studio Matte / Liquid Glass / Sharp Glass / Wallpaper Clear) that remain fully customizable afterward."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev60",
+                                                notes = if (isZh) {
+                                                    "① 重塑液态玻璃光学质感：移除廉价大面积白色顶部渐变抹白，收窄 AGSL 边缘折射带并升级为 1.0–1.8px 微细着色菲涅尔棱边，大幅提高全系玻璃面板与悬浮胶囊的奶油磨砂半径（18–26dp）；② 提升叠层可读性与原生模糊同步：优化 bgPanel/bgCanvas/bgElevated/bgFloating 高可读磨砂不透明度曲线，新增 Android 12+ 原生窗口实时模糊（ApplyNativeDialogWindowBlur）并接入设置窗口、弹窗与长按菜单；③ 全屏贯通工作区背景（StudioWorkspaceBackdrop）：彻底消除顶部播放栏附近背景截断感，新增 7 种背景预设（纯净实底/柔和极光/声学微栅/静谧深海/暖调余晖/双色渐变/自定义图片）、背景柔化暗度调节与相册选图持久化；升级外观实时预览卡所见即所得。"
+                                                } else {
+                                                    "1) Reworked Liquid Glass optics: removed the heavy white top sheen wash, refined AGSL bezel refraction to a tight curved rim with razor-fine 1.0–1.8px tinted Fresnel micro-edges, and boosted creamy frosted blur radii (18–26dp) across panels and capsules; 2) Higher readability & native window blur sync: tuned bgPanel/bgCanvas/bgElevated/bgFloating frosted opacity curves and introduced Android 12+ ApplyNativeDialogWindowBlur across Settings, manager dialogs, and dropdown/context menus; 3) Full-bleed StudioWorkspaceBackdrop: eliminated top-bar backdrop cutoff seams, added 7 selectable presets (Clean Solid / Soft Aurora / Acoustic Grid / Midnight Silk / Warm Dusk / Custom Gradient / Custom Image) with dimming slider and persistent gallery picker, and wired live WYSIWYG preview into Appearance Settings."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev59",
+                                                notes = if (isZh) {
+                                                    "① 全新原生 AGSL 光学液态玻璃引擎（LiquidGlassEngine）：基于 Compose 1.7 GraphicsLayer + Android 13+ RuntimeShader/RenderEffect，实现真正实时背景采样、高斯毛玻璃、圆角 SDF 凸镜边缘折射（弯曲背后像素）、RGB 棱镜色散、Vibrancy 饱和提亮及菲涅尔镜面/焦散高光，100% 实心时自动零开销旁路；升级环境光场极光流带与外观实时光学预览胶囊；② 全面修复并同步「默认工作区」（关闭自由吸附时）：补全与自由吸附一致的 RadiusMd + 单层微边框液态玻璃外框（资源库/编曲窗/混音台/底栏/右侧助手及竖屏悬浮抽屉），统一对称紧凑外边距；③ 放宽默认工作区侧栏拖窄下限（左侧 108–360dp / 右侧 190–440dp），向左或向右拖至极窄松手自动吸附折叠；④ 新增 Plate / Spring / Cloud FDN 3 款内置混响引擎与 21 个精选混响预设，支持点选/拖拽预设一键带参生效。"
+                                                } else {
+                                                    "1) Native AGSL Optical Liquid Glass Engine (LiquidGlassEngine): powered by Compose 1.7 GraphicsLayer + Android 13+ RuntimeShader/RenderEffect for real-time backdrop sampling, Gaussian frosted blur, rounded-rect SDF convex bezel refraction, RGB prism dispersion, vibrancy lift, and Fresnel key/caustic rims, with zero-overhead bypass at 100% solid matte; upgraded ambient wave ribbons and live optical glass capsule preview in Settings; 2) Restored & unified default workspace (docking off): matched DockTabGroupView's RadiusMd + single hairline liquid-glass panes across Library, Arrangement, Mixer, Bottom Dock, AI Assistant, and portrait drawers with symmetric compact outer padding; 3) Relaxed sidebar drag resize bounds (Library 108–360dp / Assistant 190–440dp) with drag-to-collapse snapping; 4) Wired 3 new built-in reverb engines (Plate / Spring / Cloud FDN) and 21 curated reverb presets with one-tap/drag preset parameter application."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev58",
+                                                notes = if (isZh) {
+                                                    "① 重做「液态玻璃」光学效果：引入轻量环境氛围光场底衬、顶缘高光折射光带与全系面板/画布真实通透度曲线（55%–100% 肉眼立现）；② 「边框与层次对比」扩展至 60%–150%，显著拉开层级明暗、网格与克制边框对比，并修复设置页工作区板块分隔线异常发亮的问题；③ 统一拖动把手视觉语言，修复编曲窗把手/回弹与片段标签垂直居中；④ 新增 6 款 P0 内置效果器与 24 个新内置预设。"
+                                                } else {
+                                                    "1) Liquid Glass optical rework: lightweight ambient radial glow backdrop, inner specular top sheen, and real panel/canvas translucency curves (55%–100% clearly visible); 2) Border & Surface Contrast expanded to 60%–150% for distinct tonal separation, grid clarity, and refined border scaling, plus fixed overly bright workspace dividers in Settings; 3) Unified resize splitter visual language and fixed Arrangement splitter/rebound & clip label centering; 4) Added 6 new P0 built-in effects and 24 new built-in presets."
+                                                }
+                                            )
+                                            ChangelogEntryRow(
+                                                version = "v0.5.0dev57",
+                                                notes = if (isZh) {
+                                                    "① 统一设计系统（StudioTokens + 语义色板，全面替换散落硬编码色）；② 外观页升级为自由色调工坊：新增实时迷你 DAW 预览卡、主/辅助强调色与固定轨道色 HSV 自由拾色器、界面基底色相/着色强度/冷暖色温/明暗/饱和度微调以及一键紧凑度预设；③ 可停靠工作区双向折叠重做；④ 内置波表合成器 v2 升级；⑤ 新增 5 款内置工作室效果器。"
+                                                } else {
+                                                    "1) Unified Studio design system (StudioTokens + semantic palette, clearing scattered hardcoded colors); 2) Appearance upgraded to the Free Tone & Palette Studio with live mini-DAW preview, HSV color pickers for primary/secondary/fixed track colors, surface tint hue/strength/temperature/brightness/accent saturation tuning, and one-tap density presets; 3) Two-way collapsible docking workspace rework; 4) Built-in Wavetable Synth v2 upgrade; 5) 5 new built-in studio effects."
+                                                }
+                                            )
                                             ChangelogEntryRow(
                                                 version = "v0.5.0dev56",
                                                 notes = if (isZh) {
@@ -4426,6 +5377,10 @@ private fun SettingsFloatingModal(
         onDismissRequest = onDismiss,
         properties = DialogProperties(usePlatformDefaultWidth = false)
     ) {
+        ApplyNativeDialogWindowBlur(
+            blurRadiusDp = (26f * p.glassSheenStrength).dp,
+            dimAmount = if (p.isLight) 0.24f else 0.42f
+        )
         // Dialog window: rescale the density so this modal follows the global UI zoom.
         ScaledUiOverlay {
         BoxWithConstraints(
@@ -4447,7 +5402,11 @@ private fun SettingsFloatingModal(
                     .heightIn(max = modalMaxH)
                     .shadow(28.dp, modalShape, ambientColor = Color.Black.copy(alpha = 0.50f))
                     .clip(modalShape)
-                    .background(p.bgElevated)
+                    .background(
+                        p.bgElevated.copy(
+                            alpha = (0.86f + (1f - p.glassSheenStrength) * 0.12f).coerceIn(0.86f, 0.98f)
+                        )
+                    )
                     .glassBorder(modalShape, highlightAlpha = p.glassBorderHighlightAlpha())
                     .clickable(
                         indication = null,
@@ -4631,15 +5590,15 @@ private fun SettingsCard(
     content: @Composable ColumnScope.() -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = RoundedCornerShape(p.scaledRadius(15.dp))
+    val shape = RoundedCornerShape(p.scaledRadius(StudioTokens.RadiusMd))
     Column(
         modifier = Modifier
             .fillMaxWidth()
             .clip(shape)
             .background(p.bgPanel)
-            .glassBorder(shape, highlightAlpha = p.glassBorderHighlightAlpha())
-            .padding(horizontal = 12.dp, vertical = uiSpacing(12.dp)),
-        verticalArrangement = Arrangement.spacedBy(uiSpacing(8.dp))
+            .glassBorder(shape, strokeWidth = StudioTokens.BorderHairline, highlightAlpha = p.glassBorderHighlightAlpha())
+            .padding(horizontal = StudioTokens.SpaceLg, vertical = uiSpacing(StudioTokens.SpaceLg)),
+        verticalArrangement = Arrangement.spacedBy(uiSpacing(StudioTokens.SpaceMd))
     ) {
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -4853,3 +5812,772 @@ private val CUSTOM_ACCENT_SWATCHES = listOf(
     0xFF8C9BAAL, // Titanium Slate
     0xFFD4B483L  // Champagne Gold
 )
+
+private fun colorToHueDegrees(color: Color): Float {
+    val r = color.red.coerceIn(0f, 1f)
+    val g = color.green.coerceIn(0f, 1f)
+    val b = color.blue.coerceIn(0f, 1f)
+    val cMax = max(r, max(g, b))
+    val cMin = min(r, min(g, b))
+    val delta = cMax - cMin
+    if (delta <= 1e-5f) return 210f
+    val h = when {
+        cMax == r -> (((g - b) / delta) % 6f) * 60f
+        cMax == g -> (((b - r) / delta) + 2f) * 60f
+        else -> (((r - g) / delta) + 4f) * 60f
+    }
+    return ((h % 360f) + 360f) % 360f
+}
+
+@Composable
+private fun SurfaceHueSliderBar(
+    hue: Float,
+    onHueSelected: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val p = LocalStudioPalette.current
+    val callback by rememberUpdatedState(onHueSelected)
+    val isActive = hue >= 0f
+    val clampedHue = if (isActive) ((hue % 360f) + 360f) % 360f else 210f
+    val hueStops = remember {
+        listOf(
+            Color(0xFFD95B5B),
+            Color(0xFFD9A95B),
+            Color(0xFF7BC46E),
+            Color(0xFF5BC2C4),
+            Color(0xFF5B86D9),
+            Color(0xFFA66ED9),
+            Color(0xFFD95B9E),
+            Color(0xFFD95B5B)
+        )
+    }
+    val barShape = StudioRoundedShape(StudioTokens.RadiusSm)
+    val activeThumbColor = remember(clampedHue) { Color.hsv(clampedHue, 0.58f, 0.90f) }
+
+    Box(
+        modifier = modifier
+            .fillMaxWidth()
+            .height(24.dp)
+            .clip(barShape)
+            .border(StudioTokens.BorderHairline, if (isActive) p.borderActive else p.borderSubtle, barShape)
+            .pointerInput(Unit) {
+                detectTapGestures { offset ->
+                    val nextHue = ((offset.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)) * 360f
+                    callback(nextHue)
+                }
+            }
+            .pointerInput(Unit) {
+                detectDragGestures { change, _ ->
+                    change.consume()
+                    val nextHue = ((change.position.x / size.width.coerceAtLeast(1)).coerceIn(0f, 1f)) * 360f
+                    callback(nextHue)
+                }
+            }
+    ) {
+        Canvas(modifier = Modifier.fillMaxSize()) {
+            drawRect(brush = Brush.horizontalGradient(hueStops))
+            if (!isActive) {
+                drawRect(color = p.bgCanvas.copy(alpha = 0.28f))
+            } else {
+                val thumbW = 9.dp.toPx()
+                val usableW = (size.width - thumbW).coerceAtLeast(1f)
+                val x = (clampedHue / 360f).coerceIn(0f, 1f) * usableW
+                val cr = CornerRadius(3.dp.toPx(), 3.dp.toPx())
+                drawRoundRect(
+                    color = Color.Black.copy(alpha = 0.42f),
+                    topLeft = Offset(x - 1.dp.toPx(), 1.dp.toPx()),
+                    size = Size(thumbW + 2.dp.toPx(), size.height - 2.dp.toPx()),
+                    cornerRadius = cr
+                )
+                drawRoundRect(
+                    color = activeThumbColor,
+                    topLeft = Offset(x + 1.dp.toPx(), 2.dp.toPx()),
+                    size = Size((thumbW - 2.dp.toPx()).coerceAtLeast(2f), (size.height - 4.dp.toPx()).coerceAtLeast(2f)),
+                    cornerRadius = cr
+                )
+                drawRoundRect(
+                    color = Color.White,
+                    topLeft = Offset(x, 1.dp.toPx()),
+                    size = Size(thumbW, (size.height - 2.dp.toPx()).coerceAtLeast(2f)),
+                    cornerRadius = cr,
+                    style = Stroke(width = 1.6.dp.toPx())
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun AtmospherePresetPill(
+    label: String,
+    selected: Boolean,
+    cornerDp: Dp,
+    fillAlpha: Float,
+    swatchPreset: WorkspaceBackdropPreset,
+    palette: StudioPalette,
+    customBackdropColor1Hex: Long = 0xFF1D2842L,
+    customBackdropColor2Hex: Long = 0xFF13151FL,
+    customBackdropImagePath: String = "",
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    val itemShape = RoundedCornerShape(palette.scaledRadius(StudioTokens.RadiusSm))
+    val swatchShape = RoundedCornerShape(cornerDp)
+    Column(
+        modifier = modifier
+            .clip(itemShape)
+            .background(if (selected) palette.accentPrimary.copy(alpha = 0.14f) else palette.bgSurface)
+            .border(
+                width = if (selected) 1.2.dp else StudioTokens.BorderHairline,
+                color = if (selected) palette.accentPrimary else palette.borderSubtle,
+                shape = itemShape
+            )
+            .clickable(onClick = onClick)
+            .padding(StudioTokens.SpaceXs),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(4.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(22.dp)
+                .clip(swatchShape)
+                .border(StudioTokens.BorderHairline, palette.borderHairline, swatchShape),
+            contentAlignment = Alignment.Center
+        ) {
+            StudioWorkspaceBackdrop(
+                preset = swatchPreset,
+                customColor1Hex = customBackdropColor1Hex,
+                customColor2Hex = customBackdropColor2Hex,
+                customImagePath = customBackdropImagePath,
+                dimOpacity = if (swatchPreset == WorkspaceBackdropPreset.NONE) 0f else 0.30f,
+                palette = palette,
+                modifier = Modifier.fillMaxSize()
+            )
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 5.dp, vertical = 4.dp)
+                    .clip(swatchShape)
+                    .background(palette.bgPanel.copy(alpha = fillAlpha))
+                    .border(
+                        width = StudioTokens.BorderHairline,
+                        color = if (selected) palette.accentPrimary.copy(alpha = 0.72f) else palette.glassBorder,
+                        shape = swatchShape
+                    )
+            )
+        }
+        Text(
+            text = label,
+            color = if (selected) palette.accentPrimary else palette.textPrimary,
+            fontSize = 9.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun MiniDawThemePreview(
+    palette: StudioPalette,
+    skinLabel: String,
+    isMonetBadge: Boolean,
+    isCustomAccentBadge: Boolean,
+    lightBadgeText: String,
+    darkBadgeText: String,
+    monetBadgeText: String,
+    customBadgeText: String,
+    semanticTitle: String,
+    isZh: Boolean,
+    backdropPreset: WorkspaceBackdropPreset = WorkspaceBackdropPreset.AURORA_SOFT,
+    customBackdropColor1Hex: Long = 0xFF1D2842L,
+    customBackdropColor2Hex: Long = 0xFF13151FL,
+    customBackdropImagePath: String = "",
+    backdropDimOpacity: Float = 0.45f,
+    backdropBlurDp: Float = 0f,
+    backdropSaturation: Float = 1.0f,
+    backdropScale: Float = 1.0f,
+    paneGlassOpacity: Float = 0.84f,
+    paneGlassBlurDp: Float = 16f,
+    cornerRadiusScale: Float = palette.cornerRadiusScale,
+    glassGlowIntensity: Float = palette.glassGlowIntensity
+) {
+    val previewPalette = remember(palette, glassGlowIntensity) {
+        palette.copy(glassGlowIntensity = glassGlowIntensity.coerceIn(0.0f, 1.0f))
+    }
+    val effectiveCornerScale = cornerRadiusScale.coerceIn(0.0f, 1.50f)
+    fun previewRadius(baseDp: Dp): Dp = (baseDp.value * effectiveCornerScale).dp
+    val outerShape = RoundedCornerShape(previewRadius(StudioTokens.RadiusMd))
+    val pillShape = RoundedCornerShape(previewRadius(StudioTokens.RadiusSm))
+    val clipShape = RoundedCornerShape(previewRadius(StudioTokens.RadiusSm))
+    val xsShape = RoundedCornerShape(previewRadius(StudioTokens.RadiusXs))
+    val clampedPaneAlpha = paneGlassOpacity.coerceIn(0.25f, 1.0f)
+    val clampedPaneBlurDp = paneGlassBlurDp.coerceIn(0f, 32f).dp
+    val paneFillColor = palette.bgPanel.copy(alpha = clampedPaneAlpha)
+    val paneCanvasFillColor = palette.bgCanvasAlt.copy(alpha = (clampedPaneAlpha * 0.92f).coerceIn(0.20f, 1.0f))
+
+    CompositionLocalProvider(LocalStudioPalette provides previewPalette) {
+    Box(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(outerShape)
+    ) {
+        StudioWorkspaceBackdrop(
+            preset = backdropPreset,
+            customColor1Hex = customBackdropColor1Hex,
+            customColor2Hex = customBackdropColor2Hex,
+            customImagePath = customBackdropImagePath,
+            dimOpacity = backdropDimOpacity,
+            blurDp = backdropBlurDp,
+            saturation = backdropSaturation,
+            scale = backdropScale,
+            palette = palette,
+            modifier = Modifier.matchParentSize()
+        )
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(outerShape)
+                .background(palette.bgFloating)
+                .glassBorder(
+                    shape = outerShape,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    highlightAlpha = palette.glassBorderHighlightAlpha()
+                )
+                .padding(StudioTokens.SpaceMd),
+            verticalArrangement = Arrangement.spacedBy(uiSpacing(StudioTokens.SpaceSm))
+        ) {
+        // Top metadata row + live accent swatch strip
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceSm)
+            ) {
+                Text(
+                    text = skinLabel,
+                    color = palette.textPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Box(
+                    modifier = Modifier
+                        .clip(pillShape)
+                        .background(palette.bgSurface)
+                        .border(StudioTokens.BorderHairline, palette.borderHairline, pillShape)
+                        .padding(horizontal = StudioTokens.SpaceSm, vertical = uiSpacing(StudioTokens.SpaceXxs))
+                ) {
+                    Text(
+                        text = if (palette.isLight) lightBadgeText else darkBadgeText,
+                        color = palette.textSecondary,
+                        fontSize = 9.sp,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+                if (isMonetBadge || isCustomAccentBadge) {
+                    Box(
+                        modifier = Modifier
+                            .clip(pillShape)
+                            .background(palette.accentPrimary.copy(alpha = 0.18f))
+                            .padding(horizontal = StudioTokens.SpaceSm, vertical = uiSpacing(StudioTokens.SpaceXxs))
+                    ) {
+                        Text(
+                            text = if (isMonetBadge) monetBadgeText else customBadgeText,
+                            color = palette.accentPrimary,
+                            fontSize = 9.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                }
+            }
+            Row(horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)) {
+                listOf(
+                    palette.accentPrimary,
+                    palette.accentSecondary,
+                    palette.accentPlay,
+                    palette.accentVocal,
+                    palette.accentSynth,
+                    palette.accentAmber
+                ).forEach { dotColor ->
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(dotColor)
+                            .border(StudioTokens.BorderHairline, palette.borderActive, CircleShape)
+                    )
+                }
+            }
+        }
+
+        // Miniature DAW Workspace Chrome (top capsule + 2 tracks + knob/switch + MIDI notes + audio wave)
+        // Captured into previewBackdrop so the floating LiquidGlassBox capsule below genuinely
+        // blurs, bends (SDF bezel refraction), and disperses live tracks, grid lines, and waveforms.
+        val previewBackdrop = rememberStudioBackdropState()
+        val paneBackdrop = rememberStudioBackdropState()
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .clip(outerShape)
+                .border(StudioTokens.BorderHairline, palette.glassBorder, outerShape)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .captureStudioBackdrop(previewBackdrop)
+            ) {
+                StudioWorkspaceBackdrop(
+                    preset = backdropPreset,
+                    customColor1Hex = customBackdropColor1Hex,
+                    customColor2Hex = customBackdropColor2Hex,
+                    customImagePath = customBackdropImagePath,
+                    dimOpacity = backdropDimOpacity,
+                    blurDp = backdropBlurDp,
+                    saturation = backdropSaturation,
+                    scale = backdropScale,
+                    palette = palette,
+                    modifier = Modifier
+                        .matchParentSize()
+                        .captureStudioBackdrop(paneBackdrop)
+                )
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(StudioTokens.SpaceSm),
+                verticalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
+            ) {
+            // Mini transport top bar
+            LiquidGlassBox(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(22.dp),
+                shape = pillShape,
+                cornerRadiusDp = StudioTokens.RadiusSm,
+                backdrop = paneBackdrop,
+                tintColor = paneFillColor,
+                blurRadiusDp = clampedPaneBlurDp,
+                refractionDp = 2.dp,
+                dispersionDp = 0.25.dp,
+                strokeWidth = StudioTokens.BorderHairline,
+                borderColor = palette.glassBorder
+            ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = StudioTokens.SpaceSm),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
+                ) {
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(palette.accentArm))
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(palette.accentAmber))
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(palette.accentPlay))
+                    Spacer(Modifier.width(StudioTokens.SpaceXs))
+                    Box(
+                        modifier = Modifier
+                            .clip(xsShape)
+                            .background(palette.bgSurface)
+                            .padding(horizontal = StudioTokens.SpaceSm, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "124.0 BPM · 4/4",
+                            color = palette.textPrimary,
+                            fontSize = 8.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Medium
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .clip(xsShape)
+                            .background(palette.accentPrimary.copy(alpha = 0.22f))
+                            .border(StudioTokens.BorderHairline, palette.accentPrimary.copy(alpha = 0.5f), xsShape)
+                            .padding(horizontal = StudioTokens.SpaceXs, vertical = 1.dp)
+                    ) {
+                        Text(
+                            text = "SYNTH",
+                            color = palette.accentPrimary,
+                            fontSize = 7.5.sp,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(width = 16.dp, height = 9.dp)
+                            .clip(CircleShape)
+                            .background(palette.accentPlay)
+                            .padding(1.5.dp),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(palette.onAccent))
+                    }
+                }
+            }
+            }
+
+            // Track 1: Synth Header (with mini knob) + MIDI Notes Clip
+            Row(
+                modifier = Modifier.fillMaxWidth().height(26.dp),
+                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LiquidGlassBox(
+                    modifier = Modifier
+                        .width(76.dp)
+                        .fillMaxHeight(),
+                    shape = clipShape,
+                    cornerRadiusDp = StudioTokens.RadiusSm,
+                    backdrop = paneBackdrop,
+                    tintColor = paneFillColor,
+                    blurRadiusDp = clampedPaneBlurDp,
+                    refractionDp = 2.dp,
+                    dispersionDp = 0.25.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = palette.glassBorder
+                ) {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(palette.accentSynth))
+                    Spacer(Modifier.width(StudioTokens.SpaceXs))
+                    // Mini rotary knob
+                    Canvas(modifier = Modifier.size(14.dp)) {
+                        val stroke = 2.dp.toPx()
+                        drawArc(
+                            color = palette.bgSurfaceHover,
+                            startAngle = 135f,
+                            sweepAngle = 270f,
+                            useCenter = false,
+                            style = Stroke(width = stroke, cap = StrokeCap.Round)
+                        )
+                        drawArc(
+                            color = palette.accentSynth,
+                            startAngle = 135f,
+                            sweepAngle = 195f,
+                            useCenter = false,
+                            style = Stroke(width = stroke, cap = StrokeCap.Round)
+                        )
+                    }
+                    Spacer(Modifier.width(StudioTokens.SpaceXs))
+                    Text(
+                        text = if (isZh) "波表" else "Synth",
+                        color = palette.textPrimary,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+                }
+                LiquidGlassBox(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    shape = clipShape,
+                    cornerRadiusDp = StudioTokens.RadiusSm,
+                    backdrop = paneBackdrop,
+                    tintColor = paneCanvasFillColor,
+                    blurRadiusDp = clampedPaneBlurDp,
+                    refractionDp = 2.dp,
+                    dispersionDp = 0.25.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = palette.gridSubLine
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxSize().padding(horizontal = 3.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .weight(1.35f)
+                                .fillMaxHeight()
+                                .clip(xsShape)
+                                .background(palette.accentPrimary.copy(alpha = 0.24f))
+                                .border(StudioTokens.BorderHairline, palette.accentPrimary.copy(alpha = 0.72f), xsShape)
+                        ) {
+                            Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 3.dp)) {
+                                val h = size.height
+                                val w = size.width
+                                val bars = listOf(
+                                    Triple(0.02f, 0.26f, 0.72f),
+                                    Triple(0.32f, 0.20f, 0.42f),
+                                    Triple(0.56f, 0.24f, 0.22f),
+                                    Triple(0.82f, 0.16f, 0.56f)
+                                )
+                                bars.forEach { (sx, bw, sy) ->
+                                    drawRoundRect(
+                                        color = palette.accentPrimary,
+                                        topLeft = Offset(sx * w, sy * h),
+                                        size = Size((bw * w).coerceAtLeast(3f), 3.dp.toPx()),
+                                        cornerRadius = CornerRadius(2f, 2f)
+                                    )
+                                }
+                            }
+                        }
+                        Box(
+                            modifier = Modifier
+                                .weight(0.65f)
+                                .fillMaxHeight()
+                                .clip(xsShape)
+                                .background(palette.accentSecondary.copy(alpha = 0.22f))
+                                .border(StudioTokens.BorderHairline, palette.accentSecondary.copy(alpha = 0.70f), xsShape)
+                        )
+                    }
+                    // Playhead line
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 52.dp)
+                            .width(1.2.dp)
+                            .fillMaxHeight()
+                            .background(palette.playheadLine)
+                    )
+                }
+            }
+
+            // Track 2: Vocal Header (with mini switch) + Audio Waveform Clip
+            Row(
+                modifier = Modifier.fillMaxWidth().height(26.dp),
+                horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                LiquidGlassBox(
+                    modifier = Modifier
+                        .width(76.dp)
+                        .fillMaxHeight(),
+                    shape = clipShape,
+                    cornerRadiusDp = StudioTokens.RadiusSm,
+                    backdrop = paneBackdrop,
+                    tintColor = paneFillColor,
+                    blurRadiusDp = clampedPaneBlurDp,
+                    refractionDp = 2.dp,
+                    dispersionDp = 0.25.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = palette.glassBorder
+                ) {
+                Row(
+                    modifier = Modifier.fillMaxSize(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(palette.accentVocal))
+                    Spacer(Modifier.width(StudioTokens.SpaceXs))
+                    Box(
+                        modifier = Modifier
+                            .size(width = 16.dp, height = 9.dp)
+                            .clip(CircleShape)
+                            .background(palette.accentPrimary)
+                            .padding(1.5.dp),
+                        contentAlignment = Alignment.CenterEnd
+                    ) {
+                        Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(palette.onAccent))
+                    }
+                    Spacer(Modifier.width(StudioTokens.SpaceXs))
+                    Text(
+                        text = if (isZh) "人声" else "Vocal",
+                        color = palette.textPrimary,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                }
+                }
+                LiquidGlassBox(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxHeight(),
+                    shape = clipShape,
+                    cornerRadiusDp = StudioTokens.RadiusSm,
+                    backdrop = paneBackdrop,
+                    tintColor = paneCanvasFillColor,
+                    blurRadiusDp = clampedPaneBlurDp,
+                    refractionDp = 2.dp,
+                    dispersionDp = 0.25.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = palette.gridSubLine
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .padding(horizontal = 3.dp, vertical = 2.dp)
+                            .clip(xsShape)
+                            .background(palette.accentVocal.copy(alpha = 0.16f))
+                            .border(StudioTokens.BorderHairline, palette.accentVocal.copy(alpha = 0.65f), xsShape)
+                    ) {
+                        Canvas(modifier = Modifier.fillMaxSize().padding(horizontal = 4.dp, vertical = 2.dp)) {
+                            val midY = size.height / 2f
+                            val steps = 42
+                            val path = Path()
+                            for (i in 0..steps) {
+                                val t = i.toFloat() / steps
+                                val env = sin(t * Math.PI).toFloat()
+                                val amp = (0.18f + 0.72f * abs(sin(t * 21.0) * cos(t * 6.5)).toFloat()) * env
+                                val x = t * size.width
+                                val y = midY - amp * (midY * 0.88f)
+                                if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                            }
+                            for (i in steps downTo 0) {
+                                val t = i.toFloat() / steps
+                                val env = sin(t * Math.PI).toFloat()
+                                val amp = (0.18f + 0.72f * abs(sin(t * 21.0) * cos(t * 6.5)).toFloat()) * env
+                                val x = t * size.width
+                                val y = midY + amp * (midY * 0.88f)
+                                path.lineTo(x, y)
+                            }
+                            path.close()
+                            drawPath(
+                                path = path,
+                                brush = Brush.horizontalGradient(
+                                    listOf(
+                                        palette.accentVocal.copy(alpha = 0.68f),
+                                        palette.accentSecondary.copy(alpha = 0.62f),
+                                        palette.accentPrimary.copy(alpha = 0.65f)
+                                    )
+                                )
+                            )
+                        }
+                    }
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .padding(start = 52.dp)
+                            .width(1.2.dp)
+                            .fillMaxHeight()
+                            .background(palette.playheadLine)
+                    )
+                }
+            }
+            }
+            }
+
+            // Floating optical Liquid Glass capsule sibling overlay (zero recursion!)
+            // Overlaps MIDI notes, vertical playhead/grid, and vocal waveform so users immediately
+            // observe real Gaussian blur, SDF bezel lens refraction, RGB dispersion, and Fresnel rim.
+            val floatShape = RoundedCornerShape(previewRadius(15.dp))
+            LiquidGlassBox(
+                modifier = Modifier
+                    .align(Alignment.CenterEnd)
+                    .padding(top = 14.dp, end = 10.dp)
+                    .height(28.dp)
+                    .shadow(
+                        elevation = if (palette.isLight) 4.dp else 10.dp,
+                        shape = floatShape,
+                        ambientColor = Color.Black.copy(alpha = 0.30f)
+                    ),
+                shape = floatShape,
+                cornerRadiusDp = 15.dp,
+                backdrop = previewBackdrop,
+                tintColor = palette.bgElevated.copy(alpha = palette.liquidGlassTintAlpha(isFloatingCapsule = true)),
+                blurRadiusDp = 18.dp,
+                refractionDp = 7.dp,
+                dispersionDp = 1.0.dp,
+                strokeWidth = StudioTokens.BorderSubtle,
+                borderColor = palette.glassBorder
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .padding(horizontal = 9.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(16.dp)
+                            .clip(CircleShape)
+                            .background(palette.accentPlay),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.PlayArrow,
+                            contentDescription = null,
+                            tint = palette.onAccent,
+                            modifier = Modifier.size(11.dp)
+                        )
+                    }
+                    Box(
+                        modifier = Modifier
+                            .size(6.dp)
+                            .clip(CircleShape)
+                            .background(palette.accentArm)
+                    )
+                    Text(
+                        text = if (isZh) "液态玻璃" else "Liquid Glass",
+                        color = palette.textPrimary,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                    Text(
+                        text = "${(palette.glassOpacity * 100f).roundToInt()}%",
+                        color = palette.accentPrimary,
+                        fontSize = 8.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+
+        // Semantic color tag strip (live updates with accent saturation / tone)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(StudioTokens.SpaceXs)
+        ) {
+            Text(
+                text = semanticTitle,
+                color = palette.textMuted,
+                fontSize = 8.5.sp,
+                fontWeight = FontWeight.Medium,
+                modifier = Modifier.padding(end = 2.dp)
+            )
+            val tags = listOf(
+                (if (isZh) "人声" else "Vocal") to palette.accentVocal,
+                (if (isZh) "合成" else "Synth") to palette.accentSynth,
+                "FX" to palette.accentFx,
+                "CLAP" to palette.accentPluginClap,
+                "AAP" to palette.accentPluginAap,
+                "LAN" to palette.accentLanBridge,
+                "AI" to palette.accentNeural,
+                (if (isZh) "收藏" else "Fav") to palette.accentFavorite
+            )
+            tags.forEach { (label, color) ->
+                Row(
+                    modifier = Modifier
+                        .clip(pillShape)
+                        .background(color.copy(alpha = 0.14f))
+                        .border(StudioTokens.BorderHairline, color.copy(alpha = 0.42f), pillShape)
+                        .padding(horizontal = StudioTokens.SpaceSm, vertical = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Box(modifier = Modifier.size(5.dp).clip(CircleShape).background(color))
+                    Text(
+                        text = label,
+                        color = color,
+                        fontSize = 8.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1
+                    )
+                }
+            }
+        }
+        }
+    }
+    }
+}

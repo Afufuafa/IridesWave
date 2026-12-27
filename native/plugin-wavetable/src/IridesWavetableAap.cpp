@@ -48,7 +48,9 @@ double wt_get_parameter_property(aap_parameters_extension_t*, AndroidAudioPlugin
 int32_t wt_get_enumeration_count(aap_parameters_extension_t*, AndroidAudioPlugin*, int32_t parameterId) {
     if (parameterId == kOsc1Table || parameterId == kOsc2Table) return kNumWavetables;
     if (parameterId == kFilterType) return 3;
-    if (parameterId == kPresetIndex) return 5;
+    if (parameterId == kPresetIndex) return kNumFactoryPresets;
+    if (parameterId == kLfoShape) return 4;
+    if (parameterId == kVoiceMode) return 2;
     return 0;
 }
 
@@ -56,19 +58,39 @@ aap_parameter_enum_t wt_get_enumeration(aap_parameters_extension_t*, AndroidAudi
                                         int32_t parameterId, int32_t enumIndex) {
     aap_parameter_enum_t e{};
     if (parameterId == kOsc1Table || parameterId == kOsc2Table) {
-        std::strncpy(e.name, WavetableBank::instance().getTableName(enumIndex), AAP_MAX_PARAMETER_ENUM_NAME - 1);
-        e.value = static_cast<double>(enumIndex);
+        const int32_t idx = std::clamp(enumIndex, 0, kNumWavetables - 1);
+        std::strncpy(e.name, WavetableBank::instance().getTableName(idx), AAP_MAX_PARAMETER_ENUM_NAME - 1);
+        e.value = static_cast<double>(idx);
     } else if (parameterId == kFilterType) {
         static constexpr const char* kFilterNames[3] = {"LowPass", "BandPass", "HighPass"};
         const int32_t idx = std::clamp(enumIndex, 0, 2);
         std::strncpy(e.name, kFilterNames[idx], AAP_MAX_PARAMETER_ENUM_NAME - 1);
         e.value = static_cast<double>(idx);
     } else if (parameterId == kPresetIndex) {
-        static constexpr const char* kPresets[5] = {
-            "Init Saw", "Supersaw Lead", "Deep Sub Bass", "Formant Pad", "Glass Pluck"
+        static constexpr const char* kPresets[kNumFactoryPresets] = {
+            "Init Saw",
+            "Supersaw Lead",
+            "Deep Sub Bass",
+            "Formant Pad",
+            "Glass Pluck",
+            "HyperSaw Anthem",
+            "Acid 303 Bass",
+            "Ethereal Choir",
+            "Crystal FM Bell",
+            "Mono Glide Lead"
         };
-        const int32_t idx = std::clamp(enumIndex, 0, 4);
+        const int32_t idx = std::clamp(enumIndex, 0, kNumFactoryPresets - 1);
         std::strncpy(e.name, kPresets[idx], AAP_MAX_PARAMETER_ENUM_NAME - 1);
+        e.value = static_cast<double>(idx);
+    } else if (parameterId == kLfoShape) {
+        static constexpr const char* kLfoShapes[4] = {"Sine", "Triangle", "Saw", "S&H"};
+        const int32_t idx = std::clamp(enumIndex, 0, 3);
+        std::strncpy(e.name, kLfoShapes[idx], AAP_MAX_PARAMETER_ENUM_NAME - 1);
+        e.value = static_cast<double>(idx);
+    } else if (parameterId == kVoiceMode) {
+        static constexpr const char* kVoiceModes[2] = {"Poly", "Mono Legato"};
+        const int32_t idx = std::clamp(enumIndex, 0, 1);
+        std::strncpy(e.name, kVoiceModes[idx], AAP_MAX_PARAMETER_ENUM_NAME - 1);
         e.value = static_cast<double>(idx);
     }
     return e;

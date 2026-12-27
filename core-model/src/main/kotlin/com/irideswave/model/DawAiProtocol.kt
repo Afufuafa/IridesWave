@@ -3092,7 +3092,21 @@ object DawAiCommandExecutor {
         "chorus" -> DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID
         "drive", "overdrive", "saturation" -> DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID
         "reverb", "hall-reverb" -> DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID
+        "plate", "plate-reverb", "studio-plate" -> DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID
+        "spring", "spring-reverb", "vintage-spring" -> DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID
+        "fdn", "fdn-reverb", "cathedral", "cloud-reverb", "cloud-fdn" -> DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID
         "delay", "stereo-delay" -> DemoProjectFactory.BUILTIN_DELAY_PLUGIN_ID
+        "phaser", "jet-phaser" -> DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID
+        "flanger", "tape-flanger" -> DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID
+        "tremolo", "autopan", "auto-pan" -> DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID
+        "shimmer", "shimmer-reverb" -> DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID
+        "widener", "imager", "stereo-imager", "stereo-widener" -> DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID
+        "eq8", "pro-eq", "eq-eight", "parametric-eq8" -> DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID
+        "auto-filter", "autofilter", "autowah", "auto-wah" -> DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID
+        "gate", "noise-gate", "expander" -> DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID
+        "limiter", "brickwall", "maximizer", "clipper" -> DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID
+        "vinyl", "tape", "vinyl-tape", "lofi", "lo-fi" -> DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID
+        "ott", "multiband", "multiband-ott", "multiband-dynamics" -> DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID
         else -> null
     }
 

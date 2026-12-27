@@ -10,6 +10,7 @@
 #include "irideswave/core/DeferredReclaimer.h"
 #include "irideswave/core/LockFreeRingBuffer.h"
 #include "irideswave/dsp/BuiltinFx.h"
+#include "irideswave/dsp/BuiltinInstruments.h"
 #include "irideswave/engine/DawEngine.h"
 #include "irideswave/engine/WavWriter.h"
 #include "irideswave/midi/UmpEvent.h"
@@ -125,6 +126,7 @@ static void testIridesWavetableAapAbi() {
     auto aapNode = std::make_shared<LocalAapNode>(
         factory, WavetableSynth::kPluginId, "IridesWavetable AAP", NodeKind::Instrument);
     EXPECT_TRUE(aapNode->isValid());
+    EXPECT_TRUE(kParamCount == 36);
     EXPECT_TRUE(aapNode->getParameterCount() == kParamCount);
 
     aapNode->prepare(48000.0, 256);
@@ -1011,6 +1013,640 @@ static void testPrepareWhileRendering() {
     done=true;render.join(); EXPECT_TRUE(finite.load());
 }
 
+static void testNewBuiltinFxSuite() {
+    constexpr int32_t kSr = 48000;
+    constexpr int32_t kBlock = 256;
+
+    struct Case {
+        std::shared_ptr<AudioNode> node;
+        int32_t expectedParams;
+        const char* expectedId;
+    };
+    std::vector<Case> cases = {
+        {std::make_shared<StereoPhaserNode>(),   5, "urn:irideswave:fx:phaser"},
+        {std::make_shared<StereoFlangerNode>(),  5, "urn:irideswave:fx:flanger"},
+        {std::make_shared<AutoPanTremoloNode>(), 5, "urn:irideswave:fx:tremolo"},
+        {std::make_shared<ShimmerReverbNode>(),  5, "urn:irideswave:fx:shimmer"},
+        {std::make_shared<StereoWidenerNode>(),  4, "urn:irideswave:fx:widener"}
+    };
+
+    double phase = 0.0;
+    for (auto& c : cases) {
+        EXPECT_TRUE(std::string(c.node->getPluginId()) == c.expectedId);
+        EXPECT_TRUE(c.node->getParameterCount() == c.expectedParams);
+        for (int32_t p = 0; p < c.expectedParams; ++p) {
+            const auto desc = c.node->getParameterDescriptor(p);
+            EXPECT_TRUE(desc.id == p);
+            EXPECT_TRUE(desc.maxValue > desc.minValue);
+            EXPECT_TRUE(desc.defaultValue >= desc.minValue && desc.defaultValue <= desc.maxValue);
+            // Verify set/get roundtrip and clamping
+            const float mid = 0.5f * (desc.minValue + desc.maxValue);
+            c.node->setParameter(p, mid);
+            EXPECT_NEAR(c.node->getParameter(p), mid, 1e-4f);
+            c.node->setParameter(p, desc.maxValue + 10.0f);
+            EXPECT_NEAR(c.node->getParameter(p), desc.maxValue, 1e-4f);
+            c.node->setParameter(p, desc.minValue - 10.0f);
+            EXPECT_NEAR(c.node->getParameter(p), desc.minValue, 1e-4f);
+            c.node->setParameter(p, desc.defaultValue);
+        }
+
+        c.node->prepare(static_cast<double>(kSr), kBlock);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.bpm = 120.0;
+        ctx.numFrames = kBlock;
+
+        double energy = 0.0;
+        bool allFinite = true;
+        for (int b = 0; b < 16; ++b) {
+            auto v = buf.view(kBlock);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                const float s = 0.4f * std::sin(static_cast<float>(phase));
+                const float s2 = 0.4f * std::cos(static_cast<float>(phase));
+                v.left[i] = s;
+                v.right[i] = s2;
+                phase += 6.28318530717958647692 * 220.0 / static_cast<double>(kSr);
+            }
+            c.node->process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                if (!std::isfinite(v.left[i]) || !std::isfinite(v.right[i])) allFinite = false;
+                energy += static_cast<double>(v.left[i]) * v.left[i] +
+                          static_cast<double>(v.right[i]) * v.right[i];
+            }
+        }
+        EXPECT_TRUE(allFinite);
+        EXPECT_TRUE(energy > 0.5);
+    }
+
+    // Verify ShimmerReverbNode produces a finite decaying tail after silence
+    {
+        ShimmerReverbNode shimmer(true);
+        shimmer.prepare(static_cast<double>(kSr), kBlock);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        auto v = buf.view(kBlock);
+        v.clear();
+        v.left[0] = 0.8f;
+        v.right[0] = -0.8f;
+        shimmer.process(v, ctx);
+        double tailEnergy = 0.0;
+        bool tailFinite = true;
+        for (int b = 0; b < 32; ++b) {
+            v.clear();
+            shimmer.process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                if (!std::isfinite(v.left[i]) || !std::isfinite(v.right[i])) tailFinite = false;
+                tailEnergy += static_cast<double>(v.left[i]) * v.left[i] +
+                              static_cast<double>(v.right[i]) * v.right[i];
+            }
+        }
+        EXPECT_TRUE(tailFinite);
+        EXPECT_TRUE(tailEnergy > 1e-4);
+    }
+
+    // Verify StereoWidenerNode width=0 & haas=0 collapses stereo to mono
+    {
+        StereoWidenerNode widener;
+        widener.prepare(static_cast<double>(kSr), kBlock);
+        widener.setParameter(StereoWidenerNode::kWidth, 0.0f);
+        widener.setParameter(StereoWidenerNode::kHaas, 0.0f);
+        widener.setParameter(StereoWidenerNode::kOutput, 1.0f);
+        widener.reset();
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        auto v = buf.view(kBlock);
+        for (int32_t i = 0; i < kBlock; ++i) {
+            v.left[i] = 0.5f;
+            v.right[i] = -0.2f;
+        }
+        widener.process(v, ctx);
+        for (int32_t i = 0; i < kBlock; ++i) {
+            EXPECT_NEAR(v.left[i], v.right[i], 1e-5f);
+        }
+    }
+
+    std::cout << "[PASS] NewBuiltinFxSuite (Phaser, Flanger, Tremolo, Shimmer, Widener)\n";
+}
+
+static void testProStudioFxSuite() {
+    constexpr int32_t kSr = 48000;
+    constexpr int32_t kBlock = 256;
+
+    struct Case {
+        std::shared_ptr<AudioNode> node;
+        int32_t expectedParams;
+        const char* expectedId;
+    };
+    std::vector<Case> cases = {
+        {std::make_shared<ParametricEq8Node>(),    12, "urn:irideswave:fx:eq8"},
+        {std::make_shared<AutoFilterNode>(),       7,  "urn:irideswave:fx:auto-filter"},
+        {std::make_shared<GateExpanderNode>(),     5,  "urn:irideswave:fx:gate"},
+        {std::make_shared<BrickwallLimiterNode>(), 4,  "urn:irideswave:fx:limiter"},
+        {std::make_shared<VinylTapeNode>(),        5,  "urn:irideswave:fx:vinyl-tape"},
+        {std::make_shared<MultibandOttNode>(),     6,  "urn:irideswave:fx:ott"}
+    };
+
+    double phase = 0.0;
+    for (auto& c : cases) {
+        EXPECT_TRUE(std::string(c.node->getPluginId()) == c.expectedId);
+        EXPECT_TRUE(c.node->getParameterCount() == c.expectedParams);
+        for (int32_t p = 0; p < c.expectedParams; ++p) {
+            const auto desc = c.node->getParameterDescriptor(p);
+            EXPECT_TRUE(desc.id == p);
+            EXPECT_TRUE(desc.maxValue > desc.minValue);
+            EXPECT_TRUE(desc.defaultValue >= desc.minValue && desc.defaultValue <= desc.maxValue);
+            const float mid = 0.5f * (desc.minValue + desc.maxValue);
+            c.node->setParameter(p, mid);
+            EXPECT_NEAR(c.node->getParameter(p), mid, 1e-4f);
+            c.node->setParameter(p, desc.maxValue + 10.0f);
+            EXPECT_NEAR(c.node->getParameter(p), desc.maxValue, 1e-4f);
+            c.node->setParameter(p, desc.minValue - 10.0f);
+            EXPECT_NEAR(c.node->getParameter(p), desc.minValue, 1e-4f);
+            c.node->setParameter(p, desc.defaultValue);
+        }
+
+        c.node->prepare(static_cast<double>(kSr), kBlock);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.bpm = 120.0;
+        ctx.numFrames = kBlock;
+
+        double energy = 0.0;
+        bool allFinite = true;
+        for (int b = 0; b < 16; ++b) {
+            auto v = buf.view(kBlock);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                v.left[i]  = 0.35f * std::sin(static_cast<float>(phase));
+                v.right[i] = 0.35f * std::cos(static_cast<float>(phase));
+                phase += 6.28318530717958647692 * 220.0 / static_cast<double>(kSr);
+            }
+            c.node->process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                if (!std::isfinite(v.left[i]) || !std::isfinite(v.right[i])) allFinite = false;
+                energy += static_cast<double>(v.left[i]) * v.left[i] +
+                          static_cast<double>(v.right[i]) * v.right[i];
+            }
+        }
+        EXPECT_TRUE(allFinite);
+        EXPECT_TRUE(energy > 0.25);
+    }
+
+    // 1. ParametricEq8Node: default 0dB / HPF=20 / LPF=20000 is transparent passthrough; HPF attenuates 60Hz
+    {
+        ParametricEq8Node eq;
+        eq.prepare(static_cast<double>(kSr), kBlock);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        auto v = buf.view(kBlock);
+        float origL[kBlock], origR[kBlock];
+        for (int32_t i = 0; i < kBlock; ++i) {
+            origL[i] = v.left[i]  = 0.5f * std::sin(static_cast<float>(6.28318530717958647692 * 440.0 * i / kSr));
+            origR[i] = v.right[i] = -0.3f * std::cos(static_cast<float>(6.28318530717958647692 * 440.0 * i / kSr));
+        }
+        eq.process(v, ctx);
+        for (int32_t i = 0; i < kBlock; ++i) {
+            EXPECT_NEAR(v.left[i], origL[i], 1e-6f);
+            EXPECT_NEAR(v.right[i], origR[i], 1e-6f);
+        }
+
+        eq.setParameter(ParametricEq8Node::kHpfFreq, 400.0f);
+        double ph = 0.0, inE = 0.0, outE = 0.0;
+        for (int b = 0; b < 16; ++b) {
+            for (int32_t i = 0; i < kBlock; ++i) {
+                const float s = 0.5f * std::sin(static_cast<float>(ph));
+                v.left[i] = v.right[i] = s;
+                if (b >= 8) inE += static_cast<double>(s) * s;
+                ph += 6.28318530717958647692 * 60.0 / static_cast<double>(kSr);
+            }
+            eq.process(v, ctx);
+            if (b >= 8) {
+                for (int32_t i = 0; i < kBlock; ++i) outE += static_cast<double>(v.left[i]) * v.left[i];
+            }
+        }
+        EXPECT_TRUE(outE < inE * 0.05);
+    }
+
+    // 2. AutoFilterNode: all 5 modes (LP/HP/BP/Notch/Comb) render finite non-silent stereo
+    {
+        AutoFilterNode af;
+        af.prepare(static_cast<double>(kSr), kBlock);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        for (int mode = 0; mode <= 4; ++mode) {
+            af.reset();
+            af.setParameter(AutoFilterNode::kMode, static_cast<float>(mode));
+            af.setParameter(AutoFilterNode::kCutoff, 0.55f);
+            af.setParameter(AutoFilterNode::kResonance, 0.55f);
+            double e = 0.0, ph = 0.0;
+            bool finite = true;
+            for (int b = 0; b < 8; ++b) {
+                auto v = buf.view(kBlock);
+                for (int32_t i = 0; i < kBlock; ++i) {
+                    v.left[i]  = 0.4f * std::sin(static_cast<float>(ph));
+                    v.right[i] = 0.4f * std::sin(static_cast<float>(ph * 1.5));
+                    ph += 6.28318530717958647692 * 330.0 / static_cast<double>(kSr);
+                }
+                af.process(v, ctx);
+                for (int32_t i = 0; i < kBlock; ++i) {
+                    if (!std::isfinite(v.left[i]) || !std::isfinite(v.right[i])) finite = false;
+                    e += static_cast<double>(v.left[i]) * v.left[i] + static_cast<double>(v.right[i]) * v.right[i];
+                }
+            }
+            EXPECT_TRUE(finite);
+            EXPECT_TRUE(e > 0.05);
+        }
+    }
+
+    // 3. GateExpanderNode: low signal attenuated strongly; loud signal opens gate
+    {
+        GateExpanderNode gate;
+        gate.prepare(static_cast<double>(kSr), kBlock);
+        gate.setParameter(GateExpanderNode::kThreshold, -30.0f);
+        gate.setParameter(GateExpanderNode::kFloor, -48.0f);
+        gate.setParameter(GateExpanderNode::kAttack, 0.0f);
+        gate.setParameter(GateExpanderNode::kHold, 0.0f);
+        gate.setParameter(GateExpanderNode::kRelease, 0.0f);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        auto v = buf.view(kBlock);
+
+        double lowInE = 0.0, lowOutE = 0.0;
+        const float lowAmp = 0.003f; // ~ -50.5 dBFS
+        for (int b = 0; b < 24; ++b) {
+            for (int32_t i = 0; i < kBlock; ++i) v.left[i] = v.right[i] = lowAmp * ((i & 32) ? 1.0f : -1.0f);
+            gate.process(v, ctx);
+            if (b >= 20) {
+                for (int32_t i = 0; i < kBlock; ++i) {
+                    lowInE  += static_cast<double>(lowAmp) * lowAmp;
+                    lowOutE += static_cast<double>(v.left[i]) * v.left[i];
+                }
+            }
+        }
+        EXPECT_TRUE(lowOutE < lowInE * 0.04);
+        EXPECT_TRUE(gate.getGainReductionDb() > 10.0f);
+
+        double hiInE = 0.0, hiOutE = 0.0;
+        const float hiAmp = 0.5f; // ~ -6 dBFS
+        for (int b = 0; b < 8; ++b) {
+            for (int32_t i = 0; i < kBlock; ++i) v.left[i] = v.right[i] = hiAmp * ((i & 32) ? 1.0f : -1.0f);
+            gate.process(v, ctx);
+            if (b >= 4) {
+                for (int32_t i = 0; i < kBlock; ++i) {
+                    hiInE  += static_cast<double>(hiAmp) * hiAmp;
+                    hiOutE += static_cast<double>(v.left[i]) * v.left[i];
+                }
+            }
+        }
+        EXPECT_TRUE(hiOutE > hiInE * 0.90);
+    }
+
+    // 4. BrickwallLimiterNode: strictly clamps output <= ceiling + tolerance & reports lookahead latency
+    {
+        BrickwallLimiterNode lim;
+        lim.prepare(static_cast<double>(kSr), kBlock);
+        EXPECT_TRUE(lim.getLatencySamples() > 0);
+        lim.setParameter(BrickwallLimiterNode::kGain, 12.0f);
+        lim.setParameter(BrickwallLimiterNode::kCeiling, -1.0f);
+        lim.setParameter(BrickwallLimiterNode::kRelease, 0.1f);
+        lim.setParameter(BrickwallLimiterNode::kClip, 0.25f);
+        const float ceilingLin = std::pow(10.0f, -1.0f / 20.0f);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        float maxPeak = 0.0f;
+        double ph = 0.0;
+        for (int b = 0; b < 16; ++b) {
+            auto v = buf.view(kBlock);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                v.left[i]  = 0.85f * std::sin(static_cast<float>(ph));
+                v.right[i] = -0.85f * std::cos(static_cast<float>(ph));
+                ph += 6.28318530717958647692 * 180.0 / static_cast<double>(kSr);
+            }
+            lim.process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                EXPECT_TRUE(std::isfinite(v.left[i]) && std::isfinite(v.right[i]));
+                maxPeak = std::max(maxPeak, std::max(std::fabs(v.left[i]), std::fabs(v.right[i])));
+            }
+        }
+        EXPECT_TRUE(maxPeak <= ceilingLin + 1e-4f);
+        EXPECT_TRUE(lim.getGainReductionDb() > 6.0f);
+    }
+
+    // 5. VinylTapeNode: crackle on silence produces deterministic energy; crackle=0 stays silent
+    {
+        VinylTapeNode vt;
+        vt.prepare(static_cast<double>(kSr), kBlock);
+        vt.setParameter(VinylTapeNode::kCrackle, 0.0f);
+        vt.setParameter(VinylTapeNode::kMix, 1.0f);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+        double silentE = 0.0;
+        for (int b = 0; b < 4; ++b) {
+            auto v = buf.view(kBlock);
+            v.clear();
+            vt.process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                silentE += static_cast<double>(v.left[i]) * v.left[i] + static_cast<double>(v.right[i]) * v.right[i];
+            }
+        }
+        EXPECT_NEAR(silentE, 0.0, 1e-9);
+
+        vt.setParameter(VinylTapeNode::kCrackle, 1.0f);
+        double crackleE = 0.0;
+        for (int b = 0; b < 16; ++b) {
+            auto v = buf.view(kBlock);
+            v.clear();
+            vt.process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                EXPECT_TRUE(std::isfinite(v.left[i]) && std::isfinite(v.right[i]));
+                crackleE += static_cast<double>(v.left[i]) * v.left[i] + static_cast<double>(v.right[i]) * v.right[i];
+            }
+        }
+        EXPECT_TRUE(crackleE > 1e-4);
+    }
+
+    // 6. MultibandOttNode: weak signal lifted upward; true silence stays silent
+    {
+        MultibandOttNode ott;
+        ott.prepare(static_cast<double>(kSr), kBlock);
+        ott.setParameter(MultibandOttNode::kDepth, 1.0f);
+        ott.setParameter(MultibandOttNode::kTime, 0.2f);
+        ott.setParameter(MultibandOttNode::kLowGain, 0.0f);
+        ott.setParameter(MultibandOttNode::kMidGain, 0.0f);
+        ott.setParameter(MultibandOttNode::kHighGain, 0.0f);
+        ott.setParameter(MultibandOttNode::kOutGain, 0.0f);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.numFrames = kBlock;
+
+        double zeroE = 0.0;
+        for (int b = 0; b < 4; ++b) {
+            auto v = buf.view(kBlock);
+            v.clear();
+            ott.process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                zeroE += static_cast<double>(v.left[i]) * v.left[i] + static_cast<double>(v.right[i]) * v.right[i];
+            }
+        }
+        EXPECT_NEAR(zeroE, 0.0, 1e-9);
+
+        double ph = 0.0, inSq = 0.0, outSq = 0.0;
+        const float weakAmp = 0.004f; // ~ -48 dBFS
+        for (int b = 0; b < 24; ++b) {
+            auto v = buf.view(kBlock);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                const float s = weakAmp * std::sin(static_cast<float>(ph));
+                v.left[i] = v.right[i] = s;
+                if (b >= 16) inSq += static_cast<double>(s) * s;
+                ph += 6.28318530717958647692 * 1000.0 / static_cast<double>(kSr);
+            }
+            ott.process(v, ctx);
+            if (b >= 16) {
+                for (int32_t i = 0; i < kBlock; ++i) {
+                    EXPECT_TRUE(std::isfinite(v.left[i]) && std::isfinite(v.right[i]));
+                    outSq += static_cast<double>(v.left[i]) * v.left[i];
+                }
+            }
+        }
+        EXPECT_TRUE(std::sqrt(outSq) > std::sqrt(inSq) * 2.5);
+    }
+
+    std::cout << "[PASS] ProStudioFxSuite (EQ8, AutoFilter, Gate, Limiter, VinylTape, OTT)\n";
+}
+
+static void testReverbSuite() {
+    constexpr int32_t kSr = 48000;
+    constexpr int32_t kBlock = 256;
+
+    struct Case {
+        std::shared_ptr<AudioNode> node;
+        int32_t expectedParams;
+        const char* expectedId;
+        int32_t decayParamId;
+        int32_t mixParamId;
+    };
+    std::vector<Case> cases = {
+        {std::make_shared<PlateReverbNode>(true),        6, "urn:irideswave:fx:plate-reverb",  PlateReverbNode::kDecay,        PlateReverbNode::kMix},
+        {std::make_shared<SpringReverbNode>(true),       5, "urn:irideswave:fx:spring-reverb", SpringReverbNode::kDwell,       SpringReverbNode::kMix},
+        {std::make_shared<CathedralFdnReverbNode>(true), 7, "urn:irideswave:fx:fdn-reverb",    CathedralFdnReverbNode::kDecay, CathedralFdnReverbNode::kMix}
+    };
+
+    for (auto& c : cases) {
+        EXPECT_TRUE(std::string(c.node->getPluginId()) == c.expectedId);
+        EXPECT_TRUE(c.node->getParameterCount() == c.expectedParams);
+
+        for (int32_t p = 0; p < c.expectedParams; ++p) {
+            const auto desc = c.node->getParameterDescriptor(p);
+            EXPECT_TRUE(desc.id == p);
+            EXPECT_TRUE(desc.maxValue > desc.minValue);
+            EXPECT_TRUE(desc.defaultValue >= desc.minValue && desc.defaultValue <= desc.maxValue);
+            const float mid = 0.5f * (desc.minValue + desc.maxValue);
+            c.node->setParameter(p, mid);
+            EXPECT_NEAR(c.node->getParameter(p), mid, 1e-4f);
+            c.node->setParameter(p, desc.maxValue + 10.0f);
+            EXPECT_NEAR(c.node->getParameter(p), desc.maxValue, 1e-4f);
+            c.node->setParameter(p, desc.minValue - 10.0f);
+            EXPECT_NEAR(c.node->getParameter(p), desc.minValue, 1e-4f);
+            c.node->setParameter(p, desc.defaultValue);
+        }
+
+        // 1. Impulse response: verify long decaying tail and true stereo L/R decorrelation
+        c.node->prepare(static_cast<double>(kSr), kBlock);
+        c.node->setParameter(c.mixParamId, 1.0f);
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = static_cast<double>(kSr);
+        ctx.bpm = 120.0;
+        ctx.numFrames = kBlock;
+
+        auto v = buf.view(kBlock);
+        v.clear();
+        v.left[0] = 0.9f;
+        v.right[0] = 0.9f; // Identical mono impulse -> output MUST still decorrelate L vs R!
+        c.node->process(v, ctx);
+
+        double earlyE = 0.0, lateE = 0.0, lrDiffSq = 0.0;
+        bool finite = true;
+        // Render 1.5 seconds of tail (282 blocks of 256 samples); equal 64-block early/late windows
+        for (int b = 0; b < 282; ++b) {
+            v.clear();
+            c.node->process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                if (!std::isfinite(v.left[i]) || !std::isfinite(v.right[i])) finite = false;
+                const double e = static_cast<double>(v.left[i]) * v.left[i] +
+                                 static_cast<double>(v.right[i]) * v.right[i];
+                const double d = static_cast<double>(v.left[i]) - static_cast<double>(v.right[i]);
+                lrDiffSq += d * d;
+                if (b < 64) earlyE += e;
+                if (b >= 218) lateE += e;
+            }
+        }
+        EXPECT_TRUE(finite);
+        EXPECT_TRUE(earlyE > 1e-3);
+        EXPECT_TRUE(lateE < earlyE); // Decays gracefully over time
+        EXPECT_TRUE(lrDiffSq > 1e-3); // Truly stereo decorrelated, not dual-mono
+
+        // 2. Extreme stress test: Decay=1.0 for 2 full seconds (375 blocks), bounded & finite
+        c.node->reset();
+        c.node->setParameter(c.decayParamId, 1.0f);
+        c.node->setParameter(c.mixParamId, 1.0f);
+        bool stressFinite = true;
+        float maxAbs = 0.0f;
+        double phase = 0.0;
+        for (int b = 0; b < 375; ++b) {
+            v.clear();
+            if (b < 40) {
+                for (int32_t i = 0; i < kBlock; ++i) {
+                    v.left[i]  = 0.5f * std::sin(static_cast<float>(phase));
+                    v.right[i] = 0.5f * std::cos(static_cast<float>(phase));
+                    phase += 6.28318530717958647692 * 330.0 / static_cast<double>(kSr);
+                }
+            }
+            c.node->process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                if (!std::isfinite(v.left[i]) || !std::isfinite(v.right[i])) stressFinite = false;
+                maxAbs = std::max(maxAbs, std::max(std::fabs(v.left[i]), std::fabs(v.right[i])));
+            }
+        }
+        EXPECT_TRUE(stressFinite);
+        EXPECT_TRUE(maxAbs <= 4.0f);
+        EXPECT_TRUE(maxAbs > 0.01f);
+    }
+
+    std::cout << "[PASS] ReverbSuite (Studio Plate, Vintage Spring, Cloud FDN)\n";
+}
+
+static void testAllBuiltinInstrumentsProduceAudio() {
+    constexpr double kSr = 48000.0;
+    constexpr int32_t kBlock = 512;
+    constexpr int32_t kBlocks = 8; // 4096 samples (~85.3 ms)
+    constexpr int32_t kTotalFrames = kBlock * kBlocks;
+
+    auto checkInstrument = [&](AudioNode& node, const char* label, uint8_t midiNote) {
+        node.prepare(kSr, kBlock);
+        MidiEventBuffer midi;
+        midi.push(MidiEvent::noteOn(0, 0, midiNote, 0.85f));
+
+        StereoBuffer buf;
+        ProcessContext ctx;
+        ctx.sampleRate = kSr;
+        ctx.bpm = 120.0;
+        ctx.numFrames = kBlock;
+
+        double sumSq = 0.0;
+        float peak = 0.0f;
+        bool allFinite = true;
+
+        for (int32_t b = 0; b < kBlocks; ++b) {
+            auto v = buf.view(kBlock);
+            v.clear();
+            ctx.midiIn = (b == 0) ? &midi : nullptr;
+            node.process(v, ctx);
+            for (int32_t i = 0; i < kBlock; ++i) {
+                const float l = v.left[i];
+                const float r = v.right[i];
+                if (!std::isfinite(l) || !std::isfinite(r)) {
+                    allFinite = false;
+                    continue;
+                }
+                sumSq += static_cast<double>(l) * l + static_cast<double>(r) * r;
+                peak = std::max(peak, std::max(std::fabs(l), std::fabs(r)));
+            }
+        }
+
+        const double rms = std::sqrt(sumSq / static_cast<double>(kTotalFrames * 2));
+        if (!allFinite || !(rms > 0.004) || !(peak < 2.5f)) {
+            std::cerr << "[FAIL] BuiltinInstrument " << label
+                      << " (note=" << static_cast<int>(midiNote)
+                      << ", finite=" << allFinite
+                      << ", RMS=" << rms
+                      << ", Peak=" << peak << ")\n";
+        }
+        EXPECT_TRUE(allFinite);
+        EXPECT_TRUE(rms > 0.004f);
+        EXPECT_TRUE(peak < 2.5f);
+    };
+
+    {
+        GrandPianoNode node;
+        checkInstrument(node, "GrandPiano", 60);
+    }
+    {
+        StudioDrumKitNode node;
+        checkInstrument(node, "StudioDrumKit(Kick)", 36);
+    }
+    {
+        OrchestraEnsembleNode node;
+        checkInstrument(node, "OrchestraEnsemble", 60);
+    }
+    {
+        FmSynthNode node;
+        checkInstrument(node, "FmSynth", 48);
+    }
+    {
+        ChoirPadNode node;
+        checkInstrument(node, "ChoirPad", 60);
+    }
+    {
+        static constexpr const char* kGuitarNames[5] = {
+            "GuitarPluck[0:SteelAcoustic]",
+            "GuitarPluck[1:NylonClassical]",
+            "GuitarPluck[2:CleanElectric]",
+            "GuitarPluck[3:JazzHollow]",
+            "GuitarPluck[4:FingerBass]"
+        };
+        for (int preset = 0; preset <= 4; ++preset) {
+            GuitarPluckNode node;
+            node.setParameter(GuitarPluckNode::kPreset, static_cast<float>(preset));
+            checkInstrument(node, kGuitarNames[preset], 60);
+            if (preset == 4) {
+                // Verify low bass E1 (~41Hz after -12st shift, delay ~1165 < kMaxDelay=2048)
+                checkInstrument(node, "GuitarPluck[4:FingerBass-E1]", 40);
+            }
+        }
+    }
+    {
+        VintageKeysNode node;
+        checkInstrument(node, "VintageKeys", 60);
+    }
+    {
+        static constexpr const char* kWorldNames[5] = {
+            "WorldEthnic[0:Guzheng]",
+            "WorldEthnic[1:Pipa]",
+            "WorldEthnic[2:BambooDizi]",
+            "WorldEthnic[3:Erhu]",
+            "WorldEthnic[4:MarimbaKalimba]"
+        };
+        for (int preset = 0; preset <= 4; ++preset) {
+            WorldEthnicNode node;
+            node.setParameter(WorldEthnicNode::kPreset, static_cast<float>(preset));
+            checkInstrument(node, kWorldNames[preset], 60);
+        }
+    }
+    {
+        Sub808BassNode node;
+        checkInstrument(node, "Sub808Bass", 36);
+    }
+
+    std::cout << "[PASS] AllBuiltinInstrumentsProduceAudio (9 instruments, Guitar[0..4] + Bass E1, World[0..4])\n";
+}
+
 int main() {
     testLatencyRefreshOnBypass();testOfflineTapAndAutomation();testPdcImpulseAndDetector();testExternalDetector();testBusDetectorRouting();testPrepareWhileRendering();
     testReturnSoloIsolation();
@@ -1032,6 +1668,10 @@ int main() {
     testAudioClipFadesAndCrossfade();
     testOrdinaryParameterAutomationEnvelopes();
     testDynamicTrackGrowthBeyond16();
+    testNewBuiltinFxSuite();
+    testProStudioFxSuite();
+    testReverbSuite();
+    testAllBuiltinInstrumentsProduceAudio();
 
     if (gFailures == 0) {
         std::cout << "=== ALL TESTS PASSED (0 failures) ===\n";

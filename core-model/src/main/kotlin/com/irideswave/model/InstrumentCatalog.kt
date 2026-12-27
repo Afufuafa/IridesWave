@@ -1,7 +1,7 @@
 package com.irideswave.model
 
 /**
- * Unified Synthesizer Preset Catalog (49 hand-audited presets across 8 categories)
+ * Unified Synthesizer Preset Catalog (79 hand-audited presets across 8 categories)
  * AND Real Multi-Sampled SoundFont2 Instrument Catalog (76 curated GeneralUser GS v2.0.3 real instruments).
  */
 
@@ -44,25 +44,87 @@ object SynthPresetCatalog {
         release: Float,
         lfoRate: Float,
         lfoMorph: Float,
-        chorus: Float
+        chorus: Float,
+        osc1Level: Float = 0.85f,
+        osc2Table: Float = 1f,
+        osc2Morph: Float = 0.30f,
+        osc2Semi: Float = 0f,
+        osc2Level: Float = 0.35f,
+        subLevel: Float = 0.25f,
+        filterMode: Float = 0f,
+        ampDecay: Float = 0.32f,
+        ampSustain: Float = 0.72f,
+        modAttack: Float = 0.02f,
+        modDecay: Float = 0.28f,
+        modSustain: Float = 0.20f,
+        modRelease: Float = 0.22f,
+        lfoCutoff: Float = 0.08f,
+        master: Float = 0.78f,
+        warp: Float = 0f,
+        noise: Float = 0f,
+        filterDrive: Float = 0f,
+        glide: Float = 0f,
+        lfoShape: Float = 0f,
+        lfoPitch: Float = 0f,
+        unisonWidth: Float = 0.75f,
+        voiceMode: Float = 0f
     ): List<ParameterModel> = listOf(
-        ParameterModel(0, "OSC1 Table", "OSC1", 0f, 4f, table),
+        ParameterModel(0, "OSC1 Table", "OSC1", 0f, 9f, table),
         ParameterModel(1, "OSC1 Morph", "OSC1", 0f, 1f, morph, "%"),
         ParameterModel(2, "Unison", "OSC1", 1f, 7f, unison, "v"),
         ParameterModel(3, "Detune", "OSC1", 0f, 1f, detune, "%"),
+        ParameterModel(4, "OSC1 Level", "OSC1", 0f, 1f, osc1Level, "%"),
+        ParameterModel(5, "OSC2 Table", "OSC2", 0f, 9f, osc2Table),
+        ParameterModel(6, "OSC2 Morph", "OSC2", 0f, 1f, osc2Morph, "%"),
+        ParameterModel(7, "OSC2 Semi", "OSC2", -24f, 24f, osc2Semi, "st"),
+        ParameterModel(8, "OSC2 Level", "OSC2", 0f, 1f, osc2Level, "%"),
+        ParameterModel(9, "Sub Level", "OSC", 0f, 1f, subLevel, "%"),
+        ParameterModel(10, "Filter Mode", "Filter", 0f, 2f, filterMode, ""),
         ParameterModel(11, "Cutoff", "Filter", 0f, 1f, cutoff, "Hz"),
         ParameterModel(12, "Resonance", "Filter", 0f, 1f, res, "%"),
         ParameterModel(13, "Env -> Cut", "Filter", -1f, 1f, envCut, "%"),
         ParameterModel(14, "Attack", "Env1", 0f, 1f, attack, "s"),
+        ParameterModel(15, "Amp Decay", "Env1", 0f, 1f, ampDecay, "s"),
+        ParameterModel(16, "Amp Sustain", "Env1", 0f, 1f, ampSustain, "%"),
         ParameterModel(17, "Release", "Env1", 0f, 1f, release, "s"),
+        ParameterModel(18, "Mod Attack", "Env2", 0f, 1f, modAttack, "s"),
+        ParameterModel(19, "Mod Decay", "Env2", 0f, 1f, modDecay, "s"),
+        ParameterModel(20, "Mod Sustain", "Env2", 0f, 1f, modSustain, "%"),
+        ParameterModel(21, "Mod Release", "Env2", 0f, 1f, modRelease, "s"),
         ParameterModel(22, "LFO Rate", "LFO1", 0f, 1f, lfoRate, "Hz"),
         ParameterModel(23, "LFO -> Morph", "LFO1", 0f, 1f, lfoMorph, "%"),
+        ParameterModel(24, "LFO -> Cutoff", "LFO1", 0f, 1f, lfoCutoff, "%"),
         ParameterModel(25, "Chorus", "FX", 0f, 1f, chorus, "%"),
-        ParameterModel(27, "Preset", "Global", 0f, 4f, presetIdx.coerceIn(0, 4).toFloat())
+        ParameterModel(26, "Master", "Global", 0f, 1f, master, "%"),
+        ParameterModel(27, "Preset", "Global", 0f, 9f, presetIdx.coerceIn(0, 9).toFloat()),
+        ParameterModel(28, "OSC1 Warp", "OSC1", 0f, 1f, warp, "%"),
+        ParameterModel(29, "Noise", "OSC", 0f, 1f, noise, "%"),
+        ParameterModel(30, "Filter Drive", "Filter", 0f, 1f, filterDrive, "%"),
+        ParameterModel(31, "Glide", "Global", 0f, 1f, glide, "s"),
+        ParameterModel(32, "LFO Shape", "LFO1", 0f, 3f, lfoShape, ""),
+        ParameterModel(33, "LFO -> Pitch", "LFO1", 0f, 1f, lfoPitch, "%"),
+        ParameterModel(34, "Unison Width", "OSC1", 0f, 1f, unisonWidth, "%"),
+        ParameterModel(35, "Voice Mode", "Global", 0f, 1f, voiceMode, "")
     )
 
+    /**
+     * Re-shapes one of DemoProjectFactory's built-in instrument snapshots into a new studio
+     * variation. Starting from the authoritative factory parameter list keeps every parameter
+     * id, name and legal range in lock-step with the engine; the overrides only change values.
+     */
+    private fun tunedBuiltin(
+        base: List<ParameterModel>,
+        vararg overrides: Pair<Int, Float>
+    ): List<ParameterModel> {
+        val byId = overrides.toMap()
+        return base.map { param ->
+            val value = byId[param.id]
+            if (value == null) param else param.copy(value = value.coerceIn(param.minValue, param.maxValue))
+        }
+    }
+
     val allPresets: List<SynthPresetSpec> = listOf(
-        // ---- 1. WAVETABLE SYNTH (8 audited presets) ----
+        // ---- 1. WAVETABLE SYNTH (22 audited presets: 14 core + 8 studio expansion) ----
         SynthPresetSpec(
             id = "wt_init_saw", category = SynthPresetCategory.WAVETABLE,
             zhName = "原始锯齿波", enName = "Init Saw",
@@ -119,8 +181,217 @@ object SynthPresetCatalog {
             accentHex = 0xFF879ED1L,
             customWavetableParams = wtParams(0, 0f, 0.32f, 3f, 0.26f, 0.44f, 0.14f, 0.22f, 0.02f, 0.42f, 0.14f, 0.28f, 0.36f)
         ),
+        SynthPresetSpec(
+            id = "wt_hypersaw_festival", category = SynthPresetCategory.WAVETABLE,
+            zhName = "超锯齿音乐节主音", enName = "HyperSaw Festival Lead",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 5,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 5, table = 5f, morph = 0.65f, unison = 7f, detune = 0.48f,
+                cutoff = 0.80f, res = 0.24f, envCut = 0.38f, attack = 0.015f, release = 0.30f,
+                lfoRate = 0.32f, lfoMorph = 0.22f, chorus = 0.44f,
+                osc2Table = 5f, osc2Semi = 12f, osc2Level = 0.32f, subLevel = 0.30f,
+                warp = 0.42f, noise = 0.06f, filterDrive = 0.28f, unisonWidth = 0.95f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_acid_303_squelch", category = SynthPresetCategory.WAVETABLE,
+            zhName = "酸性 303 尖啸", enName = "Acid 303 Squelch",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 6,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 6, table = 6f, morph = 0.78f, unison = 1f, detune = 0.08f,
+                cutoff = 0.28f, res = 0.78f, envCut = 0.86f, attack = 0.005f, release = 0.14f,
+                lfoRate = 0.44f, lfoMorph = 0.20f, chorus = 0.12f,
+                osc2Level = 0.15f, subLevel = 0.42f, ampDecay = 0.24f, ampSustain = 0.40f,
+                modDecay = 0.20f, modSustain = 0.05f,
+                warp = 0.55f, filterDrive = 0.72f, glide = 0.28f, lfoShape = 1f,
+                unisonWidth = 0.35f, voiceMode = 1f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_ethereal_vocal_choir", category = SynthPresetCategory.WAVETABLE,
+            zhName = "空灵人声合唱", enName = "Ethereal Vocal Choir",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 7,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 7, table = 7f, morph = 0.44f, unison = 5f, detune = 0.34f,
+                cutoff = 0.58f, res = 0.20f, envCut = 0.24f, attack = 0.48f, release = 0.62f,
+                lfoRate = 0.22f, lfoMorph = 0.42f, chorus = 0.58f,
+                osc2Table = 3f, osc2Morph = 0.52f, osc2Level = 0.42f, subLevel = 0.18f,
+                lfoCutoff = 0.14f, noise = 0.08f, lfoPitch = 0.08f, unisonWidth = 0.92f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_metallic_bell_arp", category = SynthPresetCategory.WAVETABLE,
+            zhName = "金属钟琴琶音", enName = "Metallic Bell Arp",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 8,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 8, table = 8f, morph = 0.52f, unison = 3f, detune = 0.16f,
+                cutoff = 0.76f, res = 0.28f, envCut = 0.56f, attack = 0.004f, release = 0.45f,
+                lfoRate = 0.36f, lfoMorph = 0.22f, chorus = 0.34f,
+                osc2Table = 4f, osc2Semi = 12f, osc2Level = 0.40f, subLevel = 0.08f,
+                ampDecay = 0.38f, ampSustain = 0.08f, lfoCutoff = 0.24f,
+                warp = 0.36f, lfoShape = 2f, unisonWidth = 0.80f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_glide_mono_lead", category = SynthPresetCategory.WAVETABLE,
+            zhName = "滑音单音主奏", enName = "Glide Mono Lead",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 9,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 9, table = 5f, morph = 0.56f, unison = 3f, detune = 0.20f,
+                cutoff = 0.68f, res = 0.34f, envCut = 0.44f, attack = 0.01f, release = 0.22f,
+                lfoRate = 0.48f, lfoMorph = 0.12f, chorus = 0.26f,
+                osc2Table = 6f, osc2Semi = -12f, osc2Level = 0.28f, subLevel = 0.30f,
+                warp = 0.32f, filterDrive = 0.38f, glide = 0.42f, lfoShape = 0f,
+                lfoPitch = 0.14f, unisonWidth = 0.60f, voiceMode = 1f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_gospel_drawbar_organ", category = SynthPresetCategory.WAVETABLE,
+            zhName = "福音拉杆风琴", enName = "Gospel Drawbar Organ",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 9,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 9, table = 9f, morph = 0.58f, unison = 3f, detune = 0.14f,
+                cutoff = 0.70f, res = 0.18f, envCut = 0.12f, attack = 0.01f, release = 0.12f,
+                lfoRate = 0.54f, lfoMorph = 0.16f, chorus = 0.52f,
+                osc2Table = 9f, osc2Morph = 0.66f, osc2Semi = 12f, osc2Level = 0.38f, subLevel = 0.20f,
+                ampSustain = 0.95f, filterDrive = 0.24f, unisonWidth = 0.82f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_synthwave_brass_stab", category = SynthPresetCategory.WAVETABLE,
+            zhName = "合成器铜管切音", enName = "Synthwave Brass Stab",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 5,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 5, table = 5f, morph = 0.52f, unison = 5f, detune = 0.24f,
+                cutoff = 0.42f, res = 0.22f, envCut = 0.62f, attack = 0.03f, release = 0.26f,
+                lfoRate = 0.28f, lfoMorph = 0.06f, chorus = 0.28f,
+                osc2Table = 1f, osc2Morph = 0.60f, osc2Semi = -12f, osc2Level = 0.30f, subLevel = 0.30f,
+                ampDecay = 0.24f, ampSustain = 0.70f, modDecay = 0.22f, modSustain = 0.12f,
+                modRelease = 0.20f, lfoCutoff = 0.06f,
+                warp = 0.22f, noise = 0.03f, filterDrive = 0.34f, glide = 0.05f, lfoShape = 1f,
+                lfoPitch = 0.03f, unisonWidth = 0.86f, voiceMode = 0f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_future_bass_supersaw_chord", category = SynthPresetCategory.WAVETABLE,
+            zhName = "未来贝斯宽广和弦", enName = "Future Bass Supersaw Chord",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 5,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 5, table = 5f, morph = 0.72f, unison = 7f, detune = 0.46f,
+                cutoff = 0.62f, res = 0.26f, envCut = 0.52f, attack = 0.05f, release = 0.48f,
+                lfoRate = 0.24f, lfoMorph = 0.26f, chorus = 0.56f, osc1Level = 0.90f,
+                osc2Table = 5f, osc2Morph = 0.64f, osc2Semi = 12f, osc2Level = 0.42f, subLevel = 0.26f,
+                ampDecay = 0.42f, ampSustain = 0.80f, modAttack = 0.04f, modDecay = 0.36f,
+                modSustain = 0.24f, modRelease = 0.36f, lfoCutoff = 0.10f,
+                warp = 0.28f, noise = 0.04f, filterDrive = 0.22f, lfoShape = 0f,
+                lfoPitch = 0.04f, unisonWidth = 0.97f, voiceMode = 0f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_lofi_tape_keys", category = SynthPresetCategory.WAVETABLE,
+            zhName = "磁带 Lo-Fi 键盘", enName = "Lo-Fi Tape Keys",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 9,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 9, table = 9f, morph = 0.42f, unison = 3f, detune = 0.26f,
+                cutoff = 0.42f, res = 0.12f, envCut = 0.20f, attack = 0.025f, release = 0.40f,
+                lfoRate = 0.34f, lfoMorph = 0.22f, chorus = 0.46f, osc1Level = 0.84f,
+                osc2Table = 9f, osc2Morph = 0.66f, osc2Semi = -12f, osc2Level = 0.22f, subLevel = 0.28f,
+                ampDecay = 0.40f, ampSustain = 0.62f, modAttack = 0.05f, modDecay = 0.34f,
+                modSustain = 0.24f, modRelease = 0.32f, lfoCutoff = 0.12f,
+                warp = 0.32f, noise = 0.12f, filterDrive = 0.38f, lfoShape = 0f,
+                lfoPitch = 0.10f, unisonWidth = 0.68f, voiceMode = 0f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_cyberpunk_reese_growl", category = SynthPresetCategory.WAVETABLE,
+            zhName = "赛博里斯怒吼", enName = "Cyberpunk Reese Growl",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 5,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 5, table = 5f, morph = 0.86f, unison = 5f, detune = 0.38f,
+                cutoff = 0.34f, res = 0.40f, envCut = 0.48f, attack = 0.008f, release = 0.22f,
+                lfoRate = 0.40f, lfoMorph = 0.22f, chorus = 0.10f, osc1Level = 0.88f,
+                osc2Table = 5f, osc2Morph = 0.70f, osc2Semi = -12f, osc2Level = 0.44f, subLevel = 0.52f,
+                ampDecay = 0.28f, ampSustain = 0.74f, modDecay = 0.26f, modSustain = 0.18f,
+                modRelease = 0.20f, lfoCutoff = 0.18f,
+                warp = 0.78f, noise = 0.03f, filterDrive = 0.74f, glide = 0.22f, lfoShape = 1f,
+                lfoPitch = 0.05f, unisonWidth = 0.42f, voiceMode = 1f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_ambient_glass_shimmer", category = SynthPresetCategory.WAVETABLE,
+            zhName = "空灵琉璃微光铺底", enName = "Ambient Glass Shimmer Pad",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 7,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 7, table = 7f, morph = 0.38f, unison = 7f, detune = 0.30f,
+                cutoff = 0.62f, res = 0.20f, envCut = 0.18f, attack = 0.54f, release = 0.80f,
+                lfoRate = 0.14f, lfoMorph = 0.34f, chorus = 0.66f, osc1Level = 0.82f,
+                osc2Table = 4f, osc2Morph = 0.62f, osc2Semi = 12f, osc2Level = 0.36f, subLevel = 0.14f,
+                ampDecay = 0.55f, ampSustain = 0.88f, modAttack = 0.42f, modDecay = 0.58f,
+                modSustain = 0.50f, modRelease = 0.68f, lfoCutoff = 0.12f,
+                warp = 0.12f, noise = 0.10f, filterDrive = 0.06f, lfoShape = 0f,
+                lfoPitch = 0.06f, unisonWidth = 0.96f, voiceMode = 0f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_plucked_bell_mallet", category = SynthPresetCategory.WAVETABLE,
+            zhName = "金属钟琴拨击", enName = "Plucked Bell Mallet",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 8,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 8, table = 8f, morph = 0.36f, unison = 3f, detune = 0.12f,
+                cutoff = 0.72f, res = 0.28f, envCut = 0.60f, attack = 0.003f, release = 0.40f,
+                lfoRate = 0.36f, lfoMorph = 0.10f, chorus = 0.30f, osc1Level = 0.88f,
+                osc2Table = 4f, osc2Morph = 0.66f, osc2Semi = 12f, osc2Level = 0.32f, subLevel = 0.05f,
+                ampDecay = 0.46f, ampSustain = 0.04f, modAttack = 0.002f, modDecay = 0.30f,
+                modSustain = 0f, modRelease = 0.30f, lfoCutoff = 0.20f,
+                warp = 0.20f, noise = 0.02f, filterDrive = 0.12f, lfoShape = 2f,
+                unisonWidth = 0.78f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_deep_house_organ_bass", category = SynthPresetCategory.WAVETABLE,
+            zhName = "深房风琴贝斯", enName = "Deep House Organ Bass",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 9,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 9, table = 9f, morph = 0.50f, unison = 2f, detune = 0.08f,
+                cutoff = 0.36f, res = 0.24f, envCut = 0.30f, attack = 0.006f, release = 0.16f,
+                lfoRate = 0.40f, lfoMorph = 0.06f, chorus = 0.24f, osc1Level = 0.88f,
+                osc2Table = 9f, osc2Morph = 0.70f, osc2Semi = -12f, osc2Level = 0.30f, subLevel = 0.58f,
+                ampDecay = 0.26f, ampSustain = 0.58f, modDecay = 0.22f, modSustain = 0.10f,
+                modRelease = 0.16f, lfoCutoff = 0.05f,
+                warp = 0.06f, filterDrive = 0.34f, glide = 0.08f, unisonWidth = 0.34f, voiceMode = 1f
+            )
+        ),
+        SynthPresetSpec(
+            id = "wt_sh_scifi_arpeggio", category = SynthPresetCategory.WAVETABLE,
+            zhName = "S&H 科幻琶音", enName = "S&H Sci-Fi Arpeggio",
+            enginePluginId = DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID, enginePresetIndex = 6,
+            accentHex = 0xFF879ED1L,
+            customWavetableParams = wtParams(
+                presetIdx = 6, table = 6f, morph = 0.58f, unison = 3f, detune = 0.22f,
+                cutoff = 0.50f, res = 0.44f, envCut = 0.52f, attack = 0.004f, release = 0.28f,
+                lfoRate = 0.62f, lfoMorph = 0.50f, chorus = 0.42f, osc1Level = 0.86f,
+                osc2Table = 8f, osc2Morph = 0.42f, osc2Semi = 12f, osc2Level = 0.30f, subLevel = 0.16f,
+                ampDecay = 0.28f, ampSustain = 0.42f, modDecay = 0.26f, modSustain = 0.18f,
+                modRelease = 0.24f, lfoCutoff = 0.46f,
+                warp = 0.46f, noise = 0.06f, filterDrive = 0.30f, glide = 0.06f, lfoShape = 3f,
+                lfoPitch = 0.42f, unisonWidth = 0.84f
+            )
+        ),
 
-        // ---- 2. SYNTH KEYS & ORGAN (8 non-overlapping audited presets) ----
+        // ---- 2. SYNTH KEYS & ORGAN (12 audited presets: 8 core + 4 studio expansion) ----
         SynthPresetSpec(
             id = "keys_modal_grand", category = SynthPresetCategory.KEYS,
             zhName = "物理建模三角钢", enName = "Modal Concert Grand",
@@ -135,6 +406,24 @@ object SynthPresetCatalog {
             id = "keys_bright_stage", category = SynthPresetCategory.KEYS,
             zhName = "明亮舞台钢琴", enName = "Bright Stage Piano",
             enginePluginId = DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFFCBB590L
+        ),
+        SynthPresetSpec(
+            id = "keys_intimate_felt_piano", category = SynthPresetCategory.KEYS,
+            zhName = "私语毛毡钢琴", enName = "Intimate Felt Piano",
+            enginePluginId = DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, enginePresetIndex = 1, accentHex = 0xFFCBB590L,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultPianoParams(1),
+                1 to 0.28f, 2 to 0.20f, 3 to 0.52f, 4 to 0.50f, 5 to 0.58f
+            )
+        ),
+        SynthPresetSpec(
+            id = "keys_sparkling_stage_grand", category = SynthPresetCategory.KEYS,
+            zhName = "闪耀舞台三角钢", enName = "Sparkling Stage Grand",
+            enginePluginId = DemoProjectFactory.BUILTIN_PIANO_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFFCBB590L,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultPianoParams(4),
+                1 to 0.94f, 2 to 0.62f, 3 to 0.58f, 4 to 0.40f, 5 to 0.82f
+            )
         ),
         SynthPresetSpec(
             id = "keys_warm_rhodes", category = SynthPresetCategory.KEYS,
@@ -161,8 +450,26 @@ object SynthPresetCatalog {
             zhName = "教堂管风琴", enName = "Cathedral Pipe Organ",
             enginePluginId = DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFFD4A76AL
         ),
+        SynthPresetSpec(
+            id = "keys_dreamy_chorus_rhodes", category = SynthPresetCategory.KEYS,
+            zhName = "梦幻合唱罗兹", enName = "Dreamy Chorus Rhodes",
+            enginePluginId = DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID, enginePresetIndex = 0, accentHex = 0xFFD4A76AL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultVintageKeysParams(0),
+                1 to 0.66f, 2 to 0.16f, 3 to 0.30f, 4 to 0.52f, 5 to 0.56f
+            )
+        ),
+        SynthPresetSpec(
+            id = "keys_neo_soul_wurli", category = SynthPresetCategory.KEYS,
+            zhName = "新灵魂 Wurli 电钢", enName = "Neo-Soul Wurli",
+            enginePluginId = DemoProjectFactory.BUILTIN_KEYS_PLUGIN_ID, enginePresetIndex = 1, accentHex = 0xFFD4A76AL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultVintageKeysParams(1),
+                1 to 0.50f, 2 to 0.60f, 3 to 0.46f, 4 to 0.42f, 5 to 0.46f
+            )
+        ),
 
-        // ---- 3. GUITAR & PLUCKED WAVEGUIDE (5 audited presets) ----
+        // ---- 3. GUITAR & PLUCKED WAVEGUIDE (6 audited presets: 5 core + 1 studio expansion) ----
         SynthPresetSpec(
             id = "gtr_steel_folk", category = SynthPresetCategory.GUITAR_PLUCK,
             zhName = "波导钢弦民谣", enName = "Steel Folk Pluck",
@@ -188,8 +495,17 @@ object SynthPresetCatalog {
             zhName = "波导指弹贝斯", enName = "Fingered Pluck Bass",
             enginePluginId = DemoProjectFactory.BUILTIN_GUITAR_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFFC99B84L
         ),
+        SynthPresetSpec(
+            id = "gtr_nylon_bossanova", category = SynthPresetCategory.GUITAR_PLUCK,
+            zhName = "尼龙波萨诺瓦吉他", enName = "Nylon Bossanova Guitar",
+            enginePluginId = DemoProjectFactory.BUILTIN_GUITAR_PLUGIN_ID, enginePresetIndex = 1, accentHex = 0xFFC99B84L,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultGuitarParams(1),
+                1 to 0.50f, 2 to 0.40f, 3 to 0.58f, 4 to 0.66f, 5 to 0.66f
+            )
+        ),
 
-        // ---- 4. SYNTH ORCHESTRA (6 audited presets) ----
+        // ---- 4. SYNTH ORCHESTRA (8 audited presets: 6 core + 2 studio expansion) ----
         SynthPresetSpec(
             id = "orch_strings", category = SynthPresetCategory.ORCHESTRA,
             zhName = "合成宏大弦乐", enName = "Grand Synth Strings",
@@ -220,8 +536,26 @@ object SynthPresetCatalog {
             zhName = "合成音乐会长笛", enName = "Synth Concert Flute",
             enginePluginId = DemoProjectFactory.BUILTIN_ORCHESTRA_PLUGIN_ID, enginePresetIndex = 5, accentHex = 0xFF88A89BL
         ),
+        SynthPresetSpec(
+            id = "orch_cinematic_brass_swell", category = SynthPresetCategory.ORCHESTRA,
+            zhName = "电影铜管渐强", enName = "Cinematic Brass Swell",
+            enginePluginId = DemoProjectFactory.BUILTIN_ORCHESTRA_PLUGIN_ID, enginePresetIndex = 3, accentHex = 0xFF88A89BL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultOrchestraParams(3),
+                1 to 0.48f, 2 to 0.60f, 3 to 0.74f, 4 to 0.28f, 5 to 0.84f
+            )
+        ),
+        SynthPresetSpec(
+            id = "orch_chamber_pizzicato", category = SynthPresetCategory.ORCHESTRA,
+            zhName = "室内乐弦乐拨奏", enName = "Chamber Pizzicato",
+            enginePluginId = DemoProjectFactory.BUILTIN_ORCHESTRA_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFF88A89BL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultOrchestraParams(4),
+                2 to 0.20f, 3 to 0.66f, 4 to 0.03f, 5 to 0.44f
+            )
+        ),
 
-        // ---- 5. WORLD & FOLK PHYSICAL MODELING (5 audited presets) ----
+        // ---- 5. WORLD & FOLK PHYSICAL MODELING (6 audited presets: 5 core + 1 studio expansion) ----
         SynthPresetSpec(
             id = "world_guzheng", category = SynthPresetCategory.WORLD,
             zhName = "建模古筝", enName = "Guzheng Model",
@@ -247,8 +581,17 @@ object SynthPresetCatalog {
             zhName = "建模马林巴/卡林巴", enName = "Marimba & Kalimba",
             enginePluginId = DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFF7FA68EL
         ),
+        SynthPresetSpec(
+            id = "world_bamboo_shakuhachi", category = SynthPresetCategory.WORLD,
+            zhName = "竹韵尺八微风", enName = "Bamboo Shakuhachi Breeze",
+            enginePluginId = DemoProjectFactory.BUILTIN_WORLD_PLUGIN_ID, enginePresetIndex = 2, accentHex = 0xFF7FA68EL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultWorldEthnicParams(2),
+                1 to 0.58f, 2 to 0.70f, 3 to 0.46f, 4 to 0.62f, 5 to 0.62f
+            )
+        ),
 
-        // ---- 6. 808 & SUB BASS (5 audited presets) ----
+        // ---- 6. 808 & SUB BASS (8 audited presets: 5 core + 3 studio expansion) ----
         SynthPresetSpec(
             id = "sub_trap_808", category = SynthPresetCategory.BASS_808,
             zhName = "陷阱重击 808", enName = "Trap 808 Boom",
@@ -274,8 +617,35 @@ object SynthPresetCatalog {
             zhName = "酸性 303 低音", enName = "Acid 303 Squelch",
             enginePluginId = DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFFB87E8EL
         ),
+        SynthPresetSpec(
+            id = "sub_uk_drill_sliding_808", category = SynthPresetCategory.BASS_808,
+            zhName = "UK Drill 滑音 808", enName = "UK Drill Sliding 808",
+            enginePluginId = DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID, enginePresetIndex = 0, accentHex = 0xFFB87E8EL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultSub808Params(0),
+                1 to 0.72f, 2 to 0.48f, 3 to 0.82f, 4 to 0.66f, 5 to 0.58f
+            )
+        ),
+        SynthPresetSpec(
+            id = "sub_rumble_cinema", category = SynthPresetCategory.BASS_808,
+            zhName = "影院低频轰鸣", enName = "Sub Rumble Cinema",
+            enginePluginId = DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID, enginePresetIndex = 2, accentHex = 0xFFB87E8EL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultSub808Params(2),
+                1 to 0.22f, 2 to 0.28f, 3 to 0.88f, 4 to 0.36f, 5 to 0.08f
+            )
+        ),
+        SynthPresetSpec(
+            id = "sub_acid_303_squelch_sub", category = SynthPresetCategory.BASS_808,
+            zhName = "酸性 303 尖啸 Sub", enName = "Acid 303 Squelch Sub",
+            enginePluginId = DemoProjectFactory.BUILTIN_SUB808_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFFB87E8EL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultSub808Params(4),
+                1 to 0.46f, 2 to 0.72f, 3 to 0.50f, 4 to 0.40f, 5 to 0.38f
+            )
+        ),
 
-        // ---- 7. FM & ATMOSPHERIC PAD (8 non-overlapping audited presets) ----
+        // ---- 7. FM & ATMOSPHERIC PAD (10 audited presets: 8 core + 2 studio expansion) ----
         SynthPresetSpec(
             id = "fm_bass", category = SynthPresetCategory.FM_PAD,
             zhName = "FM 颗粒电贝斯", enName = "FM Punch Bass",
@@ -297,6 +667,15 @@ object SynthPresetCatalog {
             enginePluginId = DemoProjectFactory.BUILTIN_FM_PLUGIN_ID, enginePresetIndex = 4, accentHex = 0xFF7FA8B4L
         ),
         SynthPresetSpec(
+            id = "fm_dx80s_glass_marimba", category = SynthPresetCategory.FM_PAD,
+            zhName = "DX80s 琉璃马林巴", enName = "DX80s Glass Marimba",
+            enginePluginId = DemoProjectFactory.BUILTIN_FM_PLUGIN_ID, enginePresetIndex = 2, accentHex = 0xFF7FA8B4L,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultFmSynthParams(2),
+                1 to 0.80f, 2 to 0.52f, 3 to 0.18f, 4 to 0.88f, 5 to 0.40f
+            )
+        ),
+        SynthPresetSpec(
             id = "pad_ethereal_choir", category = SynthPresetCategory.FM_PAD,
             zhName = "空灵共振合唱", enName = "Ethereal Choir Pad",
             enginePluginId = DemoProjectFactory.BUILTIN_PAD_PLUGIN_ID, enginePresetIndex = 0, accentHex = 0xFFA596C4L
@@ -316,8 +695,17 @@ object SynthPresetCatalog {
             zhName = "深邃氛围低鸣", enName = "Deep Ambient Drone",
             enginePluginId = DemoProjectFactory.BUILTIN_PAD_PLUGIN_ID, enginePresetIndex = 3, accentHex = 0xFFA596C4L
         ),
+        SynthPresetSpec(
+            id = "pad_cathedral_dark_choir", category = SynthPresetCategory.FM_PAD,
+            zhName = "大教堂暗色合唱", enName = "Cathedral Dark Choir",
+            enginePluginId = DemoProjectFactory.BUILTIN_PAD_PLUGIN_ID, enginePresetIndex = 3, accentHex = 0xFFA596C4L,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultChoirPadParams(3),
+                1 to 0.08f, 2 to 0.12f, 3 to 0.62f, 4 to 0.62f, 5 to 0.84f
+            )
+        ),
 
-        // ---- 8. SYNTH DRUM KITS (4 audited kits) ----
+        // ---- 8. SYNTH DRUM KITS (7 audited kits: 4 core + 3 studio expansion) ----
         SynthPresetSpec(
             id = "drum_acoustic_dsp", category = SynthPresetCategory.DRUMS,
             zhName = "原声建模套鼓", enName = "Acoustic DSP Kit",
@@ -337,6 +725,33 @@ object SynthPresetCatalog {
             id = "drum_lofi_vinyl", category = SynthPresetCategory.DRUMS,
             zhName = "Lo-Fi 黑胶鼓组", enName = "Lo-Fi Vinyl Kit",
             enginePluginId = DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, enginePresetIndex = 3, accentHex = 0xFFC8929AL
+        ),
+        SynthPresetSpec(
+            id = "drum_punchy_boom_bap", category = SynthPresetCategory.DRUMS,
+            zhName = "重拍 Boom-Bap 鼓组", enName = "Punchy Boom-Bap Kit",
+            enginePluginId = DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, enginePresetIndex = 0, accentHex = 0xFFC8929AL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultDrumKitParams(0),
+                1 to -0.12f, 2 to 0.86f, 3 to 0.52f, 4 to 0.42f, 5 to 0.26f
+            )
+        ),
+        SynthPresetSpec(
+            id = "drum_crisp_techno_909", category = SynthPresetCategory.DRUMS,
+            zhName = "锐利 Techno 909 鼓组", enName = "Crisp Techno 909",
+            enginePluginId = DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, enginePresetIndex = 2, accentHex = 0xFFC8929AL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultDrumKitParams(2),
+                1 to 0.06f, 2 to 0.88f, 3 to 0.42f, 4 to 0.30f, 5 to 0.12f
+            )
+        ),
+        SynthPresetSpec(
+            id = "drum_warm_tape_lofi", category = SynthPresetCategory.DRUMS,
+            zhName = "暖磁带 Lo-Fi 鼓组", enName = "Warm Tape Lo-Fi Drums",
+            enginePluginId = DemoProjectFactory.BUILTIN_DRUMS_PLUGIN_ID, enginePresetIndex = 3, accentHex = 0xFFC8929AL,
+            customWavetableParams = tunedBuiltin(
+                DemoProjectFactory.defaultDrumKitParams(3),
+                1 to -0.14f, 2 to 0.58f, 3 to 0.62f, 4 to 0.52f, 5 to 0.32f
+            )
         )
     )
 
@@ -350,12 +765,15 @@ object SynthPresetCatalog {
     }
 
     fun findMatchingPreset(device: DeviceModel): SynthPresetSpec {
+        // A preset created from this catalog (or saved with its project) carries the preset's
+        // human name. Matching that name first lets the studio variations that intentionally
+        // share one engine preset index — but own tuned parameter values — resolve to themselves.
+        val byName = allPresets.firstOrNull {
+            it.enginePluginId == device.pluginId &&
+                (it.enName.equals(device.displayName, ignoreCase = true) || it.zhName == device.displayName)
+        }
+        if (byName != null) return byName
         if (device.backend == DeviceBackend.BUILTIN_WAVETABLE_AAP) {
-            val byName = allPresets.firstOrNull {
-                it.enginePluginId == DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID &&
-                    (it.enName.equals(device.displayName, ignoreCase = true) || it.zhName == device.displayName)
-            }
-            if (byName != null) return byName
             val pIdx = device.parameters.firstOrNull { it.id == 27 }?.value?.toInt() ?: 0
             return allPresets.firstOrNull {
                 it.enginePluginId == DemoProjectFactory.IRIDES_WAVETABLE_PLUGIN_ID && it.enginePresetIndex == pIdx

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
+#include <atomic>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -28,6 +30,10 @@ public:
           pluginId_(std::move(pluginId)),
           displayName_(std::move(displayName)),
           kind_(kind) {
+        for (auto& p : cachedParams_) {
+            p.store(0.0f, std::memory_order_relaxed);
+        }
+
         host_.context = this;
         host_.get_extension = [](AndroidAudioPluginHost*, const char*) -> void* { return nullptr; };
         host_.request_process = [](AndroidAudioPluginHost*) {};
@@ -36,6 +42,7 @@ public:
             plugin_ = factory_->instantiate(factory_, pluginId_.c_str(), &host_);
         }
         setupBufferCallbacks();
+        initParamCacheFromDefaults();
     }
 
     ~LocalAapNode() override {
@@ -140,6 +147,7 @@ public:
 
     IRIDES_RT_SAFE void setParameter(int32_t paramId, float value) noexcept override {
         // Normalize plain value using parameter metadata bounds for MIDI 2.0 UMP transport
+        float clampedPlain = value;
         float norm = std::clamp(value, 0.0f, 1.0f);
         auto* ext = getParametersExt();
         if (ext && ext->get_parameter_count && ext->get_parameter) {
@@ -147,15 +155,25 @@ public:
             for (int32_t i = 0; i < count; ++i) {
                 const auto info = ext->get_parameter(ext, plugin_, i);
                 if (info.stable_id == paramId) {
+                    clampedPlain = static_cast<float>(std::clamp(
+                        static_cast<double>(value), info.min_value, info.max_value));
                     const double span = info.max_value - info.min_value;
                     if (span > 1e-9) {
-                        norm = static_cast<float>(std::clamp((value - info.min_value) / span, 0.0, 1.0));
+                        norm = static_cast<float>(std::clamp((clampedPlain - info.min_value) / span, 0.0, 1.0));
                     }
                     break;
                 }
             }
         }
+        if (paramId >= 0 && paramId < kMaxCachedParams) {
+            cachedParams_[static_cast<size_t>(paramId)].store(clampedPlain, std::memory_order_relaxed);
+        }
         pendingParams_.push(PendingParamChange{paramId, norm});
+    }
+
+    IRIDES_RT_SAFE float getParameter(int32_t paramId) const noexcept override {
+        if (paramId < 0 || paramId >= kMaxCachedParams) return 0.0f;
+        return cachedParams_[static_cast<size_t>(paramId)].load(std::memory_order_relaxed);
     }
 
     std::vector<uint8_t> saveState() const override {
@@ -182,6 +200,19 @@ private:
         int32_t paramId{0};
         float normValue{0.0f};
     };
+
+    void initParamCacheFromDefaults() noexcept {
+        auto* ext = getParametersExt();
+        if (!ext || !ext->get_parameter_count || !ext->get_parameter) return;
+        const int32_t count = ext->get_parameter_count(ext, plugin_);
+        for (int32_t i = 0; i < count; ++i) {
+            const auto info = ext->get_parameter(ext, plugin_, i);
+            if (info.stable_id >= 0 && info.stable_id < kMaxCachedParams) {
+                cachedParams_[static_cast<size_t>(info.stable_id)].store(
+                    static_cast<float>(info.default_value), std::memory_order_relaxed);
+            }
+        }
+    }
 
     aap_parameters_extension_t* getParametersExt() const noexcept {
         if (!plugin_ || !plugin_->get_extension) return nullptr;
@@ -244,7 +275,8 @@ private:
         };
     }
 
-    static constexpr int32_t kMidiBufBytes = 8192;
+    static constexpr int32_t kMidiBufBytes    = 8192;
+    static constexpr int32_t kMaxCachedParams = 128;
 
     AndroidAudioPluginFactory* factory_{nullptr};
     AndroidAudioPluginHost host_{};
@@ -267,7 +299,8 @@ private:
     alignas(8) uint8_t midiInRaw_[kMidiBufBytes]{};
     alignas(8) uint8_t midiOutRaw_[kMidiBufBytes]{};
 
-    LockFreeRingBuffer<PendingParamChange, 64> pendingParams_;
+    std::array<std::atomic<float>, kMaxCachedParams> cachedParams_{};
+    LockFreeRingBuffer<PendingParamChange, 256> pendingParams_;
 };
 
 } // namespace irideswave

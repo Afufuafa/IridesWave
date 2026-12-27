@@ -20,17 +20,43 @@
             <port index="3" name="MIDI 2.0 Out" direction="output" content="midi2" />
         </ports>
         <pp:parameters>
-            <pp:parameter id="0"  name="OSC1 Table"    path="/OSC1"   default="0.0"  minimum="0.0"   maximum="4.0" />
+            <pp:parameter id="0"  name="OSC1 Table"    path="/OSC1"   default="0.0"  minimum="0.0"   maximum="9.0">
+                <pp:enumeration value="0.0" name="Basic Shapes" />
+                <pp:enumeration value="1.0" name="Analog Warmth" />
+                <pp:enumeration value="2.0" name="Harmonic FM" />
+                <pp:enumeration value="3.0" name="Vocal Formant" />
+                <pp:enumeration value="4.0" name="Digital Glass" />
+                <pp:enumeration value="5.0" name="SuperSaw" />
+                <pp:enumeration value="6.0" name="Acid 303" />
+                <pp:enumeration value="7.0" name="Vocal Choir" />
+                <pp:enumeration value="8.0" name="Metallic Bell" />
+                <pp:enumeration value="9.0" name="Organ Drawbar" />
+            </pp:parameter>
             <pp:parameter id="1"  name="OSC1 Morph"    path="/OSC1"   default="0.45" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="2"  name="OSC1 Unison"   path="/OSC1"   default="3.0"  minimum="1.0"   maximum="7.0" />
             <pp:parameter id="3"  name="OSC1 Detune"   path="/OSC1"   default="0.22" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="4"  name="OSC1 Level"    path="/OSC1"   default="0.85" minimum="0.0"   maximum="1.0" />
-            <pp:parameter id="5"  name="OSC2 Table"    path="/OSC2"   default="1.0"  minimum="0.0"   maximum="4.0" />
+            <pp:parameter id="5"  name="OSC2 Table"    path="/OSC2"   default="1.0"  minimum="0.0"   maximum="9.0">
+                <pp:enumeration value="0.0" name="Basic Shapes" />
+                <pp:enumeration value="1.0" name="Analog Warmth" />
+                <pp:enumeration value="2.0" name="Harmonic FM" />
+                <pp:enumeration value="3.0" name="Vocal Formant" />
+                <pp:enumeration value="4.0" name="Digital Glass" />
+                <pp:enumeration value="5.0" name="SuperSaw" />
+                <pp:enumeration value="6.0" name="Acid 303" />
+                <pp:enumeration value="7.0" name="Vocal Choir" />
+                <pp:enumeration value="8.0" name="Metallic Bell" />
+                <pp:enumeration value="9.0" name="Organ Drawbar" />
+            </pp:parameter>
             <pp:parameter id="6"  name="OSC2 Morph"    path="/OSC2"   default="0.30" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="7"  name="OSC2 Semi"     path="/OSC2"   default="0.0"  minimum="-24.0" maximum="24.0" />
             <pp:parameter id="8"  name="OSC2 Level"    path="/OSC2"   default="0.35" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="9"  name="Sub Level"     path="/OSC"    default="0.25" minimum="0.0"   maximum="1.0" />
-            <pp:parameter id="10" name="Filter Mode"   path="/Filter" default="0.0"  minimum="0.0"   maximum="2.0" />
+            <pp:parameter id="10" name="Filter Mode"   path="/Filter" default="0.0"  minimum="0.0"   maximum="2.0">
+                <pp:enumeration value="0.0" name="LowPass" />
+                <pp:enumeration value="1.0" name="BandPass" />
+                <pp:enumeration value="2.0" name="HighPass" />
+            </pp:parameter>
             <pp:parameter id="11" name="Cutoff"        path="/Filter" default="0.68" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="12" name="Resonance"     path="/Filter" default="0.22" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="13" name="Env -> Cutoff" path="/Filter" default="0.35" minimum="-1.0"  maximum="1.0" />
@@ -38,12 +64,43 @@
             <pp:parameter id="15" name="Amp Decay"     path="/Env1"   default="0.32" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="16" name="Amp Sustain"   path="/Env1"   default="0.72" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="17" name="Amp Release"   path="/Env1"   default="0.25" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="18" name="Mod Attack"    path="/Env2"   default="0.02" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="19" name="Mod Decay"     path="/Env2"   default="0.28" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="20" name="Mod Sustain"   path="/Env2"   default="0.20" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="21" name="Mod Release"   path="/Env2"   default="0.22" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="22" name="LFO Rate"      path="/LFO1"   default="0.25" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="23" name="LFO -> Morph"  path="/LFO1"   default="0.18" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="24" name="LFO -> Cutoff" path="/LFO1"   default="0.08" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="25" name="Chorus Mix"    path="/FX"     default="0.22" minimum="0.0"   maximum="1.0" />
             <pp:parameter id="26" name="Master"        path="/Global" default="0.78" minimum="0.0"   maximum="1.0" />
-            <pp:parameter id="27" name="Preset"        path="/Global" default="0.0"  minimum="0.0"   maximum="4.0" />
+            <pp:parameter id="27" name="Preset"        path="/Global" default="0.0"  minimum="0.0"   maximum="9.0">
+                <pp:enumeration value="0.0" name="Init Saw" />
+                <pp:enumeration value="1.0" name="Supersaw Lead" />
+                <pp:enumeration value="2.0" name="Deep Sub Bass" />
+                <pp:enumeration value="3.0" name="Formant Pad" />
+                <pp:enumeration value="4.0" name="Glass Pluck" />
+                <pp:enumeration value="5.0" name="HyperSaw Anthem" />
+                <pp:enumeration value="6.0" name="Acid 303 Bass" />
+                <pp:enumeration value="7.0" name="Ethereal Choir" />
+                <pp:enumeration value="8.0" name="Crystal FM Bell" />
+                <pp:enumeration value="9.0" name="Mono Glide Lead" />
+            </pp:parameter>
+            <pp:parameter id="28" name="OSC1 Warp"     path="/OSC1"   default="0.0"  minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="29" name="Noise"         path="/OSC"    default="0.0"  minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="30" name="Filter Drive"  path="/Filter" default="0.0"  minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="31" name="Glide"         path="/Global" default="0.0"  minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="32" name="LFO Shape"     path="/LFO1"   default="0.0"  minimum="0.0"   maximum="3.0">
+                <pp:enumeration value="0.0" name="Sine" />
+                <pp:enumeration value="1.0" name="Triangle" />
+                <pp:enumeration value="2.0" name="Saw" />
+                <pp:enumeration value="3.0" name="S&amp;H" />
+            </pp:parameter>
+            <pp:parameter id="33" name="LFO -> Pitch"  path="/LFO1"   default="0.0"  minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="34" name="Unison Width"  path="/OSC1"   default="0.75" minimum="0.0"   maximum="1.0" />
+            <pp:parameter id="35" name="Voice Mode"    path="/Global" default="0.0"  minimum="0.0"   maximum="1.0">
+                <pp:enumeration value="0.0" name="Poly" />
+                <pp:enumeration value="1.0" name="Mono Legato" />
+            </pp:parameter>
         </pp:parameters>
     </plugin>
 </plugins>

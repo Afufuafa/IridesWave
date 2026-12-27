@@ -8,8 +8,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.TileMode
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.unit.dp
 import com.irideswave.model.FlexMarker
 import com.irideswave.model.WaveformDetail
@@ -284,6 +286,184 @@ fun DrawScope.drawStudioWaveform(
                 color = Color.White.copy(alpha = if (isLight) 0.55f else 0.48f),
                 style = Stroke(width = 1.0.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
             )
+        }
+    }
+}
+
+/**
+ * Pixel-locked fixed-grid waveform renderer for real-time audio recording.
+ * Every column k is permanently anchored to x = k * stepPx and samples the fixed
+ * peak bucket range corresponding to [k * secPerCol, (k + 1) * secPerCol].
+ * Previously drawn columns NEVER shift or change height as new audio arrives.
+ */
+fun DrawScope.drawLiveLockedWaveform(
+    peaks: List<Float>,
+    bucketSec: Double,
+    bpm: Double,
+    pxPerBeat: Float,
+    originX: Float = 0f,
+    drawWidth: Float = size.width,
+    drawHeight: Float = size.height,
+    clipColor: Color,
+    accentPrimary: Color,
+    accentSecondary: Color,
+    isLight: Boolean,
+    gainVisual: Float = 1.0f,
+    style: WaveformStyle = WaveformStyle.IRIDES_GLOW
+) {
+    if (peaks.isEmpty() || drawWidth <= 4f || drawHeight <= 4f || bucketSec <= 1e-6 || pxPerBeat <= 0.1f) return
+
+    val safeBpm = bpm.coerceIn(20.0, 400.0)
+    val secPerBeat = 60.0 / safeBpm
+    val stepPx = when (style) {
+        WaveformStyle.BARS -> 4.2.dp.toPx()
+        else -> 2.0.dp.toPx()
+    }.coerceAtLeast(1.5f)
+
+    val secPerCol = (stepPx / pxPerBeat) * secPerBeat
+    if (secPerCol <= 1e-6) return
+
+    val capturedSec = peaks.size * bucketSec
+    val completedCols = floor((capturedSec - 1e-9) / secPerCol).toInt().coerceAtLeast(0)
+    val maxVisibleCols = ceil(drawWidth / stepPx).toInt().coerceAtLeast(0)
+    val colCount = min(completedCols, maxVisibleCols)
+    if (colCount <= 0) return
+
+    val lastPeakIdx = peaks.lastIndex
+    val sampled = FloatArray(colCount) { k ->
+        val t0 = k * secPerCol
+        val t1 = (k + 1) * secPerCol
+        val r0 = floor((t0 + 1e-9) / bucketSec).toInt().coerceIn(0, lastPeakIdx)
+        val r1 = (ceil((t1 - 1e-9) / bucketSec).toInt() - 1).coerceIn(r0, lastPeakIdx)
+        var peak = 0f
+        var idx = r0
+        while (idx <= r1) {
+            val v = peaks[idx]
+            if (v > peak) peak = v
+            idx++
+        }
+        (peak * gainVisual).coerceIn(0.02f, 1.0f)
+    }
+
+    val midY = drawHeight * 0.5f
+    val maxHalfH = drawHeight * 0.45f
+    val fgCol = if (isLight) Color(0xFF1F2229) else Color.White
+    val fixedGradSpanW = max(pxPerBeat * 8f, stepPx * 24f)
+
+    clipRect(left = originX, top = 0f, right = originX + drawWidth, bottom = drawHeight) {
+        // Subtle center zero-crossing baseline
+        drawLine(
+            color = fgCol.copy(alpha = 0.20f),
+            start = Offset(originX, midY),
+            end = Offset(originX + drawWidth, midY),
+            strokeWidth = 0.7.dp.toPx()
+        )
+
+        when (style) {
+            WaveformStyle.BARS -> {
+                val barW = (stepPx * 0.64f).coerceIn(1.5.dp.toPx(), 6.dp.toPx())
+                val barBrush = Brush.verticalGradient(
+                    colors = listOf(accentPrimary, clipColor, accentSecondary),
+                    startY = midY - maxHalfH,
+                    endY = midY + maxHalfH
+                )
+                for (i in 0 until colCount) {
+                    val s = sampled[i]
+                    val halfH = (s * maxHalfH).coerceAtLeast(1.4.dp.toPx())
+                    val x = originX + i * stepPx + (stepPx - barW) * 0.5f
+                    drawRoundRect(
+                        brush = barBrush,
+                        topLeft = Offset(x, midY - halfH),
+                        size = Size(barW, halfH * 2f),
+                        cornerRadius = CornerRadius(barW * 0.45f)
+                    )
+                }
+            }
+
+            WaveformStyle.CLASSIC_FILL -> {
+                val fillPath = Path().apply {
+                    moveTo(originX, midY)
+                    for (i in 0 until colCount) lineTo(originX + i * stepPx, midY - sampled[i] * maxHalfH)
+                    for (i in (colCount - 1) downTo 0) lineTo(originX + i * stepPx, midY + sampled[i] * maxHalfH)
+                    close()
+                }
+                drawPath(path = fillPath, color = fgCol.copy(alpha = 0.76f))
+            }
+
+            WaveformStyle.HOLLOW_LINE -> {
+                val topPath = Path()
+                val botPath = Path()
+                val fillPath = Path().apply { moveTo(originX, midY) }
+                for (i in 0 until colCount) {
+                    val x = originX + i * stepPx
+                    val dy = sampled[i] * maxHalfH
+                    if (i == 0) {
+                        topPath.moveTo(x, midY - dy)
+                        botPath.moveTo(x, midY + dy)
+                    } else {
+                        topPath.lineTo(x, midY - dy)
+                        botPath.lineTo(x, midY + dy)
+                    }
+                    fillPath.lineTo(x, midY - dy)
+                }
+                for (i in (colCount - 1) downTo 0) {
+                    fillPath.lineTo(originX + i * stepPx, midY + sampled[i] * maxHalfH)
+                }
+                fillPath.close()
+
+                drawPath(path = fillPath, color = clipColor.copy(alpha = 0.16f))
+                val strokeBrush = Brush.horizontalGradient(
+                    colors = listOf(accentPrimary, fgCol.copy(alpha = 0.92f), accentSecondary),
+                    startX = originX,
+                    endX = originX + fixedGradSpanW,
+                    tileMode = TileMode.Mirror
+                )
+                val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                drawPath(path = topPath, brush = strokeBrush, style = stroke)
+                drawPath(path = botPath, brush = strokeBrush, style = stroke)
+            }
+
+            WaveformStyle.IRIDES_GLOW -> {
+                val outerPath = Path().apply {
+                    moveTo(originX, midY)
+                    for (i in 0 until colCount) lineTo(originX + i * stepPx, midY - sampled[i] * maxHalfH)
+                    for (i in (colCount - 1) downTo 0) lineTo(originX + i * stepPx, midY + sampled[i] * maxHalfH)
+                    close()
+                }
+                val corePath = Path().apply {
+                    moveTo(originX, midY)
+                    for (i in 0 until colCount) lineTo(originX + i * stepPx, midY - sampled[i] * maxHalfH * 0.48f)
+                    for (i in (colCount - 1) downTo 0) lineTo(originX + i * stepPx, midY + sampled[i] * maxHalfH * 0.48f)
+                    close()
+                }
+                val iridesBrush = Brush.horizontalGradient(
+                    colors = listOf(
+                        accentPrimary.copy(alpha = 0.88f),
+                        clipColor.copy(alpha = 0.92f),
+                        accentSecondary.copy(alpha = 0.88f),
+                        accentPrimary.copy(alpha = 0.88f)
+                    ),
+                    startX = originX,
+                    endX = originX + fixedGradSpanW,
+                    tileMode = TileMode.Mirror
+                )
+                drawPath(path = outerPath, brush = iridesBrush)
+                drawPath(
+                    path = corePath,
+                    color = if (isLight) Color.White.copy(alpha = 0.45f) else Color.White.copy(alpha = 0.34f)
+                )
+                val rimPath = Path()
+                for (i in 0 until colCount) {
+                    val x = originX + i * stepPx
+                    val y = midY - sampled[i] * maxHalfH
+                    if (i == 0) rimPath.moveTo(x, y) else rimPath.lineTo(x, y)
+                }
+                drawPath(
+                    path = rimPath,
+                    color = Color.White.copy(alpha = if (isLight) 0.55f else 0.48f),
+                    style = Stroke(width = 1.0.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round)
+                )
+            }
         }
     }
 }

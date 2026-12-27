@@ -30,6 +30,17 @@ enum class AccentPreset(val primaryHex: Long, val secondaryHex: Long) {
     CYBER_VIOLET(0xFFA78BFA, 0xFFE582B5)
 }
 
+/** Full-bleed workspace backdrop rendered beneath Liquid Glass surfaces. */
+enum class WorkspaceBackdropPreset {
+    NONE,            // 纯净实底
+    AURORA_SOFT,     // 柔和极光
+    STUDIO_MESH,     // 声学微栅
+    MIDNIGHT_SILK,   // 静谧深海
+    WARM_DUSK,       // 暖调余晖
+    CUSTOM_GRADIENT, // 自定义双色渐变
+    CUSTOM_IMAGE     // 自定义背景图
+}
+
 enum class TrackColorMode {
     FIXED,
     RANDOM_PALETTE
@@ -279,7 +290,8 @@ enum class GestureAction {
     TOGGLE_RECORD,
     TOGGLE_PIANO,
     TOGGLE_BOTTOM_DOCK,
-    TOGGLE_BROWSER
+    TOGGLE_BROWSER,
+    TOGGLE_AI_ASSISTANT
 }
 
 enum class CountInSoundType {
@@ -892,8 +904,26 @@ data class DawSettingsModel(
     val useDynamicMonetColor: Boolean = false,
     val customAccentColorHex: Long? = null,
     val glassOpacity: Float = 0.88f,          // 0.55..1.00 frosted glass surface translucency
-    val cornerRadiusScale: Float = 1.0f,      // 0.40..1.40 studio crisp -> liquid pill
+    val glassGlowIntensity: Float = 0.38f,    // 0.0..1.0 liquid glass edge iridescent glow intensity
+    val cornerRadiusScale: Float = 1.0f,      // 0.00..1.50 sharp 0dp square -> liquid pill
     val surfaceContrast: Float = 1.0f,        // 0.80..1.25 hairline border & panel separation
+    val surfaceTintHue: Float = -1f,          // -1 = follow skin default; 0..360 custom base hue
+    val surfaceTintStrength: Float = 0.0f,    // 0.0..1.0 custom base tint intensity
+    val surfaceWarmth: Float = 0.0f,          // -1.0 cool .. 0.0 neutral .. +1.0 warm
+    val surfaceBrightness: Float = 0.0f,      // -0.25 deeper OLED .. +0.25 brighter airy
+    val accentSaturation: Float = 1.0f,       // 0.35 Morandi muted .. 1.0 studio .. 1.45 vivid neon
+    val customSecondaryAccentHex: Long? = null,
+    // Workspace backdrop (full-bleed studio backdrop beneath Liquid Glass surfaces)
+    val backdropPreset: WorkspaceBackdropPreset = WorkspaceBackdropPreset.AURORA_SOFT,
+    val customBackdropColor1Hex: Long = 0xFF1D2842L,
+    val customBackdropColor2Hex: Long = 0xFF13151FL,
+    val customBackdropImagePath: String = "",
+    val backdropDimOpacity: Float = 0.45f,   // 0.0..0.85 backdrop dimming over gradient / image
+    val backdropBlurDp: Float = 0f,          // 0f..36f direct gaussian blur radius for the backdrop
+    val backdropSaturation: Float = 1.0f,    // 0.0..1.6 backdrop colour saturation
+    val backdropScale: Float = 1.0f,         // 1.0..1.4 backdrop zoom / crop factor
+    val paneGlassOpacity: Float = 0.84f,     // 0.25..1.0 interior base fill opacity of workspace panes
+    val paneGlassBlurDp: Float = 16f,        // 0..32 interior frosted blur radius of workspace panes
     val uiScale: Float = 1.0f,                // 0.60..1.25 global UI zoom (density multiplier, popovers & dialogs included)
     val uiButtonScale: Float = 1.0f,          // 0.70..1.20 button size coefficient
     val uiSpacingScale: Float = 1.0f,         // 0.60..1.20 spacing / padding coefficient
@@ -1455,6 +1485,8 @@ data class ResourceItem(
     /** Set for presets of a user-imported .sf2 file; null means the bundled GeneralUser GS bank. */
     val soundFontPath: String? = null,
     val fxPluginId: String? = null,
+    val fxPresetParams: Map<Int, Float>? = null,
+    val fxPresetName: String? = null,
     val fxDelayAmount: Float? = null,
     val fxReverbAmount: Float? = null,
     val aapPlugin: DiscoveredAapPlugin? = null,

@@ -475,7 +475,7 @@ internal fun ArrangementEnvelopeOverlay(
             val bandTop = bandTopOf(rowTop)
             val bandBottom = bandBottomOf(rowTop)
             if (bandBottom <= bandTop) continue
-            val curveCol = if (tgt.scope == ArrEnvelopeScope.CLIP && tgt.clipParam in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
+            val curveCol = if (tgt.scope == ArrEnvelopeScope.CLIP && tgt.clipParam in vocalOnlyClipParams) p.accentVocal else p.accentPlay
             val valueRange = if (tgt.scope == ArrEnvelopeScope.CHANNEL) mixRange else 0f..1f
             fun vy(v: Float) = yOfArrValue(v, bandTop, bandBottom, valueRange)
             for (ref in listOf(0f, 0.5f, 1f)) {
@@ -507,7 +507,7 @@ internal fun ArrangementEnvelopeOverlay(
                 drawPath(path, col, style = Stroke(width = 2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
                 pts.forEach { pt ->
                     val c = Offset((pt.beat.toFloat() * beatPx).coerceIn(x0, x1), vy(pt.value))
-                    drawCircle(Color(0xFF14161D), 5.5.dp.toPx(), c)
+                    drawCircle(p.bgCanvas, 5.5.dp.toPx(), c)
                     drawCircle(col, 4.dp.toPx(), c)
                     drawCircle(Color.White, 1.6.dp.toPx(), c)
                 }
@@ -643,7 +643,7 @@ internal fun ArrangementEnvelopeBar(
             add(EnvParamChoice(
                 "clip:${cp.name}", s.envParamName(cp), clipTitle,
                 hasPoints = selectedTrack?.clips?.any { c -> c.envelopes.any { it.param == cp && it.points.isNotEmpty() } } == true,
-                accent = if (cp in vocalOnlyClipParams) Color(0xFFD492B4L) else p.accentPlay
+                accent = if (cp in vocalOnlyClipParams) p.accentVocal else p.accentPlay
             ))
         }
         // Device parameters (built-in synth / SF2 / plugins): track-level absolute automation,

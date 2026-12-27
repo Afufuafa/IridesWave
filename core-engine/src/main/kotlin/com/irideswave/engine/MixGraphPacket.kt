@@ -6,7 +6,15 @@ import com.irideswave.model.*
 internal object MixGraphPacket {
     private val effects = listOf(DemoProjectFactory.BUILTIN_FILTER_PLUGIN_ID, DemoProjectFactory.BUILTIN_REVERB_PLUGIN_ID,
         DemoProjectFactory.BUILTIN_DELAY_PLUGIN_ID, DemoProjectFactory.BUILTIN_EQ3_PLUGIN_ID,
-        DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID, DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID, DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID)
+        DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID, DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID, DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID, DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID, DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID, DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID, DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID, DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID, DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID,
+        DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID)
 
     fun encode(p: DawProjectModel): IntArray {
         if (p.mixBuses.isEmpty() && p.masterInserts.isEmpty() && p.tracks.all { it.mixRoute == MixRoute() }) return intArrayOf()

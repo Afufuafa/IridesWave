@@ -62,8 +62,11 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.text.PlatformTextStyle
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.DpOffset
 import androidx.compose.ui.unit.dp
@@ -73,6 +76,8 @@ import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
+import com.irideswave.app.ui.theme.computeContrastingOnAccent
 import com.irideswave.app.ui.theme.scaledRadius
 import com.irideswave.model.AnimationSpeed
 import com.irideswave.model.ClipArrangementOps
@@ -200,7 +205,7 @@ fun PianoRollEditor(
 
     if (clip == null) {
         Box(
-            modifier = modifier.fillMaxSize().background(p.bgCanvas),
+            modifier = modifier.fillMaxSize().background(Color.Transparent),
             contentAlignment = Alignment.Center
         ) {
             Text(s.pianoRollNoClip, color = p.textMuted, fontSize = 12.sp)
@@ -916,25 +921,75 @@ fun PianoRollEditor(
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(p.bgCanvas)
+            .background(Color.Transparent)
     ) {
-        val isCompactNarrow = maxWidth < 560.dp
+        val toolbarWidth = maxWidth
+        val isCompactNarrow = toolbarWidth < 560.dp
+        val expandGridSnap = toolbarWidth >= 740.dp
+        val expandFold = toolbarWidth >= 590.dp
+        val expandEditActions = toolbarWidth >= 500.dp
+        val expandZoomView = toolbarWidth >= 420.dp
+        val compactLabelStyle = remember {
+            TextStyle(
+                platformStyle = PlatformTextStyle(includeFontPadding = false),
+                lineHeightStyle = LineHeightStyle(
+                    alignment = LineHeightStyle.Alignment.Center,
+                    trim = LineHeightStyle.Trim.Both
+                )
+            )
+        }
         LaunchedEffect(isCompactNarrow) {
             if (isCompactNarrow) showClipInspector = false
         }
+        var snapMenuOpen by remember { mutableStateOf(false) }
+        var foldMenuOpen by remember { mutableStateOf(false) }
+        var editActionsMenuOpen by remember { mutableStateOf(false) }
+        var zoomViewMenuOpen by remember { mutableStateOf(false) }
+        LaunchedEffect(expandGridSnap) { if (expandGridSnap) snapMenuOpen = false }
+        LaunchedEffect(expandFold) { if (expandFold) foldMenuOpen = false }
+        LaunchedEffect(expandEditActions) { if (expandEditActions) editActionsMenuOpen = false }
+        LaunchedEffect(expandZoomView) { if (expandZoomView) zoomViewMenuOpen = false }
         Column(modifier = Modifier.fillMaxSize()) {
-        // ================= TOP TOOLBAR: INSPECTOR · 5 MODES (HAND/EDIT/PENCIL/VEL/ENV) · FOLD · SNAP · WIDE ZOOM =================
+        // ================= TOP TOOLBAR: INSPECTOR · 5 MODES · SNAP · FOLD · EDIT · ZOOM =================
+        val toolbarScroll = rememberScrollState()
+        val singleSelNote = remember(clip.notes, selectedNoteIds) {
+            if (selectedNoteIds.size == 1) clip.notes.firstOrNull { it.id in selectedNoteIds } else null
+        }
+        val hasNoteSelection = selectedNoteIds.isNotEmpty()
+        val hasNoteClipboard = activeClipboard.isNotEmpty()
+        val canDeleteSelected = selectedNoteIds.isNotEmpty() && mode != PianoRollMode.ENVELOPE && mode != PianoRollMode.HAND
+        val openLyricDialog: () -> Unit = {
+            val sortedNotes = clip.notes.sortedBy { it.startBeat }
+            val selSorted = if (selectedNoteIds.isNotEmpty()) {
+                sortedNotes.filter { it.id in selectedNoteIds }
+            } else sortedNotes
+            lyricDialogSingleNoteId = if (selSorted.size == 1) selSorted.first().id else null
+            lyricInputText = when {
+                selSorted.size == 1 -> selSorted.first().lyric
+                selSorted.any { it.lyric.isNotBlank() } -> selSorted.joinToString(" ") { it.lyric.ifBlank { if (isVocalTrack) "a" else "-" } }
+                else -> ""
+            }
+            showLyricDialog = true
+        }
+        val fitPianoRollView: () -> Unit = {
+            beatWidthDp = 72f
+            rowHeightDpFloat = if (foldMode == PianoFoldMode.ALL) 19f else 26f
+            scope.launch {
+                horizontalScroll.scrollTo(((clip.startBeat - 0.5).coerceAtLeast(0.0) * beatPx).toInt())
+            }
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(34.dp)
                 .background(p.bgPanel)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp),
+                .horizontalEdgeFade(toolbarScroll)
+                .horizontalScroll(toolbarScroll)
+                .padding(horizontal = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
         ) {
-            // Ableton Live Clip Inspector Toggle
+            // 1. Clip Inspector Toggle + 5-Mode Pill Switcher (always visible)
             IconToolButton(
                 active = showClipInspector,
                 activeColor = p.accentPrimary.copy(alpha = 0.24f),
@@ -1008,388 +1063,818 @@ fun PianoRollEditor(
                 }
             }
 
-            // Fold Switcher: All / Scale / Notes
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .clip(StudioRoundedShape(13.dp))
-                    .background(p.bgSurface)
-                    .padding(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                listOf(
-                    PianoFoldMode.ALL to s.foldAll,
-                    PianoFoldMode.SCALE to s.foldScale,
-                    PianoFoldMode.USED_NOTES to s.foldNotes
-                ).forEach { (fm, label) ->
-                    val active = foldMode == fm
-                    Box(
-                        modifier = Modifier
-                            .height(22.dp)
-                            .clip(StudioRoundedShape(11.dp))
-                            .background(if (active) p.accentSecondary else Color.Transparent)
-                            .clickable {
-                                foldMode = fm
-                                onInfoHint(label)
-                                if (fm == PianoFoldMode.SCALE && !clip.scaleEnabled) {
-                                    clipMetaCallback(clip.copy(scaleEnabled = true))
+            // 2. Note grid snap group — expanded when >= 740dp, compact dropdown when narrow
+            if (expandGridSnap) {
+                Row(
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(StudioRoundedShape(13.dp))
+                        .background(p.bgSurface)
+                        .padding(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconToolButton(
+                        active = noteSnapEnabled && gridSnap != GridSnap.FREE,
+                        activeColor = p.accentAmber,
+                        width = 23.dp,
+                        height = 22.dp,
+                        cornerRadius = 11.dp,
+                        onClick = { onToggleNoteSnap(!noteSnapEnabled) }
+                    ) { fg ->
+                        Icon(Icons.Default.GridOn, contentDescription = s.toolbarGridSnapMenu, tint = fg, modifier = Modifier.size(12.dp))
+                    }
+                    GridSnap.entries.forEach { snap ->
+                        val active = gridSnap == snap
+                        Box(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(StudioRoundedShape(11.dp))
+                                .background(
+                                    when {
+                                        active && snap == GridSnap.FREE -> p.accentPrimary
+                                        active && noteSnapEnabled -> p.accentAmber
+                                        active -> p.bgElevated
+                                        else -> Color.Transparent
+                                    }
+                                )
+                                .clickable {
+                                    gridSnap = snap
+                                    if (snap != GridSnap.FREE && !noteSnapEnabled) onToggleNoteSnap(true)
                                 }
-                            }
-                            .padding(horizontal = 6.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) p.onAccent else p.textSecondary,
-                            fontSize = 9.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 1
-                        )
+                                .padding(horizontal = 5.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = snap.label,
+                                color = when {
+                                    active && (snap == GridSnap.FREE || noteSnapEnabled) -> p.onAccent
+                                    active -> p.textPrimary
+                                    else -> p.textSecondary
+                                },
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 9.sp,
+                                fontWeight = FontWeight.Bold,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = compactLabelStyle
+                            )
+                        }
                     }
                 }
-            }
-
-            // Snap Magnet + Grid Options
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .clip(StudioRoundedShape(13.dp))
-                    .background(p.bgSurface)
-                    .padding(2.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                IconToolButton(
-                    active = noteSnapEnabled && gridSnap != GridSnap.FREE,
-                    activeColor = p.accentAmber,
-                    width = 23.dp,
-                    height = 22.dp,
-                    cornerRadius = 11.dp,
-                    onClick = { onToggleNoteSnap(!noteSnapEnabled) }
-                ) { fg ->
-                    Icon(Icons.Default.GridOn, contentDescription = null, tint = fg, modifier = Modifier.size(12.dp))
-                }
-                GridSnap.entries.forEach { snap ->
-                    val active = gridSnap == snap
-                    Box(
+            } else {
+                val snapActive = noteSnapEnabled && gridSnap != GridSnap.FREE
+                val snapBg = if (snapActive) p.accentAmber.copy(alpha = 0.20f) else p.bgSurface
+                val snapFg = if (snapActive) p.accentAmber else p.textSecondary
+                val snapBorder = if (snapActive) p.accentAmber.copy(alpha = 0.55f) else p.borderHairline
+                Box {
+                    Row(
                         modifier = Modifier
-                            .height(22.dp)
-                            .clip(StudioRoundedShape(11.dp))
-                            .background(
-                                when {
-                                    active && snap == GridSnap.FREE -> p.accentPrimary
-                                    active && noteSnapEnabled -> p.accentAmber
-                                    active -> p.bgElevated
-                                    else -> Color.Transparent
+                            .height(26.dp)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                            .background(snapBg)
+                            .border(0.6.dp, snapBorder, StudioRoundedShape(StudioTokens.RadiusSm))
+                            .clickable { snapMenuOpen = true }
+                            .padding(start = 6.dp, end = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.GridOn,
+                            contentDescription = s.toolbarGridSnapMenu,
+                            tint = snapFg,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = gridSnap.label,
+                            color = if (snapActive) p.accentAmber else p.textPrimary,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = compactLabelStyle
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = null,
+                            tint = snapFg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    StudioDropdownMenu(
+                        expanded = snapMenuOpen,
+                        onDismissRequest = { snapMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = if (noteSnapEnabled) {
+                                        "${s.toolbarGridSnapMenu}: ${if (isZhUi) "已开启" else "On"}"
+                                    } else {
+                                        "${s.toolbarGridSnapMenu}: ${if (isZhUi) "已关闭" else "Off"}"
+                                    },
+                                    color = if (noteSnapEnabled) p.accentAmber else p.textPrimary,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = compactLabelStyle
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Default.GridOn,
+                                    contentDescription = null,
+                                    tint = if (noteSnapEnabled) p.accentAmber else p.textMuted,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            trailingIcon = if (noteSnapEnabled) {
+                                { Icon(Icons.Default.Check, null, tint = p.accentAmber, modifier = Modifier.size(14.dp)) }
+                            } else null,
+                            onClick = { onToggleNoteSnap(!noteSnapEnabled) }
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        GridSnap.entries.forEach { snap ->
+                            val active = gridSnap == snap
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = snap.label,
+                                        color = if (active) {
+                                            if (snap == GridSnap.FREE) p.accentPrimary else p.accentAmber
+                                        } else p.textPrimary,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        style = compactLabelStyle
+                                    )
+                                },
+                                trailingIcon = if (active) {
+                                    {
+                                        Icon(
+                                            Icons.Default.Check,
+                                            contentDescription = null,
+                                            tint = if (snap == GridSnap.FREE) p.accentPrimary else p.accentAmber,
+                                            modifier = Modifier.size(14.dp)
+                                        )
+                                    }
+                                } else null,
+                                onClick = {
+                                    gridSnap = snap
+                                    if (snap != GridSnap.FREE && !noteSnapEnabled) onToggleNoteSnap(true)
+                                    snapMenuOpen = false
                                 }
                             )
-                            .clickable {
-                                gridSnap = snap
-                                if (snap != GridSnap.FREE && !noteSnapEnabled) onToggleNoteSnap(true)
-                            }
-                            .padding(horizontal = 5.dp),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = snap.label,
-                            color = when {
-                                active && (snap == GridSnap.FREE || noteSnapEnabled) -> p.onAccent
-                                active -> p.textPrimary
-                                else -> p.textSecondary
-                            },
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 9.sp,
-                            fontWeight = FontWeight.Bold
-                        )
+                        }
                     }
                 }
             }
 
-            // Quantize MIDI Notes Popover Trigger (T8) — crisp ruler icon only
-            IconToolButton(
-                active = false,
-                activeColor = p.accentPrimary.copy(alpha = 0.16f),
-                activeContentColor = p.accentPrimary,
-                width = 24.dp,
-                height = 24.dp,
-                cornerRadius = 12.dp,
-                onClick = { showQuantizeDialog = true }
-            ) { _ ->
-                Icon(
-                    Icons.Default.Straighten,
-                    contentDescription = s.quantizeButton,
-                    tint = p.accentPrimary,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
-
-            // Ghost Notes Toggle
-            IconToolButton(
-                active = showGhostNotes,
-                activeColor = p.accentPrimary.copy(alpha = 0.25f),
-                activeContentColor = p.accentPrimary,
-                width = 24.dp,
-                height = 24.dp,
-                cornerRadius = 12.dp,
-                onClick = { showGhostNotes = !showGhostNotes; onInfoHint(s.ghostNotes) }
-            ) { fg ->
-                Icon(Icons.Default.Layers, contentDescription = s.ghostNotes, tint = fg, modifier = Modifier.size(14.dp))
-            }
-
-            // OpenUtau Singing Lyric Editor Button — classic "文A" icon
-            val singleSelNote = remember(clip.notes, selectedNoteIds) {
-                if (selectedNoteIds.size == 1) clip.notes.firstOrNull { it.id in selectedNoteIds } else null
-            }
-            Box(
-                modifier = Modifier
-                    .height(24.dp)
-                    .widthIn(min = 26.dp)
-                    .clip(StudioRoundedShape(12.dp))
-                    .background(Color(0xFFD492B4L).copy(alpha = 0.18f))
-                    .clickable {
-                        val sortedNotes = clip.notes.sortedBy { it.startBeat }
-                        val selSorted = if (selectedNoteIds.isNotEmpty()) {
-                            sortedNotes.filter { it.id in selectedNoteIds }
-                        } else sortedNotes
-                        lyricDialogSingleNoteId = if (selSorted.size == 1) selSorted.first().id else null
-                        lyricInputText = when {
-                            selSorted.size == 1 -> selSorted.first().lyric
-                            selSorted.any { it.lyric.isNotBlank() } -> selSorted.joinToString(" ") { it.lyric.ifBlank { if (isVocalTrack) "a" else "-" } }
-                            else -> ""
+            // 3. Key fold switcher (All / Scale / Notes) — expanded >= 590dp, compact dropdown < 590dp
+            val foldEntries = listOf(
+                PianoFoldMode.ALL to s.foldAll,
+                PianoFoldMode.SCALE to s.foldScale,
+                PianoFoldMode.USED_NOTES to s.foldNotes
+            )
+            if (expandFold) {
+                Row(
+                    modifier = Modifier
+                        .height(26.dp)
+                        .clip(StudioRoundedShape(13.dp))
+                        .background(p.bgSurface)
+                        .padding(2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    foldEntries.forEach { (fm, label) ->
+                        val active = foldMode == fm
+                        Box(
+                            modifier = Modifier
+                                .height(22.dp)
+                                .clip(StudioRoundedShape(11.dp))
+                                .background(if (active) p.accentSecondary else Color.Transparent)
+                                .clickable {
+                                    foldMode = fm
+                                    onInfoHint(label)
+                                    if (fm == PianoFoldMode.SCALE && !clip.scaleEnabled) {
+                                        clipMetaCallback(clip.copy(scaleEnabled = true))
+                                    }
+                                }
+                                .padding(horizontal = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = label,
+                                color = if (active) p.onAccent else p.textSecondary,
+                                fontSize = 9.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                softWrap = false,
+                                style = compactLabelStyle
+                            )
                         }
-                        showLyricDialog = true
                     }
-                    .padding(horizontal = 6.dp),
-                contentAlignment = Alignment.Center
-            ) {
-                val hasNoteLyric = singleSelNote?.lyric?.takeIf { it.isNotBlank() }
-                Text(
-                    text = hasNoteLyric ?: "文A",
-                    color = Color(0xFFD492B4L),
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold
-                )
+                }
+            } else {
+                val currentFoldLabel = foldEntries.firstOrNull { it.first == foldMode }?.second ?: s.foldAll
+                val foldActive = foldMode != PianoFoldMode.ALL
+                val foldBg = if (foldActive) p.accentSecondary.copy(alpha = 0.20f) else p.bgSurface
+                val foldFg = if (foldActive) p.accentSecondary else p.textSecondary
+                val foldBorder = if (foldActive) p.accentSecondary.copy(alpha = 0.55f) else p.borderHairline
+                Box {
+                    Row(
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                            .background(foldBg)
+                            .border(0.6.dp, foldBorder, StudioRoundedShape(StudioTokens.RadiusSm))
+                            .clickable { foldMenuOpen = true }
+                            .padding(start = 6.dp, end = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.UnfoldLess,
+                            contentDescription = currentFoldLabel,
+                            tint = foldFg,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = currentFoldLabel,
+                            color = if (foldActive) p.accentSecondary else p.textPrimary,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = compactLabelStyle
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = null,
+                            tint = foldFg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    StudioDropdownMenu(
+                        expanded = foldMenuOpen,
+                        onDismissRequest = { foldMenuOpen = false }
+                    ) {
+                        foldEntries.forEach { (fm, label) ->
+                            val active = foldMode == fm
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = label,
+                                        color = if (active) p.accentSecondary else p.textPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                        style = compactLabelStyle
+                                    )
+                                },
+                                trailingIcon = if (active) {
+                                    { Icon(Icons.Default.Check, null, tint = p.accentSecondary, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = {
+                                    foldMode = fm
+                                    onInfoHint(label)
+                                    if (fm == PianoFoldMode.SCALE && !clip.scaleEnabled) {
+                                        clipMetaCallback(clip.copy(scaleEnabled = true))
+                                    }
+                                    foldMenuOpen = false
+                                }
+                            )
+                        }
+                    }
+                }
             }
 
-            // Vocal Track: Toggle translucent rendered vocal waveform + F0 pitch contour overlay
-            if (isVocalTrack) {
+            // 4. Edit & Clipboard actions — expanded >= 500dp, merged dropdown < 500dp
+            if (expandEditActions) {
+                // Unified Morandi Cut / Copy / Paste Compact Capsule
+                Row(
+                    modifier = Modifier
+                        .height(28.dp)
+                        .clip(StudioRoundedShape(13.dp))
+                        .background(p.bgSurface)
+                        .border(0.6.dp, p.borderHairline, StudioRoundedShape(13.dp))
+                        .padding(horizontal = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    IconToolButton(
+                        width = 26.dp,
+                        height = 24.dp,
+                        cornerRadius = StudioTokens.RadiusSm,
+                        onClick = { if (hasNoteSelection) cutSelectedNotes() }
+                    ) { fg ->
+                        Icon(
+                            imageVector = Icons.Default.ContentCut,
+                            contentDescription = s.menuCut,
+                            tint = if (hasNoteSelection) p.accentPrimary else fg.copy(alpha = 0.35f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                    IconToolButton(
+                        width = 26.dp,
+                        height = 24.dp,
+                        cornerRadius = StudioTokens.RadiusSm,
+                        onClick = { if (hasNoteSelection) copySelectedNotes() }
+                    ) { fg ->
+                        Icon(
+                            imageVector = Icons.Default.ContentCopy,
+                            contentDescription = s.menuCopy,
+                            tint = if (hasNoteSelection) p.accentSecondary else fg.copy(alpha = 0.35f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                    IconToolButton(
+                        width = 26.dp,
+                        height = 24.dp,
+                        cornerRadius = StudioTokens.RadiusSm,
+                        onClick = { if (hasNoteClipboard) pasteNotesAtPlayhead() }
+                    ) { fg ->
+                        Icon(
+                            imageVector = Icons.Default.ContentPaste,
+                            contentDescription = s.menuPaste,
+                            tint = if (hasNoteClipboard) p.accentPlay else fg.copy(alpha = 0.35f),
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+
+                // Quantize MIDI Notes Popover Trigger
+                IconToolButton(
+                    active = false,
+                    activeColor = p.accentPrimary.copy(alpha = 0.16f),
+                    activeContentColor = p.accentPrimary,
+                    width = 24.dp,
+                    height = 24.dp,
+                    cornerRadius = 12.dp,
+                    onClick = { showQuantizeDialog = true }
+                ) { _ ->
+                    Icon(
+                        Icons.Default.Straighten,
+                        contentDescription = s.quantizeButton,
+                        tint = p.accentPrimary,
+                        modifier = Modifier.size(14.dp)
+                    )
+                }
+
+                // Ghost Notes Toggle
+                IconToolButton(
+                    active = showGhostNotes,
+                    activeColor = p.accentPrimary.copy(alpha = 0.25f),
+                    activeContentColor = p.accentPrimary,
+                    width = 24.dp,
+                    height = 24.dp,
+                    cornerRadius = 12.dp,
+                    onClick = { showGhostNotes = !showGhostNotes; onInfoHint(s.ghostNotes) }
+                ) { fg ->
+                    Icon(Icons.Default.Layers, contentDescription = s.ghostNotes, tint = fg, modifier = Modifier.size(14.dp))
+                }
+
+                // OpenUtau Singing Lyric Editor Button — classic "文A" icon
+                Box(
+                    modifier = Modifier
+                        .height(24.dp)
+                        .widthIn(min = 26.dp)
+                        .clip(StudioRoundedShape(12.dp))
+                        .background(p.accentVocal.copy(alpha = 0.18f))
+                        .clickable(onClick = openLyricDialog)
+                        .padding(horizontal = 6.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    val hasNoteLyric = singleSelNote?.lyric?.takeIf { it.isNotBlank() }
+                    Text(
+                        text = hasNoteLyric ?: "文A",
+                        color = p.accentVocal,
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1,
+                        softWrap = false,
+                        style = compactLabelStyle
+                    )
+                }
+
+                // Vocal Track: Toggle translucent rendered vocal waveform + F0 pitch contour overlay
+                if (isVocalTrack) {
+                    Row(
+                        modifier = Modifier
+                            .height(24.dp)
+                            .clip(StudioRoundedShape(12.dp))
+                            .background(
+                                if (showVocalWaveform) p.accentPlay.copy(alpha = 0.22f)
+                                else p.bgSurface
+                            )
+                            .border(
+                                width = 0.6.dp,
+                                color = if (showVocalWaveform) p.accentPlay.copy(alpha = 0.55f) else p.borderHairline,
+                                shape = StudioRoundedShape(12.dp)
+                            )
+                            .clickable {
+                                onToggleShowVocalWaveform(!showVocalWaveform)
+                                onInfoHint(s.pianoRollVocalWavePitch)
+                            }
+                            .padding(horizontal = 7.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.GraphicEq,
+                            contentDescription = s.pianoRollVocalWavePitch,
+                            tint = if (showVocalWaveform) p.accentPlay else p.textSecondary,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Text(
+                            text = s.pianoRollVocalWavePitch,
+                            color = if (showVocalWaveform) p.accentPlay else p.textSecondary,
+                            fontSize = 9.5.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            maxLines = 1,
+                            softWrap = false,
+                            style = compactLabelStyle
+                        )
+                    }
+                }
+
+                // Chord / Rhythm Generator Pill
                 Row(
                     modifier = Modifier
                         .height(24.dp)
                         .clip(StudioRoundedShape(12.dp))
-                        .background(
-                            if (showVocalWaveform) p.accentPlay.copy(alpha = 0.22f)
-                            else p.bgSurface
-                        )
+                        .background(p.accentPrimary.copy(alpha = 0.16f))
                         .border(
                             width = 0.6.dp,
-                            color = if (showVocalWaveform) p.accentPlay.copy(alpha = 0.55f) else p.borderHairline,
+                            color = p.accentPrimary.copy(alpha = 0.42f),
                             shape = StudioRoundedShape(12.dp)
                         )
                         .clickable {
-                            onToggleShowVocalWaveform(!showVocalWaveform)
-                            onInfoHint(s.pianoRollVocalWavePitch)
+                            onOpenChordGenerator()
+                            onInfoHint(s.pianoRollChordGenerator)
                         }
                         .padding(horizontal = 7.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Default.GraphicEq,
-                        contentDescription = s.pianoRollVocalWavePitch,
-                        tint = if (showVocalWaveform) p.accentPlay else p.textSecondary,
+                        imageVector = Icons.Default.AutoFixHigh,
+                        contentDescription = s.pianoRollChordGenerator,
+                        tint = p.accentPrimary,
                         modifier = Modifier.size(12.dp)
                     )
                     Text(
-                        text = s.pianoRollVocalWavePitch,
-                        color = if (showVocalWaveform) p.accentPlay else p.textSecondary,
+                        text = s.pianoRollChordGenerator,
+                        color = p.accentPrimary,
                         fontSize = 9.5.sp,
                         fontWeight = FontWeight.SemiBold,
-                        maxLines = 1
+                        maxLines = 1,
+                        softWrap = false,
+                        style = compactLabelStyle
                     )
                 }
-            }
 
-            // Chord / Rhythm Generator Pill
-            Row(
-                modifier = Modifier
-                    .height(24.dp)
-                    .clip(StudioRoundedShape(12.dp))
-                    .background(p.accentPrimary.copy(alpha = 0.16f))
-                    .border(
-                        width = 0.6.dp,
-                        color = p.accentPrimary.copy(alpha = 0.42f),
-                        shape = StudioRoundedShape(12.dp)
-                    )
-                    .clickable {
-                        onOpenChordGenerator()
-                        onInfoHint(s.pianoRollChordGenerator)
-                    }
-                    .padding(horizontal = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Default.AutoFixHigh,
-                    contentDescription = s.pianoRollChordGenerator,
-                    tint = p.accentPrimary,
-                    modifier = Modifier.size(12.dp)
-                )
-                Text(
-                    text = s.pianoRollChordGenerator,
-                    color = p.accentPrimary,
-                    fontSize = 9.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1
-                )
-            }
-
-            // Unified Morandi Cut / Copy / Paste Compact Capsule
-            val hasNoteSelection = selectedNoteIds.isNotEmpty()
-            val hasNoteClipboard = activeClipboard.isNotEmpty()
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .clip(StudioRoundedShape(13.dp))
-                    .background(p.bgSurface)
-                    .border(0.6.dp, p.borderHairline, StudioRoundedShape(13.dp))
-                    .padding(horizontal = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
                 IconToolButton(
-                    width = 22.dp,
-                    height = 20.dp,
-                    cornerRadius = 10.dp,
-                    onClick = { if (hasNoteSelection) cutSelectedNotes() }
+                    active = audition,
+                    activeColor = p.accentPlay.copy(alpha = 0.25f),
+                    activeContentColor = p.accentPlay,
+                    width = 24.dp,
+                    height = 24.dp,
+                    cornerRadius = 12.dp,
+                    onClick = { audition = !audition }
                 ) { fg ->
                     Icon(
-                        imageVector = Icons.Default.ContentCut,
-                        contentDescription = if (isZhUi) "剪切" else "Cut",
-                        tint = if (hasNoteSelection) p.accentPrimary else fg.copy(alpha = 0.35f),
-                        modifier = Modifier.size(12.dp)
+                        if (audition) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                        contentDescription = null,
+                        tint = fg,
+                        modifier = Modifier.size(14.dp)
                     )
                 }
-                IconToolButton(
-                    width = 22.dp,
-                    height = 20.dp,
-                    cornerRadius = 10.dp,
-                    onClick = { if (hasNoteSelection) copySelectedNotes() }
-                ) { fg ->
-                    Icon(
-                        imageVector = Icons.Default.ContentCopy,
-                        contentDescription = if (isZhUi) "复制" else "Copy",
-                        tint = if (hasNoteSelection) p.accentSecondary else fg.copy(alpha = 0.35f),
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-                IconToolButton(
-                    width = 22.dp,
-                    height = 20.dp,
-                    cornerRadius = 10.dp,
-                    onClick = { if (hasNoteClipboard) pasteNotesAtPlayhead() }
-                ) { fg ->
-                    Icon(
-                        imageVector = Icons.Default.ContentPaste,
-                        contentDescription = if (isZhUi) "粘贴" else "Paste",
-                        tint = if (hasNoteClipboard) p.accentPlay else fg.copy(alpha = 0.35f),
-                        modifier = Modifier.size(12.dp)
-                    )
-                }
-            }
 
-            Spacer(Modifier.width(4.dp))
-
-            // Unified H/V Zoom Sliders with Stepper Buttons matching ArrangementView
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .clip(StudioRoundedShape(13.dp))
-                    .background(p.bgSurface)
-                    .padding(horizontal = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(3.dp)
-            ) {
-                IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
-                    beatWidthDp = (beatWidthDp - 12f).coerceIn(32f, 180f)
-                }) { fg -> Icon(Icons.Default.ZoomOut, null, tint = fg, modifier = Modifier.size(13.dp)) }
-
-                StudioHorizontalSlider(
-                    value = beatWidthDp,
-                    valueRange = 32f..180f,
-                    accentColor = p.accentPrimary,
-                    onValueChange = { beatWidthDp = it },
-                    trackHeight = 5.dp,
-                    modifier = Modifier.width(68.dp)
-                )
-
-                IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
-                    beatWidthDp = (beatWidthDp + 12f).coerceIn(32f, 180f)
-                }) { fg -> Icon(Icons.Default.ZoomIn, null, tint = fg, modifier = Modifier.size(13.dp)) }
-
-                Box(modifier = Modifier.width(1.dp).height(12.dp).background(p.borderHairline))
-
-                IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
-                    rowHeightDpFloat = (rowHeightDpFloat - 2f).coerceIn(12f, 36f)
-                }) { fg -> Icon(Icons.Default.UnfoldLess, null, tint = fg, modifier = Modifier.size(13.dp)) }
-
-                StudioHorizontalSlider(
-                    value = rowHeightDpFloat,
-                    valueRange = 12f..36f,
-                    accentColor = p.accentSecondary,
-                    onValueChange = { rowHeightDpFloat = it },
-                    trackHeight = 5.dp,
-                    modifier = Modifier.width(68.dp)
-                )
-
-                IconToolButton(width = 20.dp, height = 20.dp, cornerRadius = 10.dp, onClick = {
-                    rowHeightDpFloat = (rowHeightDpFloat + 2f).coerceIn(12f, 36f)
-                }) { fg -> Icon(Icons.Default.UnfoldMore, null, tint = fg, modifier = Modifier.size(13.dp)) }
-            }
-
-            IconToolButton(
-                width = 24.dp,
-                height = 24.dp,
-                onClick = {
-                    beatWidthDp = 72f
-                    rowHeightDpFloat = if (foldMode == PianoFoldMode.ALL) 19f else 26f
-                    scope.launch {
-                        horizontalScroll.scrollTo(((clip.startBeat - 0.5).coerceAtLeast(0.0) * beatPx).toInt())
+                if (canDeleteSelected) {
+                    IconToolButton(
+                        width = 24.dp,
+                        height = 24.dp,
+                        onClick = {
+                            editStartCb()
+                            notesCallback(clip.notes.filterNot { it.id in selectedNoteIds })
+                            selectedNoteIds = emptySet()
+                        }
+                    ) { _ ->
+                        Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = s.menuDelete, tint = p.accentArm, modifier = Modifier.size(13.dp))
                     }
                 }
-            ) { fg ->
-                Icon(Icons.Default.FitScreen, contentDescription = s.fitView, tint = fg, modifier = Modifier.size(14.dp))
+            } else {
+                val editActive = hasNoteSelection || hasNoteClipboard
+                val editBg = if (editActive) p.accentPrimary.copy(alpha = 0.16f) else p.bgSurface
+                val editFg = if (editActive) p.accentPrimary else p.textSecondary
+                val editBorder = if (editActive) p.accentPrimary.copy(alpha = 0.45f) else p.borderHairline
+                Box {
+                    Row(
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                            .background(editBg)
+                            .border(0.6.dp, editBorder, StudioRoundedShape(StudioTokens.RadiusSm))
+                            .clickable { editActionsMenuOpen = true }
+                            .padding(start = 6.dp, end = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ContentCut,
+                            contentDescription = s.toolbarEditActionsMenu,
+                            tint = editFg,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = null,
+                            tint = editFg,
+                            modifier = Modifier.size(13.dp)
+                        )
+                    }
+                    StudioDropdownMenu(
+                        expanded = editActionsMenuOpen,
+                        onDismissRequest = { editActionsMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = s.toolbarEditActionsMenu,
+                                    color = p.textMuted,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = compactLabelStyle
+                                )
+                            },
+                            enabled = false,
+                            onClick = {}
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
+                            text = { Text(s.menuCut, color = if (hasNoteSelection) p.textPrimary else p.textMuted, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.ContentCut, null, tint = if (hasNoteSelection) p.accentPrimary else p.textMuted.copy(alpha = 0.4f), modifier = Modifier.size(16.dp)) },
+                            enabled = hasNoteSelection,
+                            onClick = {
+                                cutSelectedNotes()
+                                editActionsMenuOpen = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.menuCopy, color = if (hasNoteSelection) p.textPrimary else p.textMuted, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.ContentCopy, null, tint = if (hasNoteSelection) p.accentSecondary else p.textMuted.copy(alpha = 0.4f), modifier = Modifier.size(16.dp)) },
+                            enabled = hasNoteSelection,
+                            onClick = {
+                                copySelectedNotes()
+                                editActionsMenuOpen = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.menuPaste, color = if (hasNoteClipboard) p.textPrimary else p.textMuted, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.ContentPaste, null, tint = if (hasNoteClipboard) p.accentPlay else p.textMuted.copy(alpha = 0.4f), modifier = Modifier.size(16.dp)) },
+                            enabled = hasNoteClipboard,
+                            onClick = {
+                                pasteNotesAtPlayhead()
+                                editActionsMenuOpen = false
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhUi) "全选音符" else "Select All Notes", color = if (clip.notes.isNotEmpty()) p.textPrimary else p.textMuted, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.SelectAll, null, tint = if (clip.notes.isNotEmpty()) p.textSecondary else p.textMuted.copy(alpha = 0.4f), modifier = Modifier.size(16.dp)) },
+                            enabled = clip.notes.isNotEmpty(),
+                            onClick = {
+                                selectedNoteIds = clip.notes.map { it.id }.toSet()
+                                editActionsMenuOpen = false
+                            }
+                        )
+                        if (canDeleteSelected) {
+                            DropdownMenuItem(
+                                text = { Text(s.menuDelete, color = p.accentArm, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, style = compactLabelStyle) },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.Backspace, null, tint = p.accentArm, modifier = Modifier.size(15.dp)) },
+                                onClick = {
+                                    editStartCb()
+                                    notesCallback(clip.notes.filterNot { it.id in selectedNoteIds })
+                                    selectedNoteIds = emptySet()
+                                    editActionsMenuOpen = false
+                                }
+                            )
+                        }
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
+                            text = { Text(s.quantizeButton, color = p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.Straighten, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                editActionsMenuOpen = false
+                                showQuantizeDialog = true
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val hasNoteLyric = singleSelNote?.lyric?.takeIf { it.isNotBlank() }
+                                Text(
+                                    text = if (hasNoteLyric != null) "${if (isZhUi) "歌词" else "Lyrics"}: $hasNoteLyric" else if (isZhUi) "歌词编辑 (文A)" else "Lyrics (文A)",
+                                    color = p.accentVocal,
+                                    fontSize = 12.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = compactLabelStyle
+                                )
+                            },
+                            leadingIcon = {
+                                Text(
+                                    text = "文A",
+                                    color = p.accentVocal,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.Bold,
+                                    style = compactLabelStyle
+                                )
+                            },
+                            onClick = {
+                                editActionsMenuOpen = false
+                                openLyricDialog()
+                            }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(s.pianoRollChordGenerator, color = p.accentPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.AutoFixHigh, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                editActionsMenuOpen = false
+                                onOpenChordGenerator()
+                                onInfoHint(s.pianoRollChordGenerator)
+                            }
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
+                            text = { Text(s.ghostNotes, color = if (showGhostNotes) p.accentPrimary else p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.Layers, null, tint = if (showGhostNotes) p.accentPrimary else p.textSecondary, modifier = Modifier.size(16.dp)) },
+                            trailingIcon = if (showGhostNotes) {
+                                { Icon(Icons.Default.Check, null, tint = p.accentPrimary, modifier = Modifier.size(14.dp)) }
+                            } else null,
+                            onClick = {
+                                showGhostNotes = !showGhostNotes
+                                onInfoHint(s.ghostNotes)
+                            }
+                        )
+                        if (isVocalTrack) {
+                            DropdownMenuItem(
+                                text = { Text(s.pianoRollVocalWavePitch, color = if (showVocalWaveform) p.accentPlay else p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                                leadingIcon = { Icon(Icons.Default.GraphicEq, null, tint = if (showVocalWaveform) p.accentPlay else p.textSecondary, modifier = Modifier.size(16.dp)) },
+                                trailingIcon = if (showVocalWaveform) {
+                                    { Icon(Icons.Default.Check, null, tint = p.accentPlay, modifier = Modifier.size(14.dp)) }
+                                } else null,
+                                onClick = {
+                                    onToggleShowVocalWaveform(!showVocalWaveform)
+                                    onInfoHint(s.pianoRollVocalWavePitch)
+                                }
+                            )
+                        }
+                        DropdownMenuItem(
+                            text = { Text(if (isZhUi) "点击试听" else "Note Audition", color = if (audition) p.accentPlay else p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = {
+                                Icon(
+                                    if (audition) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
+                                    contentDescription = null,
+                                    tint = if (audition) p.accentPlay else p.textSecondary,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                            },
+                            trailingIcon = if (audition) {
+                                { Icon(Icons.Default.Check, null, tint = p.accentPlay, modifier = Modifier.size(14.dp)) }
+                            } else null,
+                            onClick = { audition = !audition }
+                        )
+                    }
+                }
             }
 
-            IconToolButton(
-                active = audition,
-                activeColor = p.accentPlay.copy(alpha = 0.25f),
-                activeContentColor = p.accentPlay,
-                width = 24.dp,
-                height = 24.dp,
-                cornerRadius = 12.dp,
-                onClick = { audition = !audition }
-            ) { fg ->
-                Icon(
-                    if (audition) Icons.AutoMirrored.Filled.VolumeUp else Icons.AutoMirrored.Filled.VolumeOff,
-                    contentDescription = null,
-                    tint = fg,
-                    modifier = Modifier.size(14.dp)
-                )
-            }
+            // 5. Zoom & View group — expanded >= 420dp, compact dropdown < 420dp
+            if (expandZoomView) {
+                Row(
+                    modifier = Modifier
+                        .height(28.dp)
+                        .clip(StudioRoundedShape(13.dp))
+                        .background(p.bgSurface)
+                        .padding(horizontal = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    IconToolButton(width = 26.dp, height = 24.dp, cornerRadius = StudioTokens.RadiusSm, onClick = {
+                        beatWidthDp = (beatWidthDp - 12f).coerceIn(32f, 180f)
+                    }) { fg -> Icon(Icons.Default.ZoomOut, null, tint = fg, modifier = Modifier.size(13.dp)) }
 
-            if (selectedNoteIds.isNotEmpty() && mode != PianoRollMode.ENVELOPE && mode != PianoRollMode.HAND) {
+                    StudioHorizontalSlider(
+                        value = beatWidthDp,
+                        valueRange = 32f..180f,
+                        accentColor = p.accentPrimary,
+                        onValueChange = { beatWidthDp = it },
+                        trackHeight = 5.dp,
+                        modifier = Modifier.width(68.dp)
+                    )
+
+                    IconToolButton(width = 26.dp, height = 24.dp, cornerRadius = StudioTokens.RadiusSm, onClick = {
+                        beatWidthDp = (beatWidthDp + 12f).coerceIn(32f, 180f)
+                    }) { fg -> Icon(Icons.Default.ZoomIn, null, tint = fg, modifier = Modifier.size(13.dp)) }
+
+                    Box(modifier = Modifier.width(1.dp).height(12.dp).background(p.borderHairline))
+
+                    IconToolButton(width = 26.dp, height = 24.dp, cornerRadius = StudioTokens.RadiusSm, onClick = {
+                        rowHeightDpFloat = (rowHeightDpFloat - 2f).coerceIn(12f, 36f)
+                    }) { fg -> Icon(Icons.Default.UnfoldLess, null, tint = fg, modifier = Modifier.size(13.dp)) }
+
+                    StudioHorizontalSlider(
+                        value = rowHeightDpFloat,
+                        valueRange = 12f..36f,
+                        accentColor = p.accentSecondary,
+                        onValueChange = { rowHeightDpFloat = it },
+                        trackHeight = 5.dp,
+                        modifier = Modifier.width(68.dp)
+                    )
+
+                    IconToolButton(width = 26.dp, height = 24.dp, cornerRadius = StudioTokens.RadiusSm, onClick = {
+                        rowHeightDpFloat = (rowHeightDpFloat + 2f).coerceIn(12f, 36f)
+                    }) { fg -> Icon(Icons.Default.UnfoldMore, null, tint = fg, modifier = Modifier.size(13.dp)) }
+                }
+
                 IconToolButton(
                     width = 24.dp,
                     height = 24.dp,
-                    onClick = {
-                        editStartCb()
-                        notesCallback(clip.notes.filterNot { it.id in selectedNoteIds })
-                        selectedNoteIds = emptySet()
+                    onClick = fitPianoRollView
+                ) { fg ->
+                    Icon(Icons.Default.FitScreen, contentDescription = s.fitView, tint = fg, modifier = Modifier.size(14.dp))
+                }
+            } else {
+                Box {
+                    Row(
+                        modifier = Modifier
+                            .height(26.dp)
+                            .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                            .background(p.bgSurface)
+                            .border(0.6.dp, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusSm))
+                            .clickable { zoomViewMenuOpen = true }
+                            .padding(start = 6.dp, end = 3.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.ZoomIn,
+                            contentDescription = s.toolbarZoomViewMenu,
+                            tint = p.textSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Icon(
+                            Icons.Default.ArrowDropDown,
+                            contentDescription = null,
+                            tint = p.textSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
                     }
-                ) { _ ->
-                    Icon(Icons.AutoMirrored.Filled.Backspace, contentDescription = null, tint = p.accentArm, modifier = Modifier.size(13.dp))
+                    StudioDropdownMenu(
+                        expanded = zoomViewMenuOpen,
+                        onDismissRequest = { zoomViewMenuOpen = false }
+                    ) {
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    text = s.toolbarZoomViewMenu,
+                                    color = p.textMuted,
+                                    fontSize = 10.5.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    style = compactLabelStyle
+                                )
+                            },
+                            enabled = false,
+                            onClick = {}
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
+                            text = { Text(if (isZhUi) "水平放大 (${beatWidthDp.roundToInt()} dp)" else "Zoom In (${beatWidthDp.roundToInt()} dp)", color = p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.ZoomIn, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            onClick = { beatWidthDp = (beatWidthDp + 12f).coerceIn(32f, 180f) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhUi) "水平缩小 (${beatWidthDp.roundToInt()} dp)" else "Zoom Out (${beatWidthDp.roundToInt()} dp)", color = p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.ZoomOut, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            onClick = { beatWidthDp = (beatWidthDp - 12f).coerceIn(32f, 180f) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhUi) "琴键放大 (${rowHeightDpFloat.roundToInt()} dp)" else "Key Height + (${rowHeightDpFloat.roundToInt()} dp)", color = p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.UnfoldMore, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                            onClick = { rowHeightDpFloat = (rowHeightDpFloat + 2f).coerceIn(12f, 36f) }
+                        )
+                        DropdownMenuItem(
+                            text = { Text(if (isZhUi) "琴键缩小 (${rowHeightDpFloat.roundToInt()} dp)" else "Key Height − (${rowHeightDpFloat.roundToInt()} dp)", color = p.textPrimary, fontSize = 12.sp, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.UnfoldLess, null, tint = p.accentSecondary, modifier = Modifier.size(16.dp)) },
+                            onClick = { rowHeightDpFloat = (rowHeightDpFloat - 2f).coerceIn(12f, 36f) }
+                        )
+                        HorizontalDivider(color = p.borderHairline)
+                        DropdownMenuItem(
+                            text = { Text(s.fitView, color = p.accentPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold, style = compactLabelStyle) },
+                            leadingIcon = { Icon(Icons.Default.FitScreen, null, tint = p.accentPrimary, modifier = Modifier.size(16.dp)) },
+                            onClick = {
+                                fitPianoRollView()
+                                zoomViewMenuOpen = false
+                            }
+                        )
+                    }
                 }
             }
         }
@@ -1843,7 +2328,7 @@ fun PianoRollEditor(
                                 val h = size.height
                                 if (w <= 0f || h <= 0f) return@Canvas
 
-                                val borderCol = Color(0xFF1A1A20).copy(alpha = 0.35f)
+                                val borderCol = p.borderHairline.copy(alpha = if (p.isLight) 0.55f else 0.45f)
                                 val borderStroke = 0.4.dp.toPx()
 
                                 // Key backgrounds & horizontal borders
@@ -1852,7 +2337,7 @@ fun PianoRollEditor(
                                     val black = isBlackPitch(pitch)
                                     val topY = rowIdx * rowPx
                                     drawRect(
-                                        color = if (black) Color(0xFF26262C) else Color(0xFFEAECEF),
+                                        color = if (black) (if (p.isLight) Color(0xFF3A3C46) else Color(0xFF26262C)) else (if (p.isLight) p.bgElevated else Color(0xFFEAECEF)),
                                         topLeft = Offset(0f, topY),
                                         size = Size(w, rowPx)
                                     )
@@ -1930,9 +2415,9 @@ fun PianoRollEditor(
                                 val fm = keyAxisLabelPaint.fontMetrics
                                 val textCenterOffset = -(fm.ascent + fm.descent) * 0.5f
                                 val labelX = w - 4.dp.toPx()
-                                val whiteTextArgb = Color.White.toArgb()
+                                val whiteTextArgb = computeContrastingOnAccent(clipColor).toArgb()
                                 val lightTextArgb = Color(0xFFE5E7EB).toArgb()
-                                val darkTextArgb = Color(0xFF14161D).toArgb()
+                                val darkTextArgb = (if (p.isLight) p.textPrimary else Color(0xFF14161D)).toArgb()
                                 for (rowIdx in visiblePitches.indices) {
                                     val pitch = visiblePitches[rowIdx]
                                     val isC = (pitch % 12 == 0)
@@ -1982,14 +2467,14 @@ fun PianoRollEditor(
                                 val h = size.height
                                 if (w <= 0f || h <= 0f) return@Canvas
 
-                                val borderCol = Color(0xFF1A1A20).copy(alpha = 0.35f)
+                                val borderCol = p.borderHairline.copy(alpha = if (p.isLight) 0.55f else 0.45f)
                                 val borderStroke = 0.4.dp.toPx()
                                 val pressedPitch = pressedAxisPitch
                                 val labelX = w - 4.dp.toPx()
                                 val labelSizePx = (if (rowHeightDpFloat >= 16f) 8.5.sp else 7.sp).toPx()
-                                val whiteTextArgb = Color.White.toArgb()
+                                val whiteTextArgb = computeContrastingOnAccent(clipColor).toArgb()
                                 val lightTextArgb = Color(0xFFE5E7EB).toArgb()
-                                val darkTextArgb = Color(0xFF14161D).toArgb()
+                                val darkTextArgb = (if (p.isLight) p.textPrimary else Color(0xFF14161D)).toArgb()
 
                                 keyAxisLabelPaint.textSize = labelSizePx
 
@@ -2005,8 +2490,8 @@ fun PianoRollEditor(
                                     drawRect(
                                         color = when {
                                             isPressed -> clipColor.copy(alpha = 0.88f)
-                                            black -> Color(0xFF26262C)
-                                            else -> Color(0xFFEAECEF)
+                                            black -> if (p.isLight) Color(0xFF3A3C46) else Color(0xFF26262C)
+                                            else -> if (p.isLight) p.bgElevated else Color(0xFFEAECEF)
                                         },
                                         topLeft = Offset(0f, topY),
                                         size = Size(w, rowPx)
@@ -2934,9 +3419,9 @@ fun PianoRollEditor(
                                     val pitch = visiblePitches[r]
                                     val y = r * rowPx
                                     val rowBg = if (isBlackPitch(pitch)) {
-                                        if (p.isLight) p.bgDeepest.copy(alpha = 0.65f) else p.bgDeepest
+                                        if (p.isLight) Color.Black.copy(alpha = 0.045f) else Color.Black.copy(alpha = 0.20f)
                                     } else {
-                                        p.bgCanvas
+                                        Color.Transparent
                                     }
                                     drawRect(rowBg, Offset(0f, y), Size(size.width, rowPx))
                                     drawLine(p.gridSubLine, Offset(0f, y), Offset(size.width, y), strokeWidth = 0.5f)
@@ -3049,7 +3534,7 @@ fun PianoRollEditor(
                                     }
                                     fillPath.close()
 
-                                    val waveTint = Color(0xFFD492B4L)
+                                    val waveTint = p.accentVocal
                                     drawLine(
                                         color = waveTint.copy(alpha = 0.14f),
                                         start = Offset(activeStartX, waveCenterY),
@@ -3265,7 +3750,7 @@ fun PianoRollEditor(
                                             val px = ((clip.startBeat + pt.beat) * beatPx).toFloat()
                                             val actualP = basePitchAtBeat(clip.notes, pt.beat) + (pt.value - 0.5f) * 24f
                                             val py = pitchFloatToCanvasY(actualP, visiblePitches, rowPx)
-                                            drawCircle(Color(0xFF14161D), radius = nodeR + 1.4.dp.toPx(), center = Offset(px, py))
+                                            drawCircle(p.bgCanvas, radius = nodeR + 1.4.dp.toPx(), center = Offset(px, py))
                                             drawCircle(p.accentPlay, radius = nodeR, center = Offset(px, py))
                                             if (envSubMode == EnvelopeSubMode.POINTS) {
                                                 drawCircle(Color.White, radius = nodeR * 0.42f, center = Offset(px, py))
@@ -3277,7 +3762,7 @@ fun PianoRollEditor(
                                         val usableH = (viewportHeightPx - envPad * 2f).coerceAtLeast(24f)
                                         val bottomY = topY + usableH
                                         fun valToY(v: Float) = topY + (1f - v.coerceIn(0f, 1f)) * usableH
-                                        val curveCol = if (selectedEnvParam in vocalOnlyEnvParams) Color(0xFFD492B4L) else p.accentPlay
+                                        val curveCol = if (selectedEnvParam in vocalOnlyEnvParams) p.accentVocal else p.accentPlay
 
                                         // Reference 0%, 50%, 100% dashed/hairline guides across active clip
                                         for (ref in listOf(0f, 0.5f, 1f)) {
@@ -3348,7 +3833,7 @@ fun PianoRollEditor(
                                             for (pt in sortedPts) {
                                                 val px = ((clip.startBeat + pt.beat) * beatPx).toFloat()
                                                 val py = valToY(pt.value)
-                                                drawCircle(Color(0xFF14161D), radius = nodeR + 1.4.dp.toPx(), center = Offset(px, py))
+                                                drawCircle(p.bgCanvas, radius = nodeR + 1.4.dp.toPx(), center = Offset(px, py))
                                                 drawCircle(curveCol, radius = nodeR, center = Offset(px, py))
                                                 if (envSubMode == EnvelopeSubMode.POINTS) {
                                                     drawCircle(Color.White, radius = nodeR * 0.42f, center = Offset(px, py))
@@ -3451,7 +3936,7 @@ fun PianoRollEditor(
                                         text = {
                                             Text(
                                                 text = if (isZhUi) "编辑单音符歌词 ($noteTitle)" else "Edit Note Lyric ($noteTitle)",
-                                                color = Color(0xFFD492B4L),
+                                                color = p.accentVocal,
                                                 fontSize = 12.sp,
                                                 fontWeight = FontWeight.SemiBold
                                             )
@@ -3602,7 +4087,7 @@ fun PianoRollEditor(
                                 section = if (isVocalParam) (if (isZhUi) "歌声参数" else "Vocal")
                                 else (if (isZhUi) "片段包络" else "Clip envelope"),
                                 hasPoints = clip.envelopes.any { it.param == param && it.points.isNotEmpty() },
-                                accent = if (isVocalParam) Color(0xFFD492B4L) else p.accentPlay
+                                accent = if (isVocalParam) p.accentVocal else p.accentPlay
                             )
                         } + deviceParamChoices,
                         onPickParam = { c ->
@@ -3666,7 +4151,7 @@ fun PianoRollEditor(
                     }
                     val latestBottomEnvPoints by rememberUpdatedState(bottomEnvPoints)
                     val bottomDeviceLabel = bottomDevice?.let { d -> deviceParamChoices.firstOrNull { it.id == "dev:${d.first}:${d.second}" }?.label }
-                    val vocalLaneColor = Color(0xFFD492B4L)
+                    val vocalLaneColor = p.accentVocal
                     val laneAccentColor = when {
                         bottomLaneEnvParam == null -> clipColor
                         bottomLaneEnvParam in vocalOnlyEnvParams -> vocalLaneColor
@@ -4344,7 +4829,7 @@ fun PianoRollEditor(
                             )
                         },
                         colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color(0xFFD492B4L),
+                            focusedBorderColor = p.accentVocal,
                             unfocusedBorderColor = p.borderHairline,
                             focusedTextColor = p.textPrimary,
                             unfocusedTextColor = p.textPrimary
@@ -4397,7 +4882,7 @@ fun PianoRollEditor(
                     showLyricDialog = false
                     lyricDialogSingleNoteId = null
                 }) {
-                    Text(s.confirm, color = Color(0xFFD492B4L), fontWeight = FontWeight.SemiBold)
+                    Text(s.confirm, color = p.accentVocal, fontWeight = FontWeight.SemiBold)
                 }
             }
         )

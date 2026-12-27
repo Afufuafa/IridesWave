@@ -24,11 +24,48 @@ import androidx.compose.ui.unit.dp
 import com.irideswave.model.AccentPreset
 import com.irideswave.model.DawSettingsModel
 import com.irideswave.model.SurfaceSkin
+import kotlin.math.abs
+import kotlin.math.max
+import kotlin.math.min
+
+/**
+ * Global IridesWave Studio design tokens for consistent borders, corner radii,
+ * compact spacing, dockable workspace chrome, and touch targets.
+ */
+object StudioTokens {
+    // Border thicknesses
+    val BorderHairline: Dp = 0.5.dp
+    val BorderSubtle: Dp = 0.75.dp
+    val BorderFocus: Dp = 1.dp
+
+    // 4-step corner radius scale
+    val RadiusXs: Dp = 4.dp
+    val RadiusSm: Dp = 6.dp
+    val RadiusMd: Dp = 10.dp
+    val RadiusLg: Dp = 16.dp
+
+    // Compact studio spacing scale
+    val SpaceXxs: Dp = 2.dp
+    val SpaceXs: Dp = 4.dp
+    val SpaceSm: Dp = 6.dp
+    val SpaceMd: Dp = 8.dp
+    val SpaceLg: Dp = 12.dp
+
+    // Dockable workspace & top toolbar geometry
+    val DockHeaderHeight: Dp = 26.dp
+    val DockTabHeight: Dp = 20.dp
+    val DockRailWidth: Dp = 30.dp
+    val DockSplitterGap: Dp = 5.dp
+    val TopBarHeight: Dp = 32.dp
+    val SubToolbarHeight: Dp = 28.dp
+    val MinTouchHeight: Dp = 28.dp
+}
 
 /**
  * ReveriePaint-inspired Morandi Liquid-Glass Studio Design Tokens.
  * Supports 7 studio skins, Android 12+ Material You Monet dynamic wallpaper color,
- * custom accent colors, liquid-glass opacity, corner roundness scaling, and surface contrast.
+ * custom primary/secondary accent colors, free surface tint hue/strength/warmth/brightness,
+ * accent saturation, liquid-glass opacity, corner roundness scaling, and surface contrast.
  */
 @Immutable
 data class StudioPalette(
@@ -57,19 +94,32 @@ data class StudioPalette(
     val accentArm: Color,
     val accentSolo: Color,
     val playheadLine: Color,
+    val accentVocal: Color = if (isLight) Color(0xFFB85678) else Color(0xFFD684A2),
+    val accentFavorite: Color = if (isLight) Color(0xFFC48B28) else Color(0xFFE5B567),
+    val accentPluginClap: Color = if (isLight) Color(0xFF3E7E9C) else Color(0xFF69A8C4),
+    val accentPluginAap: Color = if (isLight) Color(0xFF5A6CB0) else Color(0xFF8C9BD6),
+    val accentLanBridge: Color = if (isLight) Color(0xFFB87930) else Color(0xFFDCA05C),
+    val accentNeural: Color = if (isLight) Color(0xFF745EB0) else Color(0xFFA892DC),
+    val accentSynth: Color = if (isLight) Color(0xFF3A8B80) else Color(0xFF68B6AB),
+    val accentFx: Color = if (isLight) Color(0xFF4C72AA) else Color(0xFF7FA2D4),
+    val surfaceOverlay: Color = if (isLight) bgDeepest.copy(alpha = 0.90f) else Color(0xE00C0E13),
     val glassOpacity: Float = 0.88f,
+    val paneGlassOpacity: Float = 0.84f,
+    val paneGlassBlurDp: Float = 16f,
     val cornerRadiusScale: Float = 1.0f,
     val surfaceContrast: Float = 1.0f,
     val bgFloating: Color = bgElevated.copy(alpha = glassOpacity),
     val glassBorder: Color = borderSubtle,
-    val isMonetActive: Boolean = false
+    val isMonetActive: Boolean = false,
+    val glassSheenStrength: Float = ((1.0f - glassOpacity.coerceIn(0.55f, 1.0f)) / 0.45f).coerceIn(0f, 1f),
+    val glassGlowIntensity: Float = 0.38f
 )
 
 /**
  * Scales a base corner radius by the user's configured [StudioPalette.cornerRadiusScale].
  */
 fun StudioPalette.scaledRadius(baseDp: Dp): Dp =
-    (baseDp.value * cornerRadiusScale.coerceIn(0.40f, 1.40f)).dp
+    (baseDp.value * cornerRadiusScale.coerceIn(0.0f, 1.50f)).dp
 
 fun StudioPalette.roundedShape(baseDp: Dp): RoundedCornerShape =
     RoundedCornerShape(scaledRadius(baseDp))
@@ -99,11 +149,41 @@ fun StudioRoundedShape(
 ): RoundedCornerShape = LocalStudioPalette.current.roundedShape(topStart, topEnd, bottomEnd, bottomStart)
 
 /**
- * Computes a contrast-adjusted specular highlight alpha for directional glass rims.
+ * Computes a contrast- and sheen-adjusted specular highlight alpha for directional glass rims.
  */
 fun StudioPalette.glassBorderHighlightAlpha(): Float {
-    val base = if (isLight) 0.72f else 0.22f
-    return (base * surfaceContrast.coerceIn(0.80f, 1.25f)).coerceIn(0.08f, 0.96f)
+    val contrast = surfaceContrast.coerceIn(0.60f, 1.50f)
+    val sheenBoost = 0.85f + glassSheenStrength.coerceIn(0f, 1f) * 0.25f
+    return if (isLight) {
+        (0.50f * contrast * sheenBoost).coerceIn(0.24f, 0.68f)
+    } else {
+        (0.14f * contrast * sheenBoost).coerceIn(0.08f, 0.22f)
+    }
+}
+
+/**
+ * Optical tint alpha used by the AGSL Liquid Glass shader and its API 29-32 fallbacks.
+ * Tuned for creamy high-readability frosted glass: every surface stays opaque enough
+ * that foreground text/controls remain effortlessly legible even at 55% glass opacity.
+ */
+fun StudioPalette.liquidGlassTintAlpha(isFloatingCapsule: Boolean = false): Float {
+    val sheen = glassSheenStrength.coerceIn(0f, 1f)
+    if (sheen <= 0.01f) return 1.0f
+    return if (isFloatingCapsule) {
+        if (isLight) (0.62f + (1f - sheen) * 0.34f).coerceIn(0.58f, 0.96f)
+        else (0.58f + (1f - sheen) * 0.36f).coerceIn(0.54f, 0.94f)
+    } else {
+        if (isLight) (0.72f + (1f - sheen) * 0.26f).coerceIn(0.68f, 1.00f)
+        else (0.68f + (1f - sheen) * 0.30f).coerceIn(0.64f, 1.00f)
+    }
+}
+
+/**
+ * Vibrancy saturation boost applied to pixels sampled behind Liquid Glass surfaces.
+ */
+fun StudioPalette.liquidGlassVibrancy(): Float {
+    val sheen = glassSheenStrength.coerceIn(0f, 1f)
+    return 1.0f + (if (isLight) 0.26f else 0.34f) * sheen
 }
 
 /**
@@ -133,8 +213,181 @@ fun extractMonetPreviewSwatches(scheme: ColorScheme): List<Color> = listOf(
     scheme.surfaceContainerHigh
 )
 
-private fun computeContrastingOnAccent(accent: Color): Color =
-    if (accent.luminance() > 0.48f) Color(0xFF14161D) else Color(0xFFFDFDFF)
+/**
+ * Computes the highest-contrast foreground ink color for any accent or active toggle surface
+ * using WCAG relative luminance contrast comparison.
+ */
+fun computeContrastingOnAccent(bg: Color): Color {
+    val bgLum = bg.luminance()
+    val darkFg = Color(0xFF14161D)
+    val lightFg = Color(0xFFFDFDFF)
+    val darkLum = darkFg.luminance()
+    val lightLum = lightFg.luminance()
+    val darkContrast = (max(bgLum, darkLum) + 0.05f) / (min(bgLum, darkLum) + 0.05f)
+    val lightContrast = (max(bgLum, lightLum) + 0.05f) / (min(bgLum, lightLum) + 0.05f)
+    return if (darkContrast >= lightContrast) darkFg else lightFg
+}
+
+private fun contrastRatio(a: Color, b: Color): Float {
+    val la = a.luminance()
+    val lb = b.luminance()
+    return (max(la, lb) + 0.05f) / (min(la, lb) + 0.05f)
+}
+
+/**
+ * Pure Kotlin HSL representation for artifact-free surface tinting, warmth, brightness,
+ * and accent saturation scaling.
+ */
+private data class HslColor(val h: Float, val s: Float, val l: Float, val a: Float = 1f)
+
+private fun normalizeHue(h: Float): Float = ((h % 360f) + 360f) % 360f
+
+private fun Color.toHsl(): HslColor {
+    val r = red.coerceIn(0f, 1f)
+    val g = green.coerceIn(0f, 1f)
+    val b = blue.coerceIn(0f, 1f)
+    val cMax = max(r, max(g, b))
+    val cMin = min(r, min(g, b))
+    val delta = cMax - cMin
+    val l = (cMax + cMin) * 0.5f
+    if (delta <= 1e-5f) {
+        return HslColor(h = 0f, s = 0f, l = l, a = alpha)
+    }
+    val s = (delta / (1f - abs(2f * l - 1f))).coerceIn(0f, 1f)
+    val hRaw = when (cMax) {
+        r -> ((g - b) / delta) % 6f
+        g -> ((b - r) / delta) + 2f
+        else -> ((r - g) / delta) + 4f
+    }
+    return HslColor(h = normalizeHue(hRaw * 60f), s = s, l = l, a = alpha)
+}
+
+private fun hslToColor(h: Float, s: Float, l: Float, a: Float = 1f): Color {
+    val hh = normalizeHue(h)
+    val ss = s.coerceIn(0f, 1f)
+    val ll = l.coerceIn(0f, 1f)
+    val c = (1f - abs(2f * ll - 1f)) * ss
+    val x = c * (1f - abs(((hh / 60f) % 2f) - 1f))
+    val m = ll - c * 0.5f
+    val (r1, g1, b1) = when {
+        hh < 60f -> Triple(c, x, 0f)
+        hh < 120f -> Triple(x, c, 0f)
+        hh < 180f -> Triple(0f, c, x)
+        hh < 240f -> Triple(0f, x, c)
+        hh < 300f -> Triple(x, 0f, c)
+        else -> Triple(c, 0f, x)
+    }
+    return Color(
+        red = (r1 + m).coerceIn(0f, 1f),
+        green = (g1 + m).coerceIn(0f, 1f),
+        blue = (b1 + m).coerceIn(0f, 1f),
+        alpha = a.coerceIn(0f, 1f)
+    )
+}
+
+private fun scaleSaturation(color: Color, factor: Float): Color {
+    if (abs(factor - 1.0f) < 0.005f) return color
+    val hsl = color.toHsl()
+    return hslToColor(hsl.h, (hsl.s * factor).coerceIn(0f, 1f), hsl.l, hsl.a)
+}
+
+private fun shiftSurfaceLightness(
+    color: Color,
+    isLight: Boolean,
+    brightness: Float,
+    negScale: Float,
+    posScale: Float,
+    minL: Float,
+    maxL: Float
+): Color {
+    if (abs(brightness) < 0.002f) return color
+    val hsl = color.toHsl()
+    val delta = if (brightness < 0f) brightness * negScale else brightness * posScale
+    val targetL = (hsl.l + delta).coerceIn(minL, maxL)
+    return hslToColor(hsl.h, hsl.s, targetL, hsl.a)
+}
+
+private fun applyWarmthCast(
+    color: Color,
+    isLight: Boolean,
+    warmth: Float,
+    strengthScale: Float = 1.0f
+): Color {
+    val w = warmth.coerceIn(-1f, 1f)
+    val mag = abs(w)
+    if (mag < 0.005f) return color
+    val hsl = color.toHsl()
+    val hue = if (w < 0f) {
+        if (isLight) 214f else 216f
+    } else {
+        if (isLight) 36f else 30f
+    }
+    val targetSat = if (isLight) {
+        if (w < 0f) 0.16f else 0.20f
+    } else {
+        0.22f
+    }
+    val blend = (mag * strengthScale * (if (isLight) 0.62f else 0.68f)).coerceIn(0f, 0.85f)
+    val cast = hslToColor(hue, targetSat.coerceAtLeast(hsl.s * 0.65f), hsl.l, hsl.a)
+    return lerp(color, cast, blend)
+}
+
+private fun applyHueTint(
+    color: Color,
+    tintHue: Float,
+    tintStrength: Float,
+    maxSat: Float
+): Color {
+    if (tintHue < 0f || tintStrength <= 0.001f) return color
+    val t = tintStrength.coerceIn(0f, 1f)
+    val hsl = color.toHsl()
+    val tinted = hslToColor(tintHue, maxSat.coerceIn(0f, 1f), hsl.l, hsl.a)
+    return lerp(color, tinted, t)
+}
+
+private fun tintBorderPreservingAlpha(
+    border: Color,
+    isLight: Boolean,
+    warmth: Float,
+    tintHue: Float,
+    tintStrength: Float
+): Color {
+    val origAlpha = border.alpha
+    var rgb = if (isLight) {
+        if (abs(warmth) >= 0.005f) {
+            applyWarmthCast(border.copy(alpha = 1f), isLight = true, warmth = warmth, strengthScale = 0.8f)
+        } else border.copy(alpha = 1f)
+    } else {
+        if (abs(warmth) >= 0.005f) {
+            applyWarmthCast(border.copy(alpha = 1f), isLight = false, warmth = warmth, strengthScale = 0.8f)
+        } else border.copy(alpha = 1f)
+    }
+    if (tintHue >= 0f && tintStrength > 0.001f) {
+        val l = if (isLight) 0.25f else 0.82f
+        val maxSat = if (isLight) 0.34f else 0.42f
+        rgb = lerp(rgb, hslToColor(tintHue, maxSat, l, 1f), (tintStrength * 0.72f).coerceIn(0f, 0.85f))
+    }
+    return rgb.copy(alpha = origAlpha)
+}
+
+private fun ensureTextContrast(
+    text: Color,
+    bgCanvas: Color,
+    bgPanel: Color,
+    isLight: Boolean,
+    minRatio: Float
+): Color {
+    val worst = min(contrastRatio(text, bgCanvas), contrastRatio(text, bgPanel))
+    if (worst >= minRatio) return text
+    val anchor = if (isLight) Color(0xFF14161D) else Color(0xFFFDFDFF)
+    for (step in 1..10) {
+        val candidate = lerp(text, anchor, step * 0.1f)
+        if (min(contrastRatio(candidate, bgCanvas), contrastRatio(candidate, bgPanel)) >= minRatio) {
+            return candidate
+        }
+    }
+    return anchor
+}
 
 private fun deriveHarmoniousSecondaryAccent(primary: Color, isLight: Boolean): Color {
     return if (isLight) {
@@ -152,17 +405,23 @@ private fun adjustTonalSeparation(
     color: Color,
     anchor: Color,
     isLight: Boolean,
-    contrast: Float
+    contrast: Float,
+    boostCap: Float = 0.22f
 ): Color {
     val delta = contrast - 1.0f
-    if (kotlin.math.abs(delta) < 0.005f) return color
+    if (abs(delta) < 0.005f) return color
     return if (delta > 0f) {
-        // Increase separation away from canvas backdrop
-        val target = if (isLight) Color.White else Color(0xFF454754)
-        lerp(color, target, (delta * 0.28f).coerceIn(0f, 0.14f))
+        val step = (delta * (boostCap / 0.50f)).coerceIn(0f, boostCap)
+        if (isLight) {
+            lerp(color, Color.White, step)
+        } else {
+            val hsl = color.toHsl()
+            val liftedL = (hsl.l + step * 0.62f).coerceIn(0f, 0.42f)
+            hslToColor(hsl.h, (hsl.s * 0.96f).coerceIn(0f, 1f), liftedL, hsl.a)
+        }
     } else {
-        // Soften contrast slightly toward canvas backdrop
-        lerp(color, anchor, (-delta * 0.45f).coerceIn(0f, 0.16f))
+        // Soften contrast gently toward canvas backdrop for a calm minimal look
+        lerp(color, anchor, (-delta * 0.95f).coerceIn(0f, 0.38f))
     }
 }
 
@@ -170,41 +429,192 @@ private fun applySurfaceTuning(
     base: StudioPalette,
     glassOpacity: Float,
     cornerRadiusScale: Float,
-    surfaceContrast: Float
+    surfaceContrast: Float,
+    surfaceTintHue: Float = -1f,
+    surfaceTintStrength: Float = 0.0f,
+    surfaceWarmth: Float = 0.0f,
+    surfaceBrightness: Float = 0.0f,
+    accentSaturation: Float = 1.0f,
+    paneGlassOpacity: Float = 0.84f,
+    paneGlassBlurDp: Float = 16f,
+    glassGlowIntensity: Float = 0.38f
 ): StudioPalette {
     val glass = glassOpacity.coerceIn(0.55f, 1.0f)
-    val radius = cornerRadiusScale.coerceIn(0.40f, 1.40f)
-    val contrast = surfaceContrast.coerceIn(0.80f, 1.25f)
+    val paneOpacity = paneGlassOpacity.coerceIn(0.25f, 1.0f)
+    val paneBlur = paneGlassBlurDp.coerceIn(0f, 32f)
+    val glow = glassGlowIntensity.coerceIn(0.0f, 1.0f)
+    val radius = cornerRadiusScale.coerceIn(0.0f, 1.50f)
+    val contrast = surfaceContrast.coerceIn(0.60f, 1.50f)
+    val tintHue = if (!surfaceTintHue.isFinite() || surfaceTintHue < 0f) -1f else normalizeHue(surfaceTintHue)
+    val tintStrength = surfaceTintStrength.coerceIn(0f, 1.0f)
+    val warmth = surfaceWarmth.coerceIn(-1.0f, 1.0f)
+    val brightness = surfaceBrightness.coerceIn(-0.25f, 0.25f)
+    val satScale = accentSaturation.coerceIn(0.35f, 1.45f)
+    val isLight = base.isLight
+
+    fun tuneSurfaceColor(
+        c: Color,
+        negScale: Float,
+        posScale: Float,
+        minL: Float,
+        maxL: Float,
+        tintMaxSat: Float
+    ): Color {
+        var out = shiftSurfaceLightness(c, isLight, brightness, negScale, posScale, minL, maxL)
+        out = applyWarmthCast(out, isLight, warmth)
+        out = applyHueTint(out, tintHue, tintStrength, tintMaxSat)
+        return out
+    }
+
+    val deepMaxSat = if (isLight) 0.26f else 0.30f
+    val canvasMaxSat = if (isLight) 0.24f else 0.34f
+    val panelMaxSat = if (isLight) 0.16f else 0.35f
+    val elevatedMaxSat = if (isLight) 0.12f else 0.36f
+    val surfaceMaxSat = if (isLight) 0.26f else 0.38f
+
+    val baseDeepest = if (isLight) {
+        tuneSurfaceColor(base.bgDeepest, negScale = 0.42f, posScale = 0.26f, minL = 0.56f, maxL = 0.93f, tintMaxSat = deepMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgDeepest, negScale = 0.44f, posScale = 0.34f, minL = 0.00f, maxL = 0.85f, tintMaxSat = deepMaxSat)
+    }
+    val baseCanvas = if (isLight) {
+        tuneSurfaceColor(base.bgCanvas, negScale = 0.42f, posScale = 0.28f, minL = 0.60f, maxL = 0.96f, tintMaxSat = canvasMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgCanvas, negScale = 0.40f, posScale = 0.34f, minL = 0.004f, maxL = 0.86f, tintMaxSat = canvasMaxSat)
+    }
+    val baseCanvasAlt = if (isLight) {
+        tuneSurfaceColor(base.bgCanvasAlt, negScale = 0.42f, posScale = 0.26f, minL = 0.57f, maxL = 0.94f, tintMaxSat = canvasMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgCanvasAlt, negScale = 0.36f, posScale = 0.34f, minL = 0.022f, maxL = 0.87f, tintMaxSat = canvasMaxSat)
+    }
+    val basePanel = if (isLight) {
+        tuneSurfaceColor(base.bgPanel, negScale = 0.40f, posScale = 0.28f, minL = 0.66f, maxL = 0.99f, tintMaxSat = panelMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgPanel, negScale = 0.32f, posScale = 0.34f, minL = 0.042f, maxL = 0.88f, tintMaxSat = panelMaxSat)
+    }
+    val baseElevated = if (isLight) {
+        tuneSurfaceColor(base.bgElevated, negScale = 0.38f, posScale = 0.28f, minL = 0.72f, maxL = 0.996f, tintMaxSat = elevatedMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgElevated, negScale = 0.28f, posScale = 0.34f, minL = 0.072f, maxL = 0.90f, tintMaxSat = elevatedMaxSat)
+    }
+    val baseSurface = if (isLight) {
+        tuneSurfaceColor(base.bgSurface, negScale = 0.42f, posScale = 0.26f, minL = 0.58f, maxL = 0.95f, tintMaxSat = surfaceMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgSurface, negScale = 0.24f, posScale = 0.34f, minL = 0.105f, maxL = 0.91f, tintMaxSat = surfaceMaxSat)
+    }
+    val baseSurfaceHover = if (isLight) {
+        tuneSurfaceColor(base.bgSurfaceHover, negScale = 0.42f, posScale = 0.24f, minL = 0.53f, maxL = 0.91f, tintMaxSat = surfaceMaxSat)
+    } else {
+        tuneSurfaceColor(base.bgSurfaceHover, negScale = 0.22f, posScale = 0.34f, minL = 0.145f, maxL = 0.93f, tintMaxSat = surfaceMaxSat)
+    }
+
+    val tunedGridBar = tuneSurfaceColor(base.gridBarLine, negScale = 0.26f, posScale = 0.30f, minL = if (isLight) 0.45f else 0.14f, maxL = if (isLight) 0.90f else 0.88f, tintMaxSat = if (isLight) 0.20f else 0.30f)
+    val tunedGridBeat = tuneSurfaceColor(base.gridBeatLine, negScale = 0.30f, posScale = 0.30f, minL = if (isLight) 0.52f else 0.08f, maxL = if (isLight) 0.94f else 0.85f, tintMaxSat = if (isLight) 0.20f else 0.30f)
+    val tunedGridSub = tuneSurfaceColor(base.gridSubLine, negScale = 0.34f, posScale = 0.30f, minL = if (isLight) 0.56f else 0.045f, maxL = if (isLight) 0.96f else 0.84f, tintMaxSat = if (isLight) 0.20f else 0.30f)
+
+    val rawTextPrimary = applyHueTint(
+        applyWarmthCast(base.textPrimary, isLight, warmth, strengthScale = 0.24f),
+        tintHue, tintStrength * 0.14f, maxSat = 0.14f
+    )
+    val rawTextSecondary = applyHueTint(
+        applyWarmthCast(base.textSecondary, isLight, warmth, strengthScale = 0.32f),
+        tintHue, tintStrength * 0.30f, maxSat = 0.18f
+    )
+    val rawTextMuted = applyHueTint(
+        applyWarmthCast(base.textMuted, isLight, warmth, strengthScale = 0.32f),
+        tintHue, tintStrength * 0.32f, maxSat = 0.18f
+    )
+
+    fun tuneGridContrast(grid: Color): Color {
+        val delta = contrast - 1.0f
+        if (abs(delta) < 0.005f) return grid
+        return if (delta > 0f) {
+            val hsl = grid.toHsl()
+            val shift = (delta * 0.24f).coerceIn(0f, 0.14f)
+            val targetL = if (isLight) {
+                (hsl.l - shift).coerceIn(0.25f, 0.96f)
+            } else {
+                (hsl.l + shift).coerceIn(0.05f, 0.52f)
+            }
+            hslToColor(hsl.h, hsl.s, targetL, hsl.a)
+        } else {
+            lerp(grid, baseCanvas, (-delta * 0.90f).coerceIn(0f, 0.40f))
+        }
+    }
 
     val borderMul = if (contrast >= 1.0f) {
-        1.0f + (contrast - 1.0f) * 2.2f
+        1.0f + (contrast - 1.0f) * 4.4f
     } else {
-        (1.0f - (1.0f - contrast) * 1.8f).coerceAtLeast(0.42f)
+        (1.0f - (1.0f - contrast) * 1.75f).coerceIn(0.28f, 1.0f)
     }
 
     val glassNorm = ((glass - 0.55f) / 0.45f).coerceIn(0f, 1f)
-    val panelAlpha = (0.82f + glassNorm * 0.18f).coerceIn(0.82f, 1.0f)
-    val surfaceAlpha = (0.78f + glassNorm * 0.22f).coerceIn(0.78f, 1.0f)
+    val sheenStrength = (1.0f - glassNorm).coerceIn(0f, 1f)
+    val panelAlpha = (0.68f + glassNorm * 0.32f).coerceIn(0.68f, 1.00f)
+    val canvasAlpha = (0.78f + glassNorm * 0.22f).coerceIn(0.78f, 1.00f)
+    val canvasAltAlpha = (0.76f + glassNorm * 0.24f).coerceIn(0.76f, 1.00f)
+    val surfaceAlpha = (0.64f + glassNorm * 0.36f).coerceIn(0.64f, 1.00f)
+    val elevatedAlpha = (0.84f + glassNorm * 0.16f).coerceIn(0.84f, 1.00f)
+    val floatingAlpha = (0.82f + glassNorm * 0.16f).coerceIn(0.82f, 0.98f)
 
-    val tunedPanel = adjustTonalSeparation(base.bgPanel, base.bgCanvas, base.isLight, contrast)
-        .copy(alpha = panelAlpha)
-    val tunedElevated = adjustTonalSeparation(base.bgElevated, base.bgCanvas, base.isLight, contrast)
-    val tunedSurface = adjustTonalSeparation(base.bgSurface, base.bgCanvas, base.isLight, contrast)
+    val tunedDeepest = if (contrast >= 1.0f) {
+        val step = ((contrast - 1.0f) * 0.42f).coerceIn(0f, 0.22f)
+        val hsl = baseDeepest.toHsl()
+        val drop = if (isLight) step * 0.45f else step * 0.32f
+        hslToColor(hsl.h, hsl.s, (hsl.l - drop).coerceIn(0f, 1f), hsl.a)
+    } else {
+        lerp(baseDeepest, baseCanvas, ((1.0f - contrast) * 0.85f).coerceIn(0f, 0.34f))
+    }
+    val tunedCanvas = baseCanvas.copy(alpha = canvasAlpha)
+    val tunedCanvasAlt = baseCanvasAlt.copy(alpha = canvasAltAlpha)
+    val tunedPanelOpaque = adjustTonalSeparation(basePanel, baseCanvas, isLight, contrast, boostCap = 0.18f)
+    val tunedPanel = tunedPanelOpaque.copy(alpha = panelAlpha)
+    val tunedElevatedOpaque = adjustTonalSeparation(baseElevated, baseCanvas, isLight, contrast, boostCap = 0.20f)
+    val tunedElevated = tunedElevatedOpaque.copy(alpha = elevatedAlpha)
+    val tunedSurface = adjustTonalSeparation(baseSurface, baseCanvas, isLight, contrast, boostCap = 0.22f)
         .copy(alpha = surfaceAlpha)
-    val tunedSurfaceHover = adjustTonalSeparation(base.bgSurfaceHover, base.bgCanvas, base.isLight, contrast)
-    val tunedFloating = tunedElevated.copy(alpha = glass)
+    val tunedSurfaceHover = adjustTonalSeparation(baseSurfaceHover, baseCanvas, isLight, contrast, boostCap = 0.22f)
+        .copy(alpha = (surfaceAlpha + 0.10f).coerceIn(0.58f, 1.00f))
+    val tunedFloating = tunedElevatedOpaque.copy(alpha = floatingAlpha)
+    val tunedOverlay = if (isLight) {
+        lerp(tunedElevatedOpaque, tunedDeepest, 0.42f).copy(alpha = (0.86f + glassNorm * 0.10f).coerceIn(0.84f, 0.96f))
+    } else {
+        lerp(tunedDeepest, Color(0xFF08090C), 0.35f).copy(alpha = (0.84f + glassNorm * 0.12f).coerceIn(0.82f, 0.96f))
+    }
 
-    val tunedHairline = base.borderHairline.copy(
-        alpha = (base.borderHairline.alpha * borderMul).coerceIn(0.02f, 0.50f)
+    val tunedTextPrimary = ensureTextContrast(rawTextPrimary, baseCanvas, tunedPanelOpaque, isLight, minRatio = 4.5f)
+    val tunedTextSecondary = ensureTextContrast(rawTextSecondary, baseCanvas, tunedPanelOpaque, isLight, minRatio = 3.0f)
+
+    val tunedHairline = tintBorderPreservingAlpha(base.borderHairline, isLight, warmth, tintHue, tintStrength).copy(
+        alpha = (base.borderHairline.alpha * borderMul).coerceIn(0.02f, if (isLight) 0.34f else 0.32f)
     )
-    val tunedSubtle = base.borderSubtle.copy(
-        alpha = (base.borderSubtle.alpha * borderMul).coerceIn(0.04f, 0.65f)
+    val tunedSubtle = tintBorderPreservingAlpha(base.borderSubtle, isLight, warmth, tintHue, tintStrength).copy(
+        alpha = (base.borderSubtle.alpha * borderMul).coerceIn(0.03f, if (isLight) 0.50f else 0.48f)
     )
-    val tunedActive = base.borderActive.copy(
-        alpha = (base.borderActive.alpha * borderMul).coerceIn(0.10f, 0.85f)
+    val tunedActive = tintBorderPreservingAlpha(base.borderActive, isLight, warmth, tintHue, tintStrength).copy(
+        alpha = (base.borderActive.alpha * borderMul).coerceIn(0.06f, 0.72f)
     )
+
+    val tunedPrimary = scaleSaturation(base.accentPrimary, satScale)
+    val tunedSecondary = scaleSaturation(base.accentSecondary, satScale)
+    val tunedPlayhead = scaleSaturation(base.playheadLine, satScale)
+    val tunedAmber = scaleSaturation(base.accentAmber, satScale)
+    val tunedPlay = scaleSaturation(base.accentPlay, satScale)
+    val tunedArm = scaleSaturation(base.accentArm, satScale)
+    val tunedSolo = scaleSaturation(base.accentSolo, satScale)
+    val tunedVocal = scaleSaturation(base.accentVocal, satScale)
+    val tunedFavorite = scaleSaturation(base.accentFavorite, satScale)
+    val tunedClap = scaleSaturation(base.accentPluginClap, satScale)
+    val tunedAap = scaleSaturation(base.accentPluginAap, satScale)
+    val tunedLan = scaleSaturation(base.accentLanBridge, satScale)
+    val tunedNeural = scaleSaturation(base.accentNeural, satScale)
+    val tunedSynth = scaleSaturation(base.accentSynth, satScale)
+    val tunedFx = scaleSaturation(base.accentFx, satScale)
 
     return base.copy(
+        bgDeepest = tunedDeepest,
+        bgCanvas = tunedCanvas,
+        bgCanvasAlt = tunedCanvasAlt,
         bgPanel = tunedPanel,
         bgElevated = tunedElevated,
         bgSurface = tunedSurface,
@@ -212,11 +622,38 @@ private fun applySurfaceTuning(
         borderHairline = tunedHairline,
         borderSubtle = tunedSubtle,
         borderActive = tunedActive,
+        gridBarLine = tuneGridContrast(tunedGridBar),
+        gridBeatLine = tuneGridContrast(tunedGridBeat),
+        gridSubLine = tuneGridContrast(tunedGridSub),
+        textPrimary = tunedTextPrimary,
+        textSecondary = tunedTextSecondary,
+        textMuted = rawTextMuted,
+        accentPrimary = tunedPrimary,
+        accentSecondary = tunedSecondary,
+        onAccent = computeContrastingOnAccent(tunedPrimary),
+        accentAmber = tunedAmber,
+        accentPlay = tunedPlay,
+        accentArm = tunedArm,
+        accentSolo = tunedSolo,
+        playheadLine = tunedPlayhead,
+        accentVocal = tunedVocal,
+        accentFavorite = tunedFavorite,
+        accentPluginClap = tunedClap,
+        accentPluginAap = tunedAap,
+        accentLanBridge = tunedLan,
+        accentNeural = tunedNeural,
+        accentSynth = tunedSynth,
+        accentFx = tunedFx,
+        surfaceOverlay = tunedOverlay,
         glassOpacity = glass,
+        paneGlassOpacity = paneOpacity,
+        paneGlassBlurDp = paneBlur,
         cornerRadiusScale = radius,
         surfaceContrast = contrast,
         bgFloating = tunedFloating,
-        glassBorder = tunedSubtle
+        glassBorder = tunedSubtle,
+        glassSheenStrength = sheenStrength,
+        glassGlowIntensity = glow
     )
 }
 
@@ -287,12 +724,20 @@ private fun buildMonetDarkPalette(
         textMuted = lerp(Color(0xFF6B6D76), monet.outline, 0.70f),
         accentPrimary = accentPrimary,
         accentSecondary = accentSecondary,
-        onAccent = monet.onPrimary,
+        onAccent = computeContrastingOnAccent(accentPrimary),
         accentAmber = lerp(Color(0xFFD9A85B), monet.tertiary, 0.24f),
         accentPlay = Color(0xFF69B592),
         accentArm = Color(0xFFD96B75),
         accentSolo = lerp(Color(0xFF7DA9D8), monet.secondary, 0.30f),
         playheadLine = accentPrimary,
+        accentVocal = lerp(Color(0xFFD684A2), monet.tertiary, 0.24f),
+        accentFavorite = lerp(Color(0xFFE5B567), monet.tertiary, 0.16f),
+        accentPluginClap = lerp(Color(0xFF69A8C4), monet.secondary, 0.22f),
+        accentPluginAap = lerp(Color(0xFF8C9BD6), monet.primary, 0.20f),
+        accentLanBridge = lerp(Color(0xFFDCA05C), monet.tertiary, 0.18f),
+        accentNeural = lerp(Color(0xFFA892DC), monet.tertiary, 0.28f),
+        accentSynth = lerp(Color(0xFF68B6AB), monet.secondary, 0.20f),
+        accentFx = lerp(Color(0xFF7FA2D4), monet.primary, 0.22f),
         isMonetActive = true
     )
 }
@@ -364,12 +809,20 @@ private fun buildMonetLightPalette(
         textMuted = lerp(Color(0xFF8C8F98), monet.outline, 0.70f),
         accentPrimary = accentPrimary,
         accentSecondary = accentSecondary,
-        onAccent = monet.onPrimary,
+        onAccent = computeContrastingOnAccent(accentPrimary),
         accentAmber = lerp(Color(0xFFC88B32), monet.tertiary, 0.22f),
         accentPlay = Color(0xFF459672),
         accentArm = Color(0xFFD0525E),
         accentSolo = lerp(Color(0xFF5684B8), monet.secondary, 0.28f),
         playheadLine = accentPrimary,
+        accentVocal = lerp(Color(0xFFB85678), monet.tertiary, 0.22f),
+        accentFavorite = lerp(Color(0xFFC48B28), monet.tertiary, 0.16f),
+        accentPluginClap = lerp(Color(0xFF3E7E9C), monet.secondary, 0.22f),
+        accentPluginAap = lerp(Color(0xFF5A6CB0), monet.primary, 0.20f),
+        accentLanBridge = lerp(Color(0xFFB87930), monet.tertiary, 0.18f),
+        accentNeural = lerp(Color(0xFF745EB0), monet.tertiary, 0.26f),
+        accentSynth = lerp(Color(0xFF3A8B80), monet.secondary, 0.20f),
+        accentFx = lerp(Color(0xFF4C72AA), monet.primary, 0.22f),
         isMonetActive = true
     )
 }
@@ -383,7 +836,16 @@ fun buildStudioPalette(
     cornerRadiusScale: Float = 1.0f,
     surfaceContrast: Float = 1.0f,
     monetDarkScheme: ColorScheme? = null,
-    monetLightScheme: ColorScheme? = null
+    monetLightScheme: ColorScheme? = null,
+    surfaceTintHue: Float = -1f,
+    surfaceTintStrength: Float = 0.0f,
+    surfaceWarmth: Float = 0.0f,
+    surfaceBrightness: Float = 0.0f,
+    accentSaturation: Float = 1.0f,
+    customSecondaryAccentHex: Long? = null,
+    paneGlassOpacity: Float = 0.84f,
+    paneGlassBlurDp: Float = 16f,
+    glassGlowIntensity: Float = 0.38f
 ): StudioPalette {
     val presetPrimary = Color(accent.primaryHex)
     val presetSecondary = Color(accent.secondaryHex)
@@ -409,7 +871,7 @@ fun buildStudioPalette(
             textMuted = Color(0xFF68686E),
             accentPrimary = presetPrimary,
             accentSecondary = presetSecondary,
-            onAccent = Color(0xFF14161D),
+            onAccent = computeContrastingOnAccent(presetPrimary),
             accentAmber = Color(0xFFD9A85B),    // Muted Morandi amber
             accentPlay = Color(0xFF69B592),     // Calm studio sage-emerald
             accentArm = Color(0xFFD96B75),      // Refined coral-rose red
@@ -437,7 +899,7 @@ fun buildStudioPalette(
             textMuted = Color(0xFF8E8E95),
             accentPrimary = presetPrimary,
             accentSecondary = presetSecondary,
-            onAccent = Color.White,
+            onAccent = computeContrastingOnAccent(presetPrimary),
             accentAmber = Color(0xFFC88B32),
             accentPlay = Color(0xFF459672),
             accentArm = Color(0xFFD0525E),
@@ -477,7 +939,7 @@ fun buildStudioPalette(
             textMuted = Color(0xFF5F6370),
             accentPrimary = presetPrimary,
             accentSecondary = presetSecondary,
-            onAccent = Color(0xFF0B0D12),
+            onAccent = computeContrastingOnAccent(presetPrimary),
             accentAmber = Color(0xFFE2A84B),
             accentPlay = Color(0xFF52BD8E),
             accentArm = Color(0xFFE25D6D),
@@ -505,7 +967,7 @@ fun buildStudioPalette(
             textMuted = Color(0xFF7D7267),
             accentPrimary = presetPrimary,
             accentSecondary = presetSecondary,
-            onAccent = Color(0xFF161311),
+            onAccent = computeContrastingOnAccent(presetPrimary),
             accentAmber = Color(0xFFE5A54B),
             accentPlay = Color(0xFF6CB98B),
             accentArm = Color(0xFFDE666B),
@@ -533,7 +995,7 @@ fun buildStudioPalette(
             textMuted = Color(0xFF968A7C),
             accentPrimary = presetPrimary,
             accentSecondary = presetSecondary,
-            onAccent = Color(0xFFFFFCF7),
+            onAccent = computeContrastingOnAccent(presetPrimary),
             accentAmber = Color(0xFFC6842B),
             accentPlay = Color(0xFF478F6B),
             accentArm = Color(0xFFC9515A),
@@ -579,11 +1041,26 @@ fun buildStudioPalette(
         withMonetSync
     }
 
+    // Optional explicit secondary accent override
+    val withCustomSecondary = if (customSecondaryAccentHex != null) {
+        withCustomAccent.copy(accentSecondary = Color(customSecondaryAccentHex))
+    } else {
+        withCustomAccent
+    }
+
     return applySurfaceTuning(
-        base = withCustomAccent,
+        base = withCustomSecondary,
         glassOpacity = glassOpacity,
         cornerRadiusScale = cornerRadiusScale,
-        surfaceContrast = surfaceContrast
+        surfaceContrast = surfaceContrast,
+        surfaceTintHue = surfaceTintHue,
+        surfaceTintStrength = surfaceTintStrength,
+        surfaceWarmth = surfaceWarmth,
+        surfaceBrightness = surfaceBrightness,
+        accentSaturation = accentSaturation,
+        paneGlassOpacity = paneGlassOpacity,
+        paneGlassBlurDp = paneGlassBlurDp,
+        glassGlowIntensity = glassGlowIntensity
     )
 }
 
@@ -602,11 +1079,20 @@ fun IridesStudioTheme(
         useDynamicMonetColor = settings.useDynamicMonetColor,
         customAccentColorHex = settings.customAccentColorHex,
         glassOpacity = settings.glassOpacity,
+        paneGlassOpacity = settings.paneGlassOpacity,
+        paneGlassBlurDp = settings.paneGlassBlurDp,
+        glassGlowIntensity = settings.glassGlowIntensity,
         cornerRadiusScale = settings.cornerRadiusScale,
         surfaceContrast = settings.surfaceContrast,
         uiScale = settings.uiScale,
         uiButtonScale = settings.uiButtonScale,
         uiSpacingScale = settings.uiSpacingScale,
+        surfaceTintHue = settings.surfaceTintHue,
+        surfaceTintStrength = settings.surfaceTintStrength,
+        surfaceWarmth = settings.surfaceWarmth,
+        surfaceBrightness = settings.surfaceBrightness,
+        accentSaturation = settings.accentSaturation,
+        customSecondaryAccentHex = settings.customSecondaryAccentHex,
         content = content
     )
 }
@@ -623,6 +1109,15 @@ fun IridesStudioTheme(
     uiScale: Float = 1.0f,
     uiButtonScale: Float = 1.0f,
     uiSpacingScale: Float = 1.0f,
+    surfaceTintHue: Float = -1f,
+    surfaceTintStrength: Float = 0.0f,
+    surfaceWarmth: Float = 0.0f,
+    surfaceBrightness: Float = 0.0f,
+    accentSaturation: Float = 1.0f,
+    customSecondaryAccentHex: Long? = null,
+    paneGlassOpacity: Float = 0.84f,
+    paneGlassBlurDp: Float = 16f,
+    glassGlowIntensity: Float = 0.38f,
     content: @Composable () -> Unit
 ) {
     // Capture the platform (unscaled) density at the theme root so floating overlays can rebuild
@@ -640,10 +1135,19 @@ fun IridesStudioTheme(
         useDynamicMonetColor,
         customAccentColorHex,
         glassOpacity,
+        paneGlassOpacity,
+        paneGlassBlurDp,
+        glassGlowIntensity,
         cornerRadiusScale,
         surfaceContrast,
         monetDark,
-        monetLight
+        monetLight,
+        surfaceTintHue,
+        surfaceTintStrength,
+        surfaceWarmth,
+        surfaceBrightness,
+        accentSaturation,
+        customSecondaryAccentHex
     ) {
         buildStudioPalette(
             skin = surfaceSkin,
@@ -654,31 +1158,66 @@ fun IridesStudioTheme(
             cornerRadiusScale = cornerRadiusScale,
             surfaceContrast = surfaceContrast,
             monetDarkScheme = monetDark,
-            monetLightScheme = monetLight
+            monetLightScheme = monetLight,
+            surfaceTintHue = surfaceTintHue,
+            surfaceTintStrength = surfaceTintStrength,
+            surfaceWarmth = surfaceWarmth,
+            surfaceBrightness = surfaceBrightness,
+            accentSaturation = accentSaturation,
+            customSecondaryAccentHex = customSecondaryAccentHex,
+            paneGlassOpacity = paneGlassOpacity,
+            paneGlassBlurDp = paneGlassBlurDp,
+            glassGlowIntensity = glassGlowIntensity
         )
     }
 
     val scheme = if (palette.isLight) {
         lightColorScheme(
             primary = palette.accentPrimary,
-            secondary = palette.accentSecondary,
-            background = palette.bgCanvas,
-            surface = palette.bgPanel,
-            surfaceVariant = palette.bgSurface,
             onPrimary = palette.onAccent,
+            secondary = palette.accentSecondary,
+            onSecondary = computeContrastingOnAccent(palette.accentSecondary),
+            tertiary = palette.accentNeural,
+            onTertiary = computeContrastingOnAccent(palette.accentNeural),
+            background = palette.bgCanvas,
             onBackground = palette.textPrimary,
-            onSurface = palette.textPrimary
+            surface = palette.bgPanel,
+            onSurface = palette.textPrimary,
+            surfaceVariant = palette.bgSurface,
+            onSurfaceVariant = palette.textSecondary,
+            surfaceContainerLowest = palette.bgDeepest,
+            surfaceContainerLow = palette.bgCanvasAlt,
+            surfaceContainer = palette.bgPanel,
+            surfaceContainerHigh = palette.bgElevated,
+            surfaceContainerHighest = palette.bgSurfaceHover,
+            outline = palette.borderActive,
+            outlineVariant = palette.borderHairline,
+            error = palette.accentArm,
+            onError = computeContrastingOnAccent(palette.accentArm)
         )
     } else {
         darkColorScheme(
             primary = palette.accentPrimary,
-            secondary = palette.accentSecondary,
-            background = palette.bgCanvas,
-            surface = palette.bgPanel,
-            surfaceVariant = palette.bgSurface,
             onPrimary = palette.onAccent,
+            secondary = palette.accentSecondary,
+            onSecondary = computeContrastingOnAccent(palette.accentSecondary),
+            tertiary = palette.accentNeural,
+            onTertiary = computeContrastingOnAccent(palette.accentNeural),
+            background = palette.bgCanvas,
             onBackground = palette.textPrimary,
-            onSurface = palette.textPrimary
+            surface = palette.bgPanel,
+            onSurface = palette.textPrimary,
+            surfaceVariant = palette.bgSurface,
+            onSurfaceVariant = palette.textSecondary,
+            surfaceContainerLowest = palette.bgDeepest,
+            surfaceContainerLow = palette.bgCanvasAlt,
+            surfaceContainer = palette.bgPanel,
+            surfaceContainerHigh = palette.bgElevated,
+            surfaceContainerHighest = palette.bgSurfaceHover,
+            outline = palette.borderActive,
+            outlineVariant = palette.borderHairline,
+            error = palette.accentArm,
+            onError = computeContrastingOnAccent(palette.accentArm)
         )
     }
     val shapes = remember(palette.cornerRadiusScale) {

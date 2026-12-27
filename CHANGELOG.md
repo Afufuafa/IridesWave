@@ -2,6 +2,165 @@
 
 所有版本号遵循 `0.x.x` 功能版本规范。
 
+## [0.5.0] - 2026-12-27
+### 正式发布：专业多总线混音与自动化 + SoundFont2 音源导入 + 波表 v2 与 21 款工作室效果器 + 液态玻璃美学重构（汇总 `0.5.0dev1`–`0.5.0dev64`）
+
+#### 新增特性
+
+- **原生 DAG 多总线混音引擎与全功能混音台**：C++17 原生音频内核新增有向无环图（DAG）多总线路由引擎，支持任意数量的编组总线（Group）、返回总线（Return）、总线嵌套、推子前/后立体声发送（含独立发送声像）、侧链压缩检测路由（含实时传递曲线、60 帧增益衰减表与检测信号独听）、插件延迟补偿（PDC）及逐采样平滑过渡；总线改名/调参/旁通/独奏不重建路由图、不截断混响与延迟尾音。混音台支持通道条控件甲板、六分区通道设置窗、资源库直接拖拽挂载效果器、选中总线/主输出直接联动底部设备机架编辑插入链，并与编曲窗轨道组 **100% 双向统一**。
+- **轨道与设备参数自动化全链路**：编曲窗新增「自动化（包络）模式」，支持在轨道泳道上按轨独立选择并直接编辑轨道参数（音量/声像/发送）、片段固有包络以及任意合成器/SF2/插件的**设备参数自动化**（`MixRoute.deviceLanes`）；钢琴卷帘包络与底部参数车道同步接入同一份设备参数车道，并与设备身份（`deviceKey`）绑定以支持换设备自动休眠与重装自动恢复；控制点与手绘双子模式图标化切换并配实时数值 HUD。
+- **SoundFont2（`.sf2`）第三方音源导入与多库内存池**：支持通过系统文件选择器导入自定义 `.sf2` 音源（RIFF/sfbk 校验），直接解析文件原生 `pdta/phdr` 预设表，原生多库池扩展至 64 槽位并引入基于进程堆比例的字节预算与 LRU 淘汰机制；内置与导入音源共享统一的预设浏览器、乐器库目录、浮层钢琴菜单与实时试听。
+- **波表合成器 v2、21 款内置工作室效果器与 100 个精选预设**：
+  - 内置波表合成器升级至 **v2**：波表库扩至 10 组 512 点 8 级 FFT 抗混叠 Mipmap，参数扩至 36 个（新增 Warp、Noise、Filter Drive、Glide、多波形 LFO、Unison Width、Poly/Mono Legato 等），机架升级为清爽 4 页签（`OSC / FILTER / MOD / GLOBAL`）。
+  - 新增 **14 款** RT-safe C++17 内置效果器（总数达 **21 款**）：Pro EQ 8、Auto Filter、Noise Gate、Mastering Limiter、Tape & Vinyl、OTT Multiband、Jet Phaser、Tape Flanger、Auto-Pan & Tremolo、Stereo Imager，以及 4 款全新混响引擎（Shimmer Reverb、Studio Plate、Vintage Spring、Cloud FDN，与 Hall 共同构成 5 款工作室混响）。
+  - 内置乐器预设扩至 **79 款**，新增 **21 个混响精选预设**，并在机架与资源库中全面统一为乐器同款头部胶囊切换 + 搜索浏览弹窗 + 树形嵌套子分组体验。
+- **统一设计系统、液态玻璃光学引擎与自定义工作区背景**：
+  - 建立 `StudioTokens` 与语义化 `StudioPalette`，在外观工坊新增自由色调调节（基底色相/着色强度/冷暖/明暗/饱和度/对比度）、内联 HSV 2D 色盘与 HEX 取色器、**0%–150%** 圆角范围（`0%` 支持锐利方角），以及 **4 套一键质感套装**（精密哑光 / 琉璃液态 / 锐利晶格 / 壁纸通透）。
+  - 自研 Android 13+ AGSL 光学折射与奶油磨砂引擎（`LiquidGlassEngine`）+ 可调 **液态玻璃虹彩发光（0%–100%）** + Android 12+ 弹窗/菜单原生窗口实时背景模糊；工作区窗口内部支持独立调节不透明度（25%–100%）与模糊度（0–32dp），自由工作区所有窗格升级为独立圆角磨砂玻璃岛 + 透明背景间隔与统一底栏把手。
+  - 新增全屏贯通且与主界面统一的工作区背景系统：7 种预设（含双色渐变与相册自定义壁纸持久化），支持柔化暗度、GPU 模糊度、饱和度与缩放调节。
+- **AI 编曲助手混音与自动化协议升级**：新增总线、路由、侧链、总线效果器、轨道与设备自动化、导入 SoundFont 及新建音频/人声轨等 13+ 项动作，实时读取主电平与压缩器增益衰减（GR）上下文，混音修改走无中断 `syncMixGraph` 路径。
+- **自由工作区双向折叠与快捷键、自适应界面全面打磨**：停靠工作区支持 30dp 竖向侧轨与 28dp 横条双向折叠、拖拽吸附折叠与快捷键（手势 + 键盘 `Ctrl+B/D/Shift+A`）整块折叠/显隐；顶部走带栏重构为对称均匀三段几何居中布局；编曲窗、钢琴卷帘、混音台、设备机架与顶栏全面实现窄屏自适应压缩菜单；全面修复竖直矮屏下主控栏等弹窗的垂直滚动。
+
+#### 缺陷修复
+
+- **严重音频失声与物理建模静音修复**：彻底修复退回主界面再进工程、重启软件或更新恢复工程后因主线程 ANR 守卫丢弃音频池导致的**全音频失声**问题（改为后台 IO 异步解码回填 + 自动路径回退）；彻底修复波导吉他（`GuitarPluckNode` 全系列）与古筝/琵琶拨弦（`WorldEthnicNode`）的 Karplus-Strong 写指针静音 Bug。
+- **Clip 交互、录音与波形顽疾根治**：彻底修复 Clip 左端拖动抽搐闪现、长 Clip 拖拽虚影水平偏移、音频与 MIDI 录制起点不一致（前导静音帧精准对齐）、音频实时录音波形抖动（像素锁定固定网格渲染）、音频修剪波形压缩/拉伸未截断、以及 MIDI 修剪内部音符缩略位置偏移；修复钢琴卷帘多选音符左右边缘拉伸与自动化拖点越界回绕。
+- **液态玻璃、弹窗滚动与混音台交互修复**：修复液态玻璃通透度切换 100% 导致设置界面滚动强制回顶；修复矮屏下主控栏/下拉菜单/历史快照/AI 模型弹窗无法上下滑动以及水平滑块误吞垂直滚动手势；修复混音台推子重复拖动卡顿、刻度映射偏差与通道条滚动争抢。
+
+- 正式版本号：`0.5.0`（`versionCode = 117`）。
+
+## [0.5.0dev64] - 2026-12-27
+### 音频重载失声紧急修复 + Clip 交互/录音/波形全面根治 + 自由工作区快捷键显隐 + 编曲窗↔混音台编组统一
+- **修复所有音频在退回主界面重进工程 / 重进软件 / 更新恢复工程后失声的严重 Bug**：
+  - 修复 `IridesAudioEngine.syncTrackClipsToHandle` 在主线程调用 `getOrDecodeAudio` 触发 ANR 守卫后静默丢弃全部音频片段的问题：现在遇到未入池音频会自动派发代数守卫的后台 `Dispatchers.IO` 解码并在完成后立即回填 C++ 音频轨（同时支持 `filesDir/audio` 与 `projects/*/samples` 文件名回退解析，确保更新/恢复工程 100% 恢复声音）。
+- **全面根治 6 项 Clip 交互、录音与波形显示顽疾**：
+  - **左端修剪无抽搐闪现**：改用非 State 同步 `LayoutCoordinates.localToRoot` 逆变换坐标，彻底消除左端修剪的 1 帧反馈振荡与闪现。
+  - **长 Clip 拖拽虚影精准对齐**：移除长按拖拽虚影导致长 Clip 严重偏移的中心水平缩放（`scaleX = 1.04f` → `1.0f`），无论 Clip 多长都与落点框 1:1 像素对齐。
+  - **音频与 MIDI 录制起点 100% 一致**：`AudioMicRecorder` 通过前导静音帧将采集启动延迟精准写入 WAV 第 0 帧，音频与 MIDI 录制起点精确对齐至同一拍且回放保持声学同步。
+  - **音频实时录音波形零抖动**：新增像素锁定固定时间网格渲染器 `drawLiveLockedWaveform` 并只输出完整均匀峰值桶，已绘波形柱位置与高度严格定格、仅向右平滑生长。
+  - **音频 Clip 修剪波形正确截断**：修复 `ArrangementView` 中 `endFrac` 硬编码 `1.0` 导致的整体压缩/拉伸问题，左右修剪精准截断并锁定在真实时间轴位置。
+  - **MIDI Clip 修剪音符缩略不偏移**：改用绝对 `beatPx` 时间轴比例与零水平内边距裁切绘制，并保留循环 Clip 右端缩短时的 `loopLengthBeats`，内部音符缩略完全定格不偏移。
+- **自由工作区快捷键生效**：
+  - 新增 `GestureAction.TOGGLE_AI_ASSISTANT`，并将手势与键盘快捷键（显隐底栏 / 资源库 / 编曲助手）完整接入自由工作区：吸附在停靠树的窗格整块折叠/展开，自由浮动窗直接隐藏/按原位恢复显示。
+- **统一编曲窗轨道组与混音台编组**：
+  - 以 `MixBus(kind = MixBusKind.GROUP)` 为唯一真相源，补全编组颜色与折叠状态持久化；在编曲窗或混音台任一侧创建、归入/移出轨道、调音量/声像/静音/独奏、改名改色、折叠或删除编组均 100% 双向实时同步。
+- 版本号 `0.5.0dev64`（versionCode 116）。
+
+## [0.5.0dev63] - 2026-12-27
+### 顶部走带栏对称均匀居中布局 + 矮屏弹窗菜单流畅垂直滚动修复
+- **顶部走带栏（`TransportBar`）对称分布与核心播放严格几何居中**：
+  - 新增 `SymmetricalTransportBarRow` 自定义几何居中布局：只要空间允许，核心播放走带（`transportIsland`）严格位于顶栏正中央，左右翼控件均匀贴边分布；极端缩放溢出时自动平滑回退至横向滚动且零截断。
+  - 宽屏（`>= 1040dp`）重平衡为对称的 **左 3 岛（导航 / 速度 / 调式）— 中央播放走带 — 右 3 岛（节拍器 / 主电平 / 工作区）**；中屏（`720–1040dp`）为对称的 **左 2 岛（导航 / 主控栏）— 中央播放走带 — 右 2 岛（节拍器 / 工作区）**；双行/手机模式首行三段对称均匀分布、次行播放核心居中对齐。
+- **修复竖直高度过矮时主控栏等弹窗菜单无法上下滑动的问题**：
+  - 重构 `StudioAnchoredPopover`（承载主控栏、拍号、全局调式、节拍器、工作区面板管理共 5 类顶栏弹窗）：基于真实窗口可见区域（自动避开系统栏与软键盘）精确计算 `ScaledUiOverlay` 缩放后最大高度，内嵌 `.verticalScroll`、边缘滚动提示与原生液态玻璃背景模糊。
+  - 修复 `TransportBpmControl`、`StudioHorizontalSlider`、`StudioLevelSlider`、`StudioPanSlider` 使用全向 `detectDragGestures` 误吞弹窗垂直滚动手势的问题，统一改用 `detectHorizontalDragGestures`。
+  - 同步强化 `StudioDropdownMenu`、`HistoryPopover` 与 `AiCopilotSheet` 模型选择弹窗的矮屏动态限高与垂直滚动能力。
+- 版本号 `0.5.0dev63`（versionCode 115）。
+
+## [0.5.0dev62] - 2026-12-27
+### 液态玻璃虹彩发光 + 修复通透度 100% 滚动重置 + 修复波导吉他/拨弦静音 + 全工作区窄屏自适应菜单栏
+- **修复设置界面滚动强制回顶 Bug（`LiquidGlassBox` 组合槽位稳定化）**：
+  - 消除 `LiquidGlassBox` 在 `glassOpacity` 跨过 `100%` 时走早返回双 `Box` 分支导致的 Compose 子树销毁重建问题，无论如何在 `55%..100%` 之间调节通透度，设置页及各工作区窗格的滚动位置均 100% 稳如磐石。
+- **新增可调节的液态玻璃虹彩发光效果（`glassGlowIntensity` `0%..100%`）**：
+  - 在 `LIQUID_GLASS_AGSL` 与 `LiquidGlassBox` 中实现基于主题主/辅强调色的角向虹彩光谱边缘微光 + 晶棱光丝 + 丝绒内缘焦散柔光（API 29–32 同步提供高雅多层次虹彩发光描边回退），设置页外观工坊新增滑块并与 4 套一键质感预设、迷你预览卡实时联动。
+- **修复波导吉他与民族拨弦乐器静音 Bug**：
+  - 修复 `GuitarPluckNode`（波导钢弦民谣 / 尼龙古典 / 清音电吉他 / 爵士空心 / 指弹贝斯 / 尼龙波萨诺瓦吉他）与 `WorldEthnicNode`（古筝 / 琵琶拨弦模式）中 Karplus-Strong 环形缓冲 `writeIdx = 0` 导致首帧读到全 0 并把激励噪声全部覆写抹除的致命 Bug；写入激励后正确定位 `writeIdx = len % kMaxDelay` 并去除激励段 DC 偏置，补充全部 9 款内置 C++ 乐器发声回归测试。
+- **全工作区菜单栏智能排序与窄屏自适应压缩合并**：
+  - **编曲窗**与**钢琴卷帘**：按操作优先级重排工具栏，基于 `BoxWithConstraints` 在窄宽度下自动将 `ClipGridSnap` / `GridSnap` 磁吸精度、琴键折叠、编辑/剪贴板与视图缩放平滑压缩为精致弹出菜单按钮（`StudioDropdownMenu`）。
+  - **顶部走带栏 / 混音台 / 设备机架**：中等/窄屏宽度下智能聚合音乐控制岛与次要工具菜单、合并总线新增/辅助入口，减少不必要的横向滚动，文字统一居中。
+- 版本号 `0.5.0dev62`（versionCode 114）。
+
+## [0.5.0dev61] - 2026-12-27
+### 独立磨砂圆角玻璃岛工作区 + 窗内透明与模糊控制 + 背景高级调校与首页统一 + 0% 锐利方角 + 一键质感套装
+- **自由工作区彻底告别“中间大块方框”，升级为独立圆角玻璃岛阵列**：
+  - `DockingWorkspace` 去除根容器实底，每一个停靠窗格（`DockTabGroupView`）、`PluginPane`、最大化面板与折叠侧轨全部升级为独立裁剪的圆角 `LiquidGlassBox` 岛，窗格之间的分割缝（`5dp`）与拖动把手 100% 透明，清澈透出全屏工作区背景。
+  - 默认工作区底部高度拖动把手（`HorizontalResizeSplitter`）与侧栏把手（`VerticalResizeSplitter`）统一为与自由工作区完全同源的透明精细 `5dp` 通道与悬浮微胶囊把手。
+- **工作区窗口内部可独立调节透明与模糊度**：
+  - 新增 `paneGlassOpacity`（`25%..100%`）与 `paneGlassBlurDp`（`0..32dp`），同步作用于自由工作区与默认工作区的所有窗格。
+  - 移除 6 大工作区子面板（编曲窗、钢琴卷帘、混音台、设备机架、资源浏览器、AI 编曲助手）根部的重复不透明涂底，背景壁纸与磨砂光影自然透入工作区窗口内部，同时保持网格、音符、文字与卡片高对比清晰。
+- **工作区背景高级调校 & 首页背景彻底统一**：
+  - 新增 `backdropBlurDp`（`0..36dp` 真 GPU 模糊）、`backdropSaturation`（`0%..160%` 饱和度）与 `backdropScale`（`100%..140%` 缩放裁剪）。
+  - 移除 `HomeScreen` 阻断底层背景的实底遮盖，主界面工程库与编曲工作区共享同一套全屏自定义背景与磨砂卡片质感。
+- **圆角范围放宽至 `0%–150%` + 4 套一键质感氛围套装**：
+  - `cornerRadiusScale` 放宽至 `0.0f..1.50f`，拉至 `0%` 可呈现完全锐利的建筑方角；AGSL 液态玻璃着色器同步支持 `0dp` 方角与 `0dp` 无模糊透明。
+  - 外观工坊新增 **精密哑光 / 琉璃液态 / 锐利晶格 / 壁纸通透** 4 套一键质感预设，实时预览所见即所得。
+- 版本号 `0.5.0dev61`（versionCode 113）。
+
+## [0.5.0dev60] - 2026-12-27
+### 液态玻璃质感大改革 + 可选/自定义工作区背景 + 自由窗/设置窗磨砂统一 + 混响预设统一乐器样式
+- **液态玻璃光学质感与可读性大改革**：
+  - 彻底删除 `Modifier.glassBorder` 中廉价的 44dp 白色顶部渐变抹白，收敛为克制细腻的微细光学边框；调优 `LIQUID_GLASS_AGSL` 的边缘棱镜折射与极细 1.5px 菲涅尔反光。
+  - 大幅强化浮层磨砂与可读性：提升 `bgPanel / bgCanvas / bgElevated / bgFloating` 磨砂不透明度安全下限，彻底避免背后文字/线条清晰透出干扰前景操作。
+  - 自由浮动窗（`DockFloatingPanel` / `DockPluginWindowFrame`）接入底层停靠树快照 `dockedTreeBackdrop` 的 24dp 强磨砂 `LiquidGlassBox`，并移除刺眼的荧光高亮描边，改用克制 `p.borderSubtle` 与阴影层次区分焦点。
+  - 新增 Android 12+ 原生窗口实时背景模糊（`ApplyNativeDialogWindowBlur`），同步覆盖 **`SettingsDialog`**（设置窗本体同步磨砂玻璃 + 背后实时模糊）、**`StudioDropdownMenu`**（所有长按/下拉菜单高可读磨砂）与 **`ManagerDialogFrame`**。
+- **全屏贯通的可选 & 自定义工作区背景系统**：
+  - 移除旧版集中在顶栏下缘的异常光丝与散景斑，彻底修复背景被播放菜单栏截断的视觉割裂。
+  - 新增 7 种全屏背景预设（`纯净实底 / 柔和极光 / 声学微栅 / 静谧深海 / 暖调余晖 / 自定义双色渐变 / 自定义背景图`）、相册选图持久化与「背景柔化暗度（0–85%）」调节，设置页外观工坊与迷你预览卡实时联动。
+- **混响预设全面统一为乐器预设同款交互**：
+  - 机架 `DeviceRack` 移除 5 款混响卡片内独立占行的 `ReverbPresetStrip` 按钮排，全部升级为与乐器卡完全同款的 **`UnifiedPresetHeaderBar`**（`< 预设名 idx/N ▾ >`）+ 可搜索 **`ReverbPresetBrowserDialog`** 预设浏览弹窗。
+  - 资源浏览器 `ResourceBrowserPanel` 删除冗余同级「混响预设」文件夹，改为在「空间与混响」下按 5 款混响引擎提供 1 级可展开子分组（默认项 + 精选预设），与乐器库树形结构 100% 统一。
+- 版本号 `0.5.0dev60`（versionCode 112）。
+
+## [0.5.0dev59] - 2026-12-27
+### 原生 AGSL 光学液态玻璃引擎 + 默认工作区外框与视觉统一 + 拖拽吸附折叠 + 3 款新混响与 21 个精选混响预设
+- **原生光学液态玻璃引擎（`LiquidGlassEngine`）**：
+  - 基于 Compose 1.7 `rememberGraphicsLayer()` 背景捕获与 Android API 33+ 原生 AGSL `RuntimeShader` + `RenderEffect.createBlurEffect` + `RenderEffect.createChainEffect` 实现真正的高斯背景模糊、圆角 SDF 边缘凸镜折射、RGB 边缘色散、Vibrancy 色彩提亮与菲涅尔镜面/焦散高光（API 31–32 降级为 RenderEffect 模糊，API 29–30 柔和回退；100% 实心哑光态零着色器开销）。
+  - 接入顶栏胶囊（`StudioPillGroup`）、工作区面板（`StudioWorkspacePane`）、底栏信息条（`StudioInfoBar`）与设置页实时预览卡（`MiniDawThemePreview` 悬浮液态玻璃条直接折射后方彩色音符与波形）。
+- **默认工作区（关闭自由吸附时）全面补救与设计同步**：
+  - 新增统一 `StudioWorkspacePane` 容器，为默认工作区下的资源浏览器、编曲窗/混音台、底部停靠区、右侧编曲助手与竖屏抽屉恢复统一圆角、液态玻璃质感与 `StudioTokens.BorderHairline` 外框；统一对称紧凑外边距，放宽侧栏最小拖动宽度并支持拖窄自动收起。
+- **停靠工作区更小边界宽度 + 拖拽吸附折叠**：
+  - `DockTreeOps.MIN_RATIO / MAX_RATIO` 放宽至 `0.06f..0.94f`，允许面板流畅缩至 `78dp`（横向）/ `56dp`（纵向）。
+  - 继续向边缘拖动越过吸附阈值（`< 54dp` / `< 42dp`）时触发脉冲边线与居中「松手折叠」提示，松手保留原舒适比例并直接吸附为 `30dp` 竖向侧轨或 `28dp` 横向标题条。
+- **全新混响家族与 21 个一键混响预设（内置 FX 18 → 21 款，5 大混响引擎）**：
+  - 新增 **`IridesWave Studio Plate`**（Dattorro Figure-8 调制金属板混响，7 抽头去相关立体声输出）
+  - 新增 **`IridesWave Vintage Spring`**（电子管激励 + 6 级色散 Allpass 弹簧弹跳混响）
+  - 新增 **`IridesWave Cloud FDN Reverb`**（8 通道正交 Walsh-Hadamard 反馈延迟网络，支持亲密房间至 26s+ 云端星云延展）
+  - 建立 `ReverbPresetCatalog`（21 个精选预设覆盖 Plate / Spring / Cloud FDN / Shimmer / Hall 全部 5 款混响），在 `DeviceRack` 全 5 款混响卡片内提供一键预设条，并在 `ResourceBrowserPanel` 效果器库新增「混响预设」分组支持点选或拖拽一键挂载；AI 协议同步支持 3 款新混响别名。
+- 版本号 `0.5.0dev59`（versionCode 111）。
+
+## [0.5.0dev58] - 2026-12-27
+### 真实液态玻璃与高层次对比 + 6 款 P0 工作室效果器 + 24 个新内置预设 + 细节精修
+- **真实液态玻璃质感 & 显著边框层次对比**：
+  - 主工作区与设置预览卡底衬新增随 `glassOpacity` 联动的光场环境底衬（`studioAmbientGlassBackdrop`），`bgPanel / bgCanvas / bgSurface / bgFloating` 全面响应通透度（55% 清透琉璃液态玻璃 ↔ 100% 实心哑光），`glassBorder` 新增顶缘高光折射光带（置于文字之下不发灰），顶栏胶囊取消硬编码不透明度覆盖。
+  - `surfaceContrast` 扩展至 `0.60..1.50`（向后兼容旧设置），以 HSL 明度阶梯与网格/边框动态倍率清晰拉开面板层次与边框对比度。
+  - 修复主题设置工作区板块（`SettingsDialog`）与 `FileMenuDialog` 中 `.borderHairline.copy(alpha = 0.6f / 0.55f)` 覆写暗色微弱细线导致刺眼亮白线的 Bug，统一为 `StudioTokens.BorderHairline`。
+- **界面交互与视觉细节统一**：
+  - 修复停靠工作区标签片、折叠侧轨、设备机架与资源浏览器标签页在中文/小高度下的垂直与水平居中偏移（统一启用 `PlatformTextStyle(includeFontPadding = false)` + `LineHeightStyle(Center, Trim.Both)`）。
+  - 移除 `IridesAssistantPanel`（Irides 编曲助手）外层残留的 `18dp` 圆角玻璃边框，与编曲窗/混音台/资源浏览器统一无双框融入。
+  - 统一 `ArrangementView` 音轨栏边缘拖动把手（`VerticalResizeSplitter`）至 `DockGutter` 同款 `5dp` 精密句柄与拖动高亮，并彻底修复松手时音轨栏宽度从初位置回弹动画到末位置的异常（仅折叠切换走 `collapseFraction` 动画，拖拽宽度即时落定零回弹）。
+- **新增 6 款 P0 工作室级 RT-safe C++17 内置效果器（内置 FX 12 → 18 款，全路径支持轨道/总线/主总线与离线导出）**：
+  - `IridesWave Pro EQ 8`（6 级 TDF-II RBJ 参量均衡 + 高低切 + 实时频响曲线卡片）
+  - `IridesWave Auto Filter`（LP/HP/BP/Notch/Comb 5 模式 + 45° 立体声 LFO + 双向包络跟随 + 驱动）
+  - `IridesWave Noise Gate`（2.5 dB 迟滞噪声门/扩展器 + Hold 计数与传递曲线）
+  - `IridesWave Mastering Limiter`（2.5ms 前瞻母带硬限 + 模拟软削波，上报 PDC 延迟）
+  - `IridesWave Tape & Vinyl`（非对称磁带饱和 + 双 LFO Catmull-Rom 抖颤 + 黑胶爆豆底噪 + Age 滤波）
+  - `IridesWave OTT Multiband`（相位对齐 LR4 24dB/oct 三段分频双向压缩器 + 三段动态可视化）
+- **扩充 24 个内置乐器/合成器精选工厂预设（55 → 79 个）**：覆盖 Wavetable v2（Synthwave / Future Bass / Lo-Fi / Cyberpunk / Ambient / Deep House / S&H Arp）及钢琴、电钢、鼓组、管弦、合唱、808、拨弦、民族、FM 全系列，并优化 `findMatchingPreset` 精准反查；AI 编曲协议同步接入 6 款新 FX 别名。
+- 版本号 `0.5.0dev58`（versionCode 110）。
+
+## [0.5.0dev57] - 2026-12-27
+### 统一前端设计系统 + 自由色调工坊 + 双向折叠工作区重构 + 波表合成器 v2 + 5 款新内置效果器
+- **统一设计系统（`StudioTokens` & 语义 `StudioPalette`）**：
+  - 建立统一的边框粗细（`0.5/0.75/1.0dp`）、4 档圆角（`4/6/10/16dp`）、紧凑间距与停靠标题栏/分割缝令牌；在 `StudioPalette` 新增 `accentVocal`、`accentFavorite`、`accentPluginClap`、`accentPluginAap`、`accentLanBridge`、`accentNeural`、`accentSynth`、`accentFx`、`surfaceOverlay` 9 个语义色，清理全项目散落的硬编码 `Color(0x...)`。
+  - 所有皮肤、Monet 与自定义强调色统一通过 WCAG `computeContrastingOnAccent` 计算前景文字对比色；修复 `StudioToggle` 硬编码暗字、`EnvelopeParamBar` 下拉高亮失效（`choice.id == paramLabel || false`）、`TransportBar` BPM 弹框缩放偏移及浮动窗缩放把手位置错误。
+  - 移除停靠模式下 `ArrangementView`、`MixerPanel`、`ResourceBrowserPanel` 的双层外框与冗余边距，对齐工作区左右边距并收紧顶栏/信息栏高度；为横向滚动工具栏增加边缘渐隐提示（`horizontalEdgeFade`）并放大移动端过小按钮热区；资源浏览器窄栏 5 Tab 自适应图标/短标签防截断。
+- **自由色调工坊（`SettingsDialog` 外观页）**：
+  - 新增实时迷你 DAW 主题预览卡、真正的内联 HSV 2D 色盘 + 360° 色相条 + HEX `#RRGGBB` 拾色器（支持主强调色、辅助强调色及固定轨色）。
+  - 新增界面基底色相（`surfaceTintHue`）、着色强度（`surfaceTintStrength`）、冷暖色温（`surfaceWarmth`）、基底明暗（`surfaceBrightness`）、强调色饱和度（`accentSaturation`）自由连续调节，以及「紧凑 / 标准 / 宽松」一键密度预设。
+- **可停靠工作区双向折叠重做（`DockingWorkspace`）**：
+  - 横向分栏折叠改为 30dp IDE 竖向侧轨（方向感知展开箭头 + 旋转竖排标签 + 点击标签直接展开并切换），彻底修复原横向压扁成 10dp 窄缝的问题。
+  - 纵向分栏折叠改为精确 28dp 无裁切横条；支持 `PluginPane` 折叠、嵌套子树折叠、兄弟互斥防死区空画布、拖动分割缝超阈值自动展开及 `commit()` 自动清理过期路径；分割缝视觉收紧至 3dp 并保留 9dp 隐形触控热区，合并 4 处重复标签片为 `UnifiedDockTabChip`。
+- **内置波表合成器升级 v2（`IridesWavetable`）**：
+  - 波表库从 5 组扩展至 10 组（新增 `SuperSaw`、`Acid 303`、`Vocal Choir`、`Metallic Bell`、`Organ Drawbar`），升级为 512 点 8 级 FFT 抗混叠 Mipmap；参数扩展至 36 个（新增 `OSC1 Warp`、`Noise`、`Filter Drive`、`Glide`、`LFO Shape [Sine/Tri/Saw/S&H]`、`LFO->Pitch`、`Unison Width`、`Voice Mode [Poly/Mono Legato]`），新增 6 个现代合成器预设。
+  - 修复 CC64 延音踏板支持、CC1 调制轮改为叠加调制不再覆写截止频率、`LocalAapNode::getParameter()` 返回真实缓存值、v2→v1 存档向后兼容及 `aap_metadata.xml` 全量 36 参数对齐；`DeviceRack` 同步升级为清爽紧凑的 4 页签（`OSC / FILTER / MOD / GLOBAL`）专业机架。
+- **新增 5 款 RT-safe C++17 内置工作室效果器**（轨道/总线/主总线插入及离线导出全路径可用）：
+  - `IridesWave Jet Phaser`（6 级正交立体声全通移相器）
+  - `IridesWave Tape Flanger`（三次插值双极性反馈立体声镶边器）
+  - `IridesWave Auto-Pan & Tremolo`（0°–180° 立体声相位可调自动声像与门控颤音）
+  - `IridesWave Shimmer Reverb`（反馈回路八度上移 +12st 双窗变调辉光混响）
+  - `IridesWave Stereo Imager`（M/S 声场拓宽 + 低频 Bass Mono 高通分频 + Haas 微延迟 + 柔限幅）
+- 版本号 `0.5.0dev57`（versionCode 109）。
+
 ## [0.5.0dev56] - 2026-12-20
 ### 可停靠工作区面板最小化折叠（仅显示标签栏）
 - `DockingWorkspace` 新增 `collapsedStrips`（按 DockNode 路径记录的折叠状态）；`DockNodeView`/`DockTabGroupView` 新增 `collapsedPaths`/`onToggleCollapse`/`collapsed` 参数并层层传递。

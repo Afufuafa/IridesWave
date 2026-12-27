@@ -2689,7 +2689,7 @@ class DawModelsTest {
 
     @Test
     fun aapDeviceAndNewSettingsRoundtripInSerializer() {
-        assertEquals("0.5.0dev56", ProjectSerializer.APP_VERSION_TAG)
+        assertEquals("0.5.0", ProjectSerializer.APP_VERSION_TAG)
 
         val aapDev = DeviceModel(
             slotIndex = 0,
@@ -3310,5 +3310,200 @@ class DawModelsTest {
         assertEquals(DockSplitAxis.HORIZONTAL, leftInner.axis)
         assertEquals(setOf(DockPanelId.LIBRARY), leftInner.first.panels)
         assertTrue("Library left split should reserve ~22-30% width, got ${leftInner.ratio}", leftInner.ratio <= 0.35f)
+    }
+
+    @Test
+    fun dev57ToneSettingsAndSynthV2AndNewFxRoundtrip() {
+        val toneSettings = DawSettingsModel(
+            surfaceTintHue = 215.5f,
+            surfaceTintStrength = 0.42f,
+            surfaceWarmth = -0.35f,
+            surfaceBrightness = 0.12f,
+            accentSaturation = 1.25f,
+            customSecondaryAccentHex = 0xFFE582B5L
+        )
+        val rtSettings = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(toneSettings))
+        assertEquals(215.5f, rtSettings.surfaceTintHue, 0.01f)
+        assertEquals(0.42f, rtSettings.surfaceTintStrength, 0.01f)
+        assertEquals(-0.35f, rtSettings.surfaceWarmth, 0.01f)
+        assertEquals(0.12f, rtSettings.surfaceBrightness, 0.01f)
+        assertEquals(1.25f, rtSettings.accentSaturation, 0.01f)
+        assertEquals(0xFFE582B5L, rtSettings.customSecondaryAccentHex)
+
+        val wtParams = DemoProjectFactory.defaultWavetableParams(0)
+        assertEquals(36, wtParams.size)
+        assertEquals((0..35).toList(), wtParams.map { it.id }.sorted())
+        assertEquals(9f, wtParams.first { it.id == 0 }.maxValue, 0.001f)
+        assertEquals(9f, wtParams.first { it.id == 5 }.maxValue, 0.001f)
+        assertEquals(9f, wtParams.first { it.id == 27 }.maxValue, 0.001f)
+
+        val newFx = listOf(
+            DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID to 4
+        )
+        for ((idx, pair) in newFx.withIndex()) {
+            val dev = DemoProjectFactory.createBuiltinFxDevice(idx + 1, pair.first)
+            assertEquals(pair.first, dev.pluginId)
+            assertEquals(DeviceBackend.BUILTIN_FX, dev.backend)
+            assertEquals(pair.second, dev.parameters.size)
+        }
+    }
+
+    @Test
+    fun dev58ProFxAndPresetsAndWidenedContrastRoundtrip() {
+        val sLow = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(DawSettingsModel(surfaceContrast = 0.62f)))
+        val sHigh = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(DawSettingsModel(surfaceContrast = 1.45f)))
+        assertEquals(0.62f, sLow.surfaceContrast, 0.005f)
+        assertEquals(1.45f, sHigh.surfaceContrast, 0.005f)
+
+        assertTrue("Expected at least 79 built-in presets, got ${SynthPresetCatalog.allPresets.size}", SynthPresetCatalog.allPresets.size >= 79)
+        assertEquals(SynthPresetCatalog.allPresets.size, SynthPresetCatalog.allPresets.map { it.id }.toSet().size)
+
+        val proFx = listOf(
+            DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID to 12,
+            DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID to 7,
+            DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID to 4,
+            DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID to 6
+        )
+        for ((idx, pair) in proFx.withIndex()) {
+            val dev = DemoProjectFactory.createBuiltinFxDevice(idx + 1, pair.first)
+            assertEquals(pair.first, dev.pluginId)
+            assertEquals(DeviceBackend.BUILTIN_FX, dev.backend)
+            assertEquals(pair.second, dev.parameters.size)
+        }
+    }
+
+    @Test
+    fun dev59ReverbSuiteAndPresetsAndNarrowDockRatio() {
+        assertEquals(0.06f, DockTreeOps.MIN_RATIO, 0.0001f)
+        assertEquals(0.94f, DockTreeOps.MAX_RATIO, 0.0001f)
+        assertEquals(0.06f, DockTreeOps.clampRatio(0.02f), 0.0001f)
+        assertEquals(0.94f, DockTreeOps.clampRatio(0.99f), 0.0001f)
+
+        val newReverbs = listOf(
+            DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID to 6,
+            DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID to 5,
+            DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID to 7
+        )
+        for ((idx, pair) in newReverbs.withIndex()) {
+            val dev = DemoProjectFactory.createBuiltinFxDevice(idx + 1, pair.first)
+            assertEquals(pair.first, dev.pluginId)
+            assertEquals(DeviceBackend.BUILTIN_FX, dev.backend)
+            assertEquals(pair.second, dev.parameters.size)
+        }
+
+        assertTrue("Expected at least 21 reverb presets, got ${ReverbPresetCatalog.allPresets.size}", ReverbPresetCatalog.allPresets.size >= 21)
+        assertEquals(ReverbPresetCatalog.allPresets.size, ReverbPresetCatalog.allPresets.map { it.id }.toSet().size)
+        for (preset in ReverbPresetCatalog.allPresets) {
+            val dev = DemoProjectFactory.createBuiltinFxDevice(1, preset.pluginId)
+            val byId = dev.parameters.associateBy { it.id }
+            for ((pid, value) in preset.paramValues) {
+                val pm = byId[pid]
+                assertNotNull("Preset ${preset.id} references unknown param $pid for ${preset.pluginId}", pm)
+                assertTrue("Preset ${preset.id} param $pid=$value out of [${pm!!.minValue}, ${pm.maxValue}]", value in pm.minValue..pm.maxValue)
+            }
+        }
+    }
+
+    @Test
+    fun dev60WorkspaceBackdropSettingsRoundtrip() {
+        val sGrad = DawSettingsModel(
+            backdropPreset = WorkspaceBackdropPreset.CUSTOM_GRADIENT,
+            customBackdropColor1Hex = 0xFF283A5EL,
+            customBackdropColor2Hex = 0xFF0E1420L,
+            customBackdropImagePath = "/data/user/0/com.irideswave.daw/files/custom_backdrop.jpg",
+            backdropDimOpacity = 0.62f
+        )
+        val rt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(sGrad))
+        assertEquals(WorkspaceBackdropPreset.CUSTOM_GRADIENT, rt.backdropPreset)
+        assertEquals(0xFF283A5EL, rt.customBackdropColor1Hex)
+        assertEquals(0xFF0E1420L, rt.customBackdropColor2Hex)
+        assertEquals("/data/user/0/com.irideswave.daw/files/custom_backdrop.jpg", rt.customBackdropImagePath)
+        assertEquals(0.62f, rt.backdropDimOpacity, 0.005f)
+
+        val sClamped = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(DawSettingsModel(backdropDimOpacity = 2.0f)))
+        assertEquals(0.85f, sClamped.backdropDimOpacity, 0.005f)
+    }
+
+    @Test
+    fun dev61BackdropBlurPaneGlassAndSharpCornersRoundtrip() {
+        val custom = DawSettingsModel(
+            cornerRadiusScale = 0.0f,
+            backdropBlurDp = 18f,
+            backdropSaturation = 1.35f,
+            backdropScale = 1.22f,
+            paneGlassOpacity = 0.52f,
+            paneGlassBlurDp = 24f
+        )
+        val rt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(custom))
+        assertEquals(0.0f, rt.cornerRadiusScale, 0.001f)
+        assertEquals(18f, rt.backdropBlurDp, 0.01f)
+        assertEquals(1.35f, rt.backdropSaturation, 0.01f)
+        assertEquals(1.22f, rt.backdropScale, 0.01f)
+        assertEquals(0.52f, rt.paneGlassOpacity, 0.01f)
+        assertEquals(24f, rt.paneGlassBlurDp, 0.01f)
+
+        val sharpMax = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(DawSettingsModel(cornerRadiusScale = 1.50f)))
+        assertEquals(1.50f, sharpMax.cornerRadiusScale, 0.001f)
+    }
+
+    @Test
+    fun dev62GlassGlowSettingRoundtrip() {
+        val s = DawSettingsModel(glassGlowIntensity = 0.72f)
+        val rt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(s))
+        assertEquals(0.72f, rt.glassGlowIntensity, 0.005f)
+
+        val clampedHi = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(DawSettingsModel(glassGlowIntensity = 2.5f)))
+        val clampedLo = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(DawSettingsModel(glassGlowIntensity = -0.5f)))
+        assertEquals(1.0f, clampedHi.glassGlowIntensity, 0.001f)
+        assertEquals(0.0f, clampedLo.glassGlowIntensity, 0.001f)
+    }
+
+    @Test
+    fun dev64UnifiedGroupBusDockCollapseAndClipLoopResize() {
+        // 1. MixBus colorHex & collapsed roundtrip
+        val bus = MixBus(
+            id = "grp_drums",
+            name = "Drums Bus",
+            kind = MixBusKind.GROUP,
+            colorHex = 0xFFE58A6BL,
+            collapsed = true
+        )
+        val proj = DemoProjectFactory.createBlankProject("GroupSync").copy(mixBuses = listOf(bus))
+        val decodedProj = ProjectSerializer.decodeProject(ProjectSerializer.encodeProject(proj))
+        assertEquals(1, decodedProj.mixBuses.size)
+        assertEquals(0xFFE58A6BL, decodedProj.mixBuses[0].colorHex)
+        assertTrue(decodedProj.mixBuses[0].collapsed)
+
+        // 2. GestureAction.TOGGLE_AI_ASSISTANT settings roundtrip
+        val s = DawSettingsModel(fourFingerSwipeAction = GestureAction.TOGGLE_AI_ASSISTANT)
+        val sRt = ProjectSerializer.decodeSettings(ProjectSerializer.encodeSettings(s))
+        assertEquals(GestureAction.TOGGLE_AI_ASSISTANT, sRt.fourFingerSwipeAction)
+
+        // 3. Looping MIDI clip right-edge shorten then lengthen preserves loopLengthBeats
+        val loopClip = MidiClipModel(
+            id = "c1", name = "Loop", colorHex = 0xFF6BA8E5L, startBeat = 0.0, lengthBeats = 8.0, loopLengthBeats = 4.0, looping = true,
+            notes = listOf(MidiNoteModel(pitch = 60, startBeat = 1.0, durationBeats = 1.0))
+        )
+        val shortened = ClipArrangementOps.resizeClipBounds(loopClip, 0.0, 2.0, 120.0)
+        assertEquals(4.0, shortened.loopLengthBeats, 1e-6)
+        val relengthened = ClipArrangementOps.resizeClipBounds(shortened, 0.0, 8.0, 120.0)
+        assertEquals(4.0, relengthened.loopLengthBeats, 1e-6)
+
+        // 4. DockTreeOps findDockedGroupPath & setGroupCollapsed + codec roundtrip
+        val snap = DockTreeOps.defaultSnapshot()
+        val found = DockTreeOps.findDockedGroupPath(snap.root, setOf(DockPanelId.LIBRARY))
+        assertNotNull(found)
+        val collapsedSnap = DockTreeOps.setGroupCollapsed(snap, found!!.first, collapsed = true)
+        val foundAfter = DockTreeOps.findDockedGroupPath(collapsedSnap.root, setOf(DockPanelId.LIBRARY))
+        assertTrue(foundAfter!!.second.collapsed)
+        val encoded = DockLayoutCodec.encode(collapsedSnap)
+        val decodedSnap = DockLayoutCodec.decode(encoded)
+        assertTrue(DockTreeOps.findDockedGroupPath(decodedSnap!!.root, setOf(DockPanelId.LIBRARY))!!.second.collapsed)
     }
 }

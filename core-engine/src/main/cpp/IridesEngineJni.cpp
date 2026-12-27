@@ -425,6 +425,20 @@ static std::shared_ptr<AudioNode> makeMixFx(int type) {
         case 4: return std::make_shared<StudioCompressorNode>();
         case 5: return std::make_shared<ChorusEnsembleNode>();
         case 6: return std::make_shared<TubeOverdriveNode>();
+        case 7: return std::make_shared<StereoPhaserNode>();
+        case 8: return std::make_shared<StereoFlangerNode>();
+        case 9: return std::make_shared<AutoPanTremoloNode>();
+        case 10: return std::make_shared<ShimmerReverbNode>(false);
+        case 11: return std::make_shared<StereoWidenerNode>();
+        case 12: return std::make_shared<ParametricEq8Node>();
+        case 13: return std::make_shared<AutoFilterNode>();
+        case 14: return std::make_shared<GateExpanderNode>();
+        case 15: return std::make_shared<BrickwallLimiterNode>();
+        case 16: return std::make_shared<VinylTapeNode>();
+        case 17: return std::make_shared<MultibandOttNode>();
+        case 18: return std::make_shared<PlateReverbNode>(false);
+        case 19: return std::make_shared<SpringReverbNode>(false);
+        case 20: return std::make_shared<CathedralFdnReverbNode>(false);
         default: return nullptr;
     }
 }

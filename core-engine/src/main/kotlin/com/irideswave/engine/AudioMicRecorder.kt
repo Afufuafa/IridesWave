@@ -19,6 +19,7 @@ import java.nio.ByteOrder
 import kotlin.concurrent.thread
 import kotlin.math.abs
 import kotlin.math.max
+import kotlin.math.roundToInt
 
 data class RecordedAudioResult(
     val file: File,
@@ -53,6 +54,8 @@ class AudioMicRecorder {
         private const val MAX_LIVE_PEAKS = 65536
         /** Finished clips store at most this many peaks (keeps project JSON compact). */
         private const val STORED_PEAK_LIMIT = 2048
+        /** Upper bound on compensated lead-in silence prepended to WAV frame 0. */
+        private const val MAX_LEAD_IN_SEC = 0.30
     }
 
     @Volatile
@@ -66,6 +69,10 @@ class AudioMicRecorder {
     private var workerThread: Thread? = null
     @Volatile
     private var totalFramesWritten: Long = 0L
+
+    /** Silent lead-in frames prepended to WAV so frame 0 matches [activeStartBeat]. */
+    @Volatile
+    private var leadInFramesWritten: Long = 0L
 
     /** uptimeMillis() captured when start() was invoked (transport beat reference point). */
     @Volatile
@@ -206,6 +213,8 @@ class AudioMicRecorder {
         activeStartBeat = startBeat
         outputFile = destFile
         totalFramesWritten = 0L
+        leadInFramesWritten = 0L
+        capturedFramePosition = 0L
         captureStartOffsetSec = 0.0
         captureOffsetResolved = false
         startRequestUptimeMs = SystemClock.uptimeMillis()
@@ -265,8 +274,30 @@ class AudioMicRecorder {
                             } else {
                                 fallbackCaptureOffsetSec(nowMs, count / captureChannels)
                             }
-                            captureStartOffsetSec = offsetSec.coerceIn(0.0, 0.5)
+                            val clampedOffsetSec = offsetSec.coerceIn(0.0, MAX_LEAD_IN_SEC)
+                            captureStartOffsetSec = clampedOffsetSec
                             captureOffsetResolved = true
+
+                            // Prepend silent lead-in frames so WAV frame 0 aligns exactly with
+                            // activeStartBeat (matching MIDI recording start) while captured audio
+                            // lands at activeStartBeat + clampedOffsetSec with zero timing drift.
+                            val leadInFrames = (clampedOffsetSec * SAMPLE_RATE)
+                                .roundToInt()
+                                .coerceIn(0, (SAMPLE_RATE * MAX_LEAD_IN_SEC).toInt())
+                            if (leadInFrames > 0) {
+                                val silentBytes = ByteArray(minOf(leadInFrames, 4096) * wavChannels * 2)
+                                var remainingSilent = leadInFrames
+                                while (remainingSilent > 0) {
+                                    val chunkFrames = minOf(remainingSilent, 4096)
+                                    raf.write(silentBytes, 0, chunkFrames * wavChannels * 2)
+                                    remainingSilent -= chunkFrames
+                                }
+                                totalFramesWritten += leadInFrames
+                                leadInFramesWritten = leadInFrames.toLong()
+                                synchronized(peaksLock) {
+                                    pushPeakFramesLocked(leadInFrames, 0f)
+                                }
+                            }
                         }
                         var blockPeak = 0
                         byteBuf.clear()
@@ -320,22 +351,7 @@ class AudioMicRecorder {
                             // entry therefore always covers exactly `peakBucketFrames` frames, which is
                             // what keeps the live waveform anchored in time instead of being squeezed
                             // toward the left as recording goes on.
-                            var remaining = frames
-                            while (remaining > 0) {
-                                val room = peakBucketFrames - curBucketFrames
-                                val take = if (room <= remaining) room else remaining
-                                if (normPeak > curBucketMax) curBucketMax = normPeak
-                                curBucketFrames += take
-                                remaining -= take
-                                if (curBucketFrames >= peakBucketFrames) {
-                                    livePeaks.add(curBucketMax)
-                                    curBucketMax = 0f
-                                    curBucketFrames = 0
-                                    if (livePeaks.size >= MAX_LIVE_PEAKS) {
-                                        compactPeaksLocked()
-                                    }
-                                }
-                            }
+                            pushPeakFramesLocked(frames, normPeak)
                         }
                     }
                 }
@@ -371,11 +387,11 @@ class AudioMicRecorder {
     }
 
     /**
-     * Seconds between the transport beat stored as the take's start and the first captured sample.
-     * The caller shifts the recorded clip/waveform by this amount so the live preview's right edge
-     * lines up exactly with the playhead (no trailing gap) and the finished clip stays in sync.
+     * Always returns 0.0 because measured capture start-up latency is already compensated by
+     * prepending silent lead-in frames directly into the WAV file and [livePeaks].
+     * Kept for backward-compatible API callers so they never double-shift startBeat.
      */
-    fun getCaptureStartOffsetSec(): Double = captureStartOffsetSec.coerceIn(0.0, 0.5)
+    fun getCaptureStartOffsetSec(): Double = 0.0
 
     /**
      * Seconds of audio the microphone hardware has actually captured so far (hardware frame
@@ -383,7 +399,7 @@ class AudioMicRecorder {
      * instead of in read-block steps, so the recording preview's right edge hugs the playhead.
      */
     fun getCapturedAvailableSec(): Double {
-        val frames = max(capturedFramePosition, totalFramesWritten)
+        val frames = max(capturedFramePosition + leadInFramesWritten, totalFramesWritten)
         return frames.toDouble() / SAMPLE_RATE.toDouble()
     }
 
@@ -408,27 +424,29 @@ class AudioMicRecorder {
      */
     fun getLiveWaveform(maxPoints: Int = 4096): LiveWaveform = synchronized(peaksLock) {
         val durationSec = totalFramesWritten.toDouble() / SAMPLE_RATE.toDouble()
-        val full = ArrayList<Float>(livePeaks.size + 1)
-        full.addAll(livePeaks)
-        if (curBucketFrames > 0) full.add(curBucketMax)
-        if (full.isEmpty()) return@synchronized LiveWaveform(emptyList(), 0.0, durationSec)
+        val count = livePeaks.size
+        if (count == 0) return@synchronized LiveWaveform(emptyList(), 0.0, durationSec)
 
+        // Emit only fully completed, strictly uniform buckets (never a tiny partial tail bucket)
+        // so `peaks.size * bucketSec` advances monotonically with zero sawtooth jitter.
+        val safeMaxPoints = maxPoints.coerceAtLeast(1)
         var factor = 1
-        while (full.size / factor > maxPoints) factor *= 2
+        while (count / factor > safeMaxPoints) factor *= 2
         if (factor == 1) {
             return@synchronized LiveWaveform(
-                peaks = full,
+                peaks = ArrayList(livePeaks),
                 bucketSec = currentPeakBucketSec(),
                 durationSec = durationSec
             )
         }
-        val decimated = ArrayList<Float>(full.size / factor + 1)
+        val decimatedCount = count / factor
+        val decimated = ArrayList<Float>(decimatedCount)
         var i = 0
-        while (i < full.size) {
+        while (i + factor <= count) {
             var m = 0f
-            val end = minOf(i + factor, full.size)
+            val end = i + factor
             for (k in i until end) {
-                val v = full[k]
+                val v = livePeaks[k]
                 if (v > m) m = v
             }
             decimated.add(m)
@@ -449,6 +467,25 @@ class AudioMicRecorder {
     private fun currentPeakBucketSec(): Double =
         peakBucketFrames.toDouble() / SAMPLE_RATE.toDouble()
 
+    private fun pushPeakFramesLocked(frames: Int, peak: Float) {
+        var remaining = frames
+        while (remaining > 0) {
+            val room = peakBucketFrames - curBucketFrames
+            val take = if (room <= remaining) room else remaining
+            if (peak > curBucketMax) curBucketMax = peak
+            curBucketFrames += take
+            remaining -= take
+            if (curBucketFrames >= peakBucketFrames) {
+                livePeaks.add(curBucketMax)
+                curBucketMax = 0f
+                curBucketFrames = 0
+                if (livePeaks.size >= MAX_LIVE_PEAKS) {
+                    compactPeaksLocked()
+                }
+            }
+        }
+    }
+
     /** Max-pair merge of complete uniform buckets; doubles the bucket window to stay uniform. */
     private fun compactPeaksLocked() {
         val n = livePeaks.size
@@ -458,15 +495,18 @@ class AudioMicRecorder {
             val b = livePeaks[i * 2 + 1]
             livePeaks[i] = if (a >= b) a else b
         }
+        var newPartialFrames = curBucketFrames
+        var newPartialMax = curBucketMax
         if (n % 2 != 0) {
             // Odd tail: fold it into the pending partial bucket so no audio segment is lost.
             val tail = livePeaks[n - 1]
-            if (tail > curBucketMax) curBucketMax = tail
-            curBucketFrames += peakBucketFrames
+            if (tail > newPartialMax) newPartialMax = tail
+            newPartialFrames += peakBucketFrames
         }
         while (livePeaks.size > half) livePeaks.removeAt(livePeaks.lastIndex)
         peakBucketFrames *= 2
-        curBucketFrames = 0
+        curBucketFrames = newPartialFrames
+        curBucketMax = newPartialMax
     }
 
     /**
@@ -514,7 +554,7 @@ class AudioMicRecorder {
             trackIndex = activeTrackIndex,
             durationSec = durationSec,
             waveformPeaks = peaks,
-            captureStartOffsetSec = getCaptureStartOffsetSec()
+            captureStartOffsetSec = 0.0
         )
     }
 

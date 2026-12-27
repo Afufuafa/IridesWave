@@ -42,6 +42,7 @@ import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -61,6 +62,7 @@ import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.ScaledUiOverlay
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.model.AiApiConfig
 import com.irideswave.model.AiAskQuestion
 import com.irideswave.model.AiAttachmentKind
@@ -314,15 +316,12 @@ fun IridesAssistantPanel(
 
     val activeProvider = aiConfig.activeProvider
     val activeModelLabel = aiConfig.resolvedModelId.ifBlank { "-" }
-    val panelShape = StudioRoundedShape(18.dp)
 
     Column(
         modifier = modifier
             .fillMaxHeight()
-            .clip(panelShape)
-            .background(p.bgPanel)
-            .glassBorder(panelShape)
-            .padding(10.dp),
+            .background(Color.Transparent)
+            .padding(StudioTokens.SpaceSm),
         verticalArrangement = Arrangement.spacedBy(7.dp)
     ) {
         // 1. Header Bar
@@ -417,6 +416,8 @@ fun IridesAssistantPanel(
                 modelPickerVisibleState.targetState = showModelPicker
                 if (modelPickerVisibleState.currentState || modelPickerVisibleState.targetState) {
                     val popupShape = StudioRoundedShape(16.dp)
+                    val maxPickerHeight = (LocalConfiguration.current.screenHeightDp.dp - 96.dp)
+                        .coerceIn(130.dp, 340.dp)
                     Popup(
                         alignment = Alignment.TopStart,
                         offset = IntOffset(0, with(density) { 34.dp.roundToPx() }),
@@ -434,7 +435,7 @@ fun IridesAssistantPanel(
                                 modifier = Modifier
                                     .padding(top = 4.dp, start = 2.dp, end = 12.dp, bottom = 14.dp)
                                     .widthIn(min = 240.dp, max = 340.dp)
-                                    .heightIn(max = 340.dp)
+                                    .heightIn(max = maxPickerHeight)
                                     .shadow(20.dp, popupShape, ambientColor = Color.Black, spotColor = Color.Black)
                                     .clip(popupShape)
                                     .background(p.bgElevated.copy(alpha = 0.97f))
@@ -707,14 +708,14 @@ fun IridesAssistantPanel(
                             title = s.aiWelcomePillarAuditTitle,
                             description = s.aiWelcomePillarAuditDesc
                         )
-                        HorizontalDivider(color = p.borderHairline, thickness = 0.5.dp)
+                        HorizontalDivider(color = p.borderHairline, thickness = StudioTokens.BorderHairline)
                         WelcomePillarRow(
                             icon = Icons.Default.Tune,
                             accent = p.accentPlay,
                             title = s.aiWelcomePillarTechTitle,
                             description = s.aiWelcomePillarTechDesc
                         )
-                        HorizontalDivider(color = p.borderHairline, thickness = 0.5.dp)
+                        HorizontalDivider(color = p.borderHairline, thickness = StudioTokens.BorderHairline)
                         WelcomePillarRow(
                             icon = Icons.Default.Lightbulb,
                             accent = p.accentSecondary,
@@ -3142,6 +3143,7 @@ private fun AiVocalVoicebankSelectorChip(
             if (externalVoicebanks.isNotEmpty()) {
                 HorizontalDivider(
                     color = p.borderHairline,
+                    thickness = StudioTokens.BorderHairline,
                     modifier = Modifier.padding(vertical = 3.dp)
                 )
                 Text(
@@ -3233,6 +3235,7 @@ private fun AiVocalVoicebankSelectorChip(
             if (builtInVoicebanks.isNotEmpty()) {
                 HorizontalDivider(
                     color = p.borderHairline,
+                    thickness = StudioTokens.BorderHairline,
                     modifier = Modifier.padding(vertical = 3.dp)
                 )
                 Text(

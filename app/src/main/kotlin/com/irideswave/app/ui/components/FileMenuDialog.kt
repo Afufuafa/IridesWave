@@ -41,6 +41,7 @@ import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.model.AudioExportConfig
 import com.irideswave.model.AudioExportMetadata
 import com.irideswave.model.ClipArrangementOps
@@ -1762,10 +1763,10 @@ private fun ExportRangeSelectorCard(
                         for (b in 0..safeTotalBars step barStep) {
                             val x = (b.toFloat() / safeTotalBars) * w
                             drawLine(
-                                color = p.borderHairline.copy(alpha = 0.55f),
+                                color = p.borderHairline,
                                 start = Offset(x, 0f),
                                 end = Offset(x, h),
-                                strokeWidth = 1f
+                                strokeWidth = StudioTokens.BorderHairline.toPx()
                             )
                         }
 

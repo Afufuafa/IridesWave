@@ -26,6 +26,7 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.platform.LocalDensity
@@ -643,31 +644,43 @@ fun AudioClipEditor(
                         val peaks = displayClip.waveformPeaks
                         if (peaks.isNotEmpty() && activeWidth > 2f) {
                             val totalDurSec = displayClip.audioDurationSec.coerceAtLeast(0.01)
-                            val clipDurSec = (displayClip.lengthBeats * 60.0 / safeBpm).coerceAtLeast(0.01)
-                            val startFrac = (displayClip.audioOffsetSec / totalDurSec).coerceIn(0.0, 0.995)
-                            val endFrac = ((displayClip.audioOffsetSec + clipDurSec) / totalDurSec).coerceIn(startFrac + 0.002, 1.0)
-                            drawStudioWaveform(
-                                peaks = peaks,
-                                startFrac = startFrac,
-                                endFrac = endFrac,
-                                originX = activeStartX,
-                                drawWidth = activeWidth,
-                                drawHeight = size.height,
-                                clipColor = clipColor,
-                                accentPrimary = p.accentPrimary,
-                                accentSecondary = p.accentSecondary,
-                                isLight = p.isLight,
-                                gainVisual = displayClip.clipGain.coerceIn(0.05f, 2.0f),
-                                style = waveformStyle,
-                                detail = waveformDetail,
-                                flexEnabled = displayClip.flexEnabled,
-                                bpm = safeBpm,
-                                flexOriginalBpm = displayClip.flexOriginalBpm,
-                                audioOffsetSec = displayClip.audioOffsetSec,
-                                audioDurationSec = displayClip.audioDurationSec,
-                                clipLengthBeats = displayClip.lengthBeats,
-                                flexMarkers = liveMarkers
-                            )
+                            val clipDurSec = (displayClip.lengthBeats * (60.0 / safeBpm)).coerceAtLeast(0.005)
+                            val startSec = displayClip.audioOffsetSec.coerceIn(0.0, totalDurSec)
+                            val endSec = (startSec + clipDurSec).coerceAtMost(totalDurSec)
+                            val startFrac = (startSec / totalDurSec).coerceIn(0.0, 0.999)
+                            val endFrac = (endSec / totalDurSec).coerceIn(startFrac + 1e-4, 1.0)
+                            val visibleAudioRatio = if (displayClip.flexEnabled) {
+                                1.0
+                            } else {
+                                ((endSec - startSec) / clipDurSec).coerceIn(0.0, 1.0)
+                            }
+                            val audioDrawWidth = (activeWidth * visibleAudioRatio.toFloat()).coerceAtMost(activeWidth)
+                            clipRect(left = activeStartX, top = 0f, right = activeEndX, bottom = size.height) {
+                                if (audioDrawWidth > 2f) {
+                                    drawStudioWaveform(
+                                        peaks = peaks,
+                                        startFrac = startFrac,
+                                        endFrac = endFrac,
+                                        originX = activeStartX,
+                                        drawWidth = audioDrawWidth,
+                                        drawHeight = size.height,
+                                        clipColor = clipColor,
+                                        accentPrimary = p.accentPrimary,
+                                        accentSecondary = p.accentSecondary,
+                                        isLight = p.isLight,
+                                        gainVisual = displayClip.clipGain.coerceIn(0.05f, 2.0f),
+                                        style = waveformStyle,
+                                        detail = waveformDetail,
+                                        flexEnabled = displayClip.flexEnabled,
+                                        bpm = safeBpm,
+                                        flexOriginalBpm = displayClip.flexOriginalBpm,
+                                        audioOffsetSec = displayClip.audioOffsetSec,
+                                        audioDurationSec = displayClip.audioDurationSec,
+                                        clipLengthBeats = displayClip.lengthBeats,
+                                        flexMarkers = liveMarkers
+                                    )
+                                }
+                            }
                         }
 
                         // 6. Clip Start / End Boundary Markers

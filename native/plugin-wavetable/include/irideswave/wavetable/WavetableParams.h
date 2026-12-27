@@ -6,20 +6,20 @@
 namespace irideswave::wavetable {
 
 /**
- * Stable Parameter IDs for IridesWavetable.
+ * Stable Parameter IDs for IridesWavetable (v2).
  * Kept 1:1 synchronized with:
  *   - plugin-wavetable-android/src/main/res/xml/aap_metadata.xml
  *   - IridesWavetableAap.cpp (aap_parameters_extension_t)
  *   - Tablet Compose DeviceRack UI
  */
 enum ParamId : int32_t {
-    kOsc1Table      = 0,  // 0..4 (Basic, Analog, FM, Formant, Glass)
+    kOsc1Table      = 0,  // 0..9 (10 wavetables)
     kOsc1Morph      = 1,  // 0..1
     kOsc1Unison     = 2,  // 1..7 voices
     kOsc1Detune     = 3,  // 0..1 (cents spread)
     kOsc1Level      = 4,  // 0..1
 
-    kOsc2Table      = 5,  // 0..4
+    kOsc2Table      = 5,  // 0..9 (10 wavetables)
     kOsc2Morph      = 6,  // 0..1
     kOsc2Semitone   = 7,  // -24..+24 semitones
     kOsc2Level      = 8,  // 0..1
@@ -47,10 +47,22 @@ enum ParamId : int32_t {
 
     kChorusMix      = 25, // 0..1
     kMasterGain     = 26, // 0..1
-    kPresetIndex    = 27, // 0..4 factory presets (triggers preset recall when changed)
+    kPresetIndex    = 27, // 0..9 factory presets (triggers preset recall when changed)
 
-    kParamCount     = 28
+    // v2 parameters
+    kOsc1Warp       = 28, // 0..1 (0..0.5 PWM/Bend, 0.5..1.0 Sync/Fold)
+    kNoiseLevel     = 29, // 0..1 (stereo filtered noise pre-filter)
+    kFilterDrive    = 30, // 0..1 (pre-filter tanh analog saturation)
+    kGlideTime      = 31, // 0..1 (0ms .. 600ms exponential portamento)
+    kLfoShape       = 32, // 0..3 (0=Sine, 1=Triangle, 2=Saw, 3=S&H)
+    kLfoToPitch     = 33, // 0..1 (up to +/- 2 semitones vibrato)
+    kUnisonSpread   = 34, // 0..1 (unison stereo pan width)
+    kVoiceMode      = 35, // 0..1 (0=Poly, 1=Mono Legato)
+
+    kParamCount     = 36
 };
+
+constexpr int32_t kParamCountV1 = 28;
 
 struct ParamSpec {
     int32_t id;
@@ -64,13 +76,13 @@ struct ParamSpec {
 
 inline const ParamSpec* getParamSpecs() noexcept {
     static constexpr ParamSpec kSpecs[kParamCount] = {
-        {kOsc1Table,    "OSC1 Table",     "OSC1",   0.0f,  4.0f, 0.0f,  ""},
+        {kOsc1Table,    "OSC1 Table",     "OSC1",   0.0f,  9.0f, 0.0f,  ""},
         {kOsc1Morph,    "OSC1 Morph",     "OSC1",   0.0f,  1.0f, 0.45f, "%"},
         {kOsc1Unison,   "OSC1 Unison",    "OSC1",   1.0f,  7.0f, 3.0f,  "v"},
         {kOsc1Detune,   "OSC1 Detune",    "OSC1",   0.0f,  1.0f, 0.22f, "%"},
         {kOsc1Level,    "OSC1 Level",     "OSC1",   0.0f,  1.0f, 0.85f, "%"},
 
-        {kOsc2Table,    "OSC2 Table",     "OSC2",   0.0f,  4.0f, 1.0f,  ""},
+        {kOsc2Table,    "OSC2 Table",     "OSC2",   0.0f,  9.0f, 1.0f,  ""},
         {kOsc2Morph,    "OSC2 Morph",     "OSC2",   0.0f,  1.0f, 0.30f, "%"},
         {kOsc2Semitone, "OSC2 Semi",      "OSC2", -24.0f, 24.0f, 0.0f,  "st"},
         {kOsc2Level,    "OSC2 Level",     "OSC2",   0.0f,  1.0f, 0.35f, "%"},
@@ -98,7 +110,16 @@ inline const ParamSpec* getParamSpecs() noexcept {
 
         {kChorusMix,    "Chorus Mix",     "FX",     0.0f,  1.0f, 0.22f, "%"},
         {kMasterGain,   "Master",         "Global", 0.0f,  1.0f, 0.78f, "%"},
-        {kPresetIndex,  "Preset",         "Global", 0.0f,  4.0f, 0.0f,  ""}
+        {kPresetIndex,  "Preset",         "Global", 0.0f,  9.0f, 0.0f,  ""},
+
+        {kOsc1Warp,     "OSC1 Warp",      "OSC1",   0.0f,  1.0f, 0.0f,  "%"},
+        {kNoiseLevel,   "Noise",          "OSC",    0.0f,  1.0f, 0.0f,  "%"},
+        {kFilterDrive,  "Filter Drive",   "Filter", 0.0f,  1.0f, 0.0f,  "%"},
+        {kGlideTime,    "Glide",          "Global", 0.0f,  1.0f, 0.0f,  "s"},
+        {kLfoShape,     "LFO Shape",      "LFO1",   0.0f,  3.0f, 0.0f,  ""},
+        {kLfoToPitch,   "LFO -> Pitch",   "LFO1",   0.0f,  1.0f, 0.0f,  "%"},
+        {kUnisonSpread, "Unison Width",   "OSC1",   0.0f,  1.0f, 0.75f, "%"},
+        {kVoiceMode,    "Voice Mode",     "Global", 0.0f,  1.0f, 0.0f,  ""}
     };
     return kSpecs;
 }

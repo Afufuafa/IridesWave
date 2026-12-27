@@ -7,7 +7,7 @@
 **开源 · 面向 Android 平板的模块化数字音频工作站（DAW）**
 
 [![License: GPL-3.0](https://img.shields.io/badge/License-GPL--3.0-blue.svg)](LICENSE)
-[![Version](https://img.shields.io/badge/Version-0.4.5%20%28Pre--1.0%29-7B61FF.svg)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/Version-0.5.0%20%28Pre--1.0%29-7B61FF.svg)](CHANGELOG.md)
 [![Audio Core](https://img.shields.io/badge/Audio%20Core-C%2B%2B17%20RT%20%28Oboe%29-00A896.svg)](docs/ARCHITECTURE.md)
 [![Android 10+](https://img.shields.io/badge/Android-10%2B%20%28API%2029%2B%29-3DDC84.svg)](gradle/libs.versions.toml)
 
@@ -51,9 +51,9 @@
 ### 1. 实时音频内核与内置音源 / 效果器
 - **纯 C++17 实时音频引擎（`native/engine-core`）**：Android 端通过 **Oboe / AAudio** 驱动低延迟音频 I/O，核心层与平台解耦；采用无锁 SPSC 控制队列（`LockFreeRingBuffer`）、控制线程延迟回收（`DeferredReclaimer`）、线程安全 JNI 句柄表，并在 CI 中持续运行 **ASan + UBSan** 原生测试。
 - **内置音源**：
-  - **49 款内置合成器预设**（波表合成与轻量物理建模合成器）。
-  - 内置 **GeneralUser GS v2.0.3 SoundFont2** 音色库（78 款旋律采样乐器 + 8 套鼓组），基于 `TinySoundFont` 共享 16-bit PCM 池按需加载。
-- **内置效果器**：多模式滤波器、3 段均衡器、压缩器、合唱、过载/失真、乒乓延迟与立体声混响；主母线内置 2 路固定发送返回（Delay / Reverb）。
+  - **79 款内置合成器预设**（升级至 **Wavetable Synth v2** 10 组抗混叠波表 36 参数，及钢琴、鼓组、管弦、FM、Choir Pad、电钢、波导吉他/贝斯、民族、808）。
+  - 内置 **GeneralUser GS v2.0.3 SoundFont2** 音色库，并支持自由**导入第三方 `.sf2` 音源**（自动解析文件自身预设表、64 槽位 LRU 内存预算池、统一预设浏览器与试听）。
+- **内置效果器与专业混音路由**：**21 款**纯 C++17 实时效果器（含 8 段参量 EQ、多模自动滤波、噪声门、母带限幅器、磁带黑胶、OTT 三段双向压缩、5 款工作室混响及 21 个精选混响预设等）；原生 DAG 多总线混音图支持编组/返回总线、推子前/后发送、侧链压缩、PDC 延迟补偿与轨道/设备参数自动化。
 
 ### 2. 编曲音序、钢琴窗、88 键触控钢琴与音频编辑
 - **轨道类型**：MIDI 轨、音频轨、独立歌声轨（`TrackType.VOCAL`）与逻辑编组轨。

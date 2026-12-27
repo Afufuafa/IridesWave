@@ -8,11 +8,13 @@ import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.Redo
 import androidx.compose.material.icons.automirrored.filled.Undo
@@ -95,7 +97,10 @@ fun HistoryPopover(
     var selectedTab by remember { mutableIntStateOf(0) }
     var snapshotNote by remember { mutableStateOf("") }
 
-    Box(modifier = Modifier.fillMaxSize()) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+        val availH = maxHeight
+        val compactHeight = availH < 360.dp
+
         AnimatedVisibility(
             visible = visible,
             enter = StudioMotion.scrimEnter(animSpeed),
@@ -123,7 +128,7 @@ fun HistoryPopover(
             Column(
                 modifier = Modifier
                     .width(340.dp)
-                    .heightIn(max = 472.dp)
+                    .heightIn(max = (availH - 76.dp).coerceIn(140.dp, 472.dp))
                     .shadow(24.dp, cardShape, ambientColor = Color.Black, spotColor = Color.Black)
                     .clip(cardShape)
                     .background(p.bgElevated.copy(alpha = 0.97f))
@@ -132,7 +137,8 @@ fun HistoryPopover(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() }
                     ) {}
-                    .padding(14.dp),
+                    .padding(14.dp)
+                    .then(if (compactHeight) Modifier.verticalScroll(rememberScrollState()) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 // Header
@@ -252,7 +258,11 @@ fun HistoryPopover(
                     val reversedPairs = remember(entries) { entries.mapIndexed { idx, e -> idx to e }.reversed() }
                     LazyColumn(
                         verticalArrangement = Arrangement.spacedBy(4.dp),
-                        modifier = Modifier.weight(1f, fill = false)
+                        modifier = if (compactHeight) {
+                            Modifier.heightIn(min = 120.dp, max = 200.dp)
+                        } else {
+                            Modifier.weight(1f, fill = false)
+                        }
                     ) {
                         itemsIndexed(reversedPairs, key = { _, pair -> pair.second.id }) { _, (origIdx, entry) ->
                             val isCurrent = origIdx == currentIndex
@@ -427,7 +437,11 @@ fun HistoryPopover(
                     } else {
                         val branchColor = p.borderActive.copy(alpha = 0.65f)
                         LazyColumn(
-                            modifier = Modifier.weight(1f, fill = false),
+                            modifier = if (compactHeight) {
+                                Modifier.heightIn(min = 120.dp, max = 200.dp)
+                            } else {
+                                Modifier.weight(1f, fill = false)
+                            },
                             verticalArrangement = Arrangement.spacedBy(0.dp)
                         ) {
                             itemsIndexed(snapshots, key = { _, snap -> snap.id }) { idx, snap ->

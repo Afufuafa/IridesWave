@@ -76,8 +76,10 @@ import com.irideswave.app.ui.i18n.LocalStrings
 import com.irideswave.app.ui.i18n.formatWorkDuration
 import com.irideswave.app.ui.theme.LocalAnimationSpeed
 import com.irideswave.app.ui.theme.LocalStudioPalette
+import com.irideswave.app.ui.theme.LiquidGlassBox
 import com.irideswave.app.ui.theme.StudioRoundedShape
 import com.irideswave.app.ui.theme.StudioMotion
+import com.irideswave.app.ui.theme.StudioTokens
 import com.irideswave.model.ConnectedMidiDevice
 import com.irideswave.model.ProjectFolder
 import com.irideswave.model.SavedProjectMeta
@@ -237,7 +239,6 @@ fun HomeScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(p.bgDeepest)
             .pointerInput(Unit) {
                 awaitPointerEventScope {
                     while (true) {
@@ -257,6 +258,8 @@ fun HomeScreen(
         val isCompactPortrait = maxWidth < 640.dp
         val hPad = if (isCompactPortrait) 14.dp else 30.dp
         val vPad = if (isCompactPortrait) 14.dp else 20.dp
+        val chromeAlpha = p.paneGlassOpacity.coerceIn(0.28f, 1.0f)
+        val chromeBlurDp = p.paneGlassBlurDp.coerceIn(0f, 32f).dp
 
         Column(
             modifier = Modifier
@@ -291,13 +294,13 @@ fun HomeScreen(
                     }
                     Spacer(Modifier.weight(1f))
                     Box {
-                        val moreShape = StudioRoundedShape(17.dp)
+                        val moreShape = StudioRoundedShape(StudioTokens.RadiusMd)
                         Box(
                             modifier = Modifier
                                 .size(34.dp)
                                 .clip(moreShape)
-                                .background(p.bgPanel)
-                                .glassBorder(moreShape)
+                                .background(p.bgPanel.copy(alpha = chromeAlpha))
+                                .border(StudioTokens.BorderHairline, p.borderHairline, moreShape)
                                 .clickable { showCreateMoreMenu = true },
                             contentAlignment = Alignment.Center
                         ) {
@@ -330,13 +333,13 @@ fun HomeScreen(
                             )
                         }
                     }
-                    val settingsShape = StudioRoundedShape(17.dp)
+                    val settingsShape = StudioRoundedShape(StudioTokens.RadiusMd)
                     Box(
                         modifier = Modifier
                             .size(34.dp)
                             .clip(settingsShape)
-                            .background(p.bgPanel)
-                            .glassBorder(settingsShape)
+                            .background(p.bgPanel.copy(alpha = chromeAlpha))
+                            .border(StudioTokens.BorderHairline, p.borderHairline, settingsShape)
                             .clickable { onOpenSettings() },
                         contentAlignment = Alignment.Center
                     ) {
@@ -348,15 +351,15 @@ fun HomeScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    val searchShape = StudioRoundedShape(17.dp)
+                    val searchShape = StudioRoundedShape(StudioTokens.RadiusMd)
                     Row(
                         modifier = Modifier
                             .weight(1f)
                             .height(34.dp)
                             .onGloballyPositioned { searchBoxBounds = it.boundsInRoot() }
                             .clip(searchShape)
-                            .background(p.bgPanel)
-                            .glassBorder(searchShape)
+                            .background(p.bgPanel.copy(alpha = chromeAlpha))
+                            .border(StudioTokens.BorderHairline, p.borderHairline, searchShape)
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -397,13 +400,13 @@ fun HomeScreen(
                             )
                         }
                     }
-                    val selShape = StudioRoundedShape(17.dp)
+                    val selShape = StudioRoundedShape(StudioTokens.RadiusMd)
                     Row(
                         modifier = Modifier
                             .height(34.dp)
                             .clip(selShape)
-                            .background(if (selectionMode) p.accentPrimary.copy(alpha = 0.22f) else p.bgPanel)
-                            .glassBorder(selShape)
+                            .background(if (selectionMode) p.accentPrimary.copy(alpha = 0.22f) else p.bgPanel.copy(alpha = chromeAlpha))
+                            .border(StudioTokens.BorderHairline, if (selectionMode) p.accentPrimary.copy(alpha = 0.45f) else p.borderHairline, selShape)
                             .clickable {
                                 selectionMode = !selectionMode
                                 if (!selectionMode) selectedFiles = emptySet()
@@ -454,13 +457,13 @@ fun HomeScreen(
                 Spacer(Modifier.weight(1f))
 
                 if (connectedMidiDevices.isNotEmpty()) {
-                    val midiShape = StudioRoundedShape(18.dp)
+                    val midiShape = StudioRoundedShape(StudioTokens.RadiusMd)
                     Row(
                         modifier = Modifier
                             .height(36.dp)
                             .clip(midiShape)
-                            .background(p.bgPanel)
-                            .glassBorder(midiShape)
+                            .background(p.bgPanel.copy(alpha = chromeAlpha))
+                            .border(StudioTokens.BorderHairline, p.borderHairline, midiShape)
                             .padding(horizontal = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -472,15 +475,15 @@ fun HomeScreen(
                 }
 
                 // Search Capsule
-                val searchShape = StudioRoundedShape(18.dp)
+                val searchShape = StudioRoundedShape(StudioTokens.RadiusMd)
                 Row(
                     modifier = Modifier
                         .width(210.dp)
                         .height(36.dp)
                         .onGloballyPositioned { searchBoxBounds = it.boundsInRoot() }
                         .clip(searchShape)
-                        .background(p.bgPanel)
-                        .glassBorder(searchShape)
+                        .background(p.bgPanel.copy(alpha = chromeAlpha))
+                        .border(StudioTokens.BorderHairline, p.borderHairline, searchShape)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -523,13 +526,13 @@ fun HomeScreen(
                 }
 
                 // Top-Right "Select / Done" Multi-Select Toggle
-                val selShape = StudioRoundedShape(18.dp)
+                val selShape = StudioRoundedShape(StudioTokens.RadiusMd)
                 Row(
                     modifier = Modifier
                         .height(36.dp)
                         .clip(selShape)
-                        .background(if (selectionMode) p.accentPrimary.copy(alpha = 0.22f) else p.bgPanel)
-                        .glassBorder(selShape)
+                        .background(if (selectionMode) p.accentPrimary.copy(alpha = 0.22f) else p.bgPanel.copy(alpha = chromeAlpha))
+                        .border(StudioTokens.BorderHairline, if (selectionMode) p.accentPrimary.copy(alpha = 0.45f) else p.borderHairline, selShape)
                         .clickable {
                             selectionMode = !selectionMode
                             if (!selectionMode) selectedFiles = emptySet()
@@ -554,13 +557,13 @@ fun HomeScreen(
 
                 // "..." overflow menu (Import Project, New Folder, Templates) + Settings
                 Box {
-                    val moreShape = StudioRoundedShape(18.dp)
+                    val moreShape = StudioRoundedShape(StudioTokens.RadiusMd)
                     Box(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(moreShape)
-                            .background(p.bgPanel)
-                            .glassBorder(moreShape)
+                            .background(p.bgPanel.copy(alpha = chromeAlpha))
+                            .border(StudioTokens.BorderHairline, p.borderHairline, moreShape)
                             .clickable { showCreateMoreMenu = true },
                         contentAlignment = Alignment.Center
                     ) {
@@ -593,13 +596,13 @@ fun HomeScreen(
                         )
                     }
                 }
-                val settingsShape = StudioRoundedShape(18.dp)
+                val settingsShape = StudioRoundedShape(StudioTokens.RadiusMd)
                 Box(
                     modifier = Modifier
                         .size(36.dp)
                         .clip(settingsShape)
-                        .background(p.bgPanel)
-                        .glassBorder(settingsShape)
+                        .background(p.bgPanel.copy(alpha = chromeAlpha))
+                        .border(StudioTokens.BorderHairline, p.borderHairline, settingsShape)
                         .clickable { onOpenSettings() },
                     contentAlignment = Alignment.Center
                 ) {
@@ -610,20 +613,25 @@ fun HomeScreen(
 
             // ================= UNIFIED DESKTOP GRID (FOLDERS + PROJECTS TOGETHER!) =================
             if (desktopEntries.isEmpty()) {
-                val emptyShape = StudioRoundedShape(22.dp)
-                Box(
+                val emptyShape = StudioRoundedShape(StudioTokens.RadiusMd)
+                LiquidGlassBox(
                     modifier = Modifier
                         .weight(1f)
-                        .fillMaxWidth()
-                        .clip(emptyShape)
-                        .background(p.bgPanel.copy(alpha = 0.6f))
-                        .glassBorder(emptyShape),
-                    contentAlignment = Alignment.Center
+                        .fillMaxWidth(),
+                    shape = emptyShape,
+                    cornerRadiusDp = StudioTokens.RadiusMd,
+                    tintColor = p.bgPanel.copy(alpha = (chromeAlpha * 0.85f).coerceIn(0.25f, 0.90f)),
+                    blurRadiusDp = chromeBlurDp,
+                    refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+                    dispersionDp = if (p.glassSheenStrength > 0.02f) 0.7.dp else 0.dp,
+                    strokeWidth = StudioTokens.BorderHairline,
+                    borderColor = p.borderHairline
                 ) {
                     Text(
                         text = if (searchQuery.isNotEmpty()) s.homeEmptySearch else s.fileNoSavedProjects,
                         color = p.textMuted,
-                        fontSize = 13.sp
+                        fontSize = 13.sp,
+                        modifier = Modifier.align(Alignment.Center)
                     )
                 }
             } else {
@@ -773,26 +781,30 @@ fun HomeScreen(
         ) {
             val fld = rememberedOpenFolder ?: return@AnimatedVisibility
             val fldColor = Color(fld.colorHex)
-            val overlayShape = StudioRoundedShape(26.dp)
+            val overlayShape = StudioRoundedShape(StudioTokens.RadiusLg)
 
-            Column(
+            LiquidGlassBox(
                 modifier = Modifier
                     .fillMaxWidth(0.76f)
                     .fillMaxHeight(0.76f)
                     .onGloballyPositioned { coords -> openFolderOverlayBounds = coords.boundsInRoot() }
                     .shadow(28.dp, overlayShape, ambientColor = Color.Black, spotColor = Color.Black)
-                    .clip(overlayShape)
-                    .background(p.bgElevated.copy(alpha = 0.96f))
-                    .border(
-                        width = if (isDraggingOutOfFolder) 2.dp else 0.dp,
-                        color = if (isDraggingOutOfFolder) p.accentPrimary else Color.Transparent,
-                        shape = overlayShape
-                    )
-                    .glassBorder(overlayShape)
                     .clickable(
                         indication = null,
                         interactionSource = remember { MutableInteractionSource() }
-                    ) {}
+                    ) {},
+                shape = overlayShape,
+                cornerRadiusDp = StudioTokens.RadiusLg,
+                tintColor = p.bgElevated.copy(alpha = chromeAlpha.coerceIn(0.72f, 0.96f)),
+                blurRadiusDp = chromeBlurDp,
+                refractionDp = if (p.glassSheenStrength > 0.02f) 6.dp else 0.dp,
+                dispersionDp = if (p.glassSheenStrength > 0.02f) 0.9.dp else 0.dp,
+                strokeWidth = if (isDraggingOutOfFolder) 2.dp else StudioTokens.BorderHairline,
+                borderColor = if (isDraggingOutOfFolder) p.accentPrimary else p.borderHairline
+            ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
                     .padding(20.dp),
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
@@ -954,6 +966,7 @@ fun HomeScreen(
                     }
                 }
             }
+            }
         }
 
         // Bottom-Right Floating Circular "+" CTA for New Blank Project (hidden while multi-select bar is up)
@@ -992,15 +1005,22 @@ fun HomeScreen(
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 18.dp)
         ) {
-            val barShape = StudioRoundedShape(22.dp)
+            val barShape = StudioRoundedShape(StudioTokens.RadiusLg)
             val currentScopeProjects = if (activeOpenFolder != null) openedFolderProjects else projects
-            Row(
+            LiquidGlassBox(
                 modifier = Modifier
-                    .shadow(22.dp, barShape)
-                    .clip(barShape)
-                    .background(p.bgElevated.copy(alpha = 0.96f))
-                    .glassBorder(barShape)
-                    .padding(horizontal = 16.dp, vertical = 9.dp),
+                    .shadow(22.dp, barShape),
+                shape = barShape,
+                cornerRadiusDp = StudioTokens.RadiusLg,
+                tintColor = p.bgElevated.copy(alpha = chromeAlpha.coerceIn(0.72f, 0.96f)),
+                blurRadiusDp = chromeBlurDp,
+                refractionDp = if (p.glassSheenStrength > 0.02f) 6.dp else 0.dp,
+                dispersionDp = if (p.glassSheenStrength > 0.02f) 0.9.dp else 0.dp,
+                strokeWidth = StudioTokens.BorderHairline,
+                borderColor = p.borderHairline
+            ) {
+            Row(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
             ) {
@@ -1059,6 +1079,7 @@ fun HomeScreen(
                     Icon(Icons.Default.DeleteOutline, null, tint = p.accentArm, modifier = Modifier.size(15.dp))
                     Text(s.menuDelete, color = p.accentArm, fontSize = 12.sp, fontWeight = FontWeight.Medium)
                 }
+            }
             }
         }
 
@@ -1265,7 +1286,9 @@ private fun FolderDesktopCard(
     val p = LocalStudioPalette.current
     val animSpeed = LocalAnimationSpeed.current
     val fldColor = Color(folder.colorHex)
-    val cardShape = StudioRoundedShape(20.dp)
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+    val cardAlpha = p.paneGlassOpacity.coerceIn(0.25f, 1.0f)
+    val cardBlurDp = p.paneGlassBlurDp.coerceIn(0f, 32f).dp
     var menuExpanded by remember { mutableStateOf(false) }
 
     val view = LocalView.current
@@ -1300,22 +1323,25 @@ private fun FolderDesktopCard(
                 )
             }
     ) {
-        Column(
+        LiquidGlassBox(
             modifier = Modifier
                 .fillMaxWidth()
                 .shadow(
                     elevation = if (isDropHover) 22.dp else 10.dp,
                     shape = cardShape,
-                    ambientColor = Color.Black.copy(alpha = 0.25f)
-                )
-                .clip(cardShape)
-                .background(if (isDropHover) fldColor.copy(alpha = 0.16f) else p.bgPanel)
-                .border(
-                    width = if (isDropHover) 2.dp else 0.dp,
-                    color = if (isDropHover) p.accentPrimary else Color.Transparent,
-                    shape = cardShape
-                )
-                .glassBorder(cardShape),
+                    ambientColor = Color.Black.copy(alpha = 0.22f)
+                ),
+            shape = cardShape,
+            cornerRadiusDp = StudioTokens.RadiusMd,
+            tintColor = if (isDropHover) fldColor.copy(alpha = 0.22f) else p.bgPanel.copy(alpha = cardAlpha),
+            blurRadiusDp = cardBlurDp,
+            refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+            dispersionDp = if (p.glassSheenStrength > 0.02f) 0.7.dp else 0.dp,
+            strokeWidth = if (isDropHover) 2.dp else StudioTokens.BorderHairline,
+            borderColor = if (isDropHover) p.accentPrimary else p.borderHairline
+        ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
             // 2x2 Android-Launcher Miniature Preview Grid
@@ -1324,8 +1350,8 @@ private fun FolderDesktopCard(
                     .fillMaxWidth()
                     .height(114.dp)
                     .padding(10.dp)
-                    .clip(StudioRoundedShape(14.dp))
-                    .background(p.bgDeepest.copy(alpha = if (p.isLight) 0.55f else 0.85f))
+                    .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                    .background(p.bgDeepest.copy(alpha = if (p.isLight) 0.34f else 0.42f))
                     .padding(8.dp)
             ) {
                 if (children.isEmpty()) {
@@ -1435,6 +1461,7 @@ private fun FolderDesktopCard(
                 }
             }
         }
+        }
 
         StudioDropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
             DropdownMenuItem(
@@ -1460,13 +1487,13 @@ private fun TemplatePill(
     onClick: () -> Unit
 ) {
     val p = LocalStudioPalette.current
-    val shape = StudioRoundedShape(17.dp)
+    val shape = StudioRoundedShape(StudioTokens.RadiusMd)
     Row(
         modifier = Modifier
             .height(34.dp)
             .clip(shape)
-            .background(p.bgPanel)
-            .glassBorder(shape)
+            .background(p.bgPanel.copy(alpha = p.paneGlassOpacity.coerceIn(0.28f, 1.0f)))
+            .border(StudioTokens.BorderHairline, p.borderHairline, shape)
             .clickable { onClick() }
             .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -1509,7 +1536,9 @@ private fun ProjectGalleryCard(
     val p = LocalStudioPalette.current
     var menuExpanded by remember { mutableStateOf(false) }
     var cardRootOrigin by remember { mutableStateOf(Offset.Zero) }
-    val cardShape = StudioRoundedShape(20.dp)
+    val cardShape = StudioRoundedShape(StudioTokens.RadiusMd)
+    val cardAlpha = p.paneGlassOpacity.coerceIn(0.25f, 1.0f)
+    val cardBlurDp = p.paneGlassBlurDp.coerceIn(0f, 32f).dp
 
     val startCb by rememberUpdatedState(onLongPressDragStart)
     val deltaCb by rememberUpdatedState(onLongPressDragDelta)
@@ -1553,22 +1582,26 @@ private fun ProjectGalleryCard(
                 )
             }
     ) {
-        Column(
+        LiquidGlassBox(
             modifier = Modifier
                 .fillMaxWidth()
                 .shadow(
                     elevation = if (isPlayingPreview || isSelected) 18.dp else 10.dp,
                     shape = cardShape,
-                    ambientColor = Color.Black.copy(alpha = 0.25f)
-                )
-                .clip(cardShape)
-                .background(p.bgPanel)
-                .border(
-                    width = if (isSelected) 1.8.dp else 0.dp,
-                    color = if (isSelected) p.accentPrimary else Color.Transparent,
-                    shape = cardShape
-                )
-                .glassBorder(cardShape)
+                    ambientColor = Color.Black.copy(alpha = 0.22f)
+                ),
+            shape = cardShape,
+            cornerRadiusDp = StudioTokens.RadiusMd,
+            tintColor = p.bgPanel.copy(alpha = cardAlpha),
+            blurRadiusDp = cardBlurDp,
+            refractionDp = if (p.glassSheenStrength > 0.02f) 5.dp else 0.dp,
+            dispersionDp = if (p.glassSheenStrength > 0.02f) 0.7.dp else 0.dp,
+            strokeWidth = if (isSelected) 1.8.dp else StudioTokens.BorderHairline,
+            borderColor = if (isSelected) p.accentPrimary else p.borderHairline
+        ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
                 .clickable { onOpen() },
             verticalArrangement = Arrangement.spacedBy(8.dp)
         ) {
@@ -1578,8 +1611,8 @@ private fun ProjectGalleryCard(
                     .fillMaxWidth()
                     .height(114.dp)
                     .padding(10.dp)
-                    .clip(StudioRoundedShape(14.dp))
-                    .background(p.bgDeepest.copy(alpha = if (p.isLight) 0.55f else 0.85f))
+                    .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                    .background(p.bgDeepest.copy(alpha = if (p.isLight) 0.34f else 0.42f))
             ) {
                 val trackColors = meta.trackColors.ifEmpty {
                     listOf(0xFF879ED1, 0xFF88A89B, 0xFFC8929A, 0xFFCBB590)
@@ -1633,8 +1666,9 @@ private fun ProjectGalleryCard(
                     modifier = Modifier
                         .align(Alignment.TopEnd)
                         .padding(8.dp)
-                        .clip(StudioRoundedShape(8.dp))
-                        .background(p.bgPanel.copy(alpha = 0.88f))
+                        .clip(StudioRoundedShape(StudioTokens.RadiusSm))
+                        .background(p.bgPanel.copy(alpha = cardAlpha.coerceIn(0.72f, 0.96f)))
+                        .border(StudioTokens.BorderHairline, p.borderHairline, StudioRoundedShape(StudioTokens.RadiusSm))
                         .padding(horizontal = 7.dp, vertical = 3.dp),
                     horizontalArrangement = Arrangement.spacedBy(5.dp),
                     verticalAlignment = Alignment.CenterVertically
@@ -1664,7 +1698,7 @@ private fun ProjectGalleryCard(
                         .size(32.dp)
                         .shadow(8.dp, CircleShape)
                         .clip(CircleShape)
-                        .background(if (isPlayingPreview) p.accentPrimary else p.bgElevated.copy(alpha = 0.94f))
+                        .background(if (isPlayingPreview) p.accentPrimary else p.bgElevated.copy(alpha = cardAlpha.coerceIn(0.84f, 0.96f)))
                         .glassBorder(CircleShape)
                         .clickable { onTogglePreview() },
                     contentAlignment = Alignment.Center
@@ -1753,6 +1787,7 @@ private fun ProjectGalleryCard(
                     }
                 }
             }
+        }
         }
 
         StudioDropdownMenu(

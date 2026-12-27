@@ -327,6 +327,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     private var audioPausedForBackground: Boolean = false
 
     private val engineGeneration = AtomicLong(0L)
+    private val latestTrackClips = ConcurrentHashMap<Int, List<MidiClipModel>>()
+    private val pendingAudioReloadJobs = ConcurrentHashMap<Int, Job>()
     private val aapPresetFeedbackBaseline = ConcurrentHashMap<Pair<Int, Int>, Long>()
     private val aapUndoRestoreLocks = ConcurrentHashMap<Pair<Int, Int>, kotlinx.coroutines.sync.Mutex>()
     private val aapUndoRestoreEpoch = ConcurrentHashMap<Pair<Int, Int>, AtomicLong>()
@@ -732,8 +734,40 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         nativeAudioPoolRemove(path)
     }
 
+    private fun cancelPendingAudioReloadJobs() {
+        val jobs = pendingAudioReloadJobs.values.toList()
+        pendingAudioReloadJobs.clear()
+        jobs.forEach { it.cancel() }
+    }
+
+    /**
+     * Resolves an audio clip file path with safe fallbacks for app updates or project restores
+     * where files may have moved under filesDir/audio or filesDir/projects/<proj>/samples.
+     */
+    private fun resolveAudioFilePath(rawPath: String): String {
+        if (rawPath.isBlank()) return rawPath
+        val direct = File(rawPath)
+        if (direct.isFile) return rawPath
+        val name = direct.name
+        if (name.isBlank()) return rawPath
+        val audioFallback = File(appContext.filesDir, "audio/$name")
+        if (audioFallback.isFile) return audioFallback.absolutePath
+        val projectsDir = File(appContext.filesDir, "projects")
+        val projDirs = projectsDir.listFiles()
+        if (projDirs != null) {
+            for (projDir in projDirs) {
+                if (!projDir.isDirectory) continue
+                val sampleFallback = File(projDir, "samples/$name")
+                if (sampleFallback.isFile) return sampleFallback.absolutePath
+            }
+        }
+        return rawPath
+    }
+
     fun loadProject(project: DawProjectModel, resetTransport: Boolean = false) {
         engineGeneration.incrementAndGet()
+        cancelPendingAudioReloadJobs()
+        latestTrackClips.clear()
         cancelAllVocalRenderJobs()
         if (resetTransport) {
             nativeResetTransport(nativeHandle)
@@ -753,7 +787,13 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                 masterPeakR = 0f
             )
         }
-        val referencedAudio = project.tracks.flatMap { t -> t.clips.mapNotNull { it.audioFilePath } }.toSet()
+        val referencedAudio = project.tracks.flatMap { t ->
+            t.clips.flatMap { clip ->
+                val raw = clip.audioFilePath ?: return@flatMap emptyList()
+                val resolved = resolveAudioFilePath(raw)
+                if (resolved != raw) listOf(raw, resolved) else listOf(raw)
+            }
+        }.toSet()
         val hasExternalVocal = project.tracks.any { t ->
             t.devices.any { it.backend == DeviceBackend.OPENUTAU_VOCAL && resolveVoicebankForDevice(it).backend != VocalBackendKind.BUILTIN_FORMANT }
         }
@@ -763,6 +803,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
 
     fun unloadProjectForHome() {
         engineGeneration.incrementAndGet()
+        cancelPendingAudioReloadJobs()
+        latestTrackClips.clear()
         cancelAllVocalRenderJobs()
         nativeResetTransport(nativeHandle)
         nativeClearTracks(nativeHandle)
@@ -1082,6 +1124,20 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                     DemoProjectFactory.BUILTIN_COMP_PLUGIN_ID -> 4
                     DemoProjectFactory.BUILTIN_CHORUS_PLUGIN_ID -> 5
                     DemoProjectFactory.BUILTIN_DRIVE_PLUGIN_ID -> 6
+                    DemoProjectFactory.BUILTIN_PHASER_PLUGIN_ID -> 7
+                    DemoProjectFactory.BUILTIN_FLANGER_PLUGIN_ID -> 8
+                    DemoProjectFactory.BUILTIN_TREMOLO_PLUGIN_ID -> 9
+                    DemoProjectFactory.BUILTIN_SHIMMER_PLUGIN_ID -> 10
+                    DemoProjectFactory.BUILTIN_WIDENER_PLUGIN_ID -> 11
+                    DemoProjectFactory.BUILTIN_EQ8_PLUGIN_ID -> 12
+                    DemoProjectFactory.BUILTIN_AUTOFILTER_PLUGIN_ID -> 13
+                    DemoProjectFactory.BUILTIN_GATE_PLUGIN_ID -> 14
+                    DemoProjectFactory.BUILTIN_LIMITER_PLUGIN_ID -> 15
+                    DemoProjectFactory.BUILTIN_VINYL_PLUGIN_ID -> 16
+                    DemoProjectFactory.BUILTIN_OTT_PLUGIN_ID -> 17
+                    DemoProjectFactory.BUILTIN_PLATE_REVERB_PLUGIN_ID -> 18
+                    DemoProjectFactory.BUILTIN_SPRING_REVERB_PLUGIN_ID -> 19
+                    DemoProjectFactory.BUILTIN_FDN_REVERB_PLUGIN_ID -> 20
                     else -> 2
                 }
                 nativeAttachBuiltinFx(handle, trackIdx, slotIdx, fxType)
@@ -1997,6 +2053,22 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
 
     fun removeTrack(trackIndex: Int) {
         cancelVocalRenderJob(trackIndex)
+        pendingAudioReloadJobs.remove(trackIndex)?.cancel()
+        latestTrackClips.remove(trackIndex)
+        val shiftedKeys = latestTrackClips.keys.toList()
+            .filter { it > trackIndex }
+            .sorted()
+        shiftedKeys.forEach { oldKey ->
+            latestTrackClips.remove(oldKey)?.let { v ->
+                latestTrackClips[oldKey - 1] = v
+            }
+        }
+        val shiftedJobOldKeys = pendingAudioReloadJobs.keys.toList()
+            .filter { it > trackIndex }
+            .sorted()
+        shiftedJobOldKeys.forEach { oldKey ->
+            pendingAudioReloadJobs.remove(oldKey)?.cancel()
+        }
         clearTrackVocalWaveforms(trackIndex)
         nativeRemoveTrack(nativeHandle, trackIndex)
         aapHost.onTrackRemoved(trackIndex)
@@ -2011,6 +2083,13 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
                     aapPresetFeedbackBaseline[(oldKey.first - 1) to oldKey.second] = v
                 }
             }
+        shiftedJobOldKeys.forEach { oldKey ->
+            val newKey = oldKey - 1
+            val shiftedClips = latestTrackClips[newKey]
+            if (!shiftedClips.isNullOrEmpty() && !isClosed && nativeHandle != 0L) {
+                syncTrackClipsToHandle(nativeHandle, newKey, shiftedClips)
+            }
+        }
         releaseUnusedSoundFontIfIdle()
     }
 
@@ -2057,7 +2136,19 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
      * Falls back to full background sync on Dispatchers.IO if clip count changed.
      */
     suspend fun syncAudioClipMetaOrReload(trackIndex: Int, clips: List<MidiClipModel>) = withContext(Dispatchers.IO) {
+        if (!isClosed && nativeHandle != 0L) {
+            latestTrackClips[trackIndex] = clips
+        }
         val activeAudio = clips.filter { !it.muted && it.isAudioClip }
+        val hasUnpooledAudio = activeAudio.any { clip ->
+            val raw = clip.audioFilePath ?: return@any false
+            if (raw.isBlank()) return@any false
+            !nativeAudioPoolHas(raw) && !nativeAudioPoolHas(resolveAudioFilePath(raw))
+        }
+        if (hasUnpooledAudio) {
+            syncTrackClipsToHandle(nativeHandle, trackIndex, clips)
+            return@withContext
+        }
         val starts = DoubleArray(activeAudio.size) { activeAudio[it].startBeat }
         val lengths = DoubleArray(activeAudio.size) { activeAudio[it].lengthBeats }
         val offsets = DoubleArray(activeAudio.size) { activeAudio[it].audioOffsetSec }
@@ -2152,6 +2243,10 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     }
 
     private fun syncTrackClipsToHandle(handle: Long, trackIndex: Int, clips: List<MidiClipModel>) {
+        val isLiveHandle = (handle == nativeHandle && !isClosed && handle != 0L)
+        if (isLiveHandle) {
+            latestTrackClips[trackIndex] = clips
+        }
         // Deactivated (muted) clips are excluded from both MIDI & Audio playback!
         val activeClips = clips.filterNot { it.muted }
         val midiClips = activeClips.filterNot { it.isAudioClip }
@@ -2240,6 +2335,9 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
 
         // 2. Sync Audio clips via zero-copy Native C++ Audio Pool (no Java heap float arrays!)
         if (audioClips.isEmpty()) {
+            if (isLiveHandle) {
+                pendingAudioReloadJobs.remove(trackIndex)?.cancel()
+            }
             nativeSetTrackAudioClipsByPath(
                 handle, trackIndex,
                 emptyArray(), DoubleArray(0), DoubleArray(0), DoubleArray(0), FloatArray(0),
@@ -2250,12 +2348,27 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             return
         }
 
-        val resolved = audioClips.mapNotNull { clip ->
-            val path = clip.audioFilePath ?: return@mapNotNull null
-            if (!nativeAudioPoolHas(path)) {
-                getOrDecodeAudio(path) ?: return@mapNotNull null
+        val isMainThread = android.os.Looper.myLooper() == android.os.Looper.getMainLooper()
+        val resolved = ArrayList<Pair<MidiClipModel, String>>(audioClips.size)
+        val missingPaths = LinkedHashSet<String>()
+        for (clip in audioClips) {
+            val rawPath = clip.audioFilePath ?: continue
+            if (nativeAudioPoolHas(rawPath)) {
+                resolved.add(clip to rawPath)
+                continue
             }
-            clip to path
+            val resolvedPath = resolveAudioFilePath(rawPath)
+            if (nativeAudioPoolHas(resolvedPath)) {
+                resolved.add(clip to resolvedPath)
+                continue
+            }
+            if (!isMainThread) {
+                if (getOrDecodeAudio(resolvedPath) != null) {
+                    resolved.add(clip to resolvedPath)
+                }
+            } else {
+                missingPaths.add(resolvedPath)
+            }
         }
         val aPaths = Array(resolved.size) { resolved[it].second }
         val aStarts = DoubleArray(resolved.size) { resolved[it].first.startBeat }
@@ -2275,6 +2388,36 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
             flex.enabled, flex.mode, flex.origBpm, flex.pitch,
             flex.markerCounts, flex.markerSrcSecs, flex.markerDstBeats
         )
+
+        // On main thread, decode any unpooled audio files on Dispatchers.IO and re-sync the latest
+        // clip list so entering/restoring a project never drops audio clips silently or ANRs.
+        if (isMainThread && missingPaths.isNotEmpty() && isLiveHandle) {
+            val capturedGen = engineGeneration.get()
+            val toDecode = missingPaths.toList()
+            pendingAudioReloadJobs.remove(trackIndex)?.cancel()
+            val job = scope.launch(Dispatchers.IO) {
+                var decodedAny = false
+                for (p in toDecode) {
+                    if (isClosed || engineGeneration.get() != capturedGen || !isActive) return@launch
+                    if (nativeAudioPoolHas(p) || getOrDecodeAudio(p) != null) {
+                        decodedAny = true
+                    }
+                }
+                if (!decodedAny || isClosed || engineGeneration.get() != capturedGen || !isActive) {
+                    return@launch
+                }
+                val targetHandle = nativeHandle
+                if (targetHandle == 0L) return@launch
+                val latestClips = latestTrackClips[trackIndex] ?: return@launch
+                syncTrackClipsToHandle(targetHandle, trackIndex, latestClips)
+            }
+            pendingAudioReloadJobs[trackIndex] = job
+            job.invokeOnCompletion {
+                pendingAudioReloadJobs.remove(trackIndex, job)
+            }
+        } else if (isLiveHandle && missingPaths.isEmpty()) {
+            pendingAudioReloadJobs.remove(trackIndex)?.cancel()
+        }
     }
 
     /**
@@ -2285,10 +2428,11 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         offsetSec: Double = 0.0,
         durationSec: Double = 30.0
     ): Double = withContext(Dispatchers.IO) {
-        if (!nativeAudioPoolHas(filePath)) {
-            getOrDecodeAudio(filePath) ?: return@withContext 120.0
+        val resolvedPath = if (nativeAudioPoolHas(filePath)) filePath else resolveAudioFilePath(filePath)
+        if (!nativeAudioPoolHas(resolvedPath)) {
+            getOrDecodeAudio(resolvedPath) ?: return@withContext 120.0
         }
-        nativeEstimateAudioBpm(filePath, offsetSec.coerceAtLeast(0.0), durationSec).coerceIn(40.0, 240.0)
+        nativeEstimateAudioBpm(resolvedPath, offsetSec.coerceAtLeast(0.0), durationSec).coerceIn(40.0, 240.0)
     }
 
     /**
@@ -2298,7 +2442,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         clip: MidiClipModel,
         projectBpm: Double
     ): List<MidiNoteModel> = withContext(Dispatchers.IO) {
-        val path = clip.audioFilePath ?: return@withContext emptyList()
+        val rawPath = clip.audioFilePath ?: return@withContext emptyList()
+        val path = if (nativeAudioPoolHas(rawPath)) rawPath else resolveAudioFilePath(rawPath)
         if (!nativeAudioPoolHas(path)) {
             getOrDecodeAudio(path) ?: return@withContext emptyList()
         }
@@ -2400,10 +2545,11 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         onProgress: ((Float) -> Unit)? = null
     ): List<MidiNoteModel> = withContext(Dispatchers.IO) {
         _lastRecognitionDiagnostic.value = null
-        val path = clip.audioFilePath ?: run {
+        val rawPath = clip.audioFilePath ?: run {
             _lastRecognitionDiagnostic.value = "音频文件路径缺失 / Missing audio file path"
             return@withContext emptyList()
         }
+        val path = if (nativeAudioPoolHas(rawPath)) rawPath else resolveAudioFilePath(rawPath)
         onProgress?.invoke(0.02f)
         if (!nativeAudioPoolHas(path)) {
             getOrDecodeAudio(path) { p -> onProgress?.invoke(0.02f + p * 0.13f) }
@@ -2531,10 +2677,11 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         onProgress: ((Float) -> Unit)? = null
     ): VocalAudioAnalysisResult = withContext(Dispatchers.IO) {
         _lastRecognitionDiagnostic.value = null
-        val path = clip.audioFilePath ?: run {
+        val rawPath = clip.audioFilePath ?: run {
             _lastRecognitionDiagnostic.value = "音频文件路径缺失 / Missing audio file path"
             return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
         }
+        val path = if (nativeAudioPoolHas(rawPath)) rawPath else resolveAudioFilePath(rawPath)
         onProgress?.invoke(0.02f)
         if (!nativeAudioPoolHas(path)) {
             getOrDecodeAudio(path) { p -> onProgress?.invoke(0.02f + p * 0.08f) }
@@ -2676,12 +2823,13 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         onProgress: ((Float) -> Unit)? = null
     ): Result<File> = withContext(Dispatchers.IO) {
         _lastRecognitionDiagnostic.value = null
-        val path = clip.audioFilePath
-        if (path.isNullOrBlank()) {
+        val rawPath = clip.audioFilePath
+        if (rawPath.isNullOrBlank()) {
             val err = "音频文件路径缺失 / Missing audio file path"
             _lastRecognitionDiagnostic.value = err
             return@withContext Result.failure(IllegalArgumentException(err))
         }
+        val path = if (nativeAudioPoolHas(rawPath)) rawPath else resolveAudioFilePath(rawPath)
         val spec = RecognitionModelCatalog.specForKind(algorithm.requiredModelKind)
         if (!recognitionManager.isModelInstalled(algorithm.requiredModelKind)) {
             val err = "模型未安装: ${spec.titleZh} / Model not installed: ${spec.titleEn}"
@@ -2926,7 +3074,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
         bpm: Double,
         extractExpression: Boolean = true
     ): VocalAudioAnalysisResult = withContext(Dispatchers.IO) {
-        val path = clip.audioFilePath ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        val rawPath = clip.audioFilePath ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
+        val path = if (nativeAudioPoolHas(rawPath)) rawPath else resolveAudioFilePath(rawPath)
         if (!nativeAudioPoolHas(path)) {
             getOrDecodeAudio(path) ?: return@withContext VocalAudioAnalysisResult(emptyList(), emptyList())
         }
@@ -3485,6 +3634,8 @@ class IridesAudioEngine(context: Context) : AutoCloseable {
     override fun close() {
         isClosed = true
         engineGeneration.incrementAndGet()
+        cancelPendingAudioReloadJobs()
+        latestTrackClips.clear()
         onnxIdleReleaseJob?.cancel()
         cancelAllVocalRenderJobs()
         telemetryJob?.cancel()

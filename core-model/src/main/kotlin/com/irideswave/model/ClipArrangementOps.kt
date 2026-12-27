@@ -196,8 +196,23 @@ object ClipArrangementOps {
         newLengthBeats: Double,
         bpm: Double = 120.0
     ): MidiClipModel {
-        val safeStart = newStartBeat.coerceAtLeast(0.0)
-        val safeLen = newLengthBeats.coerceAtLeast(0.125)
+        val requestedStart = newStartBeat.coerceAtLeast(0.0)
+        val requestedLen = newLengthBeats.coerceAtLeast(0.125)
+        val safeBpm = bpm.coerceIn(20.0, 300.0)
+        // Audio clips cannot expose time before the start of their source audio: left-extending
+        // stops once audioOffsetSec reaches 0.0 so the waveform stays pinned to its absolute beats.
+        val audioMinStart = if (clip.isAudioClip) {
+            max(0.0, clip.startBeat - clip.audioOffsetSec.coerceAtLeast(0.0) * safeBpm / 60.0)
+        } else {
+            0.0
+        }
+        val safeStart = max(requestedStart, audioMinStart)
+        val clampedByAudioStart = safeStart - requestedStart
+        val safeLen = if (clampedByAudioStart > EPS) {
+            (requestedLen - clampedByAudioStart).coerceAtLeast(0.125)
+        } else {
+            requestedLen
+        }
         val deltaBeats = safeStart - clip.startBeat
 
         // Right-edge-only resize: startBeat unchanged
@@ -207,7 +222,9 @@ object ClipArrangementOps {
             return clip.copy(
                 lengthBeats = safeLen,
                 loopLengthBeats = if (clip.looping) {
-                    clip.loopLengthBeats.coerceAtMost(safeLen).coerceAtLeast(0.25)
+                    // Shortening a looping clip must not shrink its loop period, otherwise the
+                    // unrolled note grid shifts when the loop is later extended again.
+                    clip.loopLengthBeats.coerceAtLeast(0.25)
                 } else {
                     safeLen
                 },
@@ -233,7 +250,6 @@ object ClipArrangementOps {
         val shiftedEnvelopes = shiftEnvelopes(clip.envelopes, -deltaBeats, safeLen)
 
         val newAudioOffsetSec = if (clip.isAudioClip) {
-            val safeBpm = bpm.coerceIn(20.0, 300.0)
             val deltaSec = deltaBeats * (60.0 / safeBpm)
             val rawOff = (clip.audioOffsetSec + deltaSec).coerceAtLeast(0.0)
             if (clip.audioDurationSec > 0.02) {
